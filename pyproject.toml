@@ -277,7 +277,6 @@ sdist.exclude = [
     "/source/lmp/tests",
     "/doc",
     "/examples",
-    "/data",
     "/.github",
 ]
 wheel.packages = ["deepmd", "dpa_adapt"]
@@ -360,6 +359,7 @@ environment.MACOSX_DEPLOYMENT_TARGET = "11.0"
 [tool.cibuildwheel.linux]
 repair-wheel-command = "auditwheel repair --exclude libtensorflow_framework.so.2 --exclude libtensorflow_framework.so.1 --exclude libtensorflow_framework.so --exclude _pywrap_tensorflow_internal.so --exclude libtensorflow_cc.so.2 --exclude libc10.so --exclude libtorch.so --exclude libtorch_cpu.so --exclude libmpi.so.12 -w {dest_dir} {wheel}"
 environment-pass = [
+    "CMAKE_BUILD_PARALLEL_LEVEL",
     "CIBW_BUILD",
     "DP_VARIANT",
     "CUDA_VERSION",
@@ -502,7 +502,6 @@ runtime-evaluated-base-classes = ["torch.nn.Module"]
 # Also ignore `E402` in all `__init__.py` files.
 "source/3rdparty/**" = ["ALL"]
 "backend/**" = ["ANN"]
-"data/**" = ["ANN"]
 "deepmd/_vendors/**" = ["ALL"]
 "deepmd/tf/**" = ["TID253"]
 "deepmd/tf2/**" = ["TID253"]

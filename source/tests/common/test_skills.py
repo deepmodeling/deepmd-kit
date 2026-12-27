@@ -16,13 +16,13 @@ from unittest.mock import (
 )
 
 from deepmd.main import (
-    main_parser,
     parse_args,
 )
 from deepmd.skills import (
     read_skill,
     run,
     skill_root,
+    workflow_help,
 )
 
 
@@ -35,10 +35,12 @@ class TestSkills(unittest.TestCase):
         expected = (skill_root() / "deepmd-train" / "SKILL.md").read_bytes()
         self.assertEqual(read_skill("deepmd-train").encode(), expected)
 
-    def test_help_and_legacy_parser(self) -> None:
-        self.assertIn("skills", main_parser().format_help())
-        args = parse_args(["train", "input.json"])
-        self.assertEqual(args.INPUT, "input.json")
+    def test_missing_guide_has_no_pointer(self) -> None:
+        self.assertEqual(workflow_help("not-a-bundled-skill"), "")
+        with patch(
+            "deepmd.skills.skill_root", side_effect=ValueError("missing resources")
+        ):
+            self.assertEqual(workflow_help("deepmd-train"), "")
 
     def test_invalid_paths(self) -> None:
         for name, path in [

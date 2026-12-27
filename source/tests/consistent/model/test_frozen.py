@@ -50,11 +50,11 @@ pt_model = "deeppot_for_consistent_frozen.pth"
 tf_model = "deeppot_for_consistent_frozen.pb"
 dp_model = "deeppot_for_consistent_frozen.dp"
 
-FROZEN_MODEL_CURATED_CASES = (
-    (pt_model,),
-    (tf_model,),
-    (dp_model,),
-)
+FROZEN_MODEL_CURATED_CASES = [(dp_model,)]
+if INSTALLED_PT:
+    FROZEN_MODEL_CURATED_CASES.append((pt_model,))
+if INSTALLED_TF:
+    FROZEN_MODEL_CURATED_CASES.append((tf_model,))
 
 
 def setUpModule() -> None:
@@ -83,10 +83,6 @@ class TestFrozen(CommonTest, ModelTest, unittest.TestCase):
     @property
     def data(self) -> dict:
         (model_file,) = self.param
-        if not INSTALLED_PT and model_file.endswith(".pth"):
-            raise unittest.SkipTest("PyTorch is not installed")
-        if not INSTALLED_TF and model_file.endswith(".pb"):
-            raise unittest.SkipTest("TensorFlow is not installed")
         return {
             "type": "frozen",
             "model_file": model_file,
@@ -98,8 +94,7 @@ class TestFrozen(CommonTest, ModelTest, unittest.TestCase):
     pt_expt_class = FrozenModelPTExpt
     args = model_args()
 
-    def skip_dp(self) -> bool:
-        return True
+    skip_dp = True
 
     def setUp(self) -> None:
         CommonTest.setUp(self)

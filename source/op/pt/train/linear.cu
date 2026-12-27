@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-#include "../cublaslt_train.cuh"
-#include "../cuda_device_profile.h"
-#include "../transpose_planes.cuh"
+#include "cublaslt_train.cuh"
+#include "device/cuda_device_profile.h"
+#include "device/transpose_planes.cuh"
 #include "program.cuh"
 
 namespace deepmd::training {

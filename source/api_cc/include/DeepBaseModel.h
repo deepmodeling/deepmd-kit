@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 
@@ -188,6 +189,19 @@ class DeepBaseModel {
   void set_global_natoms(std::int64_t count);
 
  protected:
+  // The atom count includes ghosts. An empty domain is one frame.
+  static void check_scalar_energy(std::size_t coord_size,
+                                  std::size_t natoms,
+                                  std::size_t box_size,
+                                  int nframes = 1) {
+    if (nframes != 1 || coord_size != 3 * natoms ||
+        (box_size != 0 && box_size != 9)) {
+      throw deepmd_exception(
+          "Scalar energy requires one frame. Use std::vector<double> for "
+          "multiple frames.");
+    }
+  }
+
   bool inited;
   std::shared_ptr<deepmd::DeepBaseModelBackend> dpbase;
 };

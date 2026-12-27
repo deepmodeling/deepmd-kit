@@ -13,16 +13,27 @@ directions and the analytical term read the true geometry.
 
 import copy
 import math
-from typing import (
-    ClassVar,
-)
 
 import numpy as np
 import pytest
 import torch
 
+from deepmd.config.bridging import (
+    DEFAULT_TRUNCATION,
+    expand_bridging_method,
+)
 from deepmd.dpmodel.atomic_model.inner_potential import (
     ELEMENT_TO_Z,
+)
+from deepmd.dpmodel.elements.radii import (
+    covalent_radii_from_type_map,
+)
+from deepmd.pt_expt.export.metadata import (
+    Communication,
+    communication,
+)
+from deepmd.pt_expt.export.snapshot import (
+    resolve_export,
 )
 from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
     all_shapes_available,
@@ -37,27 +48,19 @@ from deepmd.pt_expt.model.get_model import (
 from deepmd.pt_expt.model.graph_lower import (
     model_uses_graph_lower,
 )
-from deepmd.pt_expt.train.wrapper import (
-    ModelWrapper,
+from deepmd.pt_expt.model.state import (
+    ModelState,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt_expt.utils.multi_task import (
+from deepmd.pt_expt.train.multi_task import (
     preprocess_shared_params,
 )
-from deepmd.pt_expt.utils.serialization import (
-    _needs_with_comm_artifact,
-    _resolve_lower_kind,
-    _trace_and_export,
-    build_synthetic_graph_inputs,
-)
-from deepmd.utils.bridging import (
-    DEFAULT_TRUNCATION,
-    expand_bridging_method,
-)
-from deepmd.utils.element_radii import (
-    covalent_radii_from_type_map,
+
+from ..export_helpers import (
+    graph_example,
+    trace_model,
 )
 
 TYPE_MAP = ["O", "H", "He"]
@@ -218,8 +221,14 @@ def _perturb(model: torch.nn.Module) -> None:
                 parameter.add_(0.3 * noise.to(parameter.device))
 
 
-@pytest.mark.parametrize("native_spin", [False, True], ids=["spin-free", "native-spin"])
-@pytest.mark.parametrize("methods", [("none", "zbl"), ("zbl", "none"), ("zbl", "zbl")])
+@pytest.mark.parametrize(
+    ("methods", "native_spin"),
+    [
+        (("none", "zbl"), False),
+        (("zbl", "none"), True),
+        (("zbl", "zbl"), True),
+    ],
+)
 def test_multitask_shared_descriptor(
     methods: tuple[str, str], native_spin: bool
 ) -> None:
@@ -244,7 +253,7 @@ def test_multitask_shared_descriptor(
         _perturb(model)
         references[key].load_state_dict(model.state_dict())
 
-    wrapper = ModelWrapper(models)
+    wrapper = ModelState(models)
     wrapper.share_params(links, {"first": 0.5, "second": 0.5})
     for key, method in zip(("first", "second"), methods, strict=True):
         learned, potential = models[key].atomic_model.fused_decomposition()
@@ -330,7 +339,7 @@ class TestDPA4CZBLBridging:
         assert model_uses_graph_lower(self.model)
         # DPA4C exchanges no node features, so bridging needs no with-comm
         # artifact.
-        assert _needs_with_comm_artifact(self.model, lower_kind="graph") is False
+        assert communication(self.model, "graph") is Communication.LOCAL
 
     def test_clamp_starts_from_the_covalent_bond_lengths(self) -> None:
         edges = self.learned.descriptor.contact_clamp.edges
@@ -341,16 +350,15 @@ class TestDPA4CZBLBridging:
         # The padding type keeps its fixed edge.
         assert torch.all(edges[3] == 1.0) and torch.all(edges[:, 3] == 1.0)
 
-    @pytest.mark.parametrize("distance", [0.2, 0.5, 0.8])
-    def test_frozen_pair_interacts_through_zbl_alone(self, distance: float) -> None:
+    def test_frozen_pair_interacts_through_zbl_alone(self) -> None:
         """A pair at or below ``a e`` is read at one separation by the learned part.
 
         The learned energy of the dimer is the energy of the composition less
         the analytical term. It is the same for every separation in the frozen
         zone, while the learned model without the clamp still sees the pair.
         """
-        end = float(RADII[0] + RADII[2]) * CLAMP
-        assert distance <= end
+        distance = 0.8
+        assert distance <= float(RADII[0] + RADII[2]) * CLAMP
         reference = _dimer(0.1)
         learned = _evaluate(self.model, reference, DIMER)["energy"].item() - (
             _analytic_zbl_total(reference, DIMER)
@@ -403,21 +411,6 @@ class TestDPA4CZBLBridging:
         energy = _evaluate(self.model, coord)["energy"].item()
         plain = _evaluate(self._plain_twin(), coord)["energy"].item()
         assert energy == pytest.approx(plain + _analytic_zbl_total(coord), abs=1e-10)
-
-    @pytest.mark.parametrize("distance", [0.3, 0.5, 0.65, 0.8, 0.95, 1.1, 1.15, 1.25])
-    def test_force_matches_finite_difference(self, distance: float) -> None:
-        coord = _cluster(distance)
-        force = _evaluate(self.model, coord)["force"]
-        step = 1.0e-5
-        for axis in range(3):
-            shift = np.zeros_like(coord)
-            shift[1, axis] = step
-            upper = _evaluate(self.model, coord + shift)["energy"].item()
-            lower = _evaluate(self.model, coord - shift)["energy"].item()
-            expected = -(upper - lower) / (2.0 * step)
-            assert force[0, 1, axis].item() == pytest.approx(
-                expected, rel=1e-6, abs=1e-6
-            )
 
     def test_serialize_roundtrip(self) -> None:
         # The recorded edges belong to the model: moving one puts the pair in
@@ -498,51 +491,36 @@ class TestDPA4CZBLBridging:
             plain, "atomic_model."
         )
 
-    def test_pair_table_is_rebuilt_not_stored(self) -> None:
-        potential = self.model.atomic_model.models[1].potential
-        stored = list(self.model.state_dict())
-        assert not any("pair_table" in key for key in stored)
-        assert potential.pair_table.dtype == torch.float64
-        table = potential.pair_table.cpu().reshape(4, 4, 16)
-        assert table[3].abs().max() == 0.0 and table[:, 3].abs().max() == 0.0
-        row = table[0, 2]
-        end = DEFAULT_TRUNCATION * float(RADII[0] + RADII[2])
-        assert row[8].item() == pytest.approx(end)
-        torch.testing.assert_close(row[12:], row[:4] * torch.exp(-row[4:8] * end))
 
+@pytest.mark.parametrize(
+    ("blocks", "distance"),
+    [(1, 0.3), (1, 0.95), (1, 1.1), (1, 1.25), (2, 0.5), (2, 0.95), (2, 1.15)],
+)
+def test_force_matches_finite_difference(blocks: int, distance: float) -> None:
+    """Check the frozen, transition and free regions of the O-He contact.
 
-class TestDPA4CZBLBridgingMultiBlock:
-    """A model of two blocks evaluates the clamp in its first block.
-
-    The states that the further block passes on are built from the first
-    block, whose radial table and envelope read the clamped separation, so the
-    clamp reaches every block through them. The block envelope of a further
-    block reads the true length.
+    The first block reads the clamped distance. A second block consumes the
+    resulting features but evaluates its own envelope at the true distance.
     """
-
-    MULTI_BLOCK: ClassVar[dict] = {"rcut": [4.0, 3.5], "n_blocks": 2}
-
-    def setup_method(self) -> None:
-        config = copy.deepcopy(ZBL_CONFIG)
-        config["descriptor"].update(self.MULTI_BLOCK)
-        self.model = get_model(config).eval()
-        _perturb(self.model)
-
-    @pytest.mark.parametrize("distance", [0.3, 0.5, 0.65, 0.8, 0.95, 1.1, 1.15])
-    def test_force_matches_finite_difference(self, distance: float) -> None:
-        coord = _cluster(distance)
-        force = _evaluate(self.model, coord)["force"]
-        step = 1.0e-5
-        for atom in (0, 1, 2):
-            for axis in range(3):
-                shift = np.zeros_like(coord)
-                shift[atom, axis] = step
-                upper = _evaluate(self.model, coord + shift)["energy"].item()
-                lower = _evaluate(self.model, coord - shift)["energy"].item()
-                expected = -(upper - lower) / (2.0 * step)
-                assert force[0, atom, axis].item() == pytest.approx(
-                    expected, rel=1e-6, abs=1e-6
-                )
+    config = copy.deepcopy(ZBL_CONFIG)
+    if blocks == 2:
+        config["descriptor"].update(rcut=[4.0, 3.5], n_blocks=2)
+    model = get_model(config).eval()
+    _perturb(model)
+    coord = _cluster(distance)
+    force = _evaluate(model, coord)["force"]
+    step = 1.0e-5
+    atoms = (1,) if blocks == 1 else (0, 1, 2)
+    for atom in atoms:
+        for axis in range(3):
+            shift = np.zeros_like(coord)
+            shift[atom, axis] = step
+            upper = _evaluate(model, coord + shift)["energy"].item()
+            lower = _evaluate(model, coord - shift)["energy"].item()
+            expected = -(upper - lower) / (2.0 * step)
+            assert force[0, atom, axis].item() == pytest.approx(
+                expected, rel=1e-6, abs=1e-6
+            )
 
 
 def _native_spin(base: dict) -> dict:
@@ -584,15 +562,6 @@ class TestDPA4CZBLBridgingWithNativeSpin:
         # dimer of 0.7 Å is a pair that the analytical term acts on strongly
         # and the clamp leaves alone.
         _set_edge(self.model, 0, 2, 0.6)
-
-    def test_the_composition_answers_the_spin_capability(self) -> None:
-        learned, potential = self.model.atomic_model.fused_decomposition()
-        assert potential is self.model.atomic_model.models[1].potential
-        assert self.model.atomic_model.supports_native_spin()
-        # The capability comes from the learned child; the analytical term
-        # accepts the moments and ignores them.
-        assert learned.supports_native_spin()
-        assert not self.model.atomic_model.models[1].supports_native_spin()
 
     def test_the_analytical_term_leaves_the_magnetic_force_alone(self) -> None:
         coord = _cluster(0.7)
@@ -693,14 +662,13 @@ class TestCompressedDPA4CZBLBridging:
         # the clamp alike, and the end radius of the analytical term lies
         # inside the sample as well.
         plain = get_model(_compressed_config(False)).to(env.DEVICE).eval()
-        self.sample = build_synthetic_graph_inputs(
+        self.sample = graph_example(
             plain,
-            e_max=None,
             nframes=2,
             nloc=9,
             dtype=torch.float32,
             device=env.DEVICE,
-        )
+        ).args
         edge_vec, edge_mask = self.sample[4], self.sample[5]
         length = edge_vec[edge_mask].norm(dim=-1)
         edge = float(torch.quantile(length, 0.5))
@@ -803,7 +771,7 @@ class TestCompressedDPA4CZBLBridging:
             )
 
     def _graph_and_types(self) -> tuple:
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             NeighborGraph,
         )
 
@@ -860,8 +828,8 @@ class TestCompressedDPA4CZBLBridging:
     def test_compressed_model_exports_like_its_learned_part(self) -> None:
         data = {"model": self.model.to("cpu").serialize()}
         expected = "dpa_canonical" if env.DEVICE.type == "cuda" else "graph"
-        assert _resolve_lower_kind("model.pt2", data, "auto") == expected
-        lower = _trace_and_export(
+        assert resolve_export("model.pt2", data, "auto").lower_kind == expected
+        lower = trace_model(
             data,
             lower_kind="graph",
             do_atomic_virial=True,

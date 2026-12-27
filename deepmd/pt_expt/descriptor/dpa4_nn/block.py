@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """pt_expt interaction block with eval-time activation checkpointing.
 
-The dpmodel :class:`SeZMInteractionBlock` is array-API only and never
-checkpoints (array-API has no ``torch.utils.checkpoint``).  This wrapper injects
-the reference pt activation-checkpoint policy around the two recomputable units
-of the block -- the SO(2) convolution and each FFN subblock -- mirroring
-``deepmd.pt.model.descriptor.sezm_nn.block``.  Checkpointing trades compute for
+The SO(2) convolution and each FFN subblock can be recomputed during
+differentiation. Activation checkpointing trades computation for
 memory on the eval-time autograd path (force from ``autograd.grad``) and is
-opt-in through the ``DP_ACT_INFER`` environment variable.
+controlled by ``DP_ACT_INFER`` in eager mode. The exporter selects the
+schedule independently for each compiled program.
 """
 
 from __future__ import (
@@ -29,10 +27,13 @@ from torch.utils.checkpoint import (
 from deepmd.dpmodel.descriptor.dpa4_nn.block import (
     SeZMInteractionBlock as SeZMInteractionBlockDP,
 )
+from deepmd.dpmodel.descriptor.dpa4_nn.utils import (
+    kernels_enabled,
+)
 from deepmd.pt_expt.common import (
     torch_module,
 )
-from deepmd.pt_expt.utils.canonical_graph import (
+from deepmd.pt_expt.neighbor.canonical_graph import (
     BorderPlan,
 )
 
@@ -146,7 +147,11 @@ class SeZMInteractionBlock(SeZMInteractionBlockDP):
             provider = self.so2_conv._cuda_conv_fn
             if provider is None and edge_cache.D_full is None:
                 provider = self.so2_conv._inference_runs
-            if provider is not None and edge_cache.csr_cache is not None:
+            if (
+                provider is not None
+                and edge_cache.csr_cache is not None
+                and kernels_enabled(self.so2_conv)
+            ):
                 provider.edge_runs(edge_cache)
             cache = dataclasses.replace(
                 edge_cache,

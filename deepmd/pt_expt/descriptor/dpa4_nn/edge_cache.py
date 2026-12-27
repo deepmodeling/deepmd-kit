@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
         EdgeCache,
     )
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         NeighborGraph,
     )
 
@@ -24,8 +24,11 @@ _INT32_MAX = torch.iinfo(torch.int32).max
 
 def canonical_slot_csr(
     graph: NeighborGraph,
+    *,
+    source: bool = True,
+    destination: bool = True,
 ) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
-    """Extend canonical physical CSR rows to include every masked storage slot.
+    """Extend the requested canonical CSR rows to include masked storage slots.
 
     Both input permutations describe physical edges only. In the canonical
     graph view, a guard at slot ``q`` has both endpoints at ``q % N``, where
@@ -45,6 +48,8 @@ def canonical_slot_csr(
         return {}
     n_node = graph.destination_row_ptr.shape[0] - 1
     n_slot = graph.edge_index.shape[1]
+    if n_node == 0:
+        return {}
     n_physical = graph.destination_row_ptr[-1]
     device = graph.edge_index.device
     rows = torch.arange(n_node + 1, dtype=torch.int64, device=device)
@@ -56,21 +61,20 @@ def canonical_slot_csr(
     pos = torch.arange(n_slot, dtype=torch.int64, device=device)
     physical = pos < n_physical
     guard_ordinal = (pos - n_physical) // n_node
-    # The source permutation need only contain the physical entries it
-    # describes. Its guard suffix is never dereferenced.
-    source_slot = torch.where(
-        physical, graph.source_order.index_select(0, torch.where(physical, pos, 0)), pos
-    )
+    views = []
+    if destination:
+        views.append(("dst", pos, graph.edge_index[1], graph.destination_row_ptr))
+    if source:
+        # The permutation may omit the guard suffix. On an edgeless graph
+        # every slot is a guard and the permutation may itself be empty.
+        slot = pos
+        if graph.source_order.shape[0]:
+            index = torch.where(physical, pos, 0)
+            slot = torch.where(physical, graph.source_order.index_select(0, index), pos)
+        row = graph.edge_index[0].index_select(0, slot)
+        views.append(("src", slot, row, graph.source_row_ptr))
     result = {}
-    for endpoint, slot, row, ptr in (
-        (
-            "src",
-            source_slot,
-            graph.edge_index[0].index_select(0, source_slot),
-            graph.source_row_ptr,
-        ),
-        ("dst", pos, graph.edge_index[1], graph.destination_row_ptr),
-    ):
+    for endpoint, slot, row, ptr in views:
         target = guard_prefix.index_select(0, row) + torch.where(
             physical, pos, ptr.index_select(0, row + 1) + guard_ordinal
         )

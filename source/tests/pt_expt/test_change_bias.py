@@ -14,6 +14,18 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
+from deepmd.dpmodel.loss import (
+    EnergyLoss,
+)
+from deepmd.dpmodel.stats.samples import (
+    make_stat_input,
+)
 from deepmd.infer import (
     DeepPot,
 )
@@ -27,29 +39,20 @@ from deepmd.pt_expt.entrypoints.main import (
 from deepmd.pt_expt.model.get_model import (
     get_model,
 )
+from deepmd.pt_expt.model.state import (
+    ModelState,
+)
+from deepmd.pt_expt.runtime.env import (
+    DEVICE,
+)
+from deepmd.pt_expt.train.multi_task import (
+    preprocess_shared_params,
+)
 from deepmd.pt_expt.train.training import (
     model_change_out_bias,
 )
-from deepmd.pt_expt.train.wrapper import (
-    ModelWrapper,
-)
-from deepmd.pt_expt.utils.env import (
-    DEVICE,
-)
-from deepmd.pt_expt.utils.multi_task import (
-    preprocess_shared_params,
-)
-from deepmd.pt_expt.utils.stat import (
-    make_stat_input,
-)
 from deepmd.utils.argcheck import (
     normalize,
-)
-from deepmd.utils.compat import (
-    update_deepmd_input,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 
 
@@ -198,13 +201,7 @@ class TestChangeBias(unittest.TestCase):
         cls.tmpdir = tempfile.mkdtemp()
         cls.old_cwd = os.getcwd()
 
-        # Shrink the water example dataset (80 frames) to a 5-frame
-        # subset.  ``dp change-bias`` defaults to enumerating every
-        # frame (``nbatches = min(data.get_nbatches())``), and each
-        # frame's forward pass leaks ~50 MB into torch's allocator; at
-        # 80 frames peak RSS pushes the 7 GB CI runner into OOM.  See
-        # the docstring of ``_make_subset_dataset`` for why we keep
-        # full enumeration (determinism) but shrink the dataset.
+        # Bound peak memory while still fitting all frames of the subset.
         data_dir = os.path.join(cls.tmpdir, "data")
         os.makedirs(data_dir, exist_ok=True)
         _make_subset_dataset(
@@ -255,7 +252,7 @@ class TestChangeBias(unittest.TestCase):
         model_state = state_dict["model"]
         model_params = model_state["_extra_state"]["model_params"]
         model = get_model(model_params)
-        wrapper = ModelWrapper(model)
+        wrapper = ModelState(model)
         wrapper.load_state_dict(model_state)
         return model
 
@@ -271,12 +268,9 @@ class TestChangeBias(unittest.TestCase):
             rcut=model.get_rcut(),
             type_map=model.get_type_map(),
         )
-        from deepmd.pt_expt.train.training import (
-            get_loss,
+        data.add_data_requirements(
+            EnergyLoss(starter_learning_rate=1.0).label_requirement
         )
-
-        loss = get_loss({"inference": True}, 1.0, len(model.get_type_map()), model)
-        data.add_data_requirements(loss.label_requirement)
         sampled = make_stat_input(data, min(data.get_nbatches()))
         return to_numpy(model_change_out_bias(model, sampled).get_out_bias())
 
@@ -312,6 +306,28 @@ class TestChangeBias(unittest.TestCase):
             np.allclose(original_bias, updated_bias),
             "Bias should have changed after change-bias with data",
         )
+
+    def test_set_bias_uses_all_copies_per_system(self) -> None:
+        """Each single-atom system fits its own copy-weighted mean energy."""
+        root = Path(self.tmpdir) / "weighted"
+        for atype, copies in enumerate(([2, 1], [4, 1])):
+            system = root / str(atype)
+            folder = system / "set.000"
+            folder.mkdir(parents=True)
+            (system / "type.raw").write_text(f"{atype}\n")
+            (system / "type_map.raw").write_text("O H\n")
+            (system / "nopbc").touch()
+            np.save(folder / "coord.npy", np.zeros((2, 3)))
+            np.save(folder / "energy.npy", [0.0, 3.0])
+            np.save(folder / "numb_copy.npy", copies)
+
+        output = Path(self.tmpdir) / "weighted.pt"
+        run_dp(
+            f"dp --pt-expt change-bias {self.model_path} "
+            f"-m set -n 0 -s {root} -o {output}"
+        )
+        model = self._load_model_from_ckpt(str(output))
+        np.testing.assert_allclose(to_numpy(model.get_out_bias()).ravel(), [1.0, 0.6])
 
     def test_change_bias_with_data_sys_file(self) -> None:
         tmp_file = tempfile.NamedTemporaryFile(

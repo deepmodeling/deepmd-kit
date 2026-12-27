@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Element priors for DPA4 type and environment embeddings."""
+"""Element priors and degree-balanced normalization for DPA4."""
 
 from __future__ import (
     annotations,
@@ -8,16 +8,22 @@ from __future__ import (
 import numpy as np
 import pytest
 import torch
+from torch.fx.experimental.proxy_tensor import (
+    make_fx,
+)
 
+from deepmd.config.preset_data import (
+    PERIODIC_TABLE,
+)
 from deepmd.dpmodel.descriptor.dpa4_nn.embedding import (
     ElementPrior,
     EnvironmentInitialEmbedding,
     SeZMTypeEmbedding,
 )
-from deepmd.pt_expt.descriptor.dpa4 import (
-    DescrptDPA4,
+from deepmd.dpmodel.descriptor.dpa4_nn.norm import (
+    EquivariantRMSNorm,
 )
-from deepmd.utils.element_prior import (
+from deepmd.dpmodel.elements.prior import (
     ELEMENT_PRIOR_FEATURES,
     element_descriptors,
     element_prior,
@@ -25,15 +31,16 @@ from deepmd.utils.element_prior import (
     subshell_occupations,
     valence_occupations,
 )
-from deepmd.utils.model_preset import (
-    get_model_preset,
-)
-from deepmd.utils.model_preset_data import (
-    PERIODIC_TABLE,
+from deepmd.pt_expt.descriptor.dpa4 import (
+    DescrptDPA4,
 )
 
 from ...dpa4_fixtures import (
     jitter_zero_arrays,
+)
+from .test_dpa4 import (
+    descriptor_cluster,
+    preset_descriptor_options,
 )
 
 # === Element prior ===
@@ -111,7 +118,7 @@ def test_descriptors_match_the_periodic_table() -> None:
         assert tuple(int(x) for x in row[0:2]) == values[0:2]
         assert tuple(int(x) for x in row[4:]) == tuple(values[2:])
     # The covalent radius column reads the table the descriptor already uses.
-    from deepmd.utils.element_radii import (
+    from deepmd.dpmodel.elements.radii import (
         COVALENT_RADII,
     )
 
@@ -211,123 +218,105 @@ def test_environment_embedding_carries_the_prior() -> None:
     assert plain.serialize()["config"]["element_prior"] is None
 
 
-def _descriptor_options(precision: str, nsel: int, rcut: float) -> dict:
-    """The dpa4.5-nano preset, small enough for a random cluster."""
-    options = get_model_preset("dpa4.5-nano-v20261111")["descriptor"]
-    for key in ("type", "add_chg_spin_ebd", "default_chg_spin"):
-        options.pop(key, None)
-    options.update(
+@pytest.fixture(params=["dpa4.5-nano-v20261111"])
+def prior_options(request: pytest.FixtureRequest) -> dict:
+    """Small clusters with node and environment tables."""
+    return preset_descriptor_options(
+        request.param,
         ntypes=2,
         type_map=["O", "H"],
-        sel=[nsel],
-        rcut=rcut,
-        basis_type="gaussian/fix",
-        n_radial=8,
-        precision=precision,
+        sel=[12],
+        rcut=4.0,
+        precision="float64",
         seed=29,
         use_element_prior=True,
     )
-    return options
-
-
-def _cluster(
-    rng: np.random.Generator, n_atoms: int, nsel: int, rcut: float
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """A non-periodic random cluster with a dense neighbor list."""
-    coord = rng.uniform(0.0, 3.2, size=(n_atoms, 3))
-    atype = rng.integers(0, 2, size=n_atoms)
-    dist = np.linalg.norm(coord[:, None] - coord[None], axis=-1)
-    nlist = np.full((n_atoms, nsel), -1, dtype=np.int64)
-    for i in range(n_atoms):
-        order = [j for j in np.argsort(dist[i]) if j != i and dist[i, j] < rcut]
-        nlist[i, : len(order[:nsel])] = order[:nsel]
-    return coord.reshape(1, -1), atype.reshape(1, -1), nlist.reshape(1, n_atoms, nsel)
 
 
 def _output_and_gradient(
     descriptor: DescrptDPA4, inputs: tuple[np.ndarray, ...]
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Descriptor output and the coordinate gradient of its squared norm."""
+    """Differentiate the squared output norm with respect to coordinates and weights."""
     coord, atype, nlist = inputs
     coord = torch.tensor(coord, dtype=torch.float64, requires_grad=True)
     atype = torch.tensor(atype, dtype=torch.int64)
     nlist = torch.tensor(nlist, dtype=torch.int64)
     output = descriptor(coord, atype, nlist)[0]
-    gradient = torch.autograd.grad(output.square().sum(), coord)[0]
-    return output.detach().numpy(), gradient.detach().numpy()
+    output.square().sum().backward()
+    return output.detach().numpy(), coord.grad.numpy()
 
 
-def _priors(descriptor: DescrptDPA4) -> list[ElementPrior]:
-    """The element priors of a descriptor, in construction order."""
-    return [
-        module
-        for module in descriptor.modules()
-        if module.__class__.__name__ == "ElementPrior"
+def _embeddings(descriptor: DescrptDPA4) -> list[SeZMTypeEmbedding]:
+    """Each feature stream uses its own learnable element prior."""
+    embeddings = [
+        descriptor.type_embedding,
+        descriptor.env_seed_embedding.env_type_embed,
     ]
+    assert sum(isinstance(m, ElementPrior) for m in descriptor.modules()) == len(
+        embeddings
+    )
+    return embeddings
 
 
-def _randomized_descriptor(seed: int) -> dict:
-    """Serialized dpa4.5-nano with every zero-initialized table filled."""
-    data = DescrptDPA4(**_descriptor_options("float64", 12, 4.0)).serialize()
+def _randomized_descriptor(options: dict, seed: int) -> dict:
+    """Serialize the descriptor and populate every zero-initialized table."""
+    data = DescrptDPA4(**options).serialize()
     return jitter_zero_arrays(data, np.random.default_rng(seed))
 
 
-def test_descriptor_zero_init_is_bitwise_identical() -> None:
+def test_descriptor_zero_init_is_bitwise_identical(prior_options: dict) -> None:
     """The whole descriptor is unchanged by a zero projection."""
-    options = _descriptor_options("float64", 12, 4.0)
-    armed = DescrptDPA4(**options).to("cpu").eval()
-    plain = DescrptDPA4(**{**options, "use_element_prior": False}).to("cpu").eval()
-    inputs = _cluster(np.random.default_rng(41), 10, 12, 4.0)
-    for prior in _priors(armed):
-        assert torch.count_nonzero(prior()) == 0
-    np.testing.assert_array_equal(
-        _output_and_gradient(armed, inputs)[0],
-        _output_and_gradient(plain, inputs)[0],
-    )
-    np.testing.assert_array_equal(
-        _output_and_gradient(armed, inputs)[1],
-        _output_and_gradient(plain, inputs)[1],
-    )
+    armed = DescrptDPA4(**prior_options).to("cpu").eval()
+    options = {**prior_options, "use_element_prior": False}
+    plain = DescrptDPA4(**options).to("cpu").eval()
+    inputs = descriptor_cluster(41, 10, 12, 4.0)
+    for embedding in _embeddings(armed):
+        assert torch.count_nonzero(embedding.element_prior()) == 0
+    output, gradient = _output_and_gradient(armed, inputs)
+    expected_output, expected_gradient = _output_and_gradient(plain, inputs)
+    np.testing.assert_array_equal(output, expected_output)
+    np.testing.assert_array_equal(gradient, expected_gradient)
 
 
-def test_fold_matches_the_unfolded_descriptor() -> None:
-    """Folding the prior into the tables leaves output and gradient unchanged."""
-    data = _randomized_descriptor(seed=43)
+def test_fold_matches_the_unfolded_descriptor(prior_options: dict) -> None:
+    """All projections learn through the live tables and fold without numerical drift."""
+    data = _randomized_descriptor(prior_options, seed=43)
     reference = DescrptDPA4.deserialize(data).to("cpu").eval()
     folded = DescrptDPA4.deserialize(data).to("cpu").eval()
-    priors = _priors(folded)
-    assert len(priors) == 2
-    # The randomized tree carries a live projection, so the fold is observable.
-    assert any(np.abs(prior().detach().cpu().numpy()).max() > 0 for prior in priors)
-    inputs = _cluster(np.random.default_rng(47), 10, 12, 4.0)
+    inputs = descriptor_cluster(47, 10, 12, 4.0)
     expected_output, expected_gradient = _output_and_gradient(reference, inputs)
     assert np.abs(expected_gradient).max() > 1e-9
-    for module in folded.modules():
-        if hasattr(module, "fold_element_prior"):
-            module.fold_element_prior()
+    for embedding in _embeddings(folded):
+        assert torch.count_nonzero(embedding.element_prior()) > 0
+        embedding.fold_element_prior()
+        assert embedding._folded_table is not None
     output, gradient = _output_and_gradient(folded, inputs)
     np.testing.assert_array_equal(output, expected_output)
     np.testing.assert_array_equal(gradient, expected_gradient)
-    assert all(
-        module._folded_table is not None
-        for module in folded.modules()
-        if hasattr(module, "fold_element_prior")
-    )
+
+    # The live table is E + F @ W for real elements. Padding has no features.
+    projections = {}
+    for embedding in _embeddings(reference):
+        prior = embedding.element_prior
+        weight = prior.adamw_element_prior
+        assert weight.requires_grad
+        table_grad = embedding.adam_type_embedding.grad[: prior.ntypes]
+        expected = prior.prior_features.T @ table_grad
+        assert torch.count_nonzero(expected) > 0
+        torch.testing.assert_close(weight.grad, expected, rtol=1e-12, atol=1e-14)
+        projections[weight] = weight.detach().clone()
+    torch.optim.AdamW(reference.parameters(), weight_decay=0.0).step()
+    for weight, initial in projections.items():
+        assert not torch.equal(weight, initial)
 
 
-def test_prepare_cuda_freeze_folds_every_prior() -> None:
-    """The freeze preparation of the descriptor folds both tables."""
-    descriptor = DescrptDPA4.deserialize(_randomized_descriptor(seed=53)).to("cpu")
+def test_prepare_cuda_freeze_folds_every_prior(prior_options: dict) -> None:
+    """The freeze preparation of the descriptor folds every active table."""
+    data = _randomized_descriptor(prior_options, seed=53)
+    descriptor = DescrptDPA4.deserialize(data).to("cpu")
     descriptor.eval()
-    assert len(_priors(descriptor)) == 2
     descriptor.prepare_cuda_freeze()
-    for name in (
-        "type_embedding",
-        "env_seed_embedding.env_type_embed",
-    ):
-        embedding = descriptor
-        for part in name.split("."):
-            embedding = getattr(embedding, part)
+    for embedding in _embeddings(descriptor):
         assert embedding._folded_table is not None
     # Folded buffer tracks module dtype changes and invalidates on return to train().
     descriptor.float()
@@ -344,3 +333,76 @@ def test_prepare_cuda_freeze_folds_every_prior() -> None:
     torch.testing.assert_close(
         descriptor.type_embedding(None), expected, rtol=0, atol=0
     )
+
+
+# === Degree-balanced normalization ===
+
+
+def reference_norm(norm: EquivariantRMSNorm, x: np.ndarray) -> np.ndarray:
+    """Evaluate the equivariant RMSNorm from its definition, degree by degree."""
+    lmax = norm.lmax
+    row = x[:, 0, 0, :]
+    mean = row.mean(axis=-1, keepdims=True)
+    centered = row - mean
+    # Every degree contributes the mean square of its coefficients and
+    # channels with weight 1 / (lmax + 1).
+    variance = np.mean(centered**2, axis=-1) / (lmax + 1)
+    for ell in range(1, lmax + 1):
+        block = x[:, ell**2 : (ell + 1) ** 2, 0, :]
+        variance = variance + np.mean(block**2, axis=(1, 2)) / (lmax + 1)
+    inv_rms = 1.0 / np.sqrt(variance + norm.eps)
+    out = np.empty_like(x)
+    out[:, 0, 0, :] = (row - mean) * inv_rms[:, None] * norm.adam_scale[
+        0, 0
+    ] + norm.bias[0]
+    for ell in range(1, lmax + 1):
+        out[:, ell**2 : (ell + 1) ** 2, 0, :] = (
+            x[:, ell**2 : (ell + 1) ** 2, 0, :]
+            * inv_rms[:, None, None]
+            * norm.adam_scale[ell, 0]
+        )
+    return out
+
+
+def make_norm(lmax: int, channels: int, rng: np.random.Generator) -> EquivariantRMSNorm:
+    """Return a norm with non-trivial affine parameters."""
+    norm = EquivariantRMSNorm(lmax, channels, eps=1e-5, precision="float64")
+    norm.adam_scale = rng.uniform(0.5, 1.5, norm.adam_scale.shape)
+    norm.bias = rng.normal(size=norm.bias.shape)
+    return norm
+
+
+@pytest.mark.parametrize("lmax", [1, 2, 3])
+def test_norm_matches_definition(lmax: int) -> None:
+    """The masked implementation reproduces the degree-wise statistics."""
+    rng = np.random.default_rng(11)
+    norm = make_norm(lmax, 6, rng)
+    x = rng.normal(size=(4, (lmax + 1) ** 2, 1, 6)) * 0.3
+    np.testing.assert_allclose(
+        norm.call(x), reference_norm(norm, x), rtol=1e-12, atol=1e-12
+    )
+
+
+def test_norm_reads_degree_axis_through_mask() -> None:
+    """The norm traces without slicing and is independent of the input layout."""
+    rng = np.random.default_rng(13)
+    norm = make_norm(2, 6, rng)
+    x = torch.as_tensor(rng.normal(size=(5, 9, 1, 6)))
+    graph = make_fx(lambda features: norm.call(features))(x)
+    targets = {
+        str(node.target) for node in graph.graph.nodes if node.op == "call_function"
+    }
+    assert not any("slice" in t or "select.int" in t for t in targets), targets
+    strided = x.permute(3, 1, 2, 0).contiguous().permute(3, 1, 2, 0)
+    assert not strided.is_contiguous()
+    torch.testing.assert_close(norm.call(strided), norm.call(x), rtol=0, atol=1e-13)
+
+
+def test_norm_gradients() -> None:
+    """First and second feature derivatives agree with finite differences."""
+    rng = np.random.default_rng(17)
+    norm = make_norm(2, 3, rng)
+    x = torch.as_tensor(rng.normal(size=(2, 9, 1, 3)), dtype=torch.float64)
+    x.requires_grad_()
+    assert torch.autograd.gradcheck(norm.call, (x,))
+    assert torch.autograd.gradgradcheck(norm.call, (x,))

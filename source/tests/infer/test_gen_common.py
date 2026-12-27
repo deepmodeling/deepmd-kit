@@ -17,7 +17,7 @@ from .gen_common import (
 @pytest.fixture
 def archive(tmp_path, monkeypatch):
     pytest.importorskip("torch")
-    from deepmd.pt_expt.utils import (
+    from deepmd.pt_expt.export import (
         serialization,
     )
 
@@ -99,18 +99,17 @@ def test_pair_exclusion_changes_only_metadata(tmp_path, in_place):
             assert value["pair_exclude_types"] == [[0, 1]]
 
 
-@pytest.mark.parametrize("lower_kind", ["nlist", "graph"])
 @pytest.mark.parametrize("exclude_types", [[], [[0, 1]]])
-def test_dpa1_serialization_keeps_pair_exclusion_metadata(lower_kind, exclude_types):
+def test_dpa1_serialization_keeps_pair_exclusion_metadata(exclude_types):
     pytest.importorskip("torch")
     from deepmd.dpmodel.model.model import (
         get_model,
     )
+    from deepmd.pt_expt.export.metadata import (
+        archive_metadata,
+    )
     from deepmd.pt_expt.model.model import (
         BaseModel,
-    )
-    from deepmd.pt_expt.utils.serialization import (
-        _collect_metadata,
     )
 
     # The CI fixtures reuse compiled lowers. Independently retain the real
@@ -136,8 +135,9 @@ def test_dpa1_serialization_keeps_pair_exclusion_metadata(lower_kind, exclude_ty
     assert serialized["pair_exclude_types"] == exclude_types
     restored = BaseModel.deserialize(copy.deepcopy(serialized))
     assert restored.serialize()["pair_exclude_types"] == exclude_types
-    metadata = json.loads(
-        json.dumps(_collect_metadata(restored, lower_kind=lower_kind))
-    )
-    assert metadata["pair_exclude_types"] == exclude_types
-    assert metadata["lower_input_kind"] == lower_kind
+    for lower_kind in ("nlist", "graph"):
+        metadata = json.loads(
+            json.dumps(archive_metadata(restored, lower_kind=lower_kind))
+        )
+        assert metadata["pair_exclude_types"] == exclude_types
+        assert metadata["lower_input_kind"] == lower_kind

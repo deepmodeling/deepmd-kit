@@ -44,18 +44,18 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.config.charge_state import (
+    CHARGE_OFFSET,
+    CHARGE_TABLE_ROWS,
+    MULTIPLICITY_TABLE_ROWS,
+)
 from deepmd.dpmodel import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
     NativeOP,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
-)
-from deepmd.utils.charge_state import (
-    CHARGE_OFFSET,
-    CHARGE_TABLE_ROWS,
-    MULTIPLICITY_TABLE_ROWS,
 )
 from deepmd.utils.version import (
     check_version_compatibility,

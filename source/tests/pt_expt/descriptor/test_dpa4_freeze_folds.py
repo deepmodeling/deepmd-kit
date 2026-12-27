@@ -14,7 +14,7 @@ import pytest
 import torch
 
 try:
-    import deepmd.pt.cxx_op  # noqa: F401
+    import deepmd.pt_expt.runtime.cxx_op  # noqa: F401
 except ImportError:
     pass
 
@@ -28,22 +28,22 @@ from deepmd.pt_expt.common import (
 )
 from deepmd.pt_expt.descriptor.dpa4 import (
     _TRAINABLE_ATTRS,
+    DescrptDPA4,
 )
 from deepmd.pt_expt.descriptor.dpa4_nn import edge_cache as edge_cache_module
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
 
-EquivariantFFN = auto_wrapped_class(EquivariantFFNDP)
-
-GATES = (
-    "DP_TRITON_INFER",
-    "DP_CUDA_INFER",
-    "DP_CUTILE_INFER",
-    "DP_CUTE_INFER",
-    "DP_TRITON_TRAIN",
-    "DP_CUDA_TRAIN",
+from ...dpa4_fixtures import (
+    jitter_zero_arrays,
 )
+from .test_dpa4 import (
+    descriptor_cluster,
+    preset_descriptor_options,
+)
+
+EquivariantFFN = auto_wrapped_class(EquivariantFFNDP)
 
 # Representative (SO(3) grid, kmax, branches, bias, parity, lmax) layouts
 # covering both S2 (kmax=0) and SO(3) (kmax=0/1) branch folding.
@@ -55,17 +55,6 @@ FFN_LAYOUTS = [
     (False, 0, 1, False, True, 1),
     (False, 0, 2, True, False, 2),
 ]
-
-
-def _randomize(node: Any, rng: np.random.Generator) -> Any:
-    """Replace every float array of a serialized tree with dense noise."""
-    if isinstance(node, dict):
-        return {key: _randomize(value, rng) for key, value in node.items()}
-    if isinstance(node, list):
-        return [_randomize(value, rng) for value in node]
-    if isinstance(node, np.ndarray) and node.dtype.kind == "f":
-        return rng.normal(0.0, 0.4, node.shape).astype(node.dtype)
-    return node
 
 
 def _ffn_data(layout: tuple, seed: int) -> dict:
@@ -83,7 +72,13 @@ def _ffn_data(layout: tuple, seed: int) -> dict:
         precision="float64",
         seed=seed,
     )
-    return _randomize(ffn.serialize(), np.random.default_rng(seed))
+    data = ffn.serialize()
+    rng = np.random.default_rng(seed)
+    for key, value in data["@variables"].items():
+        if isinstance(value, np.ndarray) and value.dtype.kind == "f":
+            noise = rng.normal(0.0, 0.4, value.shape)
+            data["@variables"][key] = noise.astype(value.dtype)
+    return data
 
 
 def _numpy(tensor: torch.Tensor) -> np.ndarray:
@@ -130,7 +125,7 @@ def test_fold_matches_the_projected_branch(layout: tuple, method: str) -> None:
         np.testing.assert_allclose(_numpy(got), _numpy(want), rtol=1e-11, atol=1e-12)
 
 
-@pytest.mark.parametrize("layout", FFN_LAYOUTS[:8])
+@pytest.mark.parametrize("layout", FFN_LAYOUTS)
 def test_numpy_fold_matches(layout: tuple) -> None:
     lmax = layout[-1]
     ffn = EquivariantFFNDP.deserialize(_ffn_data(layout, seed=11))
@@ -201,6 +196,146 @@ def test_fold_is_evaluation_only() -> None:
     ffn.eval()
     ffn._load_variables(serialized_before["@variables"])
     assert ffn._folded_weight is None
+
+
+GATES = (
+    "DP_TRITON_INFER",
+    "DP_CUDA_INFER",
+    "DP_CUTILE_INFER",
+    "DP_CUTE_INFER",
+    "DP_TRITON_TRAIN",
+    "DP_CUDA_TRAIN",
+)
+
+_Inputs = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+_Result = tuple[torch.Tensor, torch.Tensor]
+
+
+def _clear_fold_gates(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in GATES:
+        monkeypatch.setenv(name, "0")
+
+
+def _descriptor_options(precision: str, nsel: int, rcut: float) -> dict:
+    return preset_descriptor_options(
+        "dpa4.5-nano-v20261111",
+        ntypes=2,
+        sel=[nsel],
+        rcut=rcut,
+        precision=precision,
+        seed=29,
+    )
+
+
+def _branch_ffns(descriptor: DescrptDPA4) -> list:
+    return [
+        module
+        for module in descriptor.modules()
+        if isinstance(module, EquivariantFFNDP) and module.use_grid_branch
+    ]
+
+
+def _descriptor_inputs(
+    inputs: tuple[np.ndarray, np.ndarray, np.ndarray],
+    device: torch.device,
+    dtype: torch.dtype,
+) -> _Inputs:
+    coord, atype, nlist = inputs
+    return (
+        torch.tensor(coord, dtype=dtype, device=device, requires_grad=True),
+        torch.tensor(atype, dtype=torch.int64, device=device),
+        torch.tensor(nlist, dtype=torch.int64, device=device),
+    )
+
+
+def _descriptor_and_gradient(descriptor: DescrptDPA4, inputs: _Inputs) -> _Result:
+    output = descriptor(*inputs)[0]
+    gradient = torch.autograd.grad(output.square().sum(), inputs[0])[0]
+    return output.detach(), gradient.detach()
+
+
+def _branch_fold_results(
+    data: dict, inputs: _Inputs
+) -> tuple[DescrptDPA4, _Result, _Result]:
+    device = inputs[0].device
+    reference = DescrptDPA4.deserialize(data).to(device).eval()
+    folded = DescrptDPA4.deserialize(data).to(device).eval()
+    ffns = _branch_ffns(folded)
+    assert ffns and len(ffns) == len(folded.blocks)
+    for ffn in ffns:
+        ffn.prepare_inference_weights()
+        assert ffn._folded_weight is not None
+    expected = _descriptor_and_gradient(reference, inputs)
+    actual = _descriptor_and_gradient(folded, inputs)
+    return folded, expected, actual
+
+
+def test_descriptor_fold_float64(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Grid folding preserves the full descriptor and its coordinate derivative."""
+    _clear_fold_gates(monkeypatch)
+    nsel, rcut = 12, 4.0
+    data = jitter_zero_arrays(
+        DescrptDPA4(**_descriptor_options("float64", nsel, rcut)).serialize(),
+        np.random.default_rng(37),
+    )
+    inputs = _descriptor_inputs(
+        descriptor_cluster(41, 10, nsel, rcut), torch.device("cpu"), torch.float64
+    )
+    _, expected, actual = _branch_fold_results(data, inputs)
+    assert expected[1].abs().max() > 1e-6
+    torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-12)
+
+
+def test_prepare_cuda_freeze_folds_every_branch_ffn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The freeze preparation of the descriptor applies the fold."""
+    _clear_fold_gates(monkeypatch)
+    # The export prepares a CPU copy before tracing.
+    descriptor = DescrptDPA4(**_descriptor_options("float32", 12, 4.0))
+    descriptor.to("cpu").eval().prepare_cuda_freeze()
+    ffns = _branch_ffns(descriptor)
+    assert ffns
+    assert all(ffn._folded_weight is not None for ffn in ffns)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_descriptor_fold_on_the_inference_kernels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The folded float32 descriptor under the default inference kernels.
+
+    A symbolic trace, as the export records it, reproduces the eager output.
+    """
+    from torch.fx.experimental.proxy_tensor import (
+        make_fx,
+    )
+
+    _clear_fold_gates(monkeypatch)
+    monkeypatch.setenv("DP_TRITON_INFER", "2")
+    monkeypatch.setenv("DP_CUDA_INFER", "2")
+    nsel, rcut = 24, 4.0
+    data = jitter_zero_arrays(
+        DescrptDPA4(**_descriptor_options("float32", nsel, rcut)).serialize(),
+        np.random.default_rng(43),
+    )
+    inputs = _descriptor_inputs(
+        descriptor_cluster(47, 24, nsel, rcut), torch.device("cuda"), torch.float32
+    )
+    folded, expected, actual = _branch_fold_results(data, inputs)
+    torch.testing.assert_close(actual[0], expected[0], rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(actual[1], expected[1], rtol=1e-4, atol=1e-4)
+
+    coord, atype, nlist = inputs
+    coord = coord.detach()
+    traced = make_fx(
+        lambda c, a, n: folded(c, a, n)[0],
+        tracing_mode="symbolic",
+        _allow_non_fake_inputs=True,
+    )(coord, atype, nlist)
+    torch.testing.assert_close(
+        traced(coord, atype, nlist), actual[0], rtol=1e-5, atol=1e-6
+    )
 
 
 def _edge_cache(key: torch.Tensor) -> EdgeCache:

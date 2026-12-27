@@ -8,6 +8,9 @@ from typing import (
     Any,
 )
 
+from deepmd.data.system import (
+    get_data,
+)
 from deepmd.tf.common import (
     j_loader,
 )
@@ -32,9 +35,6 @@ from deepmd.tf.utils.graph import (
 )
 from deepmd.tf.utils.update_sel import (
     UpdateSel,
-)
-from deepmd.utils.data_system import (
-    get_data,
 )
 
 from .freeze import (

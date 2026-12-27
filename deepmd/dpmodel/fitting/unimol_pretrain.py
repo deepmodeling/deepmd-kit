@@ -37,12 +37,12 @@ from deepmd.dpmodel.descriptor.unimol_nn import (
 from deepmd.dpmodel.fitting.base_fitting import (
     BaseFitting,
 )
+from deepmd.dpmodel.nn.seed import (
+    child_seed,
+)
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     OutputVariableDef,
-)
-from deepmd.dpmodel.utils.seed import (
-    child_seed,
 )
 from deepmd.utils.version import (
     check_version_compatibility,

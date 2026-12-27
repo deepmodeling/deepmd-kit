@@ -12,23 +12,9 @@ from deepmd.lmp import (
     get_op_dir,
 )
 
-ROOT_DIR = get_op_dir()
-
-
-def _program(name: str, args: list[str]) -> None:
-    """Execute a program.
-
-    Parameters
-    ----------
-    name : str
-        the name of the program
-    args : list of str
-        list of arguments
-    """
-    return subprocess.call([os.path.join(ROOT_DIR, name), *args], close_fds=False)
-
 
 def dp_ipi() -> NoReturn:
-    """dp_ipi."""
+    """Run the installed i-PI driver and forward its exit status."""
     suffix = ".exe" if os.name == "nt" else ""
-    raise SystemExit(_program("dp_ipi" + suffix, sys.argv[1:]))
+    executable = os.path.join(get_op_dir(), "dp_ipi" + suffix)
+    raise SystemExit(subprocess.call([executable, *sys.argv[1:]], close_fds=False))

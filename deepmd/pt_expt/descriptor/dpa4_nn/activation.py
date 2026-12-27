@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """pt_expt DPA4 activations with the optional fused gated-activation kernel.
 
-The dpmodel activations are array-API only. This wrapper injects the fused
-Triton gated activation around :class:`GatedActivation`, mirroring
-``deepmd.pt.model.descriptor.sezm_nn.activation``: one kernel per focus stream
+For :class:`GatedActivation`, one fused Triton kernel per focus stream
 replaces the gate projection, the sigmoid expansion and the degree-wise
 multiply of the self-gated focus-major layout. The gate is resolved at
 construction so export records a static dispatch choice; unsupported layouts
@@ -29,7 +27,7 @@ from deepmd.pt_expt.kernels.utils import (
     triton_infer_level,
     triton_train_level,
 )
-from deepmd.pt_expt.utils.amp import (
+from deepmd.pt_expt.runtime.precision import (
     supports_block_kernels,
 )
 

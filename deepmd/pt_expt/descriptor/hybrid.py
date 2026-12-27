@@ -11,7 +11,7 @@ from deepmd.pt_expt.common import (
 from deepmd.pt_expt.descriptor.base_descriptor import (
     BaseDescriptor,
 )
-from deepmd.pt_expt.utils.amp import (
+from deepmd.pt_expt.runtime.precision import (
     descriptor_amp_context,
 )
 
@@ -21,6 +21,7 @@ from deepmd.pt_expt.utils.amp import (
 class DescrptHybrid(DescrptHybridDP):
     """Select the precision of each child independently."""
 
+    _descriptor_base = BaseDescriptor
     manages_amp: ClassVar[bool] = True
     _descriptor_amp_context = staticmethod(descriptor_amp_context)
 

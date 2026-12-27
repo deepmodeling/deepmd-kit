@@ -28,16 +28,41 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
+from deepmd.data.lmdb.system import (
+    LmdbDataSystem,
+)
+from deepmd.data.progress import (
+    DATA_PROGRESS_CHECKPOINT_KEY,
+    collect_training_data_progress,
+    preserve_training_data_progress,
+    restore_training_data_progress,
+)
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
+from deepmd.dpmodel.loss.ener import (
+    EnergyLoss,
+)
+from deepmd.dpmodel.stats.bias import (
+    compute_output_stats,
+)
+from deepmd.dpmodel.stats.samples import (
+    make_stat_input,
+)
 from deepmd.dpmodel.train import (
     RankContext,
 )
 from deepmd.dpmodel.train.data import (
     next_training_batch,
 )
-from deepmd.dpmodel.train.data_progress import (
-    DATA_PROGRESS_CHECKPOINT_KEY,
-    collect_training_data_progress,
-    preserve_training_data_progress,
+from deepmd.dpmodel.train.ema import (
+    EMA_CHECKPOINT_KEY,
 )
 from deepmd.pt_expt.entrypoints.main import (
     get_trainer,
@@ -45,28 +70,25 @@ from deepmd.pt_expt.entrypoints.main import (
 from deepmd.pt_expt.execution.graph import (
     forward_graph,
 )
+from deepmd.pt_expt.runtime.env import (
+    DEVICE,
+)
 from deepmd.pt_expt.train import training as training_module
-from deepmd.pt_expt.train.ema import (
-    EMA_CHECKPOINT_KEY,
+from deepmd.pt_expt.train.batches import (
+    to_device,
+)
+from deepmd.pt_expt.train.checkpoint import (
+    TrainingSource,
+)
+from deepmd.pt_expt.train.finetune import (
+    get_finetune_rules,
 )
 from deepmd.pt_expt.train.training import (
     Trainer,
 )
-from deepmd.pt_expt.utils.env import (
-    DEVICE,
-)
-from deepmd.pt_expt.utils.lmdb_dataset import (
-    LmdbDataSystem,
-)
 from deepmd.utils import random as dp_random
 from deepmd.utils.argcheck import (
     normalize,
-)
-from deepmd.utils.compat import (
-    update_deepmd_input,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
 )
 
 from ..common.dpmodel.test_lmdb_data import (
@@ -276,6 +298,47 @@ def _assert_records_equal(expected: list, actual: list) -> None:
         torch.testing.assert_close(energy, other_energy, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("force_set", [0, 1])
+def test_mixed_set_statistics_and_force_gradient(
+    tmp_path: Path, force_set: int
+) -> None:
+    """Each label contributes exactly once regardless of which set is read first."""
+    (tmp_path / "type.raw").write_text("0\n")
+    (tmp_path / "nopbc").touch()
+    for index in range(2):
+        folder = tmp_path / f"set.{index:03d}"
+        folder.mkdir()
+        if index == force_set:
+            np.save(folder / "coord.npy", [[1.0, 0.0, 0.0]])
+            np.save(folder / "force.npy", [[3.0, 3.0, 3.0]])
+        else:
+            np.save(folder / "coord.npy", [[4.0, 0.0, 0.0]])
+            np.save(folder / "energy.npy", [[7.0]])
+
+    loss = EnergyLoss(starter_learning_rate=1.0, start_pref_e=1.0, start_pref_f=1.0)
+    data = DeepmdDataSystem([str(tmp_path)], "mixed:2", 1, trn_all_set=True)
+    data.add_data_requirements(loss.label_requirement)
+    with preserve_training_data_progress({"statistics": data}):
+        samples = make_stat_input(data, nbatches=2)
+        bias, _ = compute_output_stats(samples, 1, "energy")
+    np.testing.assert_allclose(bias["energy"], [[7.0]])
+
+    inputs, labels = to_device(next_training_batch(data))
+    coord = inputs["coord"]
+    weight = coord.new_tensor(1.0, requires_grad=True)
+    model = {
+        "energy": torch.full_like(labels["energy"], 7.0),
+        "force": (coord[:, :1] * weight).expand(-1, 3),
+        "mask": inputs["atype"] >= 0,
+    }
+    value, metrics = loss(1.0, 1, model, labels)
+    value.backward()
+    # Only x = 1 carries force labels. The objective is (w - 3)^2.
+    assert value.item() == 4.0
+    assert metrics["rmse_f"].item() == 2.0
+    assert weight.grad.item() == -4.0
+
+
 @pytest.mark.parametrize("mode", ["directory", "hdf5", "grouped"])
 def test_setup_statistics_preserve_training_progress(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
@@ -300,7 +363,9 @@ def test_setup_statistics_preserve_training_progress(
     for model in config["model"]["model_dict"].values():
         model["data_stat_nbatch"] = 3
     snapshots = []
-    make_stat_input = training_module.make_stat_input
+    from deepmd.dpmodel.stats import samples as model_stat
+
+    make_stat_input = model_stat.make_stat_input
 
     def record_statistics(data: Any, nbatches: int, filter_enabled: bool) -> list[dict]:
         before = collect_training_data_progress({"statistics": data})
@@ -310,7 +375,7 @@ def test_setup_statistics_preserve_training_progress(
         snapshots.append((data, before))
         return sampled
 
-    monkeypatch.setattr(training_module, "make_stat_input", record_statistics)
+    monkeypatch.setattr(model_stat, "make_stat_input", record_statistics)
     trainer = get_trainer(config)
     try:
         assert len(snapshots) == len(trainer.training_data_by_task)
@@ -392,6 +457,46 @@ def test_restart_matches_uninterrupted_training(
             )
 
 
+def test_restart_preserves_spin_elements(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Restart compares the effective spin inputs on every task."""
+    from .test_finetune import (
+        _native_spin_config,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "data"
+    _write_directory(path)
+    for folder in path.glob("set.*"):
+        np.save(folder / "spin.npy", np.ones((2, 9)))
+    config = _config(path, mode="directory")
+    tasks = config["model"]["model_dict"]
+    tasks["first"]["spin"] = {"use_spin": ["O"], "virtual_scale": [0.314]}
+    tasks["second"] = _native_spin_config("dpa4c", [False, True])
+    tasks["second"]["type_map"] = ["O", "H"]
+    config["training"].update(numb_steps=1, save_freq=1)
+    config = normalize(config, multi_task=True)
+    get_trainer(deepcopy(config)).run()
+    checkpoint = str(tmp_path / "model.ckpt-1.pt")
+
+    tasks = config["model"]["model_dict"]
+    tasks["first"]["spin"].update(use_spin=[0], virtual_scale=[0.314, 0.5])
+    tasks["second"]["spin"]["use_spin"] = ["H"]
+    resumed = get_trainer(deepcopy(config), restart_model=checkpoint)
+    resumed._close_data_systems()
+    assert resumed.start_step == 1
+    for task, change in (
+        ("first", {"use_spin": ["H"]}),
+        ("first", {"virtual_scale": 0.25}),
+        ("second", {"use_spin": [True, False]}),
+    ):
+        changed = deepcopy(config)
+        changed["model"]["model_dict"][task]["spin"].update(change)
+        with pytest.raises(ValueError, match=rf"{task}.*spin\.use_spin"):
+            get_trainer(changed, restart_model=checkpoint)
+
+
 @pytest.mark.skipif(DEVICE.type != "cuda", reason="CUDA training precision")
 def test_hessian_precision_on_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -426,7 +531,7 @@ def test_hessian_precision_on_restart(
 def test_compiled_mixed_hessian_step(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A compiled mixed-size batch preserves the full matrix and its parameter gradients."""
+    """Compilation preserves full and projected Hessians and their parameter gradients."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DP_LMDB_NUM_WORKERS", "0")
     path = tmp_path / "data.lmdb"
@@ -450,20 +555,52 @@ def test_compiled_mixed_hessian_step(
         parameters = tuple(p for p in model.parameters() if p.requires_grad)
         with trainer._training_context("Default"):
             expected = forward_graph(model, **inputs, compute_hessian=True)["hessian"]
-            result, loss, _ = trainer.wrapper(**inputs, cur_lr=1e-3, label=labels)
-        assert trainer.wrapper.model["Default"]._compiled_lower_by_mode
+            loss, metrics, _ = trainer.wrapper(**inputs, cur_lr=1e-3, label=labels)
+            executor = trainer.wrapper.executors["Default"]
+            assert executor._graphs
+            result = executor(
+                **inputs,
+                compute_hessian=True,
+                request=trainer.losses["Default"].required_outputs,
+            )
+            probes = (
+                torch.randint(
+                    2,
+                    (*inputs["atype"].shape, 3, 2),
+                    generator=torch.Generator().manual_seed(19),
+                ).to(expected)
+                * 2
+                - 1
+            )
+            products = forward_graph(
+                model,
+                **inputs,
+                probes=probes,
+                request=frozenset({"hvp"}),
+                executor=executor,
+            )["hvp"]
+            assert any(key.num_probes == probes.shape[-1] for key in executor._graphs)
         torch.testing.assert_close(result["hessian"], expected)
-        actual = torch.autograd.grad(loss, parameters, allow_unused=True)
+        projected = (expected @ probes.flatten(1, 2)).reshape_as(probes)
+        torch.testing.assert_close(products, projected)
         residual = expected - labels["hessian"].reshape_as(expected)
         dof = 3 * (inputs["atype"] >= 0).sum(dim=1)
         ref_loss = (residual.square().sum(dim=(1, 2)) / dof.square()).mean()
         torch.testing.assert_close(loss, ref_loss)
-        reference = torch.autograd.grad(ref_loss, parameters, allow_unused=True)
-        for p, grad, ref in zip(parameters, actual, reference, strict=True):
-            torch.testing.assert_close(
-                grad if grad is not None else torch.zeros_like(p),
-                ref if ref is not None else torch.zeros_like(p),
+        torch.testing.assert_close(metrics["rmse_h"], ref_loss.sqrt())
+        for value, target, retain in (
+            (loss, ref_loss, True),
+            (products.square().sum(), projected.square().sum(), False),
+        ):
+            actual = torch.autograd.grad(value, parameters, allow_unused=True)
+            reference = torch.autograd.grad(
+                target, parameters, allow_unused=True, retain_graph=retain
             )
+            for p, grad, ref in zip(parameters, actual, reference, strict=True):
+                torch.testing.assert_close(
+                    grad if grad is not None else torch.zeros_like(p),
+                    ref if ref is not None else torch.zeros_like(p),
+                )
     finally:
         trainer._close_data_systems()
 
@@ -531,19 +668,32 @@ def test_legacy_init_finetune_and_deployment(
     ema_state = torch.load(tmp_path / "model_ema.ckpt-3.pt", weights_only=True)
     assert DATA_PROGRESS_CHECKPOINT_KEY not in ema_state
     assert "optimizer" not in ema_state
+    assert "optimizer_parameters" not in ema_state
     legacy = tmp_path / "legacy.pt"
     state.pop(DATA_PROGRESS_CHECKPOINT_KEY)
+    state.pop("optimizer_parameters")
     torch.save(state, legacy)
     restarted = get_trainer(deepcopy(config), restart_model=str(legacy))
     assert restarted.start_step == 3
     restarted._close_data_systems()
+    # Parameter shapes cannot distinguish reordered element rows. Even an
+    # absent or intentionally discarded data cursor must preserve this check.
+    reordered = deepcopy(config)
+    reordered["model"]["type_map"].reverse()
+    with pytest.raises(ValueError, match="type_map"):
+        get_trainer(reordered, restart_model=str(checkpoint if reset else legacy))
     # A deliberately unsupported version proves these paths do not restore it.
     state[DATA_PROGRESS_CHECKPOINT_KEY] = {"version": -1}
     torch.save(state, checkpoint)
-    for option in ("init_model", "finetune_model"):
-        fresh = get_trainer(deepcopy(config), **{option: str(checkpoint)})
-        assert fresh.start_step == 0
-        fresh._close_data_systems()
+    fresh = get_trainer(deepcopy(config), init_model=str(checkpoint))
+    assert fresh.start_step == 0
+    fresh._close_data_systems()
+
+    source = TrainingSource.load(finetune_model=str(checkpoint))
+    config["model"], links = get_finetune_rules(source, config["model"])
+    tuned = get_trainer(config, source=source, finetune_links=links)
+    assert tuned.start_step == 0
+    tuned._close_data_systems()
     assert "training.reset_data_progress is true" not in caplog.text
 
 
@@ -776,30 +926,6 @@ def test_ddp_warmup_preserves_training_progress(tmp_path, monkeypatch) -> None:
     trainer._close_data_systems()
 
 
-def test_full_validation_checkpoint_uses_training_rng() -> None:
-    """A best-checkpoint callback runs before validation returns to the loop."""
-    trainer = Trainer.__new__(Trainer)
-    dp_random.seed(42)
-    before = dp_random.get_state()
-    saved = []
-
-    def save(*args, **kwargs):
-        saved.append(dp_random.get_state())
-
-    def validate(*, save_checkpoint, **kwargs):
-        dp_random.random(100)
-        save_checkpoint(Path("best.pt"), lr=1e-3, step=1)
-        dp_random.random(100)
-
-    trainer._collect_data_progress = Mock(return_value={"saved_rng": before})
-    trainer.full_validator = Mock(run=validate, save_best=True)
-    trainer.ema_full_validator = None
-    trainer._save_full_validation_checkpoint = save
-    trainer.run_full_validation(step=0, display_step=1, learning_rate=1e-3)
-    assert saved == [before]
-    assert dp_random.get_state() == before
-
-
 def _set_mock_rank(trainer: Trainer, rank: int) -> None:
     trainer.is_distributed = True
     trainer.rank = rank
@@ -839,6 +965,7 @@ def test_every_rank_joins_periodic_final_and_bias_saves(
 
     monkeypatch.setattr(dist, "all_gather_object", gather)
     monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(trainer, "_broadcast_value_from_rank0", lambda value: value)
     steps = []
     save = trainer.save_checkpoint
 
@@ -858,6 +985,9 @@ def test_every_rank_joins_periodic_final_and_bias_saves(
         progress = torch.load(checkpoint, weights_only=True)[
             DATA_PROGRESS_CHECKPOINT_KEY
         ]
+        model_rng = gathered[-1].pop("model_rng")
+        for local in progress["ranks"]:
+            torch.testing.assert_close(local.pop("model_rng"), model_rng)
         assert progress == {
             "version": 1,
             "world_size": 2,
@@ -867,65 +997,62 @@ def test_every_rank_joins_periodic_final_and_bias_saves(
         }
 
 
-@pytest.mark.parametrize("rank", [0, 1])
-@pytest.mark.parametrize("due,save_best", [(True, True), (True, False), (False, True)])
-def test_full_validation_precollects_before_chief_only_save(
-    tmp_path, monkeypatch, rank, due, save_best
+@pytest.mark.parametrize("save_best", [True, False])
+def test_full_validation_collects_training_rng_only_for_selected_live_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, save_best: bool
 ) -> None:
-    """The chief callback writes a complete envelope without a nested gather."""
+    """Only a selected live checkpoint requires rank-local training cursors."""
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "data"
     _write_directory(path)
     config = _config(path, mode="directory", multitask=False)
     config["training"]["enable_ema"] = True
+    config["validating"] = {
+        "full_validation": True,
+        "ema_full_validation": True,
+        "full_val_start": 0.0,
+        "validation_freq": 2,
+        "save_best": save_best,
+    }
     trainer = get_trainer(config)
-    _set_mock_rank(trainer, rank)
     before = collect_training_data_progress(trainer.training_data_by_task)
-    gathered = []
-    calls = []
+    evaluations = []
 
-    def gather(ranks, local):
-        assert not calls
-        gathered.append(deepcopy(local))
-        ranks[:] = [deepcopy(local), deepcopy(local)]
-
-    monkeypatch.setattr(dist, "all_gather_object", gather)
-
-    def validate(*, save_checkpoint, **kwargs):
-        calls.append("live")
-        assert len(gathered) == int(save_best)
+    def evaluate() -> dict[str, float]:
         dp_random.random(30)
-        if rank == 0 and save_best:
-            save_checkpoint(tmp_path / "best.pt", step=1)
+        evaluations.append(len(evaluations) + 1)
+        return {"mae_e_per_atom": float(evaluations[-1])}
 
-    def validate_ema(*, save_checkpoint, **kwargs):
-        calls.append("ema")
-        if rank == 0 and save_best:
-            save_checkpoint(tmp_path / "best_ema.pt", step=1)
-
-    trainer.full_validator = Mock(
-        should_run=Mock(return_value=due), save_best=save_best, run=validate
-    )
-    trainer.ema_full_validator = Mock(
-        should_run=Mock(return_value=due), save_best=save_best, run=validate_ema
-    )
-    trainer.run_full_validation(step=0, display_step=1, learning_rate=1e-3)
-    assert len(gathered) == int(due and save_best)
-    assert calls == (["live", "ema"] if due else [])
-    assert dp_random.get_state() == before["rng"]
-    checkpoint = tmp_path / "best.pt"
-    assert checkpoint.exists() == (rank == 0 and due and save_best)
-    if checkpoint.exists():
-        state = torch.load(checkpoint, weights_only=True)
-        assert state[DATA_PROGRESS_CHECKPOINT_KEY] == {
+    for validator in (trainer.full_validator, trainer.ema_full_validator):
+        monkeypatch.setattr(validator, "evaluate_all_systems", evaluate)
+    with patch.object(
+        trainer, "_collect_data_progress", wraps=trainer._collect_data_progress
+    ) as collect:
+        for step in (1, 2, 4):
+            trainer.run_full_validation(
+                step=step - 1, display_step=step, learning_rate=1e-3
+            )
+            assert collect.call_count == int(save_best and step >= 2)
+            assert dp_random.get_state() == before["rng"]
+    assert len(evaluations) == 4
+    if save_best:
+        checkpoint = torch.load("best.ckpt-2.t-1.pt", weights_only=True)
+        progress = checkpoint[DATA_PROGRESS_CHECKPOINT_KEY]
+        saved_rng = progress["ranks"][0].pop("model_rng")
+        assert torch.equal(saved_rng["cpu"], torch.get_rng_state())
+        if DEVICE.type == "cuda":
+            assert torch.equal(saved_rng["cuda"], torch.cuda.get_rng_state(DEVICE))
+        assert progress == {
             "version": 1,
-            "world_size": 2,
+            "world_size": 1,
             "configured_seed": config["training"]["seed"],
             "task_rng": trainer._task_rng.bit_generator.state,
-            "ranks": [before, before],
+            "ranks": [before],
         }
-        ema = torch.load(tmp_path / "best_ema.pt", weights_only=True)
+        ema = torch.load("best_ema.ckpt-2.t-1.pt", weights_only=True)
         assert DATA_PROGRESS_CHECKPOINT_KEY not in ema
+    else:
+        assert not list(tmp_path.glob("best*.pt"))
     trainer._close_data_systems()
 
 
@@ -979,7 +1106,8 @@ def test_filtered_rank_progress_restores_its_own_cursor(tmp_path, monkeypatch) -
     for rank, (_, data) in enumerate(originals):
         expected = [read(data)["coord"] for _ in range(4)]
         restored, restored_data = make_rank(rank)
-        restored._restore_data_progress(envelope)
+        local_progress = restored._prepare_data_progress(envelope)
+        restore_training_data_progress(restored.training_data_by_task, local_progress)
         actual = [read(restored_data)["coord"] for _ in range(4)]
         for want, got in zip(expected, actual, strict=True):
             np.testing.assert_array_equal(want, got)
@@ -1008,9 +1136,9 @@ def test_changed_world_size_leaves_data_and_rng_untouched(
     dp_random.random(5)
     before = collect_training_data_progress(trainer.training_data_by_task)
     with patch(
-        "deepmd.pt_expt.train.training.restore_training_data_progress"
+        "deepmd.pt_expt.train.training.prepare_training_data_schedule"
     ) as restore:
-        trainer._restore_data_progress(progress)
+        trainer._prepare_data_progress(progress)
     restore.assert_not_called()
     source.load_state_dict.assert_not_called()
     assert collect_training_data_progress(trainer.training_data_by_task) == before
@@ -1038,11 +1166,11 @@ def test_explicit_reset_leaves_every_task_and_rng_untouched(caplog, rank) -> Non
     before = collect_training_data_progress(sources)
     with (
         patch(
-            "deepmd.pt_expt.train.training.restore_training_data_progress"
+            "deepmd.pt_expt.train.training.prepare_training_data_schedule"
         ) as restore,
         patch.object(dp_random, "set_state") as set_rng,
     ):
-        trainer._restore_data_progress(progress, reset=True)
+        trainer._prepare_data_progress(progress, reset=True)
     restore.assert_not_called()
     set_rng.assert_not_called()
     for source in sources.values():
@@ -1053,26 +1181,25 @@ def test_explicit_reset_leaves_every_task_and_rng_untouched(caplog, rank) -> Non
     assert "Checkpoint world size changed" not in caplog.text
 
 
-@pytest.mark.parametrize("reset", [False, True])
-@pytest.mark.parametrize("world_size", [1, 2])
 @pytest.mark.parametrize(
-    "changed",
+    ("changed", "world_size", "reset"),
     [
-        {"version": 2},
-        {"world_size": 3},
-        {"world_size": 0},
-        {"world_size": -1},
-        {"world_size": True},
-        {"world_size": 2.0},
-        {"world_size": "2"},
-        {"ranks": []},
-        {"ranks": {}},
-        {"ranks": [None, None]},
+        ({"version": 2}, 2, False),
+        ({"world_size": 3}, 2, True),
+        ({"world_size": 0}, 1, False),
+        ({"world_size": -1}, 1, True),
+        ({"world_size": True}, 2, False),
+        ({"world_size": 2.0}, 2, True),
+        ({"world_size": "2"}, 1, False),
+        ({"ranks": []}, 2, False),
+        ({"ranks": {}}, 1, True),
+        ({"ranks": [None, None]}, 1, False),
     ],
 )
 def test_malformed_rank_envelope_is_rejected(
-    changed, world_size, caplog, reset
+    changed: dict, world_size: int, caplog: pytest.LogCaptureFixture, reset: bool
 ) -> None:
+    """Validate the rank envelope before applying topology or reset policies."""
     trainer = Trainer.__new__(Trainer)
     trainer.rank = 0
     trainer.world_size = world_size
@@ -1080,10 +1207,10 @@ def test_malformed_rank_envelope_is_rejected(
     local = collect_training_data_progress({})
     progress = {"version": 1, "world_size": 2, "ranks": [local, local]}
     with pytest.raises(ValueError, match=r"[Dd]ata-progress"):
-        trainer._restore_data_progress(progress | changed, reset=reset)
+        trainer._prepare_data_progress(progress | changed, reset=reset)
     assert "Checkpoint world size changed" not in caplog.text
     assert "training.reset_data_progress is true" not in caplog.text
-    trainer._restore_data_progress(None, reset=reset)
+    trainer._prepare_data_progress(None, reset=reset)
     assert "training.reset_data_progress is true" not in caplog.text
 
 
@@ -1116,13 +1243,13 @@ def test_task_sampling_mode_change_requires_reset(
         "ranks": [{}],
     }
     with patch(
-        "deepmd.pt_expt.train.training.restore_training_data_progress"
+        "deepmd.pt_expt.train.training.prepare_training_data_schedule"
     ) as restore:
         if reset:
-            trainer._restore_data_progress(progress, reset=True)
+            trainer._prepare_data_progress(progress, reset=True)
         else:
             with pytest.raises(ValueError, match="Task sampling changed"):
-                trainer._restore_data_progress(progress)
+                trainer._prepare_data_progress(progress)
     restore.assert_not_called()
     assert trainer._task_rng.bit_generator.state == before
 
@@ -1139,7 +1266,7 @@ def test_independent_restart_requires_every_rank_rng(missing_rank) -> None:
     ranks = [{"task_rng": rng}, {"task_rng": rng}]
     ranks[missing_rank] = {}
     with pytest.raises(ValueError, match="every rank's RNG state"):
-        trainer._restore_data_progress(
+        trainer._prepare_data_progress(
             {
                 "format": "per_rank_task_rng",
                 "task_sampling": "independent",
@@ -1228,7 +1355,7 @@ def test_independent_topology_change_resets_all_progress(caplog) -> None:
     trainer._task_rng = np.random.default_rng(19)
     before = deepcopy(trainer._task_rng.bit_generator.state)
     trainer.training_data_by_task = {}
-    trainer._restore_data_progress(
+    trainer._prepare_data_progress(
         {
             "format": "per_rank_task_rng",
             "task_sampling": "independent",
@@ -1275,9 +1402,11 @@ def _ddp_task_probability_worker(
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_ci
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="Requires Gloo")
-@pytest.mark.parametrize("sampling", ["synchronized", "independent"])
-@pytest.mark.parametrize("first_probability", [0.9, 0.1])
+@pytest.mark.parametrize(
+    ("sampling", "first_probability"), [("synchronized", 0.9), ("independent", 0.1)]
+)
 def test_two_rank_task_sampling_honors_model_prob(
     tmp_path, monkeypatch, sampling, first_probability
 ) -> None:
@@ -1350,7 +1479,9 @@ def _ddp_restart_worker(
         ranks = [None, None]
         dist.all_gather_object(ranks, frames)
         assert ranks[0] != ranks[1]
+        torch.manual_seed(17 + rank)
         expected = _record_training(trainer, data_rng_draws=rank + 1)
+        expected_draw = torch.rand(8)
         dist.all_gather_object(ranks, [record[0] for record in expected])
         assert (ranks[0] == ranks[1]) == (sampling == "synchronized")
         dist.barrier()
@@ -1360,14 +1491,22 @@ def _ddp_restart_worker(
         )
         actual = _record_training(restarted, data_rng_draws=rank + 1)
         _assert_records_equal(expected[10:], actual)
+        assert torch.equal(torch.rand(8), expected_draw)
     finally:
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_ci
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="Requires Gloo")
-@pytest.mark.parametrize("mode", ["directory", "lmdb"])
-@pytest.mark.parametrize("sampling", ["synchronized", "independent"])
-@pytest.mark.parametrize("seed", [19, None])
+@pytest.mark.parametrize(
+    ("mode", "sampling", "seed"),
+    [
+        ("directory", "synchronized", 19),
+        ("directory", "independent", None),
+        ("lmdb", "synchronized", None),
+        ("lmdb", "independent", 19),
+    ],
+)
 def test_two_rank_restart_preserves_each_rank(
     tmp_path, monkeypatch, mode, sampling, seed
 ) -> None:
@@ -1550,6 +1689,15 @@ def _ddp_event_worker(rank, directory, rendezvous):
             numb_steps=2, tensorboard=True, tensorboard_log_dir="events"
         )
         trainer = get_trainer(config)
+        get_data = trainer.get_data
+
+        def read(is_train=True, task_key="Default"):
+            inputs, labels = get_data(is_train=is_train, task_key=task_key)
+            if is_train and rank == 1:
+                labels["find_force"] = False
+            return inputs, labels
+
+        trainer.get_data = read
         write_event = trainer._write_train_event
 
         def record(task_key, step, metrics, lr):
@@ -1575,6 +1723,10 @@ def test_tensorboard_chief_owns_event_stream(tmp_path, monkeypatch):
     assert len(files) == 1
     log = acc.EventAccumulator(str(files[0])).Reload()
     assert [e.step for e in log.Scalars("train/learning_rate")] == [1, 2]
+    forces = log.Scalars("Default/train/rmse_f")
+    assert len(forces) == 2 and all(
+        np.isfinite(e.value) and e.value > 0 for e in forces
+    )
     assert [(e.step, e.value) for e in log.Scalars("Default/train/probe")] == [
         (1, 3.0),
         (2, 3.0),

@@ -9,6 +9,9 @@ import numpy as np
 from deepmd.common import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
+from deepmd.config.type_map import (
+    get_index_between_two_maps,
+)
 from deepmd.dpmodel import (
     DEFAULT_PRECISION,
 )
@@ -26,9 +29,6 @@ from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     OutputVariableDef,
     fitting_check_output,
-)
-from deepmd.utils.finetune import (
-    get_index_between_two_maps,
 )
 from deepmd.utils.version import (
     check_version_compatibility,

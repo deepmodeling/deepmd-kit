@@ -134,6 +134,13 @@ TYPED_TEST_SUITE(TestInferDpa1PairExclPtExpt, ValueTypes);
 // Graph route: applyPairExclusion at the ingestion seam + compiled exclusion.
 TYPED_TEST(TestInferDpa1PairExclPtExpt, graph_route_matches_python_ref) {
   this->check_against_ref(this->dp_graph, kGraphRef);
+  auto types = this->atype;
+  types.front() = this->dp_graph.numb_types() + 1;
+  double energy;
+  std::vector<TypeParam> force, virial;
+  EXPECT_THROW(this->dp_graph.compute(energy, force, virial, this->coord, types,
+                                      this->box),
+               deepmd::deepmd_exception);
 }
 
 // Dense route: applyPairExclusionNlist at the ingestion seam + compiled

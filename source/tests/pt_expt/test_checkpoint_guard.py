@@ -7,9 +7,6 @@ from copy import (
 from datetime import (
     timedelta,
 )
-from functools import (
-    partial,
-)
 from pathlib import (
     Path,
 )
@@ -33,16 +30,29 @@ from torch.nn.parallel import (
 )
 
 from deepmd.dpmodel.train import (
+    DATA_PROGRESS_CHECKPOINT_KEY,
     ShardingPolicy,
 )
 from deepmd.dpmodel.train.checkpoint import (
     CheckpointStore,
 )
-from deepmd.pt.train.training import Trainer as PTTrainer
-from deepmd.pt.train.wrapper import ModelWrapper as PTModelWrapper
-from deepmd.pt_expt.train.ema import (
+from deepmd.dpmodel.train.ema import (
     EMA_CHECKPOINT_KEY,
     EMA_VALIDATION_STATE_KEY,
+)
+from deepmd.dpmodel.train.validation import (
+    TOPK_RECORDS_INFO_KEY,
+)
+from deepmd.pt.train.training import Trainer as PTTrainer
+from deepmd.pt.train.wrapper import ModelWrapper as PTModelWrapper
+from deepmd.pt_expt.model.state import ModelState as PTExptModelState
+from deepmd.pt_expt.train.amp import (
+    TrainingAmpPolicy,
+)
+from deepmd.pt_expt.train.checkpoint import (
+    optimizer_parameters,
+)
+from deepmd.pt_expt.train.ema import (
     ModelEMA,
 )
 from deepmd.pt_expt.train.gradient import (
@@ -50,12 +60,7 @@ from deepmd.pt_expt.train.gradient import (
 )
 from deepmd.pt_expt.train.training import Trainer as PTExptTrainer
 from deepmd.pt_expt.train.validation import (
-    TOPK_RECORDS_INFO_KEY,
     build_full_validators,
-)
-from deepmd.pt_expt.train.wrapper import ModelWrapper as PTExptModelWrapper
-from deepmd.pt_expt.utils.amp import (
-    TrainingAmpPolicy,
 )
 
 
@@ -64,7 +69,7 @@ def _make_trainer(backend, directory, *, rank=0, stage=0, distributed=False):
     trainer_class, wrapper_class = (
         (PTTrainer, PTModelWrapper)
         if backend == "pt"
-        else (PTExptTrainer, PTExptModelWrapper)
+        else (PTExptTrainer, PTExptModelState)
     )
     trainer = trainer_class.__new__(trainer_class)
     trainer.rank = rank
@@ -93,6 +98,7 @@ def _make_trainer(backend, directory, *, rank=0, stage=0, distributed=False):
         else torch.optim.Adam(trainer.wrapper.parameters(), lr=1e-3)
     )
     if backend == "pt_expt":
+        trainer._optimizer_parameters = optimizer_parameters(wrapper)
         trainer.training_amp = TrainingAmpPolicy(None, torch.device("cpu"))
         trainer.scheduler = torch.optim.lr_scheduler.LambdaLR(
             trainer.optimizer, lambda _: 1.0
@@ -141,11 +147,12 @@ def _best_writer(trainer, ema):
 
 
 def _validate(trainer, validator, *, step, metric, ema=False):
-    save_checkpoint = _best_writer(trainer, ema)
-    if isinstance(trainer, PTExptTrainer) and not ema:
-        save_checkpoint = partial(
-            save_checkpoint, data_progress=trainer._collect_data_progress()
-        )
+    def prepare():
+        trainer.ensure_finite_gradients_for_checkpoint()
+        if isinstance(trainer, PTExptTrainer) and not ema:
+            return {"data_progress": trainer._collect_data_progress()}
+        return None
+
     with patch.object(
         validator, "evaluate_all_systems", return_value={validator.metric_key: metric}
     ):
@@ -153,8 +160,8 @@ def _validate(trainer, validator, *, step, metric, ema=False):
             step_id=step,
             display_step=step,
             lr=1e-3,
-            save_checkpoint=save_checkpoint,
-            prepare_checkpoint=trainer.ensure_finite_gradients_for_checkpoint,
+            save_checkpoint=_best_writer(trainer, ema),
+            prepare_checkpoint=prepare,
         )
 
 
@@ -195,6 +202,32 @@ def test_best_checkpoint_rejects_prior_nan_without_publication(backend, ema, tmp
     assert validator.state_store == old_state
     assert old_path.read_bytes() == old_bytes
     assert list(tmp_path.glob(f"{validator.best_checkpoint_prefix}-*.pt")) == [old_path]
+
+
+@pytest.mark.parametrize("backend", ["pt", "pt_expt"])
+def test_failed_best_write_keeps_previous_ranking(backend: str, tmp_path: Path) -> None:
+    trainer = _make_trainer(backend, tmp_path)
+    validator, _ = _make_validators(trainer, tmp_path)
+    previous = _validate(trainer, validator, step=1, metric=2.0)
+    old_path = Path(previous.saved_best_path)
+    old_bytes = old_path.read_bytes()
+    old_state = deepcopy(validator.state_store)
+
+    def fail_after_partial_write(state: dict, path: Path) -> None:
+        assert validator.state_store == old_state
+        path.write_bytes(b"partial")
+        raise OSError("checkpoint write failed")
+
+    with (
+        patch("torch.save", side_effect=fail_after_partial_write),
+        pytest.raises(RuntimeError, match="checkpoint write failed"),
+    ):
+        _validate(trainer, validator, step=2, metric=1.0)
+    assert validator.state_store == old_state
+    assert old_path.read_bytes() == old_bytes
+    assert list(tmp_path.glob("*.pt")) == [old_path]
+    retried = _validate(trainer, validator, step=3, metric=1.5)
+    assert Path(retried.saved_best_path).is_file()
 
 
 @pytest.mark.parametrize("ema", [False, True])
@@ -248,8 +281,8 @@ def test_finite_best_checkpoints_serialize_topk_and_restart(backend, tmp_path):
 
     # A regular live checkpoint carries both validators' restart bookkeeping;
     # EMA-only deployment snapshots deliberately omit EMA/optimizer state.
-    restart_path = tmp_path / "restart.pt"
-    _best_writer(trainer, False)(restart_path, step=2)
+    _save_regular_checkpoint(trainer, 2)
+    restart_path = trainer.ckpt_store.path_for(2)
     checkpoint = torch.load(restart_path, weights_only=True)
     expected_records = [{"metric": 1.0, "step": 2}]
     assert (
@@ -286,7 +319,7 @@ def test_validation_without_save_keeps_accumulated_failure(
     elif no_save_reason == "not_due":
         validator.validation_freq = 3
     _record_recovered_gradients(trainer)
-    flag = trainer.nonfinite_grad_guard._nonfinite
+    peak = trainer.nonfinite_grad_guard._peak_norm
     with (
         patch.object(
             trainer,
@@ -299,7 +332,7 @@ def test_validation_without_save_keeps_accumulated_failure(
     assert result is None or result.saved_best_path is None
     prepare.assert_not_called()
     serialize.assert_not_called()
-    assert trainer.nonfinite_grad_guard._nonfinite is flag
+    assert trainer.nonfinite_grad_guard._peak_norm is peak
     with pytest.raises(RuntimeError, match="Non-finite gradient norm"):
         trainer.ensure_finite_gradients_for_checkpoint()
 
@@ -359,9 +392,20 @@ def _distributed_checkpoint_worker(rank, rendezvous, directory):
                     validator = _make_validators(trainer, path)[int(ema)]
                     old_state = deepcopy(validator.state_store)
 
-                    def save(step):
+                    def save(step: int) -> None:
                         if boundary == "regular":
                             _save_regular_checkpoint(trainer, step)
+                        elif backend == "pt_expt":
+                            trainer.full_validator = None if ema else validator
+                            trainer.ema_full_validator = validator if ema else None
+                            with patch.object(
+                                validator,
+                                "evaluate_all_systems",
+                                return_value={validator.metric_key: 0.5},
+                            ):
+                                trainer.run_full_validation(
+                                    step=step - 1, display_step=step, learning_rate=1e-3
+                                )
                         else:
                             _validate(
                                 trainer, validator, step=step, metric=0.5, ema=ema
@@ -401,9 +445,20 @@ def _distributed_checkpoint_worker(rank, rendezvous, directory):
                     ) as collect:
                         save(2)
                     expected_calls = 2 if boundary == "regular" else 1
-                    if stage == 0 and rank != 0:
-                        expected_calls = 0
+                    if rank != 0:
+                        if stage == 0:
+                            expected_calls = 0
+                        elif backend == "pt_expt" and boundary == "regular":
+                            # All ranks own a complete EMA replica under ZeRO-1.
+                            expected_calls = 1
                     assert collect.call_count == expected_calls
+                    if boundary != "regular":
+                        # A tie at a later step cannot displace the earlier model.
+                        with patch.object(
+                            dist, "all_gather_object", wraps=dist.all_gather_object
+                        ) as gather:
+                            save(3)
+                        gather.assert_not_called()
                     if rank == 0:
                         checkpoint_path = (
                             trainer.ckpt_store.path_for(2)
@@ -415,10 +470,32 @@ def _distributed_checkpoint_worker(rank, rendezvous, directory):
                             assert "optimizer" not in checkpoint
                         else:
                             assert len(checkpoint["optimizer"]["state"]) == 2
+                            if backend == "pt_expt":
+                                progress = checkpoint[DATA_PROGRESS_CHECKPOINT_KEY]
+                                assert progress["world_size"] == 2
+                                assert len(progress["ranks"]) == 2
                         if boundary != "regular":
                             assert validator.state_store[TOPK_RECORDS_INFO_KEY] == [
                                 {"metric": 0.5, "step": 2}
                             ]
+                    if backend == "pt_expt" and boundary == "regular":
+                        previous = {p: p.read_bytes() for p in path.glob("*.pt")}
+
+                        def fail_ema(state, target, **kwargs):
+                            if isinstance(state, dict) and set(state) == {"model"}:
+                                target.write_bytes(b"partial")
+                                raise OSError("incomplete EMA checkpoint")
+                            original_save(state, target, **kwargs)
+
+                        original_save = torch.save
+                        with (
+                            patch("torch.save", fail_ema),
+                            pytest.raises(OSError if rank == 0 else RuntimeError),
+                        ):
+                            save(2)
+                        assert {
+                            p: p.read_bytes() for p in path.glob("*.pt")
+                        } == previous
                     dist.barrier()
     finally:
         dist.destroy_process_group()

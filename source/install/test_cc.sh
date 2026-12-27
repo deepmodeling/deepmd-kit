@@ -1,23 +1,15 @@
 set -e
 
-if [ "$DP_VARIANT" = "cuda" ]; then
-	CUDA_ARGS="-DUSE_CUDA_TOOLKIT=TRUE"
-elif [ "$DP_VARIANT" = "rocm" ]; then
-	CUDA_ARGS="-DUSE_ROCM_TOOLKIT=TRUE"
-fi
-
-#------------------
-
-SCRIPT_PATH=$(dirname $(realpath -s $0))
-NPROC=$(nproc --all)
+SCRIPT_PATH=$(dirname "$(realpath -s "$0")")
+. "${SCRIPT_PATH}/build_native.sh"
 
 #------------------
 
 INSTALL_PREFIX=${SCRIPT_PATH}/../../dp_test
 BUILD_TMP_DIR=${SCRIPT_PATH}/../build_tests
-mkdir -p ${BUILD_TMP_DIR}
-cd ${BUILD_TMP_DIR}
-cmake -DINSTALL_TENSORFLOW=TRUE -DCMAKE_INSTALL_PREFIX=${INSTALL_PREFIX} -DTENSORFLOW_ROOT=${INSTALL_PREFIX} -DBUILD_TESTING:BOOL=TRUE -DLAMMPS_VERSION=stable_22Jul2025_update2 ${CUDA_ARGS} ..
-cmake --build . -j${NPROC}
-cmake --install .
+mkdir -p "${BUILD_TMP_DIR}"
+cd "${BUILD_TMP_DIR}"
+build_native_sdk -DINSTALL_TENSORFLOW=TRUE \
+	-DTENSORFLOW_ROOT="${INSTALL_PREFIX}" \
+	-DBUILD_TESTING:BOOL=TRUE -DLAMMPS_VERSION=stable_22Jul2025_update2
 ctest --output-on-failure

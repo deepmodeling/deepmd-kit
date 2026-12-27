@@ -9,21 +9,14 @@ from deepmd.tf.env import (
     tf,
 )
 from deepmd.tf.infer import (
-    DeepPotential,
     calc_model_devi,
 )
 from deepmd.tf.infer.model_devi import (
     make_model_devi,
 )
-from deepmd.tf.utils.convert import (
-    convert_pbtxt_to_pb,
-)
 
-from .common import (
-    del_data,
-    gen_data,
-    infer_path,
-    tests_path,
+from .test_model_devi import (
+    _ModelDeviTest,
 )
 
 
@@ -31,21 +24,16 @@ from .common import (
     parse_version(tf.__version__) < parse_version("1.15"),
     f"The current tf version {tf.__version__} is too low to run the new testing model.",
 )
-class TestMakeModelDeviMix(unittest.TestCase):
+class TestMakeModelDeviMix(_ModelDeviTest):
+    model_names = ("se_atten_no_atten_1", "se_atten_no_atten_2")
+
     def setUp(self) -> None:
-        gen_data()
-        self.data_dir = "system"
-        with open(os.path.join(self.data_dir, "type_map.raw"), "w") as f:
-            f.write("O\nH")
-        coord = np.load(os.path.join(self.data_dir, "set.000/coord.npy"))
-        box = np.load(os.path.join(self.data_dir, "set.000/box.npy"))
-        self.atype = np.loadtxt(os.path.join(self.data_dir, "type.raw"))
+        self._write_system()
         self.mixed_atype = np.vstack([self.atype, self.atype])
-        self.mixed_atype[1][0] = 1.0
-        self.mixed_atype[1][-1] = 0.0
-        self.coord = np.vstack([coord, coord])
-        self.box = np.vstack([box, box])
-        self.freq = 10
+        self.mixed_atype[1, 0] = 1
+        self.mixed_atype[1, -1] = 0
+        self.coord = np.vstack([self.coord, self.coord])
+        self.box = np.vstack([self.box, self.box])
 
         np.save(os.path.join(self.data_dir, "set.000/coord.npy"), self.coord)
         np.save(os.path.join(self.data_dir, "set.000/box.npy"), self.box)
@@ -53,15 +41,6 @@ class TestMakeModelDeviMix(unittest.TestCase):
             os.path.join(self.data_dir, "set.000/real_atom_types.npy"), self.mixed_atype
         )
 
-        self.pbtxts = [
-            os.path.join(infer_path, "se_atten_no_atten_1.pbtxt"),
-            os.path.join(infer_path, "se_atten_no_atten_2.pbtxt"),
-        ]
-        self.graph_dirs = [pbtxt.replace("pbtxt", "pb") for pbtxt in self.pbtxts]
-        for pbtxt, pb in zip(self.pbtxts, self.graph_dirs, strict=True):
-            convert_pbtxt_to_pb(pbtxt, pb)
-        self.graphs = [DeepPotential(pb) for pb in self.graph_dirs]
-        self.output = os.path.join(tests_path, "model_devi.out")
         self.expect = np.array(
             [
                 [
@@ -96,11 +75,7 @@ class TestMakeModelDeviMix(unittest.TestCase):
             frequency=self.freq,
             fname=self.output,
         )
-        self.assertAlmostEqual(model_devi[0][0], 0)
-        self.assertAlmostEqual(model_devi[1][0], self.freq)
-        np.testing.assert_almost_equal(model_devi[0][1:8], self.expect[0][1:8], 6)
-        np.testing.assert_almost_equal(model_devi[0][1:8], model_devi[1][1:8], 6)
-        self.assertTrue(os.path.isfile(self.output))
+        self._check_frames(model_devi, self.expect[0], self.expect[0])
 
     def test_calc_model_devi_mixed(self) -> None:
         model_devi = calc_model_devi(
@@ -112,11 +87,7 @@ class TestMakeModelDeviMix(unittest.TestCase):
             fname=self.output,
             mixed_type=True,
         )
-        self.assertAlmostEqual(model_devi[0][0], 0)
-        self.assertAlmostEqual(model_devi[1][0], self.freq)
-        np.testing.assert_almost_equal(model_devi[0][1:8], self.expect[0][1:8], 6)
-        np.testing.assert_almost_equal(model_devi[1][1:8], self.expect[1][1:8], 6)
-        self.assertTrue(os.path.isfile(self.output))
+        self._check_frames(model_devi, self.expect[0], self.expect[1])
 
     def test_make_model_devi_mixed(self) -> None:
         make_model_devi(
@@ -127,10 +98,4 @@ class TestMakeModelDeviMix(unittest.TestCase):
             frequency=self.freq,
         )
         x = np.loadtxt(self.output)
-        np.testing.assert_allclose(x, self.expect, 6)
-
-    def tearDown(self) -> None:
-        for pb in self.graph_dirs:
-            os.remove(pb)
-        os.remove(self.output)
-        del_data()
+        np.testing.assert_allclose(x, self.expect, rtol=1e-6)

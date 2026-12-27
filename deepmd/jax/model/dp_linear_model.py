@@ -7,23 +7,19 @@ from deepmd.dpmodel.model.dp_linear_model import (
 from deepmd.jax.atomic_model.linear_atomic_model import (
     LinearEnergyAtomicModel,
 )
+from deepmd.jax.common import (
+    flax_module,
+)
 from deepmd.jax.model.base_model import (
     BaseModel,
 )
 from deepmd.jax.model.dp_model import (
-    make_jax_dp_model_from_dpmodel,
-)
-from deepmd.jax.model.ener_model import (
-    EnergyModel,
+    DPModel,
 )
 
 
 @BaseModel.register("linear_ener")
 @BaseModel.register("linear")
-class LinearEnergyModel(
-    make_jax_dp_model_from_dpmodel(LinearEnergyModelDP, LinearEnergyAtomicModel)
-):
-    _enable_hessian = False
-    call = EnergyModel.call
-    call_lower = EnergyModel.call_lower
-    translated_output_def = EnergyModel.translated_output_def
+@flax_module
+class LinearEnergyModel(DPModel, LinearEnergyModelDP):
+    atomic_model_cls = LinearEnergyAtomicModel

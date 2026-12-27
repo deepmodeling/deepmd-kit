@@ -5,14 +5,18 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/util/ScopeExit.h>
 #include <torch/custom_class.h>
 
 #include <algorithm>
+#include <cstring>
+#include <mutex>
 
-#include "../cublaslt_train.h"
-#include "../cuda_device_profile.h"
 #include "batch.h"
+#include "cublaslt_train.h"
+#include "device/cuda_device_profile.h"
 #include "ops.h"
+#include "sweep_cache.h"
 
 namespace deepmd::training {
 namespace {
@@ -105,6 +109,39 @@ struct Pullback {
   }
 };
 
+bool capturing(cudaStream_t stream) {
+  cudaStreamCaptureStatus status;
+  check_cuda(cudaStreamIsCapturing(stream, &status));
+  return status != cudaStreamCaptureStatusNone;
+}
+
+// A thread keeps at most one small node table. An outstanding continuation
+// owns a second reference, so a nested traversal uses its original inputs.
+// Reuse on the allocation stream orders the copies after every earlier read.
+Tensor node_storage(const Batch& b, cudaStream_t stream) {
+  const auto bytes =
+      (2 * b.n + b.frames) * sizeof(Index) + b.data[Charge].nbytes();
+  constexpr size_t limit = 128u << 10;
+  if (!bytes || bytes > limit || capturing(stream)) {
+    return {};
+  }
+  thread_local Tensor storage;
+  thread_local cudaStream_t owner;
+  if (storage.defined() && storage.use_count() > 1) {
+    return {};
+  }
+  if (!storage.defined() || owner != stream || storage.device() != b.device ||
+      storage.nbytes() < bytes) {
+    try {
+      storage = b.allocate(bytes);
+    } catch (const c10::OutOfMemoryError&) {
+      return {};
+    }
+    owner = stream;
+  }
+  return storage;
+}
+
 // One traversal owns its working set until the physical or mixed adjoint
 // is complete. Only the CSR and compact activation tape survive a forward.
 class Execution {
@@ -114,7 +151,7 @@ class Execution {
         csr_(reverse ? reverse->csr
                      : at::empty({request.batch.csr_size()},
                                  request.batch.data[Type].options())),
-        p(request.batch.graph(csr_),
+        p(graph(request, reverse, coupled),
           inputs(request.batch,
                  request.weights,
                  request.buffers,
@@ -144,7 +181,6 @@ class Execution {
       }
     }
     const bool suspend = coupled && p.physical();
-    std::vector<float*> gradients;
     if (reverse) {
       check_tensor(tape_, b.device);
       TORCH_CHECK(tape_.scalar_type() == at::kByte && tape_.numel() == bytes,
@@ -156,9 +192,13 @@ class Execution {
               (!reverse->virial || (p.cfg.fields & Config::virial)) &&
               (!reverse->force_mag || (p.cfg.fields & Config::force_mag)),
           "The requested cotangent has no matching physical output");
-      if (!suspend) {
-        gradients = allocate_gradients(b, request.weights, reverse->active);
+      WorkspaceArena layout;
+      for (size_t i = 0; i < request.weights.size(); ++i) {
+        if (reverse->active[i]) {
+          layout.take<float>(request.weights[i].numel());
+        }
       }
+      gradient_bytes_ = layout.peak();
       seed_ = {seed_ptr<double>(reverse->force, b, b.real * 3),
                seed_ptr<double>(reverse->virial, b, b.frame_count() * 9),
                output_seed(reverse->output, b, {b.n, p.output->width}),
@@ -173,9 +213,13 @@ class Execution {
     }
     WorkspaceArena saved(retained ? tape_.data_ptr() : temporary_.data_ptr(),
                          bytes);
+    // The unsorted mask belongs to CSR construction only. Model sweeps
+    // consume the sorted graph and obtain the live extent from its row ends.
+    const auto unsorted = forward ? b.graph(csr_) : Graph{};
     const auto* index =
         forward ? b.data[Endpoints].const_data_ptr<Index>() : nullptr;
-    const Index sort = forward ? build_csr(p.graph, index, nullptr, stream) : 0;
+    const Index sort =
+        forward ? build_csr(unsorted, index, nullptr, stream) : 0;
     const Index limit =
         at::cuda::getCurrentDeviceProperties()->totalGlobalMem / 32;
     auto prepare = [&](bool retain) {
@@ -198,6 +242,12 @@ class Execution {
         scratch_.push_back(
             b.allocate(i - 1 == workspace ? std::max(bytes, sort) : bytes));
         bases.push_back(reinterpret_cast<char*>(scratch_.back().data_ptr()));
+      }
+      // Gradients survive the sweep. Allocating them last lets the allocator
+      // release the tape and scratch together during optimizer capture.
+      std::vector<float*> gradients;
+      if (reverse && !suspend) {
+        gradients = allocate_gradients(b, request.weights, reverse->active);
       }
       p.bind(bases, gradients);
       WorkspaceArena stable(bases[0], offsets[1]);
@@ -234,7 +284,7 @@ class Execution {
     run_.device = b.device.index();
     run_.handle = current_lt_handle();
     if (forward) {
-      build_csr(p.graph, index,
+      build_csr(unsorted, index,
                 (suspend ? scratch_.back() : scratch_.front()).data_ptr(),
                 stream);
     }
@@ -245,7 +295,15 @@ class Execution {
     seed_.explicit_geometry = coupled;
     initialize(p, b.data[Vector].const_data_ptr<double>(), seed_,
                b.frame_count(), stream);
-    p.evaluate(run_);
+    // A coupled traversal exports its features before the consumer supplies
+    // their cotangents. Only an uncoupled traversal can defer evaluation
+    // and submit both sweeps together.
+    if (prepared) {
+      layout_ = sweep_key(request, reverse);
+    }
+    if (suspend || !prepared) {
+      submit([&](Run run) { p.evaluate(run); });
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     if (suspend) {
       scratch_.pop_back();
@@ -255,6 +313,12 @@ class Execution {
   bool backward() const { return p.pass != Pass::Forward; }
 
   void resume(const Batch& b, TensorList weights, at::IntArrayRef active) {
+    // A continuation can return on a different host thread. The stream
+    // stays fixed, but the cuBLASLt handle belongs to the calling thread.
+    run_.handle = current_lt_handle();
+    if (!layout_.empty() && capturing(stream)) {
+      layout_.clear();
+    }
     scratch_.push_back(b.allocate(sweep_bytes_));
     WorkspaceArena arena(scratch_.back().data_ptr(), sweep_bytes_);
     header(arena);
@@ -263,18 +327,19 @@ class Execution {
   }
 
   std::pair<Tensor, Optional> features(const Batch& b) const {
-    auto read = [&](const Field& field) {
+    const FeatureRows rows(p, 0, b.real);
+    auto read = [&](const FeatureRows::Plane& plane) {
       if (p.pass == Pass::Forward) {
-        return matrix(field, b.real);
+        return matrix(plane.value, b.real, plane.width);
       }
-      auto output = at::empty({b.real, field.width}, b.data[Weight].options());
-      feature_tangent(field, b.real, output.data_ptr<float>(), scale_, stream);
+      auto output = at::empty({b.real, plane.width}, b.data[Weight].options());
+      plane.tangent(output.data_ptr<float>(), scale_, stream);
       return output;
     };
-    auto descriptor = read(*p.descriptor);
+    auto descriptor = read(rows.descriptor);
     Optional l1;
-    if (p.l1) {
-      l1 = read(*p.l1).view({b.real, 3, p.l1->width / 3});
+    if (rows.l1.width) {
+      l1 = read(rows.l1).view({b.real, 3, rows.l1.width / 3});
     }
     return {descriptor, l1};
   }
@@ -285,7 +350,8 @@ class Execution {
     if (export_descriptor) {
       std::tie(descriptor, l1) = features(b);
     }
-    return {matrix(*p.output, b.n), descriptor, l1, tape_, saved_csr(b)};
+    return {matrix(p.output->v, b.n, p.output->width), descriptor, l1, tape_,
+            saved_csr(b)};
   }
 
   std::pair<Optional, Optional> tangents(const Batch& b) const {
@@ -318,8 +384,12 @@ class Execution {
              force_mag ? force_mag->data_ptr<double>() : nullptr, scale_},
             stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return {
-        matrix(*p.output, b.n), force, virial, force_mag, tape_, saved_csr(b)};
+    return {matrix(p.output->v, b.n, p.output->width),
+            force,
+            virial,
+            force_mag,
+            tape_,
+            saved_csr(b)};
   }
 
   std::vector<Tensor> pullback(const Batch& b,
@@ -337,7 +407,7 @@ class Execution {
   const cudaStream_t stream;
 
  private:
-  Tensor csr_;
+  Tensor csr_, nodes_;
   Program p;
   Tensor tape_, temporary_, slab_;
   std::vector<Tensor> scratch_, result_;
@@ -345,19 +415,144 @@ class Execution {
   Seeds seed_{};
   Exponents* scale_ = nullptr;
   Index sweep_bytes_ = 0;
+  Index gradient_bytes_ = 0;
+  SweepCache::Key layout_;
+
+  Graph graph(const Request& request, const Pullback* reverse, bool coupled) {
+    const auto& b = request.batch;
+    auto g = b.graph(csr_);
+    g.mask = nullptr;
+    if (!coupled || request.config.size() < 8 || !request.config[6] ||
+        (reverse && reverse->pass() == Pass::Reverse)) {
+      return g;
+    }
+    nodes_ = node_storage(b, stream);
+    if (!nodes_.defined()) {
+      return g;
+    }
+    // The small frame and type tensors can change addresses every step.
+    // Stage their current values before either sweep. The two Index arrays
+    // and the frame counts precede the optional FP32 conditioning values.
+    auto* next = static_cast<char*>(nodes_.data_ptr());
+    auto copy = [&](auto* source, Input field) {
+      const auto bytes = b.data[field].nbytes();
+      if (!bytes) {
+        return source;
+      }
+      auto* dest = next;
+      next += bytes;
+      check_cuda(cudaMemcpyAsync(dest, source, bytes, cudaMemcpyDeviceToDevice,
+                                 stream));
+      return reinterpret_cast<decltype(source)>(dest);
+    };
+    g.type = copy(g.type, Type);
+    g.frame = copy(g.frame, Frame);
+    g.global = copy(g.global, Count);
+    g.charge = copy(g.charge, Charge);
+    return g;
+  }
+
+  template <class T>
+  static Index address(T* ptr) {
+    return reinterpret_cast<Index>(ptr);
+  }
+
+  // Each submission site has its own pair of forward and pullback caches.
+  // The suspended traversal releases its final block, so the resumed
+  // sweep must use the current header and gradient slab addresses.
+  template <class Emit>
+  void submit(Emit emit) {
+    if (layout_.empty()) {
+      emit(run_);
+      return;
+    }
+    const auto prefix = layout_.size();
+    layout_.insert(
+        layout_.end(),
+        {address(run_.workspace), address(run_.scratch), address(run_.operands),
+         slab_.defined() ? address(slab_.data_ptr()) : 0});
+    thread_local SweepCache sweeps[2];
+    sweeps[backward()].run(layout_, stream, [&](cudaStream_t target) {
+      Run run = run_;
+      run.stream = target;
+      emit(run);
+    });
+    layout_.resize(prefix);
+  }
+
+  // The key is a lossless encoding, including dynamic tiling dimensions,
+  // cotangent presence, parameter masks and the exact bits of host scalars.
+  // Identical addresses can hold new values on every optimizer step.
+  SweepCache::Key sweep_key(const Request& request,
+                            const Pullback* pullback) const {
+    SweepCache::Key key;
+    key.reserve(128 + request.config.size() + request.constants.size() +
+                7 * (request.weights.size() + request.buffers.size()));
+    key.insert(key.end(), {run_.device, address(stream), address(request.build),
+                           static_cast<Index>(p.pass), run_.tf32, request.save,
+                           Index(run_.workspace_bytes), address(scale_),
+                           p.cfg.coupled, sweep_bytes_, gradient_bytes_});
+    auto tensor = [&](const Tensor& t) {
+      if (!t.defined()) {
+        key.push_back(-1);
+        return;
+      }
+      key.push_back(t.dim());
+      key.push_back(static_cast<Index>(t.scalar_type()));
+      key.push_back(address(t.const_data_ptr()));
+      key.insert(key.end(), t.sizes().begin(), t.sizes().end());
+    };
+    tensor(csr_);
+    tensor(tape_);
+    tensor(temporary_);
+    auto batch = request.batch.data;
+    if (p.cfg.coupled) {
+      const auto& g = p.graph;
+      key.insert(key.end(),
+                 {g.nodes, g.edges, g.frames, g.real, address(g.type),
+                  address(g.frame), address(g.global), address(g.charge)});
+      batch = {};
+    }
+    const auto stable = scratch_.size() - p.cfg.coupled;
+    for (auto list : {batch, request.weights, request.buffers,
+                      TensorList(scratch_.data(), stable)}) {
+      key.push_back(list.size());
+      for (const auto& t : list) {
+        tensor(t);
+      }
+    }
+    key.push_back(request.config.size());
+    key.insert(key.end(), request.config.begin(), request.config.end());
+    key.push_back(request.constants.size());
+    for (double value : request.constants) {
+      Index bits;
+      std::memcpy(&bits, &value, sizeof(value));
+      key.push_back(bits);
+    }
+    if (pullback) {
+      if (!p.cfg.coupled) {
+        for (auto seed : {&pullback->output, &pullback->force,
+                          &pullback->virial, &pullback->force_mag}) {
+          tensor(seed->value_or(Tensor{}));
+        }
+      }
+      key.insert(key.end(), pullback->active.begin(), pullback->active.end());
+    }
+    return key;
+  }
 
   // Outputs alias their immutable tape planes. Without a retained tape a
   // compact result prevents a read-only consumer from pinning the workspace.
-  Tensor matrix(const Field& field, Index rows) const {
+  Tensor matrix(const float* value, Index rows, int width) const {
     const auto& saved = tape_.numel() ? tape_ : temporary_;
     if (!rows) {
-      return at::empty({0, field.width}, saved.options().dtype(at::kFloat));
+      return at::empty({0, width}, saved.options().dtype(at::kFloat));
     }
-    const Index start =
-        reinterpret_cast<char*>(field.v) - static_cast<char*>(saved.data_ptr());
-    auto result = saved.narrow(0, start, rows * field.width * sizeof(float))
+    const Index start = reinterpret_cast<const char*>(value) -
+                        static_cast<const char*>(saved.data_ptr());
+    auto result = saved.narrow(0, start, rows * width * sizeof(float))
                       .view(at::kFloat)
-                      .view({rows, field.width});
+                      .view({rows, width});
     return tape_.numel() ? result : result.clone();
   }
 
@@ -386,9 +581,24 @@ class Execution {
                    : nullptr;
     const auto* vector =
         l1 ? output_seed(l1, b, {b.real, 3, p.l1->width / 3}) : nullptr;
-    seed_output(p, b.data[Weight].const_data_ptr<float>(), seed_, scalar,
-                vector, stream);
-    p.reverse(run_);
+    const auto* weight = b.data[Weight].const_data_ptr<float>();
+    // Coupled cotangents are supplied after suspension. Like the geometry
+    // seeds in initialize(), they enter the graph through the current
+    // device fields, without recording the caller's transient pointers.
+    const bool combined = !layout_.empty() && !p.cfg.coupled;
+    auto seed = [&](cudaStream_t target) {
+      seed_output(p, weight, seed_, scalar, vector, target);
+    };
+    if (!combined) {
+      seed(stream);
+    }
+    submit([&](Run run) {
+      if (combined) {
+        p.evaluate(run);
+        seed(run.stream);
+      }
+      p.reverse(run);
+    });
   }
 
   std::vector<float*> allocate_gradients(const Batch& b,
@@ -396,16 +606,10 @@ class Execution {
                                          at::IntArrayRef active) {
     // All parameter gradients share a stream-owned allocation. Aligned
     // slices preserve the contraction layouts and require one zero fill.
-    WorkspaceArena layout;
-    for (size_t i = 0; i < weights.size(); ++i) {
-      if (active[i]) {
-        layout.take<float>(weights[i].numel());
-      }
-    }
-    slab_ = at::zeros({layout.peak() / Index(sizeof(float))},
+    slab_ = at::zeros({gradient_bytes_ / Index(sizeof(float))},
                       b.data[Weight].options());
     std::vector<float*> gradients(weights.size());
-    WorkspaceArena storage(slab_.data_ptr(), layout.peak());
+    WorkspaceArena storage(slab_.data_ptr(), gradient_bytes_);
     for (size_t i = 0; i < weights.size(); ++i) {
       if (active[i]) {
         Index count = weights[i].numel();
@@ -426,21 +630,21 @@ class Execution {
   }
 
   bool can_retain(int device, Index needed) const {
-    cudaStreamCaptureStatus status;
-    check_cuda(cudaStreamIsCapturing(stream, &status));
-    if (status != cudaStreamCaptureStatusNone) {
+    if (capturing(stream)) {
       return false;
     }
     const auto stats = c10::cuda::CUDACachingAllocator::getDeviceStats(device);
     const Index reusable = std::max<Index>(
         0, stats.reserved_bytes[0].current - stats.active_bytes[0].current);
-    // The margin covers rounding to an allocation class and concurrent streams.
-    if (reusable * 8 / 10 >= needed) {
+    // The gradient slab is still outstanding. The remaining margin covers
+    // rounding to an allocation class and concurrent streams.
+    const Index remaining = reusable - gradient_bytes_;
+    if (remaining * 8 / 10 >= needed) {
       return true;
     }
     size_t free;
     check_cuda(deepmd::available_memory(free));
-    return (Index(free) + reusable) * 8 / 10 >= needed;
+    return (Index(free) + remaining) * 8 / 10 >= needed;
   }
 };
 
@@ -476,6 +680,7 @@ class Coupling : public torch::CustomClassHolder {
   std::optional<Execution> execution;
 
  private:
+  std::mutex mutex_;
   std::vector<Tensor> retained_;
   std::vector<Index> active_;
 
@@ -485,6 +690,7 @@ class Coupling : public torch::CustomClassHolder {
                                             const Optional&),
                 const Optional& descriptor,
                 const Optional& l1) {
+    const std::lock_guard<std::mutex> lock(mutex_);
     TORCH_CHECK(execution,
                 "A CUDA training continuation is consumable only once");
     const auto extent = execution->backward() ? Saved : Size;
@@ -494,12 +700,13 @@ class Coupling : public torch::CustomClassHolder {
         at::cuda::getCurrentCUDAStream(b.device.index()).stream() ==
             execution->stream,
         "A CUDA training continuation must resume on its original stream");
+    const auto release = c10::make_scope_exit([&] {
+      execution.reset();
+      retained_.clear();
+    });
     execution->resume(b, TensorList(retained_.data() + extent, active_.size()),
                       active_);
-    Output result = ((*execution).*finish)(b, descriptor, l1);
-    execution.reset();
-    retained_.clear();
-    return result;
+    return ((*execution).*finish)(b, descriptor, l1);
   }
 };
 

@@ -36,6 +36,7 @@ inline void check_mixer_layout(int64_t n_edge,
                                int64_t lmax,
                                int64_t rank,
                                const char* who) {
+  TORCH_CHECK(c_wide > 0, who, ": channel width must be positive");
   if (rank == 0) {
     TORCH_CHECK(kc.numel() == n_edge * (lmax + 1) * c_wide, who,
                 ": a mixer-free block expects one radial row per degree");

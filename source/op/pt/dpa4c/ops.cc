@@ -45,7 +45,7 @@
 // of the first. A descriptor of one block passes none or an empty matrix, and
 // no cutoffs. A node set of a decomposed domain that holds halo
 // rows after its owned rows passes their border plan, `halo_send`,
-// `halo_swaps` and `communicator` (source/op/pt/border_exchange.h), with
+// `halo_swaps` and `communicator` (source/op/pt/comm/border_exchange.h), with
 // which the operator refreshes the features of the halo rows that the
 // further blocks read; it then evaluates the owned rows alone.
 //
@@ -77,6 +77,8 @@
 // clamp, and `contact_inner` is then unused.
 
 #include <torch/library.h>
+
+#include <string>
 
 TORCH_LIBRARY_FRAGMENT(deepmd, library) {
   library.def(
@@ -166,8 +168,8 @@ TORCH_LIBRARY_FRAGMENT(deepmd, library) {
       "Tensor[]? split_tensors=None) "
       "-> (Tensor energy, Tensor atom_energy, Tensor force, Tensor virial, "
       "Tensor atom_virial, Tensor force_mag, Tensor mask)");
-  library.def(
-      "dpa4c_canonical_compress_long_range_energy_force(Tensor edge_vec, "
+  const std::string inputs =
+      "(Tensor edge_vec, "
       "Tensor source, Tensor destination_row_ptr, Tensor source_row_ptr, "
       "Tensor source_order, Tensor n_node, Tensor n_local, Tensor atype, "
       "Tensor table, Tensor basis_table, Tensor basis_matrix, "
@@ -178,16 +180,22 @@ TORCH_LIBRARY_FRAGMENT(deepmd, library) {
       "int lmax, float table_stride, float table_max, float rcut, float eps, "
       "float degree_floor, float contact_inner, "
       "Tensor[] ws, Tensor[] bs, int[] resnets, "
-      "Tensor w_head, Tensor b_head, Tensor bias_atom_e, int act, int tile, "
-      "Tensor[] charge_ws, Tensor[] charge_bs, int[] charge_resnets, "
-      "Tensor charge_w_head, Tensor charge_b_head, Tensor charge_bias, "
-      "int charge_act, Tensor coord, Tensor total_charge, Tensor? box, "
+      "Tensor w_head, Tensor b_head, Tensor bias_atom_e, int act, int tile, ";
+  const std::string interaction =
+      "Tensor coord, Tensor total_charge, Tensor? box, "
       "Tensor coefficient, Tensor communicator, int kernel, int channel, "
-      "float prefactor, int order, float spacing, "
-      "int[]? fitting_routes=None, int[]? charge_fitting_routes=None, "
+      "float prefactor, int order, float spacing, int[]? fitting_routes=None, ";
+  const std::string outputs =
       "Tensor? blocks=None, Tensor? halo_send=None, Tensor? halo_swaps=None, "
       "float[]? block_rcut=None, Tensor? pair_table=None, "
       "Tensor[]? split_tensors=None) "
       "-> (Tensor energy, Tensor atom_energy, Tensor force, Tensor virial, "
-      "Tensor atom_virial, Tensor mask)");
+      "Tensor atom_virial, Tensor mask)";
+  library.def(
+      ("dpa4c_canonical_compress_long_range_energy_force" + inputs +
+       "Tensor[] charge_ws, Tensor[] charge_bs, int[] charge_resnets, "
+       "Tensor charge_w_head, Tensor charge_b_head, Tensor charge_bias, "
+       "int charge_act, " +
+       interaction + "int[]? charge_fitting_routes=None, " + outputs)
+          .c_str());
 }

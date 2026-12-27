@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Inference and feature extraction with exportable PyTorch models."""
 
-import warnings
-from contextlib import (
-    nullcontext,
-)
 from functools import (
     cached_property,
 )
@@ -22,27 +18,19 @@ from deepmd.dpmodel.model.transform_output import (
 )
 from deepmd.dpmodel.output_def import (
     ModelOutputDef,
+    OutputVariableCategory,
     OutputVariableDef,
-)
-from deepmd.infer.deep_dipole import (
-    DeepDipole,
-)
-from deepmd.infer.deep_dos import (
-    DeepDOS,
-)
-from deepmd.infer.deep_polar import (
-    DeepPolar,
 )
 from deepmd.infer.deep_pot import (
     DeepPot,
 )
-from deepmd.infer.deep_property import (
-    DeepProperty,
+from deepmd.infer.model_type import (
+    evaluator_type,
 )
-from deepmd.infer.deep_wfc import (
-    DeepWFC,
+from deepmd.pt_expt.export.archive import (
+    decode_model_record,
 )
-from deepmd.pt.utils.auto_batch_size import (
+from deepmd.pt_expt.infer.auto_batch_size import (
     AutoBatchSize,
 )
 from deepmd.pt_expt.infer.charge_state import (
@@ -52,7 +40,10 @@ from deepmd.pt_expt.infer.charge_state import (
 from deepmd.pt_expt.infer.graph_eval import (
     GraphEvaluator,
 )
-from deepmd.pt_expt.utils.canonical_graph import (
+from deepmd.pt_expt.kernels.utils import (
+    kernel_target,
+)
+from deepmd.pt_expt.neighbor.canonical_graph import (
     CANONICAL_LOWER_KIND,
 )
 
@@ -60,32 +51,12 @@ if TYPE_CHECKING:
     import ase.neighborlist
 
     from deepmd.infer.deep_eval import DeepEval as DeepEvalWrapper
+    from deepmd.pt_expt.execution.model import (
+        ModelExecutor,
+    )
     from deepmd.pt_expt.infer.graph_session import (
         GraphSession,
     )
-
-
-def _warn_legacy_edge_vec(metadata: dict) -> None:
-    """Warn once per model load when an edge_vec-schema artifact is opened.
-
-    The ``edge_vec`` lower schema is produced only by the pt backend's
-    SeZM/DPA4 freeze and is superseded by the NeighborGraph lower. Support
-    will be removed in a future release; energy SeZM checkpoints can be
-    refrozen through the pt_expt backend (graph schema) instead.
-
-    Parameters
-    ----------
-    metadata
-        The ``metadata.json`` dict of the opened ``.pt2`` archive.
-    """
-    if metadata.get("lower_input_kind") == "edge_vec":
-        warnings.warn(
-            "This .pt2 uses the deprecated edge_vec lower schema (pt-backend "
-            "SeZM/DPA4 freeze). Support will be removed in a future release; "
-            "refreeze the checkpoint with the pt_expt backend (graph schema).",
-            DeprecationWarning,
-            stacklevel=3,
-        )
 
 
 class DeepEval(GraphEvaluator):
@@ -96,8 +67,9 @@ class DeepEval(GraphEvaluator):
 
     Parameters
     ----------
-    model_file : Path
-        The name of a .pt, .pte or .pt2 model file.
+    model_file : str or torch.nn.Module or dict
+        The name of a .pt, .pte or .pt2 model file, a live module or its
+        serialized model record.
     output_def : ModelOutputDef
         The output definition of the model.
     *args : list
@@ -120,29 +92,27 @@ class DeepEval(GraphEvaluator):
         Carry-all graph builder for graph-form ``.pt2`` artifacts and
         graph-routed ``.pt`` checkpoints
         (``metadata["lower_input_kind"] == "graph"``): ``"auto"`` selects via
-        :func:`~deepmd.pt_expt.utils.graph_builder.resolve_auto_graph_builder`
+        :func:`~deepmd.pt_expt.neighbor.graph_builder.resolve_auto_graph_builder`
         at each eval call (CUDA: ``vesin`` for one frame if importable, then
         ``nv`` if importable, otherwise ``dense``). Explicit
         ``"dense"`` / ``"ase"`` / ``"cell"`` / ``"vesin"`` / ``"nv"``
         choices are preserved. The CPU-only ``cell`` search runs on the host;
         its graph tensors are transferred to the model device before inference.
-        Edge-vector artifacts accept ``"vesin"`` and ``"nv"`` through the same
-        option. A non-default value on a nlist artifact raises at construction;
-        use ``nlist_backend`` for that path. All builders emit the same neighbor
-        set, so the choice is performance-only. Training keeps a separate auto policy
-        (:func:`~deepmd.pt_expt.utils.graph_builder.resolve_neighbor_graph_method`)
-        that never selects ``vesin``. Consolidating the two knobs into a single
-        backend-selection API is deferred to the dense-nlist deprecation.
+        Use ``nlist_backend`` for models with an extended neighbor list.
     neighbor_skin : float, default: 0.0
-        Vesin candidate-search skin in angstrom, shared by graph, edge-vector,
-        and extended-coordinate inputs. Zero disables Verlet caching.
+        Neighbor-search skin in angstrom. Zero disables Verlet caching.
     **kwargs : dict
         Keyword arguments.
     """
 
+    # The model identifies its own outputs. Requests use the wrapper's
+    # output definition only when evaluating a batch.
+    _supports_late_output_def = True
+
+    @torch.inference_mode(False)
     def __init__(
         self,
-        model_file: str | torch.nn.Module,
+        model_file: str | torch.nn.Module | dict,
         output_def: ModelOutputDef,
         *args: Any,
         auto_batch_size: bool | int | AutoBatchSize = True,
@@ -155,16 +125,14 @@ class DeepEval(GraphEvaluator):
         self.output_def = output_def
         self.neighbor_list = neighbor_list
         self._load_model(model_file, kwargs.get("head"), kwargs.get("device"))
-        _warn_legacy_edge_vec(self.metadata)
         self._setup_neighbors(nlist_backend, neighbor_graph_method, neighbor_skin)
 
         if isinstance(auto_batch_size, bool):
-            if auto_batch_size:
-                self.auto_batch_size = AutoBatchSize()
-            else:
-                self.auto_batch_size = None
+            self.auto_batch_size = (
+                AutoBatchSize(device=self._device) if auto_batch_size else None
+            )
         elif isinstance(auto_batch_size, int):
-            self.auto_batch_size = AutoBatchSize(auto_batch_size)
+            self.auto_batch_size = AutoBatchSize(auto_batch_size, device=self._device)
         elif isinstance(auto_batch_size, AutoBatchSize):
             self.auto_batch_size = auto_batch_size
         else:
@@ -185,56 +153,28 @@ class DeepEval(GraphEvaluator):
         return self._type_map
 
     def get_dim_fparam(self) -> int:
-        """Get the number (dimension) of frame parameters of this DP."""
-        if self._model is not None:
-            return self._model.get_dim_fparam()
+        """Return the width of frame parameters."""
         return int(self.metadata["dim_fparam"])
 
     def has_default_fparam(self) -> bool:
-        """Check if the model has default frame parameters."""
-        if self._model is not None:
-            return bool(self._model.has_default_fparam())
-        return bool(self.metadata.get("has_default_fparam", False))
+        """Whether the model supplies defaults for frame parameters."""
+        return bool(self.metadata["has_default_fparam"])
 
     def get_dim_aparam(self) -> int:
-        """Get the number (dimension) of atomic parameters of this DP."""
-        if self._model is not None:
-            return self._model.get_dim_aparam()
+        """Return the width of atomic parameters."""
         return int(self.metadata["dim_aparam"])
 
     def has_chg_spin_ebd(self) -> bool:
-        """Check whether the model uses a dedicated charge_spin input."""
-        if self._model is not None:
-            return bool(self._model.has_chg_spin_ebd())
-        return bool(self.metadata.get("has_chg_spin_ebd", self.get_dim_chg_spin() > 0))
+        """Whether the model uses charge and spin conditioning."""
+        return bool(self.metadata["has_chg_spin_ebd"])
 
     def has_default_chg_spin(self) -> bool:
-        """Check whether the model has a default charge_spin fallback.
-
-        ``has_default_chg_spin`` was merged into ``get_default_chg_spin`` on
-        the live-model interfaces; this DeepEval wrapper method is kept for
-        API stability and computes the predicate directly.
-        """
-        if self._model is not None:
-            return self._model.get_default_chg_spin() is not None
-        return bool(
-            self.metadata.get(
-                "has_default_chg_spin",
-                self.metadata.get("default_chg_spin") is not None,
-            )
-        )
+        """Whether the model supplies a default charge state."""
+        return self.metadata["default_chg_spin"] is not None
 
     def get_dim_chg_spin(self) -> int:
-        """Get the width of the conditioning input of the compiled forward.
-
-        This gates whether a forward pass is handed a condition tensor, and is
-        zero both for a model that carries no charge/spin conditioning and for
-        a compressed one, whose condition lives in frozen tables rather than in
-        an input.
-        """
-        if self._model is not None:
-            return self._model.get_dim_chg_spin()
-        return int(self.metadata.get("dim_chg_spin", 0))
+        """Return the condition width, zero for absent or pre-folded states."""
+        return int(self.metadata["dim_chg_spin"])
 
     def _no_runtime_condition_reason(self) -> str:
         """Describe why an explicit electronic state cannot reach the loaded model."""
@@ -248,41 +188,44 @@ class DeepEval(GraphEvaluator):
             "a .pt2 archive, which carries that rebuild."
         )
 
-    def _apply_charge_state(self, charge_spin: np.ndarray | None = None) -> None:
-        """Rebuild frozen constants only when their shared electronic state changes.
+    def _prepare_charge_spin(
+        self,
+        nframes: int,
+        charge_spin: np.ndarray | None,
+        *,
+        introspection: bool = False,
+    ) -> np.ndarray | None:
+        """Resolve one request before the batcher slices its frame inputs.
 
-        The captured forward owns pointers to the folded tables. A state change
-        invalidates that capture before replacing the tables in place.
+        A folded condition belongs to the tables shared by every batch. The
+        compiled lower and the deserialized descriptor own independent tables.
+        Only an explicit forward input has a frame axis to split.
         """
-        state = self._folded_charge_state(charge_spin)
-        if state is not None:
-            if self._session is not None and self._charge_state_fold.current != state:
-                self._session.invalidate()
-            self._charge_state_fold.apply(state)
-
-    def _apply_dpmodel_charge_state(self, charge_spin: np.ndarray | None) -> None:
-        """Rebuild the independent tables of the model used for introspection."""
-        state = self._folded_charge_state(charge_spin)
-        if state is None or state == self._dpmodel_charge_state:
-            return
-        learned, _ = self._dpmodel.atomic_model.fused_decomposition()
-        learned.descriptor.apply_charge_state(state)
-        self._dpmodel_charge_state = state
-
-    def _folded_charge_state(
-        self, charge_spin: np.ndarray | None
-    ) -> tuple[float, ...] | None:
-        """Resolve one state per set of folded tables, including the archive default."""
         fold = self._charge_state_fold
         if fold is None:
-            if charge_spin is not None and self.get_dim_chg_spin() == 0:
+            if charge_spin is None:
+                return None
+            width = self.get_dim_chg_spin()
+            if not width:
                 raise ValueError(
                     f"charge_spin was given, but {self._no_runtime_condition_reason()}"
                 )
-            return None
+            return charge_states_per_frame(charge_spin, nframes, width)
+
         if charge_spin is None:
             charge_spin = self.metadata["default_chg_spin"]
-        return fold.resolve(charge_spin)
+        state = fold.resolve(charge_spin)
+        if introspection:
+            if state != self._dpmodel_charge_state:
+                learned, _ = self._dpmodel.atomic_model.fused_decomposition()
+                learned.descriptor.apply_charge_state(state)
+                self._dpmodel_charge_state = state
+        elif state != fold.current:
+            # A captured forward holds pointers to the folded constants.
+            if self._session is not None:
+                self._session.invalidate()
+            fold.apply(state)
+        return None
 
     def _make_charge_spin_input(
         self,
@@ -291,8 +234,7 @@ class DeepEval(GraphEvaluator):
         *,
         session: "GraphSession | None" = None,
     ) -> torch.Tensor | None:
-        """Apply a folded condition or construct the forward input for this batch."""
-        self._apply_charge_state(charge_spin)
+        """Construct the forward input from the validated conditions of this batch."""
         width = self.get_dim_chg_spin()
         if width and session is not None:
             return session.condition(
@@ -304,27 +246,14 @@ class DeepEval(GraphEvaluator):
             )
         return self._charge_spin_tensor(nframes, charge_spin, width)
 
-    def _make_dpmodel_charge_spin_input(
-        self, nframes: int, charge_spin: np.ndarray | None = None
-    ) -> torch.Tensor | None:
-        """Apply the conditioning contract of the deserialized model."""
-        self._apply_dpmodel_charge_state(charge_spin)
-        return self._charge_spin_tensor(
-            nframes, charge_spin, self._dpmodel.get_dim_chg_spin()
-        )
-
     def _charge_spin_tensor(
         self, nframes: int, charge_spin: np.ndarray | None, dim_chg_spin: int
     ) -> torch.Tensor | None:
-        """Broadcast a validated explicit or default condition to all frames."""
+        """Upload the frame conditions or broadcast the model's default state."""
         if dim_chg_spin == 0:
             return None
         if charge_spin is not None:
-            return torch.tensor(
-                charge_states_per_frame(charge_spin, nframes, dim_chg_spin),
-                dtype=torch.float64,
-                device=self._device,
-            )
+            return torch.tensor(charge_spin, dtype=torch.float64, device=self._device)
         default_chg_spin = self.metadata.get("default_chg_spin")
         if default_chg_spin is None:
             raise ValueError(
@@ -347,32 +276,7 @@ class DeepEval(GraphEvaluator):
     @property
     def model_type(self) -> type["DeepEvalWrapper"]:
         """The evaluator of the model type."""
-        if self._model is not None:
-            model_output_type = self._model.model_output_type()
-            var_name = self._model.get_var_name()
-        else:
-            # Metadata-only mode: derive the output-type set from the
-            # fitting_output_defs names.  `model_output_type()` on a
-            # dpmodel is the same set — just the base output names, not
-            # their derived `*_redu` / `*_derv_*` twins.
-            model_output_type = [
-                d.name for d in self._model_output_def.def_outp.get_data().values()
-            ]
-            var_name = None
-        if var_name is not None and var_name in model_output_type:
-            return DeepProperty
-        if "energy" in model_output_type:
-            return DeepPot
-        elif "dos" in model_output_type:
-            return DeepDOS
-        elif "dipole" in model_output_type:
-            return DeepDipole
-        elif "polar" in model_output_type or "polarizability" in model_output_type:
-            return DeepPolar
-        elif "wfc" in model_output_type:
-            return DeepWFC
-        else:
-            raise RuntimeError("Unknown model type")
+        return evaluator_type(self.metadata["output_kind"])
 
     def get_sel_type(self) -> list[int]:
         """Get the selected atom types of this model.
@@ -381,49 +285,38 @@ class DeepEval(GraphEvaluator):
         to the result of the model.
         If returning an empty list, all atom types are selected.
         """
-        if self._model is not None:
-            return self._model.get_sel_type()
-        # Metadata-only mode: read the `sel_type` field populated by
-        # `_collect_metadata`.  Missing field → `[]` (every type
-        # selected), matching the dpmodel default for energy models.
-        return [int(t) for t in self.metadata.get("sel_type", [])]
+        return list(self.metadata["sel_type"])
 
     def get_numb_dos(self) -> int:
-        """Get the number of DOS."""
-        if self._model is not None:
-            return int(self._model.get_numb_dos())
-        # Metadata-only mode: the width is the shape of the ``dos`` output.
-        out_defs = self._model_output_def.get_data()
-        if "dos" in out_defs:
-            return int(out_defs["dos"].shape[0])
-        return 0
+        """Return the number of DOS bins."""
+        if self.metadata["output_kind"] != "dos":
+            return 0
+        return int(self._model_output_def["dos"].shape[0])
 
     def get_var_name(self) -> str:
-        """Get the name of the property (property models only)."""
-        if self._model is not None and self._model.get_var_name() is not None:
-            return self._model.get_var_name()
-        raise NotImplementedError(
-            "get_var_name is only available for property models with the "
-            "reconstructed dpmodel (not in metadata-only mode)."
-        )
+        """Return the name of the fitted property."""
+        name = self.metadata["var_name"]
+        if name is None:
+            raise NotImplementedError(
+                "get_var_name is only available for property models."
+            )
+        return name
 
     def get_task_dim(self) -> int:
-        """Get the output dimension of the property (property models only)."""
-        if self._model is not None:
-            return self._model.get_task_dim()
-        raise NotImplementedError(
-            "get_task_dim is only available for property models with the "
-            "reconstructed dpmodel (not in metadata-only mode)."
-        )
+        """Return the dimension of the fitted property."""
+        if self.metadata["task_dim"] is None:
+            raise NotImplementedError(
+                "get_task_dim is only available for property models."
+            )
+        return int(self.metadata["task_dim"])
 
     def get_intensive(self) -> bool:
-        """Whether the property is intensive (property models only)."""
-        if self._model is not None:
-            return self._model.get_intensive()
-        raise NotImplementedError(
-            "get_intensive is only available for property models with the "
-            "reconstructed dpmodel (not in metadata-only mode)."
-        )
+        """Return whether the fitted property is intensive."""
+        if self.metadata["var_name"] is None:
+            raise NotImplementedError(
+                "get_intensive is only available for property models."
+            )
+        return bool(self.metadata["intensive"])
 
     def get_has_efield(self) -> bool:
         """Check if the model has efield."""
@@ -442,17 +335,17 @@ class DeepEval(GraphEvaluator):
         )
 
     @cached_property
-    def _compiled_hessian_model(self) -> torch.nn.Module:
+    def _hessian_executor(self) -> "ModelExecutor":
         """Share the selected live weights and cache traces across Hessian requests."""
-        from deepmd.pt.utils.compile_compat import (
+        from deepmd.pt_expt.execution.compat import (
             check_compile_torch_version,
         )
         from deepmd.pt_expt.execution.model import (
-            CompiledModel,
+            ModelExecutor,
         )
 
         check_compile_torch_version()
-        return CompiledModel(self._model, compile_eval=True).eval()
+        return ModelExecutor(self._model, compile_eval=True)
 
     def get_use_spin(self) -> list[bool]:
         """Get the per-type spin usage of this model."""
@@ -511,7 +404,8 @@ class DeepEval(GraphEvaluator):
             column is charge and the second column is spin. If the model has
             add_chg_spin_ebd=True and no default_chg_spin is set, this parameter is
             required. If default_chg_spin is configured, this parameter is optional
-            and will override the default.
+            and will override the default. A folded archive serves one shared
+            state per request, given once or repeated for every frame.
         hessian
             Include the coordinate Hessian of the live energy model.
         **kwargs
@@ -527,6 +421,7 @@ class DeepEval(GraphEvaluator):
             self._batch_inputs(coords, cells, atom_types, fparam, aparam)
         )
         request_defs = self._get_request_defs(atomic)
+        graph = self.metadata.get("lower_input_kind") in ("graph", CANONICAL_LOWER_KIND)
         if hessian:
             if not self.get_supports_hessian():
                 raise NotImplementedError(
@@ -534,6 +429,12 @@ class DeepEval(GraphEvaluator):
                 )
             definition = DeepPot._energy_output_def(hessian=True)
             request_defs = [*request_defs, definition["energy_derv_r_derv_r"]]
+        elif graph and not atomic and not kwargs.get("_request_virial", True):
+            request_defs = [
+                d
+                for d in request_defs
+                if d.category != OutputVariableCategory.DERV_C_REDU
+            ]
         spins = kwargs.get("spin")
         if self._is_spin and spins is None:
             raise ValueError(
@@ -554,16 +455,18 @@ class DeepEval(GraphEvaluator):
             fparam,
             aparam,
             request_defs,
-            charge_spin,
+            self._prepare_charge_spin(numb_test, charge_spin),
             spins,
         )
         function = self._eval_model
         if hessian:
             function = self._eval_model_hessian
-        elif self.metadata.get("lower_input_kind") in ("graph", CANONICAL_LOWER_KIND):
+        elif graph:
             function = self._eval_model_graph
             args = (*args, kwargs.get("_input_versions", (None, None)))
-        with nullcontext() if self.eager else torch.inference_mode():
+        # Live derivatives need ordinary tensors from input construction
+        # onward. GraphRequest disables gradients for energy-only calls.
+        with torch.inference_mode(not self.eager):
             out = self._eval_func(function, numb_test, natoms)(*args)
         return self._named_outputs(request_defs, out)
 
@@ -582,14 +485,15 @@ class DeepEval(GraphEvaluator):
         from deepmd.dpmodel.train.inference import (
             infer_compile_enabled,
         )
-        from deepmd.pt_expt.utils.amp import (
+        from deepmd.pt_expt.runtime.precision import (
             MatmulPrecisionPolicy,
         )
 
         atomic = self._needs_atomic_virial(request_defs)
         nframes, natoms = coords.shape[:2]
-        compiled = self._compiled_hessian_model if infer_compile_enabled() else None
+        compiled = self._hessian_executor if infer_compile_enabled() else None
         with (
+            kernel_target(self._device),
             torch.inference_mode(False),
             torch.enable_grad(),
             MatmulPrecisionPolicy(False).projected("exact"),
@@ -613,16 +517,12 @@ class DeepEval(GraphEvaluator):
                 )
 
                 inputs, mapping, _, _ = self._prepare_nlist_inputs(
-                    coords, cells, atom_types, fparam, aparam, charge_spin
+                    coords, cells, atom_types, fparam, aparam, charge_spin, spin=spins
                 )
                 ext_spin = None
                 if spins is not None:
-                    spin = torch.as_tensor(
-                        spins, dtype=torch.float64, device=self._device
-                    )
-                    ext_spin = torch.gather(
-                        spin, 1, mapping[..., None].expand(-1, -1, 3)
-                    )
+                    ext_spin = inputs[2]
+                    inputs = (*inputs[:2], *inputs[3:])
                 if compiled is not None:
                     result = compiled.compiled_nlist_lower(
                         *inputs,
@@ -657,37 +557,26 @@ class DeepEval(GraphEvaluator):
         spins: np.ndarray | None = None,
     ) -> tuple[np.ndarray, ...]:
         """Evaluate an extended-coordinate lower and fold ghosts back to their owners."""
-        edge_vec = self.metadata.get("lower_input_kind") == "edge_vec"
         inputs, mapping, nframes, natoms = self._prepare_nlist_inputs(
-            coords, cells, atom_types, fparam, aparam, charge_spin, edge_vec=edge_vec
+            coords, cells, atom_types, fparam, aparam, charge_spin, spin=spins
         )
-        if spins is not None:
-            spin = torch.as_tensor(
-                spins,
-                dtype=torch.float64,
-                device=self._device,
-            )
-            # Edge-vector models read owner spins. Virtual sites share the
-            # periodic image map of the extended coordinates.
-            if edge_vec:
-                inputs = (*inputs[:6], spin, *inputs[6:])
-            else:
-                batch = torch.arange(nframes, dtype=torch.int64, device=self._device)
-                inputs = (*inputs[:2], spin[batch[:, None], mapping], *inputs[2:])
-
-        raw = self.runner(*inputs)
+        atomic = self._needs_atomic_virial(request_defs)
+        raw = (
+            self.runner(*inputs, do_atomic_virial=atomic)
+            if self.eager
+            else self.runner(*inputs)
+        )
         # A local fold of the real-atom virials omits the virtual sites.
         virial = raw.get("energy_derv_c_redu") if spins is not None else None
         result = communicate_extended_output(
             raw,
             self._model_output_def,
             mapping,
-            do_atomic_virial=self._needs_atomic_virial(request_defs),
+            do_atomic_virial=atomic,
         )
         if virial is not None:
             result["energy_derv_c_redu"] = virial
-        keys = tuple(d.name for d in request_defs)
-        return self._collect_outputs(result, request_defs, keys, nframes, natoms)
+        return self._collect_outputs(result, request_defs, None, nframes, natoms)
 
     def get_model_def_script(self) -> dict:
         """Get model definition script (training config)."""
@@ -711,7 +600,7 @@ class DeepEval(GraphEvaluator):
 
     def get_observed_types(self) -> dict:
         """Read selected-branch metadata, falling back to the model's bias mask."""
-        from deepmd.utils.econf_embd import (
+        from deepmd.dpmodel.elements.configuration import (
             sort_element_type,
         )
 
@@ -727,19 +616,9 @@ class DeepEval(GraphEvaluator):
     def serialize(self) -> dict[str, Any]:
         """Return the checkpoint or archived weights independently of the active state."""
         if self._model_json:
-            return self._model_data(self._model_json)
-        # Only the loader can establish that an archive is metadata-only.
-        # A path alone still permits recovery via the file serializer.
-        if "_model" in vars(self):
-            self._require_dpmodel("serialize")
-            if self.eager:
-                return self._dpmodel.serialize()
-        from deepmd.pt_expt.utils.serialization import (
-            serialize_from_file,
-        )
-
-        data = serialize_from_file(self.model_path)
-        return data["model"] if isinstance(data, dict) and "model" in data else data
+            return decode_model_record(self._model_json)["model"]
+        self._require_dpmodel("serialize")
+        return self._dpmodel.serialize()
 
     def get_model(self) -> torch.nn.Module:
         """Get the exported model module.
@@ -799,7 +678,7 @@ class DeepEval(GraphEvaluator):
         """
         self._require_dpmodel("eval_typeebd")
 
-        from deepmd.dpmodel.utils.type_embed import TypeEmbedNet as TypeEmbedNetDP
+        from deepmd.dpmodel.nn.type_embed import TypeEmbedNet as TypeEmbedNetDP
         from deepmd.pt_expt.model.spin_model import (
             SpinModel,
         )
@@ -834,67 +713,31 @@ class DeepEval(GraphEvaluator):
             raise NotImplementedError(
                 f"eval_{feature} is not supported for spin models."
             )
-        dp_am = self._dpmodel.get_dp_atomic_model()
-        if dp_am is None:
+        coords, cells, atom_types, fparam, aparam, nf, na = self._batch_inputs(
+            coords, cells, atom_types, fparam, aparam
+        )
+        charge_spin = self._prepare_charge_spin(nf, charge_spin, introspection=True)
+        if (
+            self.metadata["lower_input_kind"] == "nlist"
+            and self._dpmodel.get_dp_atomic_model() is None
+        ):
             raise NotImplementedError(
                 f"eval_{feature} is not supported for this model type "
                 f"({type(self._dpmodel).__name__})."
             )
-        self._folded_charge_state(charge_spin)
-        coords, cells, atom_types, fparam, aparam, nf, na = self._batch_inputs(
-            coords, cells, atom_types, fparam, aparam
-        )
-        return self._eval_func(self._eval_feature_batch, nf, na)(
-            coords, cells, atom_types, fparam, aparam, charge_spin, dp_am, feature
+        return self._eval_func(self._eval_embedding, nf, na)(
+            coords,
+            cells,
+            atom_types,
+            fparam,
+            aparam,
+            charge_spin,
+            output="descriptor" if feature == "descriptor" else "atomic_feature",
         )
 
-    def _eval_feature_batch(
-        self,
-        coords: np.ndarray,
-        cells: np.ndarray | None,
-        atom_types: np.ndarray,
-        fparam: np.ndarray | None,
-        aparam: np.ndarray | None,
-        charge_spin: np.ndarray | None,
-        dp_am: torch.nn.Module,
-        feature: str,
-    ) -> np.ndarray:
-        inputs, _, nframes, natoms = self._prepare_nlist_inputs(
-            coords, cells, atom_types, fparam, aparam, charge_spin
-        )
-        ext_coord_t, ext_atype_t, nlist_t, mapping_t, fparam_t, aparam_t, _ = inputs
-        # The deserialized descriptor owns its conditioning state separately
-        # from the compiled lower prepared above.
-        charge_spin_t = self._make_dpmodel_charge_spin_input(nframes, charge_spin)
-        with torch.no_grad():
-            descriptor, *components = dp_am.descriptor(
-                ext_coord_t,
-                ext_atype_t,
-                nlist_t,
-                mapping=mapping_t,
-                charge_spin=charge_spin_t if dp_am.has_chg_spin_ebd() else None,
-            )
-            if feature == "descriptor":
-                return descriptor.detach().cpu().numpy()
-            rot_mat, g2, h2, _sw = components
-            atype = ext_atype_t[:, :natoms]
-            fitting_net = dp_am.fitting_net
-            fitting_net.set_return_middle_output(True)
-            try:
-                ret = fitting_net(
-                    descriptor,
-                    atype,
-                    gr=rot_mat,
-                    g2=g2,
-                    h2=h2,
-                    fparam=fparam_t,
-                    aparam=aparam_t,
-                )
-            finally:
-                fitting_net.set_return_middle_output(False)
-        return ret["middle_output"].detach().cpu().numpy()
-
-    def _check_embedding(self, charge_spin: np.ndarray | None) -> None:
+    def _prepare_embedding(
+        self, nframes: int, charge_spin: np.ndarray | None
+    ) -> np.ndarray | None:
         if self._is_spin_model():
             raise NotImplementedError(
                 "eval_embedding is not supported for spin models."
@@ -905,11 +748,12 @@ class DeepEval(GraphEvaluator):
             and self._dpmodel.atomic_model.uses_graph_lower()
         ):
             raise NotImplementedError(
-                f"eval_embedding evaluates the neighbor-graph forward, which "
-                f"this model ({type(self._dpmodel).__name__}) does not support."
+                f"eval_embedding requires a model with neighbor-graph support, "
+                f"which {type(self._dpmodel).__name__} does not provide."
             )
-        self._folded_charge_state(charge_spin)
+        return self._prepare_charge_spin(nframes, charge_spin, introspection=True)
 
+    @torch.no_grad()
     def _eval_embedding(
         self,
         coords: np.ndarray,
@@ -918,43 +762,78 @@ class DeepEval(GraphEvaluator):
         fparam: np.ndarray | None,
         aparam: np.ndarray | None,
         charge_spin: np.ndarray | None,
-        dtype: str,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Evaluate the embeddings of one batch of frames, see :meth:`eval_embedding`."""
-        graph, atype_t, nframes, natoms = self._build_device_graph(
-            coords, cells, atom_types, canonical=False
-        )
-        fparam_t, aparam_t = self._prepare_optional_lower_inputs(
-            fparam, aparam, nframes, natoms, self._device
-        )
-        if aparam_t is not None:
-            # Graph inputs flatten frame and atom axes into one node axis.
-            aparam_t = aparam_t.reshape(nframes * natoms, self.get_dim_aparam())
-        charge_spin_t = self._make_dpmodel_charge_spin_input(nframes, charge_spin)
-        with torch.no_grad():
-            ret = self._dpmodel.atomic_model.forward_common_embedding_graph(
-                graph,
-                atype_t,
-                fparam=fparam_t,
-                aparam=aparam_t,
-                charge_spin=charge_spin_t,
-            )
+        dtype: str = "native",
+        *,
+        output: str = "all",
+    ) -> np.ndarray | tuple[np.ndarray, ...]:
+        """Evaluate the requested features using the deployed neighbor selection."""
+        nframes, natoms = coords.shape[:2]
+        with kernel_target(self._device):
+            if self.metadata["lower_input_kind"] == "nlist":
+                inputs, _, _, _ = self._prepare_nlist_inputs(
+                    coords, cells, atom_types, fparam, aparam, charge_spin
+                )
+                features = self._nlist_features(*inputs, output=output)
+            else:
+                graph, atype_t, _, _ = self._build_device_graph(
+                    coords, cells, atom_types, canonical=False
+                )
+                fparam_t = aparam_t = None
+                if output != "descriptor":
+                    fparam_t, aparam_t = self._prepare_optional_lower_inputs(
+                        fparam, aparam, nframes, natoms, self._device
+                    )
+                    if aparam_t is not None:
+                        aparam_t = aparam_t.flatten(0, 1)
+                features = self._dpmodel.atomic_model.forward_common_embedding_graph(
+                    graph,
+                    atype_t,
+                    fparam=fparam_t,
+                    aparam=aparam_t,
+                    charge_spin=self._make_charge_spin_input(nframes, charge_spin),
+                    output=output,
+                )
 
-        def emit(value: torch.Tensor, shape: tuple[int, ...]) -> np.ndarray:
-            # The cast precedes the device transfer, which then moves the
-            # emitted precision only.
+        def emit(name: str, *axes: int) -> np.ndarray:
+            value = features[name]
             if dtype != "native":
                 value = value.to(torch.float32 if dtype == "fp32" else torch.float64)
-            return value.cpu().numpy().reshape(shape)
+            return value.cpu().numpy().reshape(*axes, value.shape[-1])
 
+        if output != "all":
+            return emit(output, nframes, natoms)
         return (
-            emit(ret["descriptor"], (nframes, natoms, ret["descriptor"].shape[-1])),
-            emit(
-                ret["atomic_feature"],
-                (nframes, natoms, ret["atomic_feature"].shape[-1]),
-            ),
-            emit(
-                ret["structural_feature"],
-                (nframes, ret["structural_feature"].shape[-1]),
-            ),
+            emit("descriptor", nframes, natoms),
+            emit("atomic_feature", nframes, natoms),
+            emit("structural_feature", nframes),
+        )
+
+    def _nlist_features(
+        self,
+        coord: torch.Tensor,
+        atype: torch.Tensor,
+        nlist: torch.Tensor,
+        mapping: torch.Tensor,
+        fparam: torch.Tensor | None,
+        aparam: torch.Tensor | None,
+        charge_spin: torch.Tensor | None,
+        *,
+        output: str,
+    ) -> dict[str, torch.Tensor]:
+        """Use the deployed slot layout, including the exporter's padding."""
+        if not self.eager:
+            from deepmd.pt_expt.model.make_model import (
+                _pad_nlist_for_export,
+            )
+
+            nlist = _pad_nlist_for_export(nlist)
+        return self._dpmodel.call_common_lower(
+            coord,
+            atype,
+            nlist,
+            mapping=mapping,
+            fparam=fparam,
+            aparam=aparam,
+            charge_spin=charge_spin,
+            embedding_output=output,
         )

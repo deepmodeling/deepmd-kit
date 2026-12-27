@@ -13,14 +13,10 @@ from typing import (
 
 import numpy as np
 
-from deepmd.infer.model_test.base import (
-    ChunkContext,
-    ModelTester,
-)
-from deepmd.utils.data import (
+from deepmd.data.reader import (
     DeepmdData,
 )
-from deepmd.utils.eval_metrics import (
+from deepmd.evaluation.metrics import (
     DP_TEST_HESSIAN_METRIC_KEYS,
     DP_TEST_SPIN_WEIGHTED_METRIC_KEYS,
     DP_TEST_WEIGHTED_FORCE_METRIC_KEYS,
@@ -30,9 +26,14 @@ from deepmd.utils.eval_metrics import (
     compute_spin_force_metrics,
     compute_weighted_error_stat,
     real_atom_mask,
-)
-from deepmd.utils.loss import (
     symmetrize_virial,
+)
+from deepmd.infer.inputs import (
+    evaluate_batch,
+)
+from deepmd.infer.model_test.base import (
+    ChunkContext,
+    ModelTester,
 )
 
 if TYPE_CHECKING:
@@ -389,6 +390,7 @@ class EnerTester(ModelTester):
 
     def add_data_requirements(self, data: DeepmdData) -> None:
         """Declare the labels an energy test consumes."""
+        super().add_data_requirements(data)
         dp = self.dp
         data.add("energy", 1, atomic=False, must=False, high_prec=True)
         data.add("force", 3, atomic=True, must=False, high_prec=False)
@@ -398,26 +400,6 @@ class EnerTester(ModelTester):
             data.add("efield", 3, atomic=True, must=True, high_prec=False)
         if self.atomic:
             data.add("atom_ener", 1, atomic=True, must=True, high_prec=False)
-        if dp.get_dim_fparam() > 0:
-            data.add(
-                "fparam",
-                dp.get_dim_fparam(),
-                atomic=False,
-                must=not dp.has_default_fparam(),
-                high_prec=False,
-            )
-        if dp.get_dim_aparam() > 0:
-            data.add(
-                "aparam", dp.get_dim_aparam(), atomic=True, must=True, high_prec=False
-            )
-        if dp.has_chg_spin_ebd():
-            data.add(
-                "charge_spin",
-                2,
-                atomic=False,
-                must=not dp.has_default_chg_spin(),
-                high_prec=False,
-            )
         if dp.has_spin:
             data.add("spin", 3, atomic=True, must=True, high_prec=False)
             data.add("force_mag", 3, atomic=True, must=False, high_prec=False)
@@ -437,52 +419,32 @@ class EnerTester(ModelTester):
         find_force = test_data.get("find_force")
         find_virial = test_data.get("find_virial")
         find_atom_pref = test_data.get("find_atom_pref")
-        mixed_type = data.mixed_type
-        natoms = len(test_data["type"][0])
-        nframes = test_data["box"].shape[0]
-
-        coord = test_data["coord"].reshape([nframes, -1])
+        atype = test_data["type"]
+        nframes, natoms = atype.shape
         box = test_data["box"] if data.pbc else None
         efield = test_data["efield"].reshape([nframes, -1]) if dp.has_efield else None
         spin = test_data["spin"].reshape([nframes, -1]) if dp.has_spin else None
-        if mixed_type:
-            atype = test_data["type"].reshape([nframes, -1])
-        else:
-            atype = test_data["type"][0]
-        fparam = (
-            test_data["fparam"]
-            if dp.get_dim_fparam() > 0 and test_data["find_fparam"] != 0.0
-            else None
-        )
-        aparam = test_data["aparam"] if dp.get_dim_aparam() > 0 else None
-        charge_spin = (
-            test_data["charge_spin"]
-            if dp.has_chg_spin_ebd() and test_data.get("find_charge_spin", 0.0) != 0.0
-            else None
-        )
-
         has_hessian = (
             "hessian" in test_data
             and test_data.get("find_hessian", dp.has_hessian) == 1
             and (dp.has_hessian or dp.supports_hessian)
         )
-        ret = dp.eval(
-            coord,
-            box,
-            atype,
-            fparam=fparam,
-            aparam=aparam,
+        reports_virial = find_virial == 1 and data.pbc
+        request_virial = reports_virial or context.detail_path is not None
+        ret = evaluate_batch(
+            dp,
+            data,
+            test_data,
             atomic=self.atomic,
             efield=efield,
-            mixed_type=mixed_type,
             spin=spin,
-            charge_spin=charge_spin,
             hessian=has_hessian,
+            _request_virial=request_virial,
         )
         energy = ret[0].reshape([nframes, 1])
         force = ret[1].reshape([nframes, -1])
-        virial = ret[2].reshape([nframes, 9])
-        if self.symm_virial:
+        virial = ret[2].reshape([nframes, 9]) if request_virial else None
+        if self.symm_virial and virial is not None:
             virial = symmetrize_virial(virial)
             test_data = dict(test_data)
             if "virial" in test_data:
@@ -520,7 +482,6 @@ class EnerTester(ModelTester):
                 real_atoms
             ]
 
-        reports_virial = find_virial == 1 and data.pbc
         shared_metrics = compute_energy_type_metrics(
             prediction={
                 "energy": energy,
@@ -556,6 +517,7 @@ class EnerTester(ModelTester):
         prediction_stress = None
         reference_stress = None
         if reports_virial:
+            assert virial is not None
             if shared_metrics.virial is None or (
                 has_real_atoms and shared_metrics.virial_per_atom is None
             ):
@@ -587,13 +549,23 @@ class EnerTester(ModelTester):
                     test_data["hessian"].reshape(nframes, -1)[real_pairs],
                 ).as_weighted_average_errors(*DP_TEST_HESSIAN_METRIC_KEYS)
             )
-        if self.atomic:
-            errors.update(
-                compute_error_stat(
-                    optional_outputs.atom_energy.reshape([-1]),
-                    test_data["atom_ener"].reshape([-1]),
-                ).as_weighted_average_errors(*self.per_system_only)
-            )
+        if self.atomic and has_real_atoms:
+            if not self.reports_plain_force and dp.get_ntypes_spin():
+                # Legacy spin models return compact energies without the
+                # magnetic partner sites present in the force layout.
+                ntypes_real = dp.get_ntypes() - dp.get_ntypes_spin()
+                energy_sites = real_atoms & (atype < ntypes_real)
+                atom_energy = optional_outputs.atom_energy.ravel()
+            else:
+                energy_sites = real_atoms
+                atom_energy = optional_outputs.atom_energy[energy_sites]
+            if atom_energy.size:
+                reference = test_data["atom_ener"].reshape(nframes, natoms)
+                errors.update(
+                    compute_error_stat(
+                        atom_energy, reference[energy_sites]
+                    ).as_weighted_average_errors(*self.per_system_only)
+                )
 
         if context.detail_path is not None:
             _write_energy_test_details(

@@ -113,9 +113,11 @@ def infer_compile_enabled() -> bool:
     return _BOOL_ENV_VALUES[value]
 
 
-def infer_amp_enabled() -> bool:
-    """Return whether inference requests bfloat16 matrix products."""
-    return os.environ.get("DP_AMP_INFER", "0").strip().lower() in {
+def infer_amp_enabled(value: str | None = None) -> bool:
+    """Resolve inference autocast from a bound value or the environment."""
+    if value is None:
+        value = os.environ.get("DP_AMP_INFER", "0")
+    return value.strip().lower() in {
         "1",
         "true",
         "yes",

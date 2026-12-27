@@ -3,6 +3,9 @@
 
 import os
 import platform
+from functools import (
+    cache,
+)
 from importlib import (
     import_module,
 )
@@ -169,11 +172,20 @@ def _get_cuda_library_paths() -> list[str]:
 
 
 def _configure_lammps_environment() -> None:
-    """Configure library paths for the installed LAMMPS backends."""
-    cuda_library_paths = _get_cuda_library_paths()
-
-    tf_library_paths, tf_preload_paths = _get_tensorflow_library_paths()
-    pt_library_paths = _get_pytorch_library_paths()
+    """Configure library paths for the native backends used by LAMMPS and i-PI."""
+    # A Python operator may be built even when its framework ABI prevents
+    # building the corresponding C++ plugin.
+    plugins = GLOBAL_CONFIG.get("backend_plugins", "").split(";")
+    cuda_library_paths: list[str] = []
+    if any(plugins) or GLOBAL_CONFIG.get("dp_variant") == "cuda":
+        cuda_library_paths = _get_cuda_library_paths()
+    tf_library_paths: list[str] = []
+    tf_preload_paths: list[str] = []
+    pt_library_paths: list[str] = []
+    if "deepmd_backend_tf" in plugins:
+        tf_library_paths, tf_preload_paths = _get_tensorflow_library_paths()
+    if "deepmd_backend_pt" in plugins or "deepmd_backend_ptexpt" in plugins:
+        pt_library_paths = _get_pytorch_library_paths()
 
     os.environ[preload_env] = get_env(
         [
@@ -183,7 +195,6 @@ def _configure_lammps_environment() -> None:
         ]
     )
 
-    # set LD_LIBRARY_PATH
     os.environ[lib_env] = get_env(
         [
             os.environ.get(lib_env),
@@ -194,9 +205,8 @@ def _configure_lammps_environment() -> None:
     )
 
 
-_configure_lammps_environment()
-
-
+@cache
 def get_op_dir() -> str:
-    """Get the directory of the deepmd-kit OP library."""
+    """Set up the native runtime once and return its library directory."""
+    _configure_lammps_environment()
     return op_dir

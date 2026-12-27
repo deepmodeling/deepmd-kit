@@ -17,6 +17,9 @@ from typing_extensions import (
     Self,
 )
 
+from deepmd.dpmodel.stats.environment import (
+    StatItem,
+)
 from deepmd.pd.model.network.network import (
     TypeEmbedNet,
 )
@@ -25,9 +28,6 @@ from deepmd.pd.utils import (
 )
 from deepmd.pd.utils.env_mat_stat import (
     EnvMatStatSe,
-)
-from deepmd.utils.env_mat_stat import (
-    StatItem,
 )
 from deepmd.utils.path import (
     DPPath,

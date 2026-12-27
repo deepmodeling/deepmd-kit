@@ -15,7 +15,6 @@ Covers two pieces:
 
 import copy
 import os
-import shutil
 import tempfile
 import unittest
 from pathlib import (
@@ -32,6 +31,12 @@ import torch
 from deepmd.backend.backend import (
     Backend,
 )
+from deepmd.config.presets import (
+    expand_model_preset,
+)
+from deepmd.data.reader import (
+    DeepmdData,
+)
 from deepmd.dpmodel.output_def import (
     ModelOutputDef,
 )
@@ -42,8 +47,14 @@ from deepmd.infer import (
 from deepmd.infer.model_test import (
     build_tester,
 )
+from deepmd.pt_expt.checkpoint import (
+    detect_pt_checkpoint_backend,
+)
 from deepmd.pt_expt.descriptor.se_e2_a import (
     DescrptSeA,
+)
+from deepmd.pt_expt.entrypoints.main import (
+    freeze,
 )
 from deepmd.pt_expt.fitting import (
     EnergyFittingNet,
@@ -56,20 +67,11 @@ from deepmd.pt_expt.model import (
 from deepmd.pt_expt.model.graph_lower import (
     model_uses_graph_lower,
 )
-from deepmd.pt_expt.train.wrapper import (
-    ModelWrapper,
+from deepmd.pt_expt.model.state import (
+    ModelState,
 )
-from deepmd.pt_expt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     DEVICE,
-)
-from deepmd.utils.data import (
-    DeepmdData,
-)
-from deepmd.utils.model_preset import (
-    expand_model_preset,
-)
-from deepmd.utils.pt_checkpoint import (
-    detect_pt_checkpoint_backend,
 )
 
 from ...seed import (
@@ -173,9 +175,20 @@ def _save_pt_checkpoint(
     path: str,
 ) -> None:
     """Save a checkpoint in the layout produced by pt_expt training."""
-    wrapper = ModelWrapper(model, model_params=model_params)
+    wrapper = ModelState(model, model_params=model_params)
     state = {"model": wrapper.state_dict()}
     torch.save(state, path)
+
+
+def _compiled_layout(state: dict) -> dict:
+    """Represent the original model under its historical checkpoint prefix."""
+    compiled = {}
+    for key, value in state.items():
+        if key.startswith("model."):
+            _, task, field = key.split(".", 2)
+            key = f"model.{task}.original_model.{field}"
+        compiled[key] = value
+    return compiled
 
 
 def _save_pt_checkpoint_compiled(
@@ -188,29 +201,11 @@ def _save_pt_checkpoint_compiled(
     Each head stores the real weights under ``original_model`` and the
     graph-specific constants under ``compiled_forward_lower._orig_mod``.
     """
-    base_wrapper = ModelWrapper(model, model_params=model_params)
-    base_state = base_wrapper.state_dict()
-    cooked: dict = {}
-    for key, value in base_state.items():
-        if key == "_extra_state":
-            cooked[key] = value
-            continue
-        # `model.Default.X` -> `model.Default.original_model.X`
-        cooked[key.replace("model.Default.", "model.Default.original_model.", 1)] = (
-            value
-        )
-    # Add a few graph-artifact keys with arbitrary tensors. These must be
-    # silently dropped by the loader; if they leak through they will appear
-    # as unexpected-keys in strict load_state_dict.
-    for i in range(3):
-        cooked[f"model.Default.compiled_forward_lower._orig_mod._param_constant{i}"] = (
-            torch.zeros(1)
-        )
-    for i in range(2):
-        cooked[
-            f"model.Default.compiled_forward_lower._orig_mod._tensor_constant{i}"
-        ] = torch.zeros(1)
-    torch.save({"model": cooked}, path)
+    state = _compiled_layout(ModelState(model, model_params=model_params).state_dict())
+    prefix = "model.Default.compiled_forward_lower._orig_mod."
+    state[prefix + "_param_constant0"] = torch.zeros(1)
+    state[prefix + "_tensor_constant0"] = torch.zeros(1)
+    torch.save({"model": state}, path)
 
 
 class TestPtCheckpointBackendDetection(unittest.TestCase):
@@ -220,6 +215,13 @@ class TestPtCheckpointBackendDetection(unittest.TestCase):
         cases = {
             "wrapped pt_expt weight with torch bias": (
                 {"model": {"layer.w": object(), "module.bias": object()}},
+                "pt-expt",
+            ),
+            "compiled graph constants do not identify the training backend": (
+                {
+                    "model.Default.original_model.layer.w": object(),
+                    "model.Default.compiled_forward_lower.layer.matrix": object(),
+                },
                 "pt-expt",
             ),
             "unwrapped pt weight": ({"layer.matrix": object()}, "pt"),
@@ -304,6 +306,9 @@ class TestBackendDispatchPt(unittest.TestCase):
     def test_pt_expt_checkpoint_routes_to_pt_expt(self) -> None:
         backend = Backend.detect_backend_by_model(self.pt_expt_pt)
         self.assertIs(backend, Backend.get_backend("pt-expt"))
+        pt_evaluator = Backend.get_backend("pt")().deep_eval
+        with self.assertRaisesRegex(ValueError, "PT-expt parameter dialect"):
+            pt_evaluator(self.pt_expt_pt, self.output_def)
 
     def test_pt_checkpoint_routes_to_pt(self) -> None:
         backend = Backend.detect_backend_by_model(self.pt_pt)
@@ -324,6 +329,8 @@ class TestBackendDispatchPt(unittest.TestCase):
             with self.subTest(checkpoint=checkpoint):
                 with self.assertRaisesRegex(ValueError, message):
                     PtExptDeepEval(checkpoint, self.output_def)
+                with self.assertRaisesRegex(ValueError, message):
+                    freeze(checkpoint, checkpoint + ".pte")
 
 
 class TestPtExptLoadPt(unittest.TestCase):
@@ -352,6 +359,10 @@ class TestPtExptLoadPt(unittest.TestCase):
         self.assertEqual(de.get_dim_aparam(), 0)
         self.assertFalse(de._is_spin)
 
+    def test_single_task_rejects_unknown_head(self) -> None:
+        with self.assertRaisesRegex(ValueError, "Task 'missing' not found"):
+            DeepPot(self.pt_path, head="missing")
+
     def test_nlist_controls_remain_available(self) -> None:
         output_def = ModelOutputDef(self.model.atomic_output_def())
         PtExptDeepEval(
@@ -364,7 +375,7 @@ class TestPtExptLoadPt(unittest.TestCase):
             output_def,
             nlist_backend="native",
         )
-        with self.assertRaisesRegex(ValueError, "only applies to graph or edge-vector"):
+        with self.assertRaisesRegex(ValueError, "only applies to graph artifacts"):
             PtExptDeepEval(
                 self.pt_path,
                 output_def,
@@ -372,8 +383,18 @@ class TestPtExptLoadPt(unittest.TestCase):
             )
 
     def test_eval_matches_source_model(self) -> None:
-        """Run inference via DeepPot(.pt) and compare to direct forward."""
-        dp = DeepPot(self.pt_path)
+        """Dispatch the checkpoint once and compare the requested outputs."""
+        backend = Backend.get_backend("pt-expt")
+        with (
+            mock.patch.object(
+                backend, "match_filename", wraps=backend.match_filename
+            ) as probe,
+            mock.patch("torch.load", wraps=torch.load) as read,
+        ):
+            dp = DeepEval(self.pt_path)
+        probe.assert_called_once_with(self.pt_path)
+        read.assert_called_once()
+        self.assertIsInstance(dp, DeepPot)
 
         rng = np.random.default_rng(GLOBAL_SEED)
         natoms = 5
@@ -430,7 +451,7 @@ class TestNeighborGraphMethodResolution(unittest.TestCase):
     """Auto graph-builder selection must cover each host policy explicitly."""
 
     def test_auto_nlist_strategy_uses_frame_count(self) -> None:
-        from deepmd.pt_expt.utils import (
+        from deepmd.pt_expt.neighbor import (
             auto_neighbor_list,
         )
 
@@ -477,7 +498,7 @@ class TestNeighborGraphMethodResolution(unittest.TestCase):
 
     def test_native_edge_strategy_uses_frame_count(self) -> None:
         """Native edge inputs use the shared carry-all strategy on every host."""
-        from deepmd.pt_expt.utils import (
+        from deepmd.pt_expt.neighbor import (
             auto_neighbor_list,
         )
 
@@ -571,25 +592,25 @@ class TestNeighborGraphMethodResolution(unittest.TestCase):
             ):
                 with (
                     mock.patch(
-                        "deepmd.pt.utils.nv_nlist.is_nv_available",
+                        "deepmd.pt_expt.neighbor.nv_nlist.is_nv_available",
                         return_value=nv_available,
                     ),
                     mock.patch(
-                        "deepmd.pt_expt.utils.cell_graph_builder.is_cell_search_available",
+                        "deepmd.pt_expt.neighbor.cell_graph_builder.is_cell_search_available",
                         return_value=cell_available,
                     ),
                     mock.patch(
-                        "deepmd.pt_expt.utils.vesin_neighbor_list.is_vesin_torch_available",
+                        "deepmd.pt_expt.neighbor.vesin_neighbor_list.is_vesin_torch_available",
                         return_value=vesin_available,
                     ),
                 ):
                     if warns:
                         # reset warn-once so each case can assert the message
-                        import deepmd.pt_expt.utils.graph_builder as gb
+                        import deepmd.pt_expt.neighbor.graph_builder as gb
 
                         gb._warned_auto_no_nv = False
                         with self.assertLogs(
-                            "deepmd.pt_expt.utils.graph_builder",
+                            "deepmd.pt_expt.neighbor.graph_builder",
                             level="WARNING",
                         ):
                             actual = PtExptDeepEval._resolve_neighbor_graph_method(
@@ -618,7 +639,7 @@ class TestCellGraphDeviceRouting(unittest.TestCase):
         evaluator = self._make_evaluator()
         expected = mock.sentinel.graph
         with mock.patch(
-            "deepmd.pt_expt.utils.cell_graph_builder.build_neighbor_graph_fused",
+            "deepmd.pt_expt.neighbor.cell_graph_builder.build_neighbor_graph_fused",
             return_value=expected,
         ) as builder:
             actual = evaluator._build_eval_graph(
@@ -637,7 +658,7 @@ class TestCellGraphDeviceRouting(unittest.TestCase):
         evaluator = self._make_evaluator()
         expected = mock.sentinel.graph
         with mock.patch(
-            "deepmd.pt_expt.utils.cell_graph_builder.build_neighbor_graph_cell",
+            "deepmd.pt_expt.neighbor.cell_graph_builder.build_neighbor_graph_cell",
             return_value=expected,
         ) as builder:
             actual = evaluator._build_eval_graph(
@@ -719,6 +740,26 @@ class TestPtExptLoadPtGraphDPA1(unittest.TestCase):
         for path in cls.pt_paths.values():
             if os.path.exists(path):
                 os.unlink(path)
+
+    def test_zero_frames_and_empty_frames(self) -> None:
+        """Inference requires a frame even when each frame contains no atoms."""
+        path = self.pt_paths["plain"]
+        types = np.array([0, 1, 0], dtype=np.int32)
+        with DeepPot(path) as dp:
+            for natoms in (3, 0):
+                with (
+                    self.subTest(natoms=natoms),
+                    self.assertRaisesRegex(ValueError, "at least one frame"),
+                ):
+                    dp.eval(np.empty((0, natoms, 3)), None, types[:natoms])
+            energy, force, virial = dp.eval(np.empty((2, 0, 3)), None, [])
+            np.testing.assert_array_equal(energy, np.zeros((2, 1)))
+            self.assertEqual(force.shape, (2, 0, 3))
+            np.testing.assert_array_equal(virial, np.zeros((2, 9)))
+
+        with DeepPot(path, auto_batch_size=False, neighbor_graph_method="dense") as dp:
+            with self.assertRaisesRegex(ValueError, "at least one frame"):
+                dp.deep_eval.eval(np.empty(0), None, types)
 
     def test_hessian_is_requested_per_call(self) -> None:
         """A padded batch differentiates each frame without changing later requests."""
@@ -852,32 +893,23 @@ class TestPtExptLoadPtGraphDPA1(unittest.TestCase):
                         err_msg=name,
                     )
 
-    def test_dense_introspection_survives_graph_checkpoint(self) -> None:
-        """Graph evaluation must not discard capacities used by introspection."""
+    def test_features_match_graph_forward(self) -> None:
+        """Checkpoint features match the fitting inputs of the energy forward."""
         coords = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
         atom_types = np.array([0, 1], dtype=np.int32)
         coord_t = torch.tensor(coords, dtype=torch.float64, device=DEVICE)
         atype_t = torch.tensor(atom_types[None], dtype=torch.int64, device=DEVICE)
-        # Construct the two-atom dense list independently of the checkpoint
-        # loader: each center has one neighbor and the remaining slots pad.
-        nlist = torch.full(
-            (1, 2, sum(self.model.get_sel())), -1, dtype=torch.int64, device=DEVICE
-        )
-        nlist[0, :, 0] = torch.tensor([1, 0], device=DEVICE)
-        mapping = torch.arange(2, device=DEVICE).reshape(1, 2)
-        atomic_model = self.model.get_dp_atomic_model()
+        # Nonzero statistics make padded dense slots contribute to the
+        # descriptor. Capture the graph features used to predict the energy.
+        fitting = self.model.get_dp_atomic_model().fitting_net
+        with mock.patch.object(fitting, "call_graph", wraps=fitting.call_graph) as fit:
+            self.model.forward(coord_t, atype_t)
+        args, kwargs = fit.call_args
+        descriptor = args[0]
         with torch.no_grad():
-            descriptor, rot_mat, g2, h2, _ = atomic_model.descriptor(
-                coord_t, atype_t, nlist, mapping=mapping
-            )
-            fitting = atomic_model.fitting_net
-            fitting.set_return_middle_output(True)
-            try:
-                middle = fitting(descriptor, atype_t, gr=rot_mat, g2=g2, h2=h2)[
-                    "middle_output"
-                ]
-            finally:
-                fitting.set_return_middle_output(False)
+            middle = fitting.call_graph(*args, **kwargs, return_middle_output=True)[
+                "middle_output"
+            ]
 
         for layout, path in self.pt_paths.items():
             with self.subTest(layout=layout):
@@ -887,7 +919,10 @@ class TestPtExptLoadPtGraphDPA1(unittest.TestCase):
                     (dp.eval_fitting_last_layer(coords, None, atom_types), middle),
                 ):
                     np.testing.assert_allclose(
-                        actual, expected.detach().cpu().numpy(), rtol=1e-10, atol=1e-10
+                        actual,
+                        expected.detach().cpu().numpy()[None],
+                        rtol=1e-10,
+                        atol=1e-10,
                     )
 
     def test_nlist_controls_fail_without_changing_graph_semantics(self) -> None:
@@ -914,13 +949,11 @@ class TestPtExptLoadPtGraphDPA1(unittest.TestCase):
 
 
 class TestPtExptLoadPtCompiledLayout(unittest.TestCase):
-    """`.pt` saved after pt_expt training compilation (`CompiledModel` layout).
+    """Historical compiled pt_expt training checkpoint layout.
 
-    Real training-produced checkpoints have ``model.Default.original_model.X``
-    for the trained weights plus ``model.Default.compiled_forward_lower.*``
-    for the compiled-graph constants.  ``_load_pt`` must strip the
-    ``original_model.`` infix and drop the ``compiled_forward_lower.*`` keys
-    so eager inference works on the recovered weights.
+    A saved compiled wrapper holds the trained weights under
+    ``model.Default.original_model.X``. Historical wrappers can also contain
+    ``model.Default.compiled_forward_lower.*`` constants unrelated to inference.
     """
 
     @classmethod
@@ -981,32 +1014,18 @@ def _save_multitask_checkpoint(
     compiled: bool = False,
 ) -> None:
     """Save a multi-task `.pt` checkpoint, optionally with the compiled wrap."""
-    wrapper = ModelWrapper(models, model_params=model_params)
-    state = wrapper.state_dict()
-    if not compiled:
-        torch.save({"model": state}, path)
-        return
-    cooked: dict = {}
-    for key, value in state.items():
-        if key == "_extra_state":
-            cooked[key] = value
-            continue
-        # `model.{head}.X` -> `model.{head}.original_model.X`
-        # Locate the head segment as the first token after the leading "model."
-        # (head names cannot contain dots in deepmd-kit, so this is unambiguous).
-        parts = key.split(".", 2)  # ["model", head, "rest..."]
-        if len(parts) == 3 and parts[0] == "model":
-            new_key = f"model.{parts[1]}.original_model.{parts[2]}"
-        else:
-            new_key = key
-        cooked[new_key] = value
-    # Add a few graph artifacts per head — they must be silently dropped.
-    for head in models:
-        for i in range(2):
-            cooked[
-                f"model.{head}.compiled_forward_lower._orig_mod._param_constant{i}"
-            ] = torch.zeros(1)
-    torch.save({"model": cooked}, path)
+    state = ModelState(models, model_params=model_params).state_dict()
+    if compiled:
+        state = _compiled_layout(state)
+        # Historical compiled wrappers stored graph constants and task-local
+        # copies of the buffers owned by the original fitting network.
+        for head in models:
+            prefix = f"model.{head}."
+            state[prefix + "compiled_forward_lower._orig_mod._param_constant0"] = (
+                torch.zeros(1)
+            )
+            state[prefix + "_task_bias_atom_e"] = torch.zeros(1)
+    torch.save({"model": state}, path)
 
 
 class TestPtExptLoadPtMultiTask(unittest.TestCase):
@@ -1020,6 +1039,9 @@ class TestPtExptLoadPtMultiTask(unittest.TestCase):
         # vice versa) actually shows up as an assertion failure.
         cls.model_a, params_a = _build_model_and_params(rcut=4.0, seed=42)
         cls.model_b, params_b = _build_model_and_params(rcut=4.0, seed=7)
+        # The trained bias cannot be reconstructed from the model seed.
+        with torch.no_grad():
+            cls.model_b.atomic_model.out_bias.fill_(1.75)
         params_a["model_branch_alias"] = ["MaterialAlias"]
         params_b["model_branch_alias"] = ["MoleculeAlias"]
         cls.models = {"head_a": cls.model_a, "head_b": cls.model_b}
@@ -1043,8 +1065,8 @@ class TestPtExptLoadPtMultiTask(unittest.TestCase):
             if os.path.exists(p):
                 os.unlink(p)
 
-    def test_integer_head_selects_first_branch(self) -> None:
-        """The integer sentinel used by show selects the first named task."""
+    def test_zero_head_inspects_first_branch(self) -> None:
+        """Only the inspection sentinel used by show selects the first task."""
         for path in (self.pt_path, self.pt_path_compiled):
             with self.subTest(path=path):
                 selected = DeepPot(path, head=0)
@@ -1057,15 +1079,26 @@ class TestPtExptLoadPtMultiTask(unittest.TestCase):
                         rtol=0,
                         atol=0,
                     )
+        for head in (-1, 1, False, True):
+            with (
+                self.subTest(head=head),
+                self.assertRaisesRegex(ValueError, "task name"),
+            ):
+                DeepPot(self.pt_path, head=head)
 
     def test_named_head_preserves_all_branch_definitions(self) -> None:
         """Selecting a task must not discard the other tasks' metadata."""
         for path in (self.pt_path, self.pt_path_compiled):
             for head in self.models:
                 with self.subTest(path=path, head=head):
-                    self.assertEqual(
-                        DeepPot(path, head=head).get_model_def_script(),
-                        self.model_params,
+                    dp = DeepPot(path, head=head)
+                    self.assertEqual(dp.get_model_def_script(), self.model_params)
+                    restored = EnergyModel.deserialize(dp.serialize()).to(DEVICE)
+                    torch.testing.assert_close(
+                        restored.state_dict(),
+                        self.models[head].state_dict(),
+                        rtol=0,
+                        atol=0,
                     )
 
     def test_show_model_branch(self) -> None:
@@ -1173,6 +1206,8 @@ class TestPtExptLoadPtMultiTask(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "default_alias.pt")
             _save_multitask_checkpoint(self.models, params, path, compiled=False)
+            with self.assertRaisesRegex(ValueError, "requires --task"):
+                freeze(path, os.path.join(directory, "default.pte"))
             with DeepPot(path) as selected, DeepPot(path, head="head_b") as reference:
                 for key, value in selected.deep_eval._dpmodel.state_dict().items():
                     torch.testing.assert_close(
@@ -1210,6 +1245,28 @@ class TestPtExptLoadPtMultiTask(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pass --task to select one"):
             DeepPot(self.pt_path)
 
+    def test_freeze_compiled_alias(self) -> None:
+        """Freeze selects the trained branch and exports its own script."""
+        from deepmd.pt_expt.export import (
+            serialization,
+        )
+        from deepmd.pt_expt.export.archive import (
+            deserialize_export_model,
+        )
+
+        with mock.patch.object(
+            serialization, "deserialize_to_file", return_value=[]
+        ) as export:
+            freeze(self.pt_path_compiled, "unused.pte", head="moleculealias")
+        data = export.call_args.args[1]
+        self.assertEqual(
+            data["model_def_script"], self.model_params["model_dict"]["head_b"]
+        )
+        model = deserialize_export_model(data["model"]).to(DEVICE)
+        torch.testing.assert_close(
+            model.state_dict(), self.model_b.state_dict(), rtol=0, atol=0
+        )
+
     def test_select_head_compiled_layout_matches(self) -> None:
         """Compiled-wrap multi-task `.pt`: each head's eval matches eager."""
         rng = np.random.default_rng(GLOBAL_SEED + 11)
@@ -1245,49 +1302,6 @@ class TestPtExptLoadPtMultiTask(unittest.TestCase):
                 atol=1e-10,
                 err_msg=f"compiled layout, head={head}, force",
             )
-
-
-def _make_spin_files(spin_config: dict) -> dict:
-    """Build a single pt_expt SpinEnergyModel and serialise it to .pt + .pte.
-
-    Returns a dict with keys ``model``, ``.pt``, ``.pte``, ``tmpdir``.  Both
-    files reconstruct the *same* underlying model so cross-format consistency
-    tests are byte-comparable.
-    """
-    from deepmd.pt_expt.model import get_model as pt_expt_get_model
-    from deepmd.pt_expt.utils.serialization import (
-        deserialize_to_file,
-    )
-
-    model = pt_expt_get_model(copy.deepcopy(spin_config))
-    model = model.to(torch.float64).to(DEVICE)
-    model.eval()
-
-    tmpdir = tempfile.mkdtemp()
-    pt_path = os.path.join(tmpdir, "spin.pt")
-    pte_path = os.path.join(tmpdir, "spin.pte")
-
-    # `.pt` checkpoint via ModelWrapper.
-    wrapper = ModelWrapper(model, model_params=copy.deepcopy(spin_config))
-    torch.save({"model": wrapper.state_dict()}, pt_path)
-
-    # `.pte` archive via the standard serialize -> deserialize_to_file path.
-    # Use the *same* model instance's serialize() so weights match bit-for-bit.
-    data = {
-        "model": model.serialize(),
-        "model_def_script": copy.deepcopy(spin_config),
-        "backend": "pt_expt",
-        "software": "deepmd-kit",
-        "version": "3.0.0",
-    }
-    prev = torch.get_default_device()
-    torch.set_default_device(None)
-    try:
-        deserialize_to_file(pte_path, data)
-    finally:
-        torch.set_default_device(prev)
-
-    return {"model": model, ".pt": pt_path, ".pte": pte_path, "tmpdir": tmpdir}
 
 
 def _spin_eager_reference(model, COORD, ATYPE, SPIN, BOX):
@@ -1419,311 +1433,6 @@ class TestPtExptLoadPtNativeSpinDPA4(unittest.TestCase):
             )
 
 
-class _SpinFilesMixin:
-    """Build .pt + .pte for the chosen ``spin_config`` once per class."""
-
-    spin_config: dict  # set by subclasses
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        from .test_deep_eval_spin import (
-            ATYPE,
-            BOX,
-            COORD,
-            SPIN,
-        )
-
-        cls.ATYPE = ATYPE
-        cls.BOX = BOX
-        cls.COORD = COORD
-        cls.SPIN = SPIN
-
-        cls.files = _make_spin_files(cls.spin_config)
-        cls.model = cls.files["model"]
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        # Robust against unexpected leftover files in tmpdir.
-        shutil.rmtree(cls.files["tmpdir"], ignore_errors=True)
-
-
-class TestPtExptLoadPtSpin(_SpinFilesMixin, unittest.TestCase):
-    """Vanilla spin model: `.pt` loads, runs, matches eager reference."""
-
-    spin_config = None  # populated in setUpClass
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        from .test_deep_eval_spin import (
-            SPIN_CONFIG,
-        )
-
-        cls.spin_config = copy.deepcopy(SPIN_CONFIG)
-        super().setUpClass()
-        cls.ref = _spin_eager_reference(
-            cls.model, cls.COORD, cls.ATYPE, cls.SPIN, cls.BOX
-        )
-
-    def test_metadata_flags_spin(self) -> None:
-        dp = DeepPot(self.files[".pt"])
-        self.assertTrue(dp.has_spin)
-        self.assertEqual(dp.use_spin, [True, False])
-        self.assertTrue(dp.deep_eval._is_spin)
-
-    def test_eval_pbc_atomic_matches_reference(self) -> None:
-        dp = DeepPot(self.files[".pt"])
-        e, f, v, ae, _av, fm, _mm = dp.eval(
-            self.COORD, self.BOX, self.ATYPE, atomic=True, spin=self.SPIN
-        )
-        np.testing.assert_allclose(
-            e.reshape(-1), self.ref["energy"].reshape(-1), rtol=1e-10, atol=1e-10
-        )
-        np.testing.assert_allclose(
-            ae.reshape(-1),
-            self.ref["atom_energy"].reshape(-1),
-            rtol=1e-10,
-            atol=1e-10,
-        )
-        np.testing.assert_allclose(
-            f.reshape(-1), self.ref["force"].reshape(-1), rtol=1e-10, atol=1e-10
-        )
-        np.testing.assert_allclose(
-            fm.reshape(-1),
-            self.ref["force_mag"].reshape(-1),
-            rtol=1e-10,
-            atol=1e-10,
-        )
-        np.testing.assert_allclose(
-            v.reshape(-1), self.ref["virial"].reshape(-1), rtol=1e-10, atol=1e-10
-        )
-
-    def test_eval_requires_spin_argument(self) -> None:
-        dp = DeepPot(self.files[".pt"])
-        with pytest.raises(ValueError, match="no `spin` argument was provided"):
-            dp.eval(self.COORD, self.BOX, self.ATYPE)
-
-    def test_pt_pte_consistency_atomic(self) -> None:
-        """`.pt` (eager) and `.pte` (torch.export) outputs must agree (atomic=True).
-
-        Per-atom virial is skipped: spin's per-extended-atom virial diverges
-        between the eager and exported paths in a way that is not yet
-        understood; the reduced virial / force / atom_energy / mask_mag /
-        force_mag all match bit-for-bit.
-        """
-        dp_pt = DeepPot(self.files[".pt"])
-        dp_pte = DeepPot(self.files[".pte"])
-        out_pt = dp_pt.eval(
-            self.COORD, self.BOX, self.ATYPE, atomic=True, spin=self.SPIN
-        )
-        out_pte = dp_pte.eval(
-            self.COORD, self.BOX, self.ATYPE, atomic=True, spin=self.SPIN
-        )
-        names = (
-            "energy",
-            "force",
-            "virial",
-            "atom_energy",
-            None,  # atom_virial — known spin divergence
-            "force_mag",
-            "mask_mag",
-        )
-        for name, a, b in zip(names, out_pt, out_pte, strict=False):
-            if name is None:
-                continue
-            np.testing.assert_allclose(
-                a,
-                b,
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=f"pt vs pte mismatch on {name}",
-            )
-
-
-class TestPtExptLoadPtSpinFparam(_SpinFilesMixin, unittest.TestCase):
-    """Spin model with ``numb_fparam=1`` and a default fparam."""
-
-    spin_config = None
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        from .test_deep_eval_spin import (
-            SPIN_CONFIG,
-        )
-
-        cfg = copy.deepcopy(SPIN_CONFIG)
-        cfg["fitting_net"]["numb_fparam"] = 1
-        cfg["fitting_net"]["default_fparam"] = [0.5]
-        cls.spin_config = cfg
-        super().setUpClass()
-
-    def test_reports_the_default_fparam(self) -> None:
-        """The checkpoint and the archive both report the default fparam."""
-        for suffix in (".pt", ".pte"):
-            self.assertTrue(DeepPot(self.files[suffix]).has_default_fparam(), suffix)
-
-    def test_default_fparam_matches_explicit_pt(self) -> None:
-        dp = DeepPot(self.files[".pt"])
-        e_no, f_no, v_no, fm_no, _ = dp.eval(
-            self.COORD, self.BOX, self.ATYPE, atomic=False, spin=self.SPIN
-        )
-        e_ex, f_ex, v_ex, fm_ex, _ = dp.eval(
-            self.COORD,
-            self.BOX,
-            self.ATYPE,
-            atomic=False,
-            spin=self.SPIN,
-            fparam=[0.5],
-        )
-        np.testing.assert_allclose(e_no, e_ex, atol=1e-10)
-        np.testing.assert_allclose(f_no, f_ex, atol=1e-10)
-        np.testing.assert_allclose(v_no, v_ex, atol=1e-10)
-        np.testing.assert_allclose(fm_no, fm_ex, atol=1e-10)
-
-    def test_fparam_changes_output_pt(self) -> None:
-        """Different fparam values must produce different energies."""
-        dp = DeepPot(self.files[".pt"])
-        e0, *_ = dp.eval(
-            self.COORD,
-            self.BOX,
-            self.ATYPE,
-            atomic=False,
-            spin=self.SPIN,
-            fparam=[0.0],
-        )
-        e1, *_ = dp.eval(
-            self.COORD,
-            self.BOX,
-            self.ATYPE,
-            atomic=False,
-            spin=self.SPIN,
-            fparam=[1.0],
-        )
-        self.assertFalse(
-            np.allclose(e0, e1),
-            "Changing fparam did not change output — fparam may be ignored",
-        )
-
-    def test_pt_pte_consistency_default_fparam(self) -> None:
-        """Without an explicit fparam both backends must use ``default_fparam``."""
-        dp_pt = DeepPot(self.files[".pt"])
-        dp_pte = DeepPot(self.files[".pte"])
-        out_pt = dp_pt.eval(
-            self.COORD, self.BOX, self.ATYPE, atomic=True, spin=self.SPIN
-        )
-        out_pte = dp_pte.eval(
-            self.COORD, self.BOX, self.ATYPE, atomic=True, spin=self.SPIN
-        )
-        names = (
-            "energy",
-            "force",
-            "virial",
-            "atom_energy",
-            None,  # atom_virial — known spin divergence
-            "force_mag",
-            "mask_mag",
-        )
-        for name, a, b in zip(names, out_pt, out_pte, strict=False):
-            if name is None:
-                continue
-            np.testing.assert_allclose(
-                a,
-                b,
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=f"pt vs pte mismatch (default fparam) on {name}",
-            )
-
-
-class TestPtExptLoadPtSpinAparam(_SpinFilesMixin, unittest.TestCase):
-    """Spin model with ``numb_aparam=2``."""
-
-    spin_config = None
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        from .test_deep_eval_spin import (
-            SPIN_CONFIG,
-        )
-
-        cfg = copy.deepcopy(SPIN_CONFIG)
-        cfg["fitting_net"]["numb_aparam"] = 2
-        cls.spin_config = cfg
-        super().setUpClass()
-
-    def test_aparam_changes_output_pt(self) -> None:
-        dp = DeepPot(self.files[".pt"])
-        natoms = len(self.ATYPE)
-        ap0 = np.zeros(natoms * 2, dtype=np.float64)
-        ap1 = np.full(natoms * 2, 0.5, dtype=np.float64)
-        e0, *_ = dp.eval(
-            self.COORD,
-            self.BOX,
-            self.ATYPE,
-            atomic=False,
-            spin=self.SPIN,
-            aparam=ap0,
-        )
-        e1, *_ = dp.eval(
-            self.COORD,
-            self.BOX,
-            self.ATYPE,
-            atomic=False,
-            spin=self.SPIN,
-            aparam=ap1,
-        )
-        self.assertFalse(
-            np.allclose(e0, e1),
-            "Changing aparam did not change output — aparam may be ignored",
-        )
-
-    def test_eval_without_aparam_raises_pt(self) -> None:
-        dp = DeepPot(self.files[".pt"])
-        with pytest.raises(ValueError, match="aparam is required"):
-            dp.eval(self.COORD, self.BOX, self.ATYPE, atomic=False, spin=self.SPIN)
-
-    def test_pt_pte_consistency_with_aparam_atomic(self) -> None:
-        """`.pt` ↔ `.pte` consistency with explicit aparam, atomic=True."""
-        dp_pt = DeepPot(self.files[".pt"])
-        dp_pte = DeepPot(self.files[".pte"])
-        natoms = len(self.ATYPE)
-        ap = np.full(natoms * 2, 0.5, dtype=np.float64)
-        out_pt = dp_pt.eval(
-            self.COORD,
-            self.BOX,
-            self.ATYPE,
-            atomic=True,
-            spin=self.SPIN,
-            aparam=ap,
-        )
-        out_pte = dp_pte.eval(
-            self.COORD,
-            self.BOX,
-            self.ATYPE,
-            atomic=True,
-            spin=self.SPIN,
-            aparam=ap,
-        )
-        names = (
-            "energy",
-            "force",
-            "virial",
-            "atom_energy",
-            None,  # atom_virial — known spin divergence
-            "force_mag",
-            "mask_mag",
-        )
-        for name, a, b in zip(names, out_pt, out_pte, strict=False):
-            if name is None:
-                continue
-            np.testing.assert_allclose(
-                a,
-                b,
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=f"pt vs pte mismatch (aparam, atomic) on {name}",
-            )
-
-
 class TestPtExptLoadPtSpinMultiTask(unittest.TestCase):
     """Multi-task `.pt` checkpoint with spin heads on every branch."""
 
@@ -1760,7 +1469,7 @@ class TestPtExptLoadPtSpinMultiTask(unittest.TestCase):
             pt_expt_get_model(copy.deepcopy(cfg_b)).to(torch.float64).to(DEVICE).eval()
         )
 
-        wrapper = ModelWrapper(
+        wrapper = ModelState(
             {"head_a": cls.model_a, "head_b": cls.model_b},
             model_params={"model_dict": {"head_a": cfg_a, "head_b": cfg_b}},
         )

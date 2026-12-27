@@ -16,8 +16,8 @@ Program::Program(
           "Cartesian l=1 features require a coupled CUDA traversal");
   cfg = {integer(),       integer(),       static_cast<Precision>(integer()),
          bool(integer()), bool(integer()), static_cast<Head>(integer()),
-         integer(),       bool(integer()), real(),
-         real()};
+         integer(),       bool(integer()), coupled,
+         real(),          real()};
   require(cfg.blocks > 0 && cfg.ntypes > 0 && cfg.rcut > 0 &&
               cfg.head >= Head::Energy && cfg.head <= Head::Descriptor &&
               (cfg.fields &

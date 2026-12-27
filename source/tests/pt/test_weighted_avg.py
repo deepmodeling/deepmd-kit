@@ -14,6 +14,12 @@ from pathlib import (
 import numpy as np
 import torch
 
+from deepmd.data.reader import (
+    DeepmdData,
+)
+from deepmd.evaluation.reduction import (
+    weighted_average,
+)
 from deepmd.infer.deep_eval import (
     DeepEval,
 )
@@ -22,12 +28,6 @@ from deepmd.infer.model_test import (
 )
 from deepmd.pt.entrypoints.main import (
     get_trainer,
-)
-from deepmd.utils.data import (
-    DeepmdData,
-)
-from deepmd.utils.weight_avg import (
-    weighted_average,
 )
 
 from .model.test_permutation import (

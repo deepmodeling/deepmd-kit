@@ -16,7 +16,7 @@ from deepmd.infer import (
 from deepmd.pt_expt.model import (
     get_model,
 )
-from deepmd.pt_expt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     DEVICE,
 )
 

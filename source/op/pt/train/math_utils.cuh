@@ -8,8 +8,9 @@
 #include <algorithm>
 #include <type_traits>
 
-#include "../cuda_device_profile.h"
-#include "../cuda_reduction.cuh"
+#include "device/cuda_device_profile.h"
+#include "device/cuda_reduction.cuh"
+#include "train/program.cuh"
 
 namespace deepmd::training::math {
 
@@ -115,25 +116,28 @@ __device__ S saturate(S x, float knee) {
 // E_5'(x) = -280 * u^3 * x^4
 // E_5''(x) = 280 * u^2 * x^3 * (7x - 4)
 
-template <typename T>
-__device__ __forceinline__ void c3_env_d01(T r, T inv_rcut, T& val, T& d1) {
-  const T x = r * inv_rcut;
-  if (x >= T(1)) {
-    val = T(0);
-    d1 = T(0);
-    return;
+template <class S>
+__device__ __forceinline__ S c3_envelope(S radius, float rcut, S& slope) {
+  if (primal(radius) >= rcut) {
+    slope = scalar<S>(0.f);
+    return slope;
   }
-  if (x <= T(0)) {
-    val = T(1);
-    d1 = T(0);
-    return;
+  // Computing both distances directly avoids a cancellation in the
+  // radial derivative, whose error adds coherently in the virial trace.
+  const S u = (rcut - radius) / rcut;
+  const S x = radius / rcut;
+  slope = -280.f * u * u * u * x * x * x * x / rcut;
+  // The complementary polynomial keeps the leading unit term exact at
+  // short range. Raising a rounded u near one to the fourth power would
+  // amplify its error in the envelope sum and the isolated-site response.
+  if (primal(radius) < 0.5f * rcut) {
+    const S x2 = x * x;
+    const S tail = 1.f + u * (5.f + u * (15.f + 35.f * u));
+    return 1.f - (x2 * x2 * x) * tail;
   }
-  const T u = T(1) - x;
-  const T u2 = u * u;
-  const T x2 = x * x;
-  const T series = T(1) + x * (T(4) + x * (T(10) + x * (T(20) + x * T(35))));
-  val = (u2 * u2) * series;
-  d1 = T(-280) * inv_rcut * (u2 * u) * (x2 * x2);
+  const S u2 = u * u;
+  const S series = 1.f + x * (4.f + x * (10.f + x * (20.f + 35.f * x)));
+  return (u2 * u2) * series;
 }
 
 // === Real Cartesian harmonics B_l(u) (l = 0..4), matching geometry.py ===

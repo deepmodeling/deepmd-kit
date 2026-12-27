@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Neighbor construction, graph topology and graph-lower inference."""
 
+from dataclasses import (
+    replace,
+)
 from functools import (
     cached_property,
 )
@@ -11,54 +14,53 @@ from typing import (
 import numpy as np
 import torch
 
-from deepmd.dpmodel.output_def import (
-    OutputVariableDef,
-)
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     PME_MESH,
     build_topologies,
     check_complete_frames,
     check_periodic_cells,
     flatten_topologies,
 )
-from deepmd.env import (
-    GLOBAL_NP_FLOAT_PRECISION,
+from deepmd.dpmodel.output_def import (
+    OutputVariableDef,
 )
 from deepmd.infer.nlist_builder import (
     DenseNeighborList,
 )
 from deepmd.pt_expt.infer.graph_session import (
+    GraphRequest,
     GraphSession,
+    GraphSource,
     graph_inputs,
 )
 from deepmd.pt_expt.infer.loader import (
     LoadedModel,
 )
-from deepmd.pt_expt.utils.auto_neighbor_list import (
+from deepmd.pt_expt.infer.verlet_cache import (
+    VerletCache,
+)
+from deepmd.pt_expt.neighbor.auto_neighbor_list import (
     make_neighbor_list,
 )
-from deepmd.pt_expt.utils.canonical_graph import (
+from deepmd.pt_expt.neighbor.canonical_graph import (
     CANONICAL_LOWER_KIND,
     BorderPlan,
 )
-from deepmd.pt_expt.utils.edge_schema import (
-    edge_schema_from_extended,
-)
-from deepmd.pt_expt.utils.verlet_cache import (
-    VerletCache,
-)
-from deepmd.pt_expt.utils.vesin_search import (
+from deepmd.pt_expt.neighbor.vesin_search import (
     VesinNeighborSearch,
 )
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.utils.exclude_mask import (
+    from deepmd.dpmodel.neighbor.exclusions import (
         PairExcludeMask,
     )
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         NeighborGraph,
     )
-    from deepmd.pt_expt.utils.canonical_graph import (
+    from deepmd.pt_expt.execution.model import (
+        ModelExecutor,
+    )
+    from deepmd.pt_expt.neighbor.canonical_graph import (
         CanonicalGraph,
     )
 
@@ -79,6 +81,7 @@ class GraphEvaluator(LoadedModel):
     def _setup_neighbors(
         self, nlist_backend: str, neighbor_graph_method: str, neighbor_skin: float
     ) -> None:
+        self._requests: dict[tuple[str, ...], GraphRequest] = {}
         self._neighbor_graph_method = neighbor_graph_method
         # CUDA destination grouping belongs to the graph CSR construction.
         self._vesin_search = VesinNeighborSearch(
@@ -94,21 +97,25 @@ class GraphEvaluator(LoadedModel):
                 "indices; re-freeze the model with the current DeePMD-kit version."
             )
 
-        # ``neighbor_graph_method`` selects searches for graph and edge-vector
-        # inputs. Extended-coordinate inputs use ``nlist_backend`` instead.
+        # ``neighbor_graph_method`` selects searches for graph inputs.
+        # Extended-coordinate inputs use ``nlist_backend`` instead.
         if neighbor_graph_method != "auto" and self.metadata.get(
             "lower_input_kind"
-        ) not in {"graph", "edge_vec", CANONICAL_LOWER_KIND}:
+        ) not in {"graph", CANONICAL_LOWER_KIND}:
             raise ValueError(
                 f"neighbor_graph_method={neighbor_graph_method!r} only applies to "
-                "graph or edge-vector artifacts (lower_input_kind: 'graph', "
-                "'dpa_canonical', or 'edge_vec'). "
+                "graph artifacts (lower_input_kind: 'graph' or 'dpa_canonical'). "
                 f"This model uses {self.metadata.get('lower_input_kind')!r}; "
                 "use nlist_backend to select its neighbor-list builder."
             )
 
         self._setup_neighbor_backend(nlist_backend)
         kind = self.metadata.get("lower_input_kind")
+        self._bind_tally = (
+            self._device.type == "cuda"
+            and kind == CANONICAL_LOWER_KIND
+            and self.metadata.get("canonical_evaluator") != "graph"
+        )
         if kind == CANONICAL_LOWER_KIND and (
             self.get_dim_fparam() or self.get_dim_aparam()
         ):
@@ -130,8 +137,22 @@ class GraphEvaluator(LoadedModel):
         )
         # Independent batches perform exact searches without a second skin.
         self._vesin_search = VesinNeighborSearch()
-        if self._device.type == "cuda":
-            self._session = GraphSession(self.runner, self.metadata, self._device)
+        self.graph_session(device_outputs=False)
+
+    def graph_session(self, *, device_outputs: bool) -> GraphSession | None:
+        """Bind a graph source to the evaluator's persistent CUDA storage."""
+        if self._device.type != "cuda":
+            return None
+        if self._session is None or self._session.device_outputs != device_outputs:
+            self.close()
+            self._session = GraphSession(
+                self.runner,
+                self.metadata,
+                self._device,
+                device_outputs=device_outputs,
+                eager=self.eager,
+            )
+        return self._session
 
     @cached_property
     def _border(self) -> BorderPlan:
@@ -163,7 +184,7 @@ class GraphEvaluator(LoadedModel):
         if nf is None:
             return "auto"
 
-        from deepmd.pt_expt.utils.graph_builder import (
+        from deepmd.pt_expt.neighbor.graph_builder import (
             resolve_auto_graph_builder,
         )
 
@@ -197,34 +218,11 @@ class GraphEvaluator(LoadedModel):
             )
             self._nlist_builder = None
             return
-        if (
-            self.metadata.get("lower_input_kind") == "edge_vec"
-            and self._neighbor_graph_method != "auto"
-        ):
-            if self._neighbor_graph_method not in ("vesin", "nv"):
-                raise ValueError(
-                    "Edge-vector artifacts support neighbor_graph_method "
-                    "'auto', 'vesin', or 'nv'; "
-                    f"got {self._neighbor_graph_method!r}."
-                )
-            if nlist_backend != "auto":
-                raise ValueError(
-                    "Select only one of neighbor_graph_method and nlist_backend."
-                )
-            nlist_backend = self._neighbor_graph_method
-        is_spin = bool(getattr(self, "_is_spin", False))
-        # Native-spin edge artifacts share the energy neighbor strategy.
-        # Virtual-atom spin expansion retains the native nlist path.
         ase_provided = self.neighbor_list is not None
-        unsupported = (
-            "spin models"
-            if is_spin and self.metadata.get("lower_input_kind") != "edge_vec"
-            else None
-        )
         if nlist_backend in ("vesin", "nv"):
-            if unsupported is not None:
+            if self._is_spin:
                 raise ValueError(
-                    f"nlist_backend={nlist_backend!r} is not supported for {unsupported}; "
+                    f"nlist_backend={nlist_backend!r} is not supported for spin models. "
                     "use nlist_backend='native' (or 'auto')."
                 )
             if ase_provided:
@@ -237,13 +235,9 @@ class GraphEvaluator(LoadedModel):
                 nlist_backend,
                 self._device,
                 search=self._vesin_search,
-                return_mode=(
-                    "edges"
-                    if self.metadata.get("lower_input_kind") == "edge_vec"
-                    else "extended"
-                ),
+                return_mode="extended",
             )
-            if unsupported is None and not ase_provided
+            if not self._is_spin and not ase_provided
             else None
         )
 
@@ -253,7 +247,7 @@ class GraphEvaluator(LoadedModel):
             self._rcut,
             self._sel,
             self._mixed_types,
-            self._pair_excl,
+            None if self._is_spin else self._pair_excl,
             self._nlist_builder,
         )
 
@@ -266,16 +260,36 @@ class GraphEvaluator(LoadedModel):
         aparam: np.ndarray | None,
         charge_spin: np.ndarray | None = None,
         *,
-        edge_vec: bool = False,
+        spin: np.ndarray | None = None,
     ) -> tuple:
-        """Build the dense or edge-vector lower and its map to local atoms."""
+        """Build the dense lower and its map to local atoms."""
         nframes, natoms = coords.shape[0], atom_types.shape[-1]
         atom_types = self._expande_atype(atom_types, nframes, atom_types.ndim == 2)
         positions = coords.reshape(nframes, natoms, 3)
-        edges = None
+        moments = (
+            torch.as_tensor(spin, dtype=torch.float64, device=self._device)
+            if spin is not None
+            else None
+        )
         if self.neighbor_list is not None:
+            radius = None
+            if spin is not None:
+                from deepmd.dpmodel.model.spin_model import (
+                    SpinModel,
+                )
+
+                offset = SpinModel.virtual_displacement(
+                    spin, atom_types, np.asarray(self.metadata["virtual_scale"])
+                )
+                radius = self._rcut + 2 * np.linalg.norm(offset, axis=-1).max(
+                    initial=0.0
+                )
             ext, types, neighbors, mapping = self._dense_neighbors.build_ase(
-                self.neighbor_list, positions, cells, atom_types
+                self.neighbor_list,
+                positions,
+                cells,
+                atom_types,
+                candidate_radius=radius,
             )
             ext = torch.as_tensor(ext, dtype=torch.float64, device=self._device)
             types = torch.as_tensor(types, dtype=torch.int64, device=self._device)
@@ -289,33 +303,28 @@ class GraphEvaluator(LoadedModel):
                 atom_types, dtype=torch.int64, device=self._device
             )
             box = self._vesin_search.upload_cells(cells, self._device)
-            if edge_vec and self._nlist_builder is not None:
-                edges = self._nlist_builder.build(
-                    xyz, species, box, self._rcut, self._sel, return_mode="edges"
-                )
-                mapping = torch.arange(
-                    natoms, dtype=torch.int64, device=self._device
-                ).expand(nframes, -1)
-            else:
+            if moments is None:
                 ext, types, neighbors, mapping = self._dense_neighbors.build_native(
                     xyz, box, species
                 )
-
-        if edge_vec:
-            if edges is None:
-                edges = edge_schema_from_extended(
-                    ext, types[:, :natoms], neighbors, mapping
+            else:
+                from deepmd.pt_expt.model.spin_model import (
+                    build_spin_neighbors,
                 )
-            geometry = (
-                edges.coord,
-                edges.atype,
-                edges.edge_index,
-                edges.edge_vec,
-                edges.edge_scatter_index,
-                edges.edge_mask,
-            )
-        else:
-            geometry = (ext, types, neighbors, mapping)
+
+                ext, types, neighbors, mapping = build_spin_neighbors(
+                    xyz,
+                    species,
+                    moments,
+                    box,
+                    self._rcut,
+                    sum(self._sel),
+                    self._virtual_scale,
+                )
+        geometry = (ext, types, neighbors, mapping)
+        if moments is not None:
+            ext_spin = torch.gather(moments, 1, mapping[..., None].expand(-1, -1, 3))
+            geometry = (ext, types, ext_spin, neighbors, mapping)
         fp, ap = self._prepare_optional_lower_inputs(
             fparam, aparam, nframes, natoms, self._device
         )
@@ -373,6 +382,12 @@ class GraphEvaluator(LoadedModel):
             aparam_t = None
         return fparam_t, aparam_t
 
+    def graph_request(self, keys: tuple[str, ...]) -> GraphRequest:
+        """Reuse the resolved tally and output axes while the request stays constant."""
+        if keys not in self._requests:
+            self._requests[keys] = GraphRequest.select(keys, self.graph_outputs)
+        return self._requests[keys]
+
     def _eval_model_graph(
         self,
         coords: np.ndarray,
@@ -386,11 +401,11 @@ class GraphEvaluator(LoadedModel):
         versions: tuple[object | None, object | None] = (None, None),
     ) -> tuple[np.ndarray, ...]:
         """Evaluate owned frames with ordinary or magnetic force outputs."""
-        atomic = self._needs_atomic_virial(request_defs)
         keys = tuple(self._OUTDEF_DP2BACKEND.get(d.name) for d in request_defs)
         nframes, natoms = coords.shape[0], atom_types.shape[-1]
         pairs = None
-        source_csr = self._wants_source_csr(atomic)
+        request = self.graph_request(tuple(key for key in keys if key is not None))
+        atomic = request.atomic_virial
         if (
             self._verlet is not None
             and nframes == 1
@@ -398,7 +413,11 @@ class GraphEvaluator(LoadedModel):
             and not (atom_types < 0).any()
         ):
             pairs = self._verlet.update(
-                coords, cells, versions[1], source_csr, atom_types.reshape(-1)
+                coords,
+                cells,
+                versions[1],
+                self._wants_source_csr(atomic),
+                atom_types.reshape(-1),
             )
         if pairs is None:
             self.close()
@@ -412,6 +431,18 @@ class GraphEvaluator(LoadedModel):
                 spins=spins,
                 do_atomic_virial=atomic,
             )
+            controller = self.auto_batch_size
+            if controller is not None and not controller.needs_workspace_estimate(
+                nframes, natoms
+            ):
+                controller = None
+            result = request.evaluate(
+                self.runner,
+                inputs,
+                eager=self.eager,
+                bind_tally=self._bind_tally and natoms > 0,
+                batch_size=controller,
+            )
         else:
             session = self._session
             types = atom_types.reshape(-1)
@@ -420,59 +451,62 @@ class GraphEvaluator(LoadedModel):
                 if session is not None
                 else torch.as_tensor(types, dtype=torch.int64, device=self._device)
             )
-            tail = self._graph_tail(
+            result = self.evaluate_graph(
+                pairs,
                 atype,
-                pairs.count,
-                pairs.positions,
                 cells,
-                fparam,
-                aparam,
-                charge_spin,
-                spins,
-                session,
+                *self._graph_parameters(nframes, natoms, fparam, aparam, spins),
+                charge_spin=charge_spin,
+                request=request,
             )
-            if session is not None:
-                result = session.run(
-                    pairs,
-                    tail,
-                    self._edge_dtype,
-                    source_csr,
-                    atomic,
-                    tuple(k for k in keys if k is not None),
-                )
-                return self._collect_outputs(
-                    result, request_defs, keys, nframes, natoms
-                )
-            graph = pairs.compact(
-                source_csr,
-                canonical=self.metadata["lower_input_kind"] == CANONICAL_LOWER_KIND,
-                dtype=self._edge_dtype,
-            )
-            inputs = (*graph_inputs(graph, atype), *tail)
-        result = self.runner(*inputs)
         return self._collect_outputs(result, request_defs, keys, nframes, natoms)
 
-    def _collect_outputs(
+    def evaluate_graph(
         self,
-        result: dict,
-        request_defs: list[OutputVariableDef],
-        keys: tuple[str | None, ...],
-        nframes: int,
-        natoms: int,
-    ) -> tuple[np.ndarray, ...]:
-        """Return requested model outputs with the public frame and atom axes."""
-        outputs = []
-        for d, key in zip(request_defs, keys, strict=True):
-            shape = self._get_output_shape(d, nframes, natoms)
-            value = result.get(key)
-            if isinstance(value, torch.Tensor):
-                value = value.detach().cpu().numpy()
-            outputs.append(
-                np.full(np.abs(shape), np.nan, dtype=GLOBAL_NP_FLOAT_PRECISION)
-                if value is None
-                else value.reshape(shape)
-            )
-        return tuple(outputs)
+        source: GraphSource,
+        types: torch.Tensor,
+        cells: np.ndarray | None,
+        fparam: torch.Tensor | None,
+        aparam: torch.Tensor | None,
+        moments: torch.Tensor | None,
+        charge_spin: np.ndarray | None,
+        request: GraphRequest,
+    ) -> dict[str, np.ndarray] | dict[str, torch.Tensor]:
+        """Evaluate complete frames from a bounded matrix or Verlet search."""
+        session = self._session
+        tail = self.graph_arguments(
+            types,
+            source.count,
+            source.positions,
+            cells,
+            fparam,
+            aparam,
+            charge_spin,
+            moments,
+            session,
+        )
+        csr = self._wants_source_csr(request.atomic_virial)
+        if session is not None:
+            return session.run(source, tail, self._edge_dtype, csr, request)
+        graph = source.compact(
+            csr,
+            canonical=self.metadata["lower_input_kind"] == CANONICAL_LOWER_KIND,
+            dtype=self._edge_dtype,
+            capacity=source.capacity,
+        )
+        inputs = (*graph_inputs(graph, types), *tail)
+        return request.evaluate(
+            self.runner,
+            inputs,
+            eager=self.eager,
+            bind_tally=self._bind_tally and types.numel() > 0,
+        )
+
+    @staticmethod
+    def _output_array(value: torch.Tensor | np.ndarray) -> np.ndarray:
+        if isinstance(value, torch.Tensor):
+            return value.detach().cpu().numpy()
+        return value
 
     def _build_device_graph(
         self,
@@ -485,22 +519,17 @@ class GraphEvaluator(LoadedModel):
         device_coords: torch.Tensor | None = None,
     ) -> tuple["NeighborGraph | CanonicalGraph", torch.Tensor, int, int]:
         """Build one graph for all complete frames, preserving the model device and index ABI."""
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             NeighborGraph,
         )
-        from deepmd.pt_expt.utils.canonical_graph import (
+        from deepmd.pt_expt.neighbor.canonical_graph import (
             CanonicalGraph,
             canonical_graph_from_neighbor_graph,
         )
 
         nframes = coords.shape[0]
-        if atom_types.ndim == 1:
-            natoms = len(atom_types)
-            atom_types = atom_types.reshape(1, -1)
-            if nframes != 1:
-                atom_types = np.tile(atom_types, (nframes, 1))
-        else:
-            natoms = atom_types.shape[1]
+        natoms = atom_types.shape[-1]
+        atom_types = self._expande_atype(atom_types, nframes, atom_types.ndim == 2)
         atype_t = torch.as_tensor(atom_types, dtype=torch.int64, device=self._device)
         graph = self._build_eval_graph(
             coords.reshape(nframes, natoms, 3),
@@ -546,7 +575,7 @@ class GraphEvaluator(LoadedModel):
             )
             if canonical:
                 if not graph.destination_sorted:
-                    from deepmd.dpmodel.utils.neighbor_graph import (
+                    from deepmd.dpmodel.neighbor.graph import (
                         canonicalize_neighbor_graph,
                     )
 
@@ -564,7 +593,7 @@ class GraphEvaluator(LoadedModel):
 
     def _graph_hessian(
         self,
-        compiled: torch.nn.Module | None,
+        compiled: "ModelExecutor | None",
         coords: np.ndarray,
         cells: np.ndarray | None,
         atom_types: np.ndarray,
@@ -575,9 +604,6 @@ class GraphEvaluator(LoadedModel):
         atomic: bool,
     ) -> dict[str, torch.Tensor]:
         """Use the inference neighborhood and the live model's coordinate pullback."""
-        from deepmd.dpmodel.utils.neighbor_graph import (
-            NeighborGraph,
-        )
         from deepmd.pt_expt.execution.graph import (
             forward_graph,
         )
@@ -593,20 +619,15 @@ class GraphEvaluator(LoadedModel):
         graph, types, nf, nloc = self._build_device_graph(
             coords, cells, atom_types, canonical=False, device_coords=positions
         )
-        # Each frame is complete. Only the local geometry enters autograd.
-        local = NeighborGraph(
-            n_node=graph.n_node,
-            edge_vec=graph.edge_vec,
-            edge_index=graph.edge_index,
-            edge_mask=graph.edge_mask,
-        )
-        batch = BatchGraph.from_rectangular(local, types)
+        # Complete frames have no halo split. Compaction renumbers the
+        # endpoint rows but preserves the existing edge permutations.
+        batch = BatchGraph.from_rectangular(replace(graph, n_local=None), types)
         fp, ap = self._prepare_optional_lower_inputs(
             fparam, aparam, nf, nloc, self._device
         )
         with use_batch_graph(self._model, batch):
             return forward_graph(
-                self._model if compiled is None else compiled,
+                self._model,
                 positions,
                 types.reshape(nf, nloc),
                 tensor(cells) if cells is not None else None,
@@ -614,6 +635,7 @@ class GraphEvaluator(LoadedModel):
                 ap,
                 self._make_charge_spin_input(nf, charge_spin),
                 tensor(spins) if spins is not None else None,
+                executor=compiled,
                 compute_hessian=True,
                 do_atomic_virial=atomic,
             )
@@ -631,7 +653,7 @@ class GraphEvaluator(LoadedModel):
         do_atomic_virial: bool = True,
     ) -> tuple[tuple[torch.Tensor | None, ...], int, int]:
         """Assemble the local graph, frame conditions, topology and optional communication plan."""
-        from deepmd.pt_expt.utils.canonical_graph import (
+        from deepmd.pt_expt.neighbor.canonical_graph import (
             validate_reciprocal_canonical_graph,
         )
 
@@ -665,15 +687,17 @@ class GraphEvaluator(LoadedModel):
             if self.metadata.get("graph_reads_n_global")
             else None
         )
-        tail = self._graph_tail(
+        fp, ap, moments = self._graph_parameters(nframes, natoms, fparam, aparam, spins)
+        tail = self.graph_arguments(
             atype_t,
             graph.n_node,
             device_coords,
             cells,
-            fparam,
-            aparam,
+            fp,
+            ap,
             charge_spin,
-            spins,
+            moments,
+            None,
             n_global=n_global,
         )
         return (*graph_inputs(graph, atype_t), *tail), nframes, natoms
@@ -695,48 +719,26 @@ class GraphEvaluator(LoadedModel):
             )
         return torch.as_tensor(counts, dtype=torch.int64, device=device)
 
-    def _graph_tail(
+    def _graph_parameters(
         self,
-        atype: torch.Tensor,
-        counts: torch.Tensor,
-        positions: torch.Tensor | None,
-        cells: np.ndarray | None,
+        frames: int,
+        atoms: int,
         fparam: np.ndarray | None,
         aparam: np.ndarray | None,
-        charge_spin: np.ndarray | None,
         spins: np.ndarray | None,
-        session: GraphSession | None = None,
-        *,
-        n_global: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor | None, ...]:
-        """Assemble the same model inputs for direct execution and CUDA replay."""
-        canonical = self.metadata.get("lower_input_kind") == CANONICAL_LOWER_KIND
-        frames = counts.numel()
-        moment = (
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """Flatten the node axes of the rectangular host inputs."""
+        moments = (
             None
             if spins is None
             else torch.from_numpy(np.ascontiguousarray(spins.reshape(-1, 3)))
         )
-        fp = ap = None
-        if not canonical:
-            device = torch.device("cpu") if session is not None else self._device
-            fp, ap = self._prepare_optional_lower_inputs(
-                fparam, aparam, frames, len(atype) // frames, device
-            )
-            if ap is not None:
-                ap = ap.flatten(0, 1)
-        return self.graph_arguments(
-            atype,
-            counts,
-            positions,
-            cells,
-            fp,
-            ap,
-            charge_spin,
-            moment,
-            session,
-            n_global=n_global,
+        if self.metadata["lower_input_kind"] == CANONICAL_LOWER_KIND:
+            return None, None, moments
+        fp, ap = self._prepare_optional_lower_inputs(
+            fparam, aparam, frames, atoms, torch.device("cpu")
         )
+        return fp, None if ap is None else ap.flatten(0, 1), moments
 
     def graph_arguments(
         self,
@@ -791,15 +793,12 @@ class GraphEvaluator(LoadedModel):
                     canonical,
                     self._edge_dtype,
                     self._device,
+                    session,
                 )
             )
-        if (
-            not self.eager
-            and self.metadata.get("has_message_passing")
-            and (canonical or moments is not None)
-        ):
+        if self.metadata.get("graph_main_halo"):
             # The long-range topology already supplies the communicator.
-            if not topologies:
+            if not self.metadata.get("canonical_has_long_range"):
                 tail.append(self._border.communicator)
             tail.extend((self._border.send_nodes, self._border.swaps))
         if self.metadata.get("graph_reads_n_global"):
@@ -816,26 +815,27 @@ class GraphEvaluator(LoadedModel):
         canonical: bool,
         edge_dtype: torch.dtype,
         device: "torch.device",
+        session: GraphSession | None = None,
     ) -> tuple[torch.Tensor | None, ...]:
         """Build long-range inputs on complete periodic frames with physical sites only."""
         nframes = n_node.shape[0]
         if canonical:
             if PME_MESH not in topology_names:
                 check_complete_frames(box_input)
-            elif box_input is not None:
+            if session is not None:
+                box_t = session.long_range_cell(nframes, box_input)
+            elif box_input is None:
+                box_t = torch.zeros(nframes, 9, dtype=torch.float64, device="cpu")
+            else:
                 check_periodic_cells(box_input)
-            box_t = (
-                torch.zeros(nframes, 9, dtype=torch.float64, device="cpu")
-                if box_input is None
-                else torch.as_tensor(
+                box_t = torch.as_tensor(
                     np.asarray(box_input, dtype=np.float64).reshape(nframes, 9)
                 )
-            )
-            return (
-                coord,
-                torch.zeros(1, dtype=torch.int64, device="cpu"),
-                box_t,
-            )
+            return coord, self._border.communicator, box_t
+        if session is not None and self._pair_excl is None:
+            mesh = session.mesh_inputs(coord, box_input, edge_dtype)
+            if mesh is not None:
+                return mesh
         # Padding slots of a mixed-type batch are no atoms and join no pair.
         # The cell is torch like the coordinates: the topologies it
         # namespaces feed the torch graph lower directly (a numpy cell would
@@ -881,7 +881,7 @@ class GraphEvaluator(LoadedModel):
         device_coords: torch.Tensor | None = None,
     ) -> "NeighborGraph | CanonicalGraph":
         """Build a destination-major graph with the requested input ABI."""
-        from deepmd.pt_expt.utils.graph_builder import (
+        from deepmd.pt_expt.neighbor.graph_builder import (
             build_neighbor_graph_for_method,
         )
 
@@ -893,7 +893,7 @@ class GraphEvaluator(LoadedModel):
         if not atom_types.size and not canonical:
             # A generic graph has no valid endpoint for a masked storage
             # slot when the entire batch has zero nodes.
-            from deepmd.dpmodel.utils.neighbor_graph import (
+            from deepmd.dpmodel.neighbor.graph import (
                 GraphLayout,
                 neighbor_graph_from_ijs,
             )
@@ -937,7 +937,7 @@ class GraphEvaluator(LoadedModel):
             bb = None
         virtual = (atom_types < 0).any()
         if method == "cell" and len(cc) == 1 and pair_excl is None and not virtual:
-            from deepmd.pt_expt.utils.cell_graph_builder import (
+            from deepmd.pt_expt.neighbor.cell_graph_builder import (
                 build_neighbor_graph_fused,
             )
 
@@ -949,7 +949,7 @@ class GraphEvaluator(LoadedModel):
                 edge_dtype=self._edge_dtype,
             )
         if search is not None and canonical and pair_excl is None:
-            from deepmd.pt_expt.utils.vesin_graph_builder import (
+            from deepmd.pt_expt.neighbor.vesin_graph_builder import (
                 build_canonical_graph_vesin,
             )
 
@@ -963,20 +963,24 @@ class GraphEvaluator(LoadedModel):
             )
         # Ragged compaction must not change the frame offsets of a
         # rectangular input with virtual slots or excluded pairs.
-        if method == "nv" and atom_types.size and pair_excl is None and not virtual:
-            from deepmd.pt_expt.utils.ragged_nv_graph import (
+        if method == "nv" and pair_excl is None and not virtual:
+            from deepmd.pt_expt.neighbor.ragged_nv_graph import (
+                build_canonical_graph_nv,
                 build_ragged_neighbor_graph_nv,
             )
 
-            return build_ragged_neighbor_graph_nv(
-                cc.reshape(-1, 3),
-                aa.reshape(-1),
-                aa.new_full((aa.shape[0],), aa.shape[1]),
-                bb,
-                self._rcut,
-                None,
-                with_csr=True,
+            coords = cc.reshape(-1, 3)
+            types = aa.reshape(-1)
+            counts = aa.new_full((aa.shape[0],), aa.shape[1])
+            if not canonical:
+                return build_ragged_neighbor_graph_nv(
+                    coords, types, counts, bb, self._rcut, None, with_csr=True
+                )
+            graph = build_canonical_graph_nv(
+                coords, types, counts, bb, self._rcut, with_source_csr=with_source_csr
             )
+            if graph is not None:
+                return graph
         return build_neighbor_graph_for_method(
             method,
             cc,
@@ -1001,9 +1005,8 @@ class GraphEvaluator(LoadedModel):
     def _pair_excl(self) -> "PairExcludeMask | None":
         """Model-level ``pair_exclude_types`` as a ``PairExcludeMask`` (or None).
 
-        Graph and nlist feeders apply these exclusions at build time: their
-        exported lowers consume pre-excluded inputs. PT ``edge_vec`` artifacts
-        instead retain descriptor-owned exclusion inside the compiled math.
+        Graph and dense builders apply these exclusions after selecting sites.
+        A virtual-spin program performs that selection inside the lower.
         Reads the excluded pairs from the loaded dpmodel (if any) or the
         ``pair_exclude_types`` field in ``metadata.json``, and returns a cached
         NumPy-backed mask.
@@ -1019,7 +1022,7 @@ class GraphEvaluator(LoadedModel):
         PairExcludeMask | None
             The exclusion mask, or ``None`` when the model excludes no pairs.
         """
-        from deepmd.dpmodel.utils.exclude_mask import (
+        from deepmd.dpmodel.neighbor.exclusions import (
             PairExcludeMask,
         )
 

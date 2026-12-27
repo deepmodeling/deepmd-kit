@@ -15,12 +15,6 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.pt.utils import (
-    env,
-)
-from deepmd.pt.utils.nv_nlist import (
-    is_nv_available,
-)
 from deepmd.pt_expt.descriptor.dpa1 import (
     DescrptDPA1,
 )
@@ -30,11 +24,17 @@ from deepmd.pt_expt.fitting.invar_fitting import (
 from deepmd.pt_expt.model.ener_model import (
     EnergyModel,
 )
-from deepmd.pt_expt.utils.graph_builder import (
+from deepmd.pt_expt.neighbor.graph_builder import (
     resolve_neighbor_graph_method,
 )
-from deepmd.pt_expt.utils.vesin_neighbor_list import (
+from deepmd.pt_expt.neighbor.nv_nlist import (
+    is_nv_available,
+)
+from deepmd.pt_expt.neighbor.vesin_neighbor_list import (
     is_vesin_torch_available,
+)
+from deepmd.pt_expt.runtime import (
+    env,
 )
 
 GLOBAL_SEED = 20240101
@@ -108,9 +108,8 @@ def test_runtime_default_graph_method_is_configurable():
 
 
 def test_compiled_model_uses_runtime_graph_method():
-    from deepmd.pt_expt.train.training import (
-        _CompiledModel,
-        _get_model_structure_key,
+    from deepmd.pt_expt.execution.model import (
+        ModelExecutor,
     )
 
     class BuilderCalled(RuntimeError):
@@ -118,13 +117,13 @@ def test_compiled_model_uses_runtime_graph_method():
 
     model = _make_model().train()
     model.neighbor_graph_method = "nv"
-    compiled = _CompiledModel(model, _get_model_structure_key(model))
+    compiled = ModelExecutor(model)
     coord = torch.zeros((1, 2, 3), dtype=torch.float64, device=env.DEVICE)
     atype = torch.zeros((1, 2), dtype=torch.int64, device=env.DEVICE)
     box = torch.eye(3, dtype=torch.float64, device=env.DEVICE).reshape(1, 3, 3) * 8.0
     with (
         patch(
-            "deepmd.pt_expt.utils.graph_builder.build_neighbor_graph_for_method",
+            "deepmd.pt_expt.execution.graph.forward_batch_graph",
             side_effect=BuilderCalled,
         ) as builder,
         patch(
@@ -134,23 +133,23 @@ def test_compiled_model_uses_runtime_graph_method():
         pytest.raises(BuilderCalled),
     ):
         compiled(coord, atype, box)
-    assert builder.call_args.args[0] == "nv"
+    assert builder.call_args.args[1] == "nv"
 
 
 def test_auto_graph_method_uses_nv_only_on_cuda():
-    with patch("deepmd.pt.utils.nv_nlist.is_nv_available", return_value=True):
+    with patch("deepmd.pt_expt.neighbor.nv_nlist.is_nv_available", return_value=True):
         assert resolve_neighbor_graph_method("auto", torch.device("cuda")) == "nv"
         assert resolve_neighbor_graph_method("auto", torch.device("cpu")) == "dense"
 
 
 def test_auto_graph_method_warns_when_nv_is_unavailable(caplog):
     with (
-        patch("deepmd.pt.utils.nv_nlist.is_nv_available", return_value=False),
+        patch("deepmd.pt_expt.neighbor.nv_nlist.is_nv_available", return_value=False),
         patch(
-            "deepmd.pt.utils.nv_nlist.nv_unavailable_reason",
+            "deepmd.pt_expt.neighbor.nv_nlist.nv_unavailable_reason",
             return_value="nvalchemi-toolkit-ops is not installed. Install it with `pip install nvalchemi-toolkit-ops`.",
         ),
-        caplog.at_level("WARNING", logger="deepmd.pt_expt.utils.graph_builder"),
+        caplog.at_level("WARNING", logger="deepmd.pt_expt.neighbor.graph_builder"),
     ):
         assert resolve_neighbor_graph_method("auto", torch.device("cuda")) == "dense"
 
@@ -159,10 +158,10 @@ def test_auto_graph_method_warns_when_nv_is_unavailable(caplog):
 
 def test_nv_probe_handles_cuda_driver_mismatch(monkeypatch, caplog):
     """When PyTorch sees CUDA but Warp initializes CPU-only, auto falls back cleanly."""
-    from deepmd.pt.utils import (
+    from deepmd.pt_expt.neighbor import graph_builder as gb
+    from deepmd.pt_expt.neighbor import (
         nv_nlist,
     )
-    from deepmd.pt_expt.utils import graph_builder as gb
 
     fake_warp = ModuleType("warp")
     fake_warp.__version__ = "1.20.1"
@@ -190,10 +189,10 @@ def test_nv_probe_handles_cuda_driver_mismatch(monkeypatch, caplog):
 
         with (
             patch(
-                "deepmd.pt_expt.utils.vesin_neighbor_list.is_vesin_torch_available",
+                "deepmd.pt_expt.neighbor.vesin_neighbor_list.is_vesin_torch_available",
                 return_value=False,
             ),
-            caplog.at_level("WARNING", logger="deepmd.pt_expt.utils.graph_builder"),
+            caplog.at_level("WARNING", logger="deepmd.pt_expt.neighbor.graph_builder"),
         ):
             assert gb.resolve_auto_graph_builder("cuda", nf=4) == "dense"
         assert "warp-lang<1.18" in caplog.text
@@ -206,7 +205,7 @@ def test_nv_probe_handles_cuda_driver_mismatch(monkeypatch, caplog):
 
 
 def test_has_op_checks_device_kernels_and_monkeypatches(monkeypatch):
-    from deepmd.pt import (
+    from deepmd.pt_expt.runtime import (
         cxx_op,
     )
 
@@ -246,17 +245,17 @@ def test_resolve_auto_graph_builder_ladder(
     nf: int,
     expected: str,
 ) -> None:
-    from deepmd.pt_expt.utils import graph_builder as gb
+    from deepmd.pt_expt.neighbor import graph_builder as gb
 
     gb._warned_auto_no_nv = False
     with (
-        patch("deepmd.pt.utils.nv_nlist.is_nv_available", return_value=nv),
+        patch("deepmd.pt_expt.neighbor.nv_nlist.is_nv_available", return_value=nv),
         patch(
-            "deepmd.pt_expt.utils.cell_graph_builder.is_cell_search_available",
+            "deepmd.pt_expt.neighbor.cell_graph_builder.is_cell_search_available",
             return_value=cell,
         ),
         patch(
-            "deepmd.pt_expt.utils.vesin_neighbor_list.is_vesin_torch_available",
+            "deepmd.pt_expt.neighbor.vesin_neighbor_list.is_vesin_torch_available",
             return_value=vesin,
         ),
     ):
@@ -265,16 +264,16 @@ def test_resolve_auto_graph_builder_ladder(
 
 def test_resolve_auto_graph_builder_warns_once(caplog) -> None:
     """CUDA-without-nv warning is once per process, not once per batch."""
-    from deepmd.pt_expt.utils import graph_builder as gb
+    from deepmd.pt_expt.neighbor import graph_builder as gb
 
     gb._warned_auto_no_nv = False
     with (
-        patch("deepmd.pt.utils.nv_nlist.is_nv_available", return_value=False),
+        patch("deepmd.pt_expt.neighbor.nv_nlist.is_nv_available", return_value=False),
         patch(
-            "deepmd.pt_expt.utils.vesin_neighbor_list.is_vesin_torch_available",
+            "deepmd.pt_expt.neighbor.vesin_neighbor_list.is_vesin_torch_available",
             return_value=False,
         ),
-        caplog.at_level("WARNING", logger="deepmd.pt_expt.utils.graph_builder"),
+        caplog.at_level("WARNING", logger="deepmd.pt_expt.neighbor.graph_builder"),
     ):
         assert gb.resolve_auto_graph_builder("cuda", nf=4) == "dense"
         assert gb.resolve_auto_graph_builder("cuda", nf=4) == "dense"
@@ -288,7 +287,7 @@ def test_resolve_auto_graph_builder_warns_once(caplog) -> None:
 
 @pytest.mark.parametrize("nf", [None, 1.5, True, False, 0, -1])
 def test_resolve_auto_graph_builder_rejects_invalid_nf(nf) -> None:
-    from deepmd.pt_expt.utils.graph_builder import (
+    from deepmd.pt_expt.neighbor.graph_builder import (
         resolve_auto_graph_builder,
     )
 
@@ -321,6 +320,38 @@ def test_nv_matches_dense_energy_force(nf: int):
     tol = 1e-10  # CUDA fp64: absorbs scatter-atomic / index_add nondeterminism
     torch.testing.assert_close(e_n, e_d, rtol=tol, atol=tol)
     torch.testing.assert_close(f_n, f_d, rtol=tol, atol=tol)
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_nv_available()),
+    reason="nvalchemiops requires CUDA + nvalchemi-toolkit-ops",
+)
+def test_nv_single_frame_preserves_periodic_cutoff() -> None:
+    """Compacting a padded frame preserves the matrix search at a cutoff tie."""
+    from deepmd.pt_expt.model.batch_graph import (
+        build_batch_graph,
+    )
+    from deepmd.pt_expt.neighbor.nv_graph_builder import (
+        build_neighbor_graph_nv,
+    )
+
+    model = _make_model()
+    # The periodic pair is at the six-unit cutoff. Moving the image shift
+    # outside the position difference changes the rounded comparison.
+    x = 0.36182640625
+    coord = torch.tensor(
+        [[[x, 0, 0], [0, 0, 0], [x + 7, 0, 0]]], dtype=torch.float64, device="cuda"
+    )
+    atype = torch.tensor([[0, -1, 1]], device=coord.device)
+    box = torch.eye(3, dtype=coord.dtype, device=coord.device).unsqueeze(0) * 13
+    batch = build_batch_graph(model, "nv", coord, atype, box, None)
+    expected = build_neighbor_graph_nv(
+        coord[:, ::2], atype[:, ::2], box, model.get_rcut()
+    )
+    assert batch.node_index is not None and batch.node_index.tolist() == [0, 2]
+    torch.testing.assert_close(batch.graph.edge_index, expected.edge_index)
+    torch.testing.assert_close(batch.graph.edge_mask, expected.edge_mask)
+    torch.testing.assert_close(batch.graph.edge_vec, expected.edge_vec, atol=0, rtol=0)
 
 
 def test_dpmodel_backend_rejects_vesin():

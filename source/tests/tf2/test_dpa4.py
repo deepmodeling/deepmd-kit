@@ -16,7 +16,7 @@ from deepmd._vendors import ndtensorflow as xp
 from deepmd.dpmodel.array_api import (
     xp_uniform,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
 from deepmd.tf2.common import (

@@ -22,7 +22,7 @@ images create at atom :math:`i`, as the pair sum of a non-periodic system
 splits every pair term evenly between its atoms.
 
 Two evaluations serve the topologies of
-:mod:`~deepmd.dpmodel.utils.neighbor_graph.reciprocal_graph`:
+:mod:`~deepmd.dpmodel.neighbor.graph.reciprocal_graph`:
 :func:`kspace_energy` sums over explicit wave numbers, and
 :func:`mesh_energy` evaluates the same sum by the smooth particle-mesh Ewald
 method on a mesh.
@@ -42,7 +42,7 @@ from deepmd.dpmodel.array_api import (
     xp_add_at,
     xp_complex_from_parts,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     K_GRID,
     PME_MESH,
     KGrid,
@@ -156,8 +156,21 @@ class KSpaceOperator(NamedTuple):
         return xp_add_at(xp.zeros_like(source[:, 0]), self.index, values)
 
 
+def _node_coordinates(
+    xp: Any, coord: Array, dtype: Any, node_mask: Array | None
+) -> Array:
+    """Mask virtual sites before nonfinite positions enter phases or stencils."""
+    if node_mask is not None:
+        coord = xp.where(node_mask[:, None], coord, 0.0)
+    return xp.astype(coord, dtype, copy=False)
+
+
 def prepare_kspace(
-    like: Array, k_grid: KGrid, kernel: BaseInteractionKernel, dipoles: bool = False
+    like: Array,
+    k_grid: KGrid,
+    kernel: BaseInteractionKernel,
+    dipoles: bool = False,
+    node_mask: Array | None = None,
 ) -> KSpaceOperator:
     """Build phases, spectral weights and contact terms once per forward pass."""
     xp = array_api_compat.array_namespace(like)
@@ -165,8 +178,8 @@ def prepare_kspace(
     nf, n_slot = k_grid.slot.shape
     real = k_grid.slot >= 0
     index = xp.reshape(xp.where(real, k_grid.slot, xp.zeros_like(k_grid.slot)), (-1,))
-    coord = xp.take(xp.astype(k_grid.coord, dtype, copy=False), index, axis=0)
-    coord = xp.reshape(coord, (nf, n_slot, 3))
+    coord = _node_coordinates(xp, k_grid.coord, dtype, node_mask)
+    coord = xp.reshape(xp.take(coord, index, axis=0), (nf, n_slot, 3))
     strain = xp.astype(k_grid.strain, dtype, copy=False)
     k_vec = xp.astype(k_grid.vec, dtype, copy=False)
     strained_k = _strained_rows(xp, k_vec, strain)
@@ -234,8 +247,8 @@ def bspline_integer_weights(order: int) -> np.ndarray:
     return np.asarray(
         [
             sum(
-                (-1.0) ** j * math.comb(order, j) * max(l + 1.0 - j, 0.0) ** (order - 1)
-                for j in range(order + 1)
+                (-1) ** j * math.comb(order, j) * (l + 1 - j) ** (order - 1)
+                for j in range(l + 1)
             )
             / math.factorial(order - 1)
             for l in range(order - 1)
@@ -243,20 +256,27 @@ def bspline_integer_weights(order: int) -> np.ndarray:
     )
 
 
-def _bspline(xp: Any, x: Array, order: int) -> Array:
-    r"""The cardinal B-spline :math:`M_p(x)` of order :math:`p`, elementwise.
+def _bspline_weights(xp: Any, t: Array, order: int) -> Array:
+    """Evaluate one cardinal B-spline stencil per fractional grid position.
 
-    :math:`M_p(x) = \frac{1}{(p-1)!} \sum_{j=0}^{p} (-1)^j \binom{p}{j}
-    \max(x - j, 0)^{p-1}`, a piecewise polynomial supported on
-    :math:`[0, p]` with :math:`p - 2` continuous derivatives.
+    The last axis lists grid points from left to right. The recurrence
+    forms nonnegative sums, preserving small weights and their derivatives
+    even at the outermost knots. At an integer the interval starts there.
     """
-    value = None
-    for j in range(order + 1):
-        term = ((-1.0) ** j * math.comb(order, j)) * xp.maximum(
-            x - j, xp.zeros_like(x)
-        ) ** (order - 1)
-        value = term if value is None else value + term
-    return value / math.factorial(order - 1)
+    weights = xp.stack([1.0 - t, t], axis=-1)
+    if order == 2:
+        return weights
+    t = t[..., None]
+    zero = xp.zeros_like(t)
+    columns = xp.arange(order, dtype=t.dtype, device=array_api_compat.device(t))
+    for n in range(3, order + 1):
+        # For x = t + n - 1 - j, the lower-order splines at x and x - 1
+        # occupy columns j - 1 and j of the preceding stencil.
+        j = columns[:n]
+        left = xp.concat([zero, weights], axis=-1)
+        right = xp.concat([weights, zero], axis=-1)
+        weights = ((t + (n - 1 - j)) * left + (1.0 - t + j) * right) / (n - 1)
+    return weights
 
 
 def _inverse3(xp: Any, m: Array) -> Array:
@@ -288,16 +308,16 @@ def _stencil(
     """
     device = array_api_compat.device(frac)
     n_node = frac.shape[0]
-    shift = xp.arange(order, dtype=frac.dtype, device=device)[None, :]
-    offset = xp.arange(order, dtype=xp.int64, device=device)[None, :]
+    u = xp.stack([frac[:, d] * n for d, n in enumerate(dims)], axis=-1)
+    base = xp.floor(u)
+    weights = _bspline_weights(xp, u - base, order)
+    first = xp.astype(base, xp.int64) - (order - 1)
+    offset = xp.arange(order, dtype=xp.int64, device=device)
     index = None
     weight = None
     for d, n_d in enumerate(dims):
-        u = frac[:, d] * n_d
-        base = xp.floor(u)
-        # The distance of point base - p + 1 + j from u is t + p - 1 - j.
-        w = _bspline(xp, (u - base)[:, None] + (order - 1) - shift, order)
-        m = (xp.astype(base, xp.int64)[:, None] - (order - 1) + offset) % n_d
+        w = weights[:, d, :]
+        m = (first[:, d, None] + offset) % n_d
         if index is None:
             index, weight = m, w
         else:
@@ -407,6 +427,7 @@ def prepare_mesh(
     dipoles: bool = False,
     channels: int = 1,
     full_fft: bool = False,
+    node_mask: Array | None = None,
 ) -> MeshOperator | ContactOperator:
     """Prepare the stencil, reciprocal metric and spectral weights for one batch."""
     xp = array_api_compat.array_namespace(like)
@@ -430,10 +451,8 @@ def prepare_mesh(
     box_inv = _inverse3(xp, box)
     # frac_d = sum_j r_j (B^-1)_jd, elementwise rather than a batched product
     # of 3x3 matrices.
-    frac = xp.sum(
-        xp.astype(mesh.coord, dtype)[:, :, None] * xp.take(box_inv, frame_id, axis=0),
-        axis=1,
-    )
+    coord = _node_coordinates(xp, mesh.coord, dtype, node_mask)
+    frac = xp.sum(coord[:, :, None] * xp.take(box_inv, frame_id, axis=0), axis=1)
     frac = frac - xp.floor(frac)
     index, weight = _stencil(xp, frac, (n1, n2, n3), order)
     # Flat targets on the frame- and channel-major meshes, (N, C, order**3).
@@ -522,11 +541,14 @@ def prepare_reciprocal(
     channels: int = 1,
     dipoles: bool = False,
     full_fft: bool = False,
+    node_mask: Array | None = None,
 ) -> ReciprocalOperator:
     """Build the declared periodic interaction, shared by charges and multipoles.
 
     Cancellation between the lattice and self terms requires float64 even
     when the local networks or the real-space geometry use lower precision.
+    The optional node mask excludes invalid positions from the geometry.
+    Sources must be zero at those nodes.
     """
     xp = array_api_compat.array_namespace(frame_id)
     if k_grid_mode == "pme":
@@ -541,10 +563,11 @@ def prepare_reciprocal(
             dipoles=dipoles,
             channels=channels,
             full_fft=full_fft,
+            node_mask=node_mask,
         )
     grid = topologies[K_GRID]
     like = xp.astype(grid.volume, xp.float64, copy=False)
-    return prepare_kspace(like, grid, kernel, dipoles)
+    return prepare_kspace(like, grid, kernel, dipoles, node_mask=node_mask)
 
 
 def mesh_energy(

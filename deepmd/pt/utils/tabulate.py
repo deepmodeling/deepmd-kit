@@ -2,7 +2,7 @@
 """PyTorch-specific DPTabulate wrapper.
 
 Inherits the shared Array API tabulation math from
-``deepmd.utils.tabulate_math.DPTabulate`` and adds torch-specific
+``deepmd.dpmodel.compression.tables.DPTabulate`` and adds torch-specific
 backend selection, tensor conversion, and descriptor type detection.
 """
 
@@ -13,18 +13,18 @@ from typing import (
 import torch
 
 import deepmd
-from deepmd.pt.utils import (
-    env,
-)
-from deepmd.pt.utils.utils import (
-    ActivationFn,
-)
-from deepmd.utils.tabulate_math import DPTabulate as DPTabulateBase
-from deepmd.utils.tabulate_math import (  # noqa: F401 — re-export for test compatibility
+from deepmd.dpmodel.compression.tables import DPTabulate as DPTabulateBase
+from deepmd.dpmodel.compression.tables import (  # noqa: F401 — re-export for test compatibility
     unaggregated_dy2_dx,
     unaggregated_dy2_dx_s,
     unaggregated_dy_dx,
     unaggregated_dy_dx_s,
+)
+from deepmd.pt.utils.utils import (
+    ActivationFn,
+)
+from deepmd.pt_expt.runtime import (
+    env,
 )
 
 

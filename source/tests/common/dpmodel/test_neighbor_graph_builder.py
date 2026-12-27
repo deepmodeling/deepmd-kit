@@ -15,16 +15,16 @@ import unittest
 
 import numpy as np
 
-from deepmd.dpmodel.utils.exclude_mask import (
+from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     GraphLayout,
     apply_pair_exclusion,
     build_neighbor_graph,
     from_dense_quartet,
 )
-from deepmd.dpmodel.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
 
@@ -258,14 +258,18 @@ class TestNeighborGraphBuilder(unittest.TestCase):
         self.assertGreater(int(ng.edge_mask.sum()), 0)
 
     def test_min_edges_guard_pads_sparse_frame(self) -> None:
-        # a single isolated atom yields ZERO real edges; the dynamic (capacity=None)
-        # layout must still emit the min_edges=2 guard edges, all masked out.
-        coord = np.zeros((1, 1, 3), dtype=np.float64)
-        atype = np.array([[0]], dtype=np.int64)
-        ng = build_neighbor_graph(coord, atype, None, self.rcut)  # default layout
-        self.assertEqual(ng.edge_index.shape[1], 2)  # min_edges guard edges
-        self.assertEqual(int(ng.edge_mask.sum()), 0)  # none real
-        self.assertTrue(np.all(ng.edge_vec == 0.0))
+        """Only a frame with a node can supply the endpoint of a guard."""
+        for size, guards in ((0, 0), (1, 2)):
+            coord = np.zeros((1, size, 3), dtype=np.float64)
+            atype = np.zeros((1, size), dtype=np.int64)
+            nlist = np.full((1, size, 1), -1, dtype=np.int64)
+            for ng in (
+                build_neighbor_graph(coord, atype, None, self.rcut),
+                from_dense_quartet(coord, nlist, np.arange(size)[None]),
+            ):
+                self.assertEqual(ng.edge_index.shape, (2, guards))
+                self.assertFalse(ng.edge_mask.any())
+                self.assertTrue(np.all(ng.edge_vec == 0.0))
 
     def test_flat_coord_input_matches_rectangular(self) -> None:
         # coord given flattened (nf, nloc*3) must match the (nf, nloc, 3) form.
@@ -495,7 +499,7 @@ class TestBuildNeighborGraphAseOracle(unittest.TestCase):
 
     def test_ase_pair_excl_none_identity(self) -> None:
         """pair_excl=None: ASE builder output unchanged."""
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_neighbor_graph_ase,
         )
 
@@ -507,7 +511,7 @@ class TestBuildNeighborGraphAseOracle(unittest.TestCase):
 
     def test_ase_oracle_set_equality(self) -> None:
         """ASE builder with pair_excl == dense ref + apply_pair_exclusion."""
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_neighbor_graph_ase,
         )
 

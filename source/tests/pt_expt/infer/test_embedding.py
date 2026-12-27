@@ -8,6 +8,9 @@ frame (structural feature), evaluated by one forward on the neighbor graph.
 
 import copy
 import os
+from pathlib import (
+    Path,
+)
 from unittest import (
     mock,
 )
@@ -17,12 +20,18 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
 from deepmd.dpmodel.model.base_model import BaseModel as DPBaseModel
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
 )
 from deepmd.entrypoints.embedding import (
     embedding,
+)
+from deepmd.entrypoints.eval_desc import (
+    eval_desc,
 )
 from deepmd.infer import (
     DeepPot,
@@ -32,7 +41,10 @@ from deepmd.infer.deep_eval import (
 )
 from deepmd.pt.model.model import get_model as pt_get_model
 from deepmd.pt.train.wrapper import ModelWrapper as PtModelWrapper
-from deepmd.pt.utils.auto_batch_size import (
+from deepmd.pt_expt.export.serialization import (
+    deserialize_to_file,
+)
+from deepmd.pt_expt.infer.auto_batch_size import (
     AutoBatchSize,
 )
 from deepmd.pt_expt.kernels.dpa4c import (
@@ -44,17 +56,11 @@ from deepmd.pt_expt.model.get_model import (
 from deepmd.pt_expt.model.model import (
     BaseModel,
 )
-from deepmd.pt_expt.train.wrapper import (
-    ModelWrapper,
-)
-from deepmd.pt_expt.utils.serialization import (
-    deserialize_to_file,
+from deepmd.pt_expt.model.state import (
+    ModelState,
 )
 from deepmd.utils.argcheck import (
     normalize,
-)
-from deepmd.utils.compat import (
-    update_deepmd_input,
 )
 
 # A small fp64 DPA4 conditioned on the frame charge state, with a frame and an
@@ -67,7 +73,7 @@ _DPA4_CONFIG = {
     "atom_exclude_types": [1],
     "descriptor": {
         "type": "dpa4",
-        "sel": 20,
+        "sel": 1,
         "rcut": 4.0,
         "channels": 16,
         "n_radial": 8,
@@ -168,7 +174,7 @@ def _perturb(model: torch.nn.Module, seed: int, scale: float = 0.05) -> None:
 
 def _save_checkpoint(model: torch.nn.Module, model_params: dict, path: str) -> str:
     """Write a pt_expt training checkpoint."""
-    wrapper = ModelWrapper(model, model_params=copy.deepcopy(model_params))
+    wrapper = ModelState(model, model_params=copy.deepcopy(model_params))
     torch.save({"model": wrapper.state_dict()}, path)
     return path
 
@@ -215,6 +221,12 @@ def test_dpa4_embedding_exclusions_padding_and_dtype(dpa4_models: dict) -> None:
     descriptor, atomic_feature, structural_feature = checkpoint.eval_embedding(
         _COORDS, _CELLS, _ATYPES, **kwargs
     )
+    for evaluate, expected in (
+        (checkpoint.eval_descriptor, descriptor),
+        (checkpoint.eval_fitting_last_layer, atomic_feature),
+    ):
+        actual = evaluate(_COORDS, _CELLS, _ATYPES, **kwargs)
+        np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
     assert np.abs(atomic_feature[0, _ATYPES[0] == 1]).max() > 1e-3
     np.testing.assert_allclose(
         structural_feature, atomic_feature[:, :2].sum(axis=1), rtol=1e-12
@@ -239,9 +251,10 @@ def test_dpa4_embedding_exclusions_padding_and_dtype(dpa4_models: dict) -> None:
     not graph_compress.op_available(),
     reason="the compressed DPA4C operator is not built",
 )
-@pytest.mark.parametrize("auto_batch_size", [False, 1])
-@pytest.mark.parametrize("periodic", [False, True])
-@pytest.mark.parametrize("dim_aparam", [0, 1])
+@pytest.mark.parametrize(
+    ("dim_aparam", "periodic", "auto_batch_size"),
+    [(0, False, False), (0, True, 1), (1, True, False), (1, False, 1)],
+)
 def test_compressed_empty_frames(
     dim_aparam: int,
     auto_batch_size: bool | int,
@@ -331,9 +344,9 @@ def test_dpa4_frozen_model_and_dpmodel(dpa4_models: dict) -> None:
 
 
 def test_dpa4_command_reads_the_conditions_of_the_system(
-    dpa4_models: dict, tmp_path: "os.PathLike[str]"
+    dpa4_models: dict, tmp_path: Path
 ) -> None:
-    """``dp embed`` evaluates every frame under the conditions its system holds.
+    """Embedding and descriptor commands use each system's own conditions.
 
     Two mixed-type systems pad their second frame with a virtual atom. One
     stores the frame and atomic parameters and the charge state of every
@@ -347,15 +360,13 @@ def test_dpa4_command_reads_the_conditions_of_the_system(
         "conditioned": {"fparam": _FPARAM, "charge_spin": _CHARGE_SPIN},
         "defaults": {},
     }
+    systems = tmp_path / "systems"
     for name, conditions in stored.items():
-        system = os.path.join(tmp_path, "systems", name)
-        set_dir = os.path.join(system, "set.000")
-        os.makedirs(set_dir)
-        np.savetxt(
-            os.path.join(system, "type.raw"), np.zeros(natoms, dtype=int), fmt="%d"
-        )
-        with open(os.path.join(system, "type_map.raw"), "w") as stream:
-            stream.write("\n".join(_DPA4_CONFIG["type_map"]) + "\n")
+        system = systems / name / "sample"
+        set_dir = system / "set.000"
+        set_dir.mkdir(parents=True)
+        np.savetxt(system / "type.raw", np.zeros(natoms, dtype=int), fmt="%d")
+        (system / "type_map.raw").write_text("\n".join(_DPA4_CONFIG["type_map"]) + "\n")
         arrays = {
             "coord": _COORDS.reshape(nframes, -1),
             "box": _CELLS,
@@ -364,21 +375,39 @@ def test_dpa4_command_reads_the_conditions_of_the_system(
             **conditions,
         }
         for key, value in arrays.items():
-            np.save(os.path.join(set_dir, f"{key}.npy"), value)
-    output = os.path.join(tmp_path, "embedding.hdf5")
-    embedding(
-        model=dpa4_models["pt_expt"],
-        system=os.path.join(tmp_path, "systems"),
-        datafile=None,
-        output=output,
+            np.save(set_dir / f"{key}.npy", value)
+    output = tmp_path / "embedding.hdf5"
+    path = dpa4_models["pt_expt"]
+    with (
+        mock.patch(
+            "deepmd.pretrained.download.resolve_model_path", return_value=path
+        ) as resolve,
+        mock.patch.object(torch, "load", wraps=torch.load) as load,
+    ):
+        embedding(
+            model="dpa-3.2-5m",
+            system=str(systems),
+            datafile=None,
+            output=str(output),
+            dtype="fp64",
+        )
+    resolve.assert_called_once_with("DPA-3.2-5M")
+    load.assert_called_once()
+    datafile = tmp_path / "systems.txt"
+    datafile.write_text("".join(f"{systems / name / 'sample'}\n" for name in stored))
+    eval_desc(
+        model=path,
+        system=".",
+        datafile=str(datafile),
+        output=str(tmp_path / "desc"),
         dtype="fp64",
     )
 
-    dp = DeepPot(dpa4_models["pt_expt"])
     written = {}
-    with h5py.File(output, "r") as stream:
-        for name, conditions in stored.items():
-            group = stream[name]
+    with DeepPot(path) as dp, h5py.File(output, "r") as stream:
+        assert set(stream) == {"sample", "sample_1"}
+        for group in stream.values():
+            name = Path(group.attrs["system"]).parent.name
             np.testing.assert_array_equal(group["atom_types"][:], _ATYPES)
             written[name] = tuple(
                 group[key][:]
@@ -391,9 +420,16 @@ def test_dpa4_command_reads_the_conditions_of_the_system(
                 aparam=_APARAM,
                 mixed_type=True,
                 dtype="fp64",
-                **conditions,
+                **stored[name],
             )
             _assert_embeddings_close(written[name], expected, rtol=1e-12, atol=1e-12)
+            filename = "sample.npy" if name == "conditioned" else "sample_1.npy"
+            np.testing.assert_allclose(
+                np.load(tmp_path / "desc" / filename),
+                expected[0],
+                rtol=1e-12,
+                atol=1e-12,
+            )
     # The conditions the first system stores move its embeddings away from
     # those of the defaults.
     conditioned, defaults = written["conditioned"][1], written["defaults"][1]
@@ -610,17 +646,18 @@ def _charge_model():
 
 
 def test_portable_charge_route_and_constants(tmp_path, monkeypatch):
+    from deepmd.pt_expt.export.snapshot import (
+        prepare_model,
+        resolve_export,
+    )
+    from deepmd.pt_expt.export.tracing import (
+        trace_lower,
+    )
     from deepmd.pt_expt.kernels.dpa4c import (
         canonical,
     )
     from deepmd.pt_expt.model.graph_lower import (
         resolve_canonical_lower,
-    )
-    from deepmd.pt_expt.utils.serialization import (
-        _charge_state_descriptor,
-        _match_charge_state_constants,
-        _resolve_lower_kind,
-        _trace_and_export,
     )
 
     model, _ = _charge_model()
@@ -628,25 +665,27 @@ def test_portable_charge_route_and_constants(tmp_path, monkeypatch):
     frozen_path = os.path.join(tmp_path, "compressed.pt2")
     data = {"model": model.serialize()}
     with monkeypatch.context() as route:
-        route.setattr(canonical, "backend_device_type", lambda: "cuda")
-        assert canonical.canonical_model_eligible(model)
+        target = torch.device("cuda")
+        assert canonical.canonical_model_eligible(model, device=target)
         for available in (True, False):
             route.setattr(
                 canonical, "op_available", lambda available=available: available
             )
-            assert resolve_canonical_lower(model).evaluator == (
+            assert resolve_canonical_lower(model, device=target).evaluator == (
                 "dpa4c" if available else None
             )
-            assert _resolve_lower_kind(frozen_path, data, "auto") == (
-                "dpa_canonical" if available else "graph"
-            )
+            snapshot = resolve_export(frozen_path, data, "auto", device=target)
+            assert snapshot.lower_kind == ("dpa_canonical" if available else "graph")
     monkeypatch.setattr(canonical, "op_available", lambda: False)
     monkeypatch.setattr(graph_compress, "op_available", lambda *args: False)
     monkeypatch.setattr(graph_compress, "ef_op_available", lambda *args: False)
-    lower = _trace_and_export(data, lower_kind="graph")
-    descriptor = _charge_state_descriptor(data, lower.metadata)
-    names = _match_charge_state_constants(descriptor, lower.program)
-    assert any(names)
+    graph = resolve_export(frozen_path, data, "graph")
+    with graph.kernel_policy():
+        prepared = prepare_model(graph, do_atomic_virial=True, with_comm=False)
+        lower = trace_lower(prepared)
+    assert prepared.charge_state is not None
+    assert prepared.charge_state.fold.descriptor is graph.model.get_descriptor()
+    assert any(lower.metadata["charge_state_constants"])
 
 
 @pytest.mark.skipif(

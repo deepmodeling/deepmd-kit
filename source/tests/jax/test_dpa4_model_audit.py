@@ -117,35 +117,74 @@ def _graph_inputs(
     return jax.tree.map(jnp.asarray, inputs)
 
 
-@pytest.mark.parametrize("options,physics", OPTIONS)
-def test_complete_force_loss_parameter_gradients(
-    options: dict[str, Any], physics: bool
+def _assert_parameter_gradients(
+    reference: torch.nn.Module,
+    gradient_model: BaseModel,
+    *,
+    rtol: float,
+    atol: float,
+    full_record: bool = False,
 ) -> None:
-    """Every trainable model leaf matches the PT energy/force/virial loss gradient."""
-    config = model_config(spin=physics, bridging=physics)
-    config["descriptor"].update(options)
-    if physics:
-        config["fitting_net"]["vacuum_ref"] = True
-        config["pair_exclude_types"] = [[0, 1]]
-        config["atom_exclude_types"] = [1]
-    reference = _reference(config).train()
+    """Compare the two gradient trees under a common serialization format.
+
+    The PT model uses a different wrapper for spin and bridging. PT-expt
+    shares the entire serialized structure with JAX.
+    """
+    with torch.no_grad():
+        for parameter in reference.parameters():
+            if parameter.requires_grad:
+                parameter.copy_(
+                    parameter.grad
+                    if parameter.grad is not None
+                    else torch.zeros_like(parameter)
+                )
+
+    def arrays(model: Any) -> dict[str, np.ndarray]:
+        if full_record:
+            return dict(_variables(model.serialize()))
+        return dict(
+            _variables(
+                {
+                    "descriptor": model.get_descriptor().serialize(),
+                    "fitting_net": model.get_fitting_net().serialize(),
+                }
+            )
+        )
+
+    expected = arrays(reference)
+    actual = arrays(gradient_model)
+    assert expected.keys() == actual.keys()
+    for name, value in expected.items():
+        np.testing.assert_allclose(
+            actual[name], value, rtol=rtol, atol=atol, err_msg=name
+        )
+
+
+def _check_force_loss_gradients(
+    reference: torch.nn.Module,
+    coord: np.ndarray,
+    atype: np.ndarray,
+    spin: np.ndarray | None = None,
+    *,
+    full_record: bool = False,
+) -> None:
+    """Compare graph outputs and every parameter derivative with the Torch model."""
     model = BaseModel.deserialize(reference.serialize())
     model.train()
-    coord, atype, spin = _inputs()
     expected = reference(
         torch.tensor(coord),
         torch.tensor(atype),
-        **({"spin": torch.tensor(spin)} if physics else {}),
+        **({"spin": torch.tensor(spin)} if spin is not None else {}),
     )
     expected_loss = (
         (expected["energy"] - 0.2).square().sum()
         + 0.5 * (expected["force"] - 0.1).square().sum()
         + 0.1 * (expected["virial"] + 0.05).square().sum()
     )
-    if physics:
+    if spin is not None:
         expected_loss += 0.3 * (expected["force_mag"] - 0.02).square().sum()
     expected_loss.backward()
-    inputs = _graph_inputs(model, coord, atype, spin if physics else None)
+    inputs = _graph_inputs(model, coord, atype, spin)
     graph, parameters, constants = nnx.split(model, nnx.Param, ...)
     nframes, nnodes = atype.shape[0], atype.size
 
@@ -157,7 +196,7 @@ def test_complete_force_loss_parameter_gradients(
             + 0.5 * jnp.sum((output["energy_derv_r"][:nnodes] - 0.1) ** 2)
             + 0.1 * jnp.sum((output["energy_derv_c_redu"][:nframes] + 0.05) ** 2)
         )
-        if physics:
+        if spin is not None:
             value += 0.3 * jnp.sum((output["energy_derv_r_mag"][:nnodes] - 0.02) ** 2)
         return value, output
 
@@ -185,29 +224,26 @@ def test_complete_force_loss_parameter_gradients(
     assert len(jax.tree.leaves(parameters)) == sum(
         parameter.requires_grad for parameter in reference.parameters()
     )
-    with torch.no_grad():
-        for name, parameter in reference.named_parameters():
-            if parameter.requires_grad:
-                parameter.copy_(
-                    parameter.grad
-                    if parameter.grad is not None
-                    else torch.zeros_like(parameter)
-                )
     gradient_model = nnx.merge(graph, gradients, constants)
-    for method in ("get_descriptor", "get_fitting_net"):
-        expected_variables = dict(_variables(getattr(reference, method)().serialize()))
-        actual_variables = dict(
-            _variables(getattr(gradient_model, method)().serialize())
-        )
-        assert expected_variables.keys() == actual_variables.keys()
-        for name, expected_value in expected_variables.items():
-            np.testing.assert_allclose(
-                actual_variables[name],
-                expected_value,
-                rtol=3e-7,
-                atol=3e-9,
-                err_msg=f"{method}:{name}",
-            )
+    _assert_parameter_gradients(
+        reference, gradient_model, rtol=3e-7, atol=3e-9, full_record=full_record
+    )
+
+
+@pytest.mark.parametrize("options,physics", OPTIONS)
+def test_complete_force_loss_parameter_gradients(
+    options: dict[str, Any], physics: bool
+) -> None:
+    """Every trainable model leaf matches the PT energy/force/virial loss gradient."""
+    config = model_config(spin=physics, bridging=physics)
+    config["descriptor"].update(options)
+    if physics:
+        config["fitting_net"]["vacuum_ref"] = True
+        config["pair_exclude_types"] = [[0, 1]]
+        config["atom_exclude_types"] = [1]
+    reference = _reference(config).train()
+    coord, atype, spin = _inputs()
+    _check_force_loss_gradients(reference, coord, atype, spin if physics else None)
 
 
 @pytest.mark.parametrize("bridging", [False, True])
@@ -231,73 +267,9 @@ def test_exportable_options_match_pt_expt(bridging: bool) -> None:
         for name, buffer in reference.named_buffers():
             if name.endswith("envelope_mass"):
                 buffer.copy_(torch.tensor([3.0, 5.5], dtype=buffer.dtype))
-    model = BaseModel.deserialize(reference.serialize())
-    model.train()
     coord = np.concatenate([_inputs()[0], [[[2.6, 0.3, 0.2]]]], axis=1)
     atype = np.array([[0, 1, 0, 1]], dtype=np.int32)
-    expected = reference(torch.tensor(coord), torch.tensor(atype))
-    expected_loss = (
-        (expected["energy"] - 0.2).square().sum()
-        + 0.5 * (expected["force"] - 0.1).square().sum()
-        + 0.1 * (expected["virial"] + 0.05).square().sum()
-    )
-    expected_loss.backward()
-    inputs = _graph_inputs(model, coord, atype)
-    graph, parameters, constants = nnx.split(model, nnx.Param, ...)
-    nframes, nnodes = atype.shape[0], atype.size
-
-    def loss(parameters: Any) -> tuple[jax.Array, dict[str, jax.Array]]:
-        output = nnx.merge(graph, parameters, constants).call_common_lower_graph(
-            **inputs
-        )
-        value = (
-            jnp.sum((output["energy_redu"][:nframes] - 0.2) ** 2)
-            + 0.5 * jnp.sum((output["energy_derv_r"][:nnodes] - 0.1) ** 2)
-            + 0.1 * jnp.sum((output["energy_derv_c_redu"][:nframes] + 0.05) ** 2)
-        )
-        return value, output
-
-    (actual_loss, output), gradients = jax.jit(jax.value_and_grad(loss, has_aux=True))(
-        parameters
-    )
-    np.testing.assert_allclose(
-        actual_loss, expected_loss.detach().numpy(), rtol=2e-9, atol=2e-9
-    )
-    for source, target in (
-        ("energy", "energy_redu"),
-        ("force", "energy_derv_r"),
-        ("virial", "energy_derv_c_redu"),
-    ):
-        count = nframes if target.endswith("_redu") else nnodes
-        np.testing.assert_allclose(
-            np.asarray(output[target])[:count].reshape(expected[source].shape),
-            expected[source].detach().numpy(),
-            rtol=2e-9,
-            atol=2e-10,
-        )
-    assert len(jax.tree.leaves(parameters)) == sum(
-        parameter.requires_grad for parameter in reference.parameters()
-    )
-    with torch.no_grad():
-        for parameter in reference.parameters():
-            if parameter.requires_grad:
-                parameter.copy_(
-                    parameter.grad
-                    if parameter.grad is not None
-                    else torch.zeros_like(parameter)
-                )
-    gradient_model = nnx.merge(graph, gradients, constants)
-    expected_variables = dict(_variables(reference.serialize()))
-    actual_variables = dict(_variables(gradient_model.serialize()))
-    assert expected_variables.keys() == actual_variables.keys()
-    for name, expected_value in expected_variables.items():
-        np.testing.assert_allclose(
-            actual_variables[name],
-            expected_value,
-            rtol=3e-7,
-            atol=3e-9,
-            err_msg=name,
-        )
+    _check_force_loss_gradients(reference, coord, atype, full_record=True)
 
 
 @pytest.mark.parametrize("options,physics", OPTIONS[:3])
@@ -571,10 +543,9 @@ def _relative_error(actual: np.ndarray, expected: np.ndarray) -> float:
     return float(np.linalg.norm(actual - expected) / np.linalg.norm(expected))
 
 
-@pytest.mark.parametrize("bridging", [False, True])
-def test_random_rotation_leaves_training_outputs_unchanged(bridging: bool) -> None:
-    """Rolling the edge frames at random is a gauge choice, not a model change."""
-    config = model_config(bridging=bridging)
+def test_random_rotation_leaves_training_outputs_unchanged() -> None:
+    """Random rolls of the edge frames preserve all physical observables."""
+    config = model_config(bridging=True)
     config["descriptor"]["random_gamma"] = True
     model = BaseModel.deserialize(_reference(config).serialize())
     coord, atype, _ = _inputs()

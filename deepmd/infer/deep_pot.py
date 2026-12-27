@@ -225,7 +225,13 @@ class DeepPot(DeepEval):
 
         energy = results["energy_redu"].reshape(nframes, 1)
         force = results["energy_derv_r"].reshape(nframes, natoms, 3)
-        virial = results["energy_derv_c_redu"].reshape(nframes, 9)
+        # A calculator may defer lattice derivatives until a stress request.
+        # The public energy evaluation always includes the frame virial.
+        virial = (
+            results["energy_derv_c_redu"].reshape(nframes, 9)
+            if "energy_derv_c_redu" in results or kwargs.get("_request_virial", True)
+            else None
+        )
 
         if atomic:
             if self.get_ntypes_spin() > 0:

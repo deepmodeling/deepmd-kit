@@ -43,6 +43,10 @@ using CanonicalForceFold = CanonicalBinding<bool>;
 // whose -1 entries certify receivers with only owned candidate sources.
 using CanonicalInterior = CanonicalBinding<std::int32_t>;
 
+// A transient batch can report its peak workspace fraction to the caller.
+// Zero means no estimate. A full budget discourages further batch growth.
+using CanonicalWorkspaceFraction = CanonicalBinding<double*>;
+
 // One collective vote covers an attempted evaluation. Eager paths can
 // validate before exchanging rows. A graph replay leaves the vote to its
 // producer, which commits the buffered outputs only after all ranks agree.

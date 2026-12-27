@@ -26,18 +26,16 @@ Do not add a backend flag merely from the assumed model family.
 
 ## DPA4/SeZM
 
-DPA4/SeZM supports Python evaluation from its `.pt` checkpoint, but a `.pt2`
-archive is the normal frozen deployment artifact. First read
-`dpa4-freeze-policy.md`; choose and record the freeze-time inference environment
-instead of inheriting unknown shell values. Then freeze with:
+Evaluate a DPA4/SeZM checkpoint directly or [choose the export settings](dpa4-freeze-policy.md)
+and freeze it for repeated inference. For a PyTorch Exportable checkpoint, run
 
 ```bash
-dp --pt freeze -c model.ckpt.pt -o frozen_model
+dp --pt-expt freeze -c model.ckpt.pt -o frozen_model.pt2
 ```
 
-The command writes `frozen_model.pt2` for a detected DPA4/SeZM checkpoint.
-For a multi-task checkpoint, select the head during export with
-`--head SELECTED_BRANCH`; the resulting `.pt2` is already single-head.
+For a single-precision PyTorch DPA4/SeZM energy checkpoint without spin or
+zone bridging, run `dp --pt freeze` with the same arguments. For a multi-task
+checkpoint, add `--head SELECTED_BRANCH` to export only the selected branch.
 Evaluate the archive with:
 
 ```python
@@ -53,33 +51,25 @@ For labeled data:
 dp test -m frozen_model.pt2 -s /path/to/system -n 30
 ```
 
-`DeepPot.eval` on DPA4/SeZM `.pt2` archives is covered for energy, force,
-virial, and atomic energy. Atomic virial is available only when the archive
-metadata reports `do_atomic_virial=true`; the ordinary non-spin
-`dp --pt freeze` route enables it, but specialized spin or conversion routes
-may not. `dp test` uses the same model dispatch. Both require an installed
-DeePMD-kit/PyTorch runtime compatible with the compiled archive.
+For a DPA4/SeZM energy model, `DeepPot.eval` returns energy, forces and
+virial. Pass `atomic=True` to include per-atom energies and virials.
+Use a DeePMD-kit and PyTorch installation compatible with the compiled
+archive for both `DeepPot` and `dp test`.
 
 Check that `atype` follows the model `type_map` and that coordinates/cells use
 the units and shapes documented by `DeepPot`.
 
 ## Descriptors and DPA4 embeddings
 
-Descriptor evaluation is conditional for `.pt2`. It requires an archive that
-contains the serialized `model.json`; metadata-only archives can run the main
-`DeepPot.eval` path but raise `NotImplementedError` for `eval_descriptor`.
-In particular, do not run `dp eval-desc` on a DPA4 `.pt2` produced by the
-`dp --pt freeze` command above, because that export is metadata-only. Use a
-supported checkpoint or verify the archive contents and backend first.
-
-DPA4 additionally exposes model embeddings from a training checkpoint:
+For a DPA4 energy model without spin, use the training checkpoint or a
+`.pt2` file from either freeze command with `dp eval-desc` or `dp embed`.
+If an archive lacks the model weights, use the training checkpoint.
 
 ```bash
 dp embed -m model.ckpt.pt -s /path/to/system -o embedding.hdf5
 ```
 
-`dp embed` supports the DPA4/SeZM `.pt` checkpoint and does not support `.pt2`.
-For a multi-task checkpoint, preserve the selected head explicitly:
+For a multi-task checkpoint, select the branch explicitly.
 
 ```bash
 dp embed -m model.ckpt.pt -s /path/to/system -o embedding.hdf5 --head SELECTED_BRANCH

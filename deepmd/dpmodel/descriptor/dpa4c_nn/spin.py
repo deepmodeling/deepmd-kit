@@ -102,7 +102,7 @@ from deepmd.dpmodel.descriptor.dpa4c_nn.utils import (
     half_gram,
     half_gram_layout,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.utils.version import (

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import functools
+import dataclasses
 import math
 from collections.abc import (
     Callable,
@@ -10,13 +10,25 @@ from typing import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         NeighborGraph,
     )
 
 import array_api_compat
 import numpy as np
 
+from deepmd.config.output_bias import (
+    check_preset_out_bias,
+    normalize_preset_out_bias,
+    preset_out_bias_rows,
+    recover_nonfinite_preset_bias,
+    remap_preset_out_bias,
+)
+from deepmd.config.type_map import (
+    get_index_between_two_maps,
+    map_atom_exclude_types,
+    map_pair_exclude_types,
+)
 from deepmd.dpmodel.array_api import (
     Array,
     xp_take_first_n,
@@ -25,34 +37,22 @@ from deepmd.dpmodel.common import (
     NativeOP,
     to_numpy_array,
 )
+from deepmd.dpmodel.neighbor.exclusions import (
+    AtomExcludeMask,
+    PairExcludeMask,
+)
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     OutputVariableDef,
 )
-from deepmd.dpmodel.utils import (
-    AtomExcludeMask,
-    PairExcludeMask,
+from deepmd.dpmodel.stats.output import (
+    get_redu_stat_scanner,
 )
 from deepmd.env import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
-from deepmd.utils.finetune import (
-    get_index_between_two_maps,
-    map_atom_exclude_types,
-    map_pair_exclude_types,
-)
-from deepmd.utils.out_stat import (
-    get_redu_stat_scanner,
-)
 from deepmd.utils.path import (
     DPPath,
-)
-from deepmd.utils.preset_out_bias import (
-    check_preset_out_bias,
-    normalize_preset_out_bias,
-    preset_out_bias_rows,
-    recover_nonfinite_preset_bias,
-    remap_preset_out_bias,
 )
 
 from .make_base_atomic_model import (
@@ -112,7 +112,7 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         preset_observed_type
             User-specified observed types that take highest priority.
         """
-        from deepmd.dpmodel.utils.stat import (
+        from deepmd.dpmodel.stats.bias import (
             _restore_observed_type_from_file,
             _save_observed_type_to_file,
             collect_observed_types,
@@ -184,6 +184,15 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         """Fold the vacuum reference into the fitting bias; nothing to fold without a fitting network."""
         return
 
+    def compression_feature_error(self) -> str | None:
+        """Return the first feature requirement that compression cannot satisfy."""
+        return None
+
+    def check_compression_features(self) -> None:
+        """Check the feature requirements of every term before building tables."""
+        if (reason := self.compression_feature_error()) is not None:
+            raise NotImplementedError(reason)
+
     def has_default_fparam(self) -> bool:
         """Check if the model has default frame parameters."""
         return False
@@ -191,6 +200,15 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
     def requires_full_neighbor_list(self) -> bool:
         """Whether evaluation requires every neighbor inside the cutoff."""
         return False
+
+    def check_nlist_lower(self) -> None:
+        """Reject bounded neighbor lists before constructing or consuming one."""
+        if self.requires_full_neighbor_list():
+            raise NotImplementedError(
+                "This model requires a full neighbor list on the NeighborGraph "
+                "lower. The legacy nlist lower and an external neighbor_list "
+                "can truncate neighbors inside the cutoff."
+            )
 
     def uses_graph_lower(self) -> bool:
         """Returns whether this atomic model supports the NeighborGraph lower.
@@ -226,6 +244,11 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         """
         return None
 
+    @property
+    def requires_global_count(self) -> bool:
+        """Whether an intensive term consumes the physical frame size."""
+        return False
+
     def has_long_range(self) -> bool:
         """Whether the atomic energy carries a long-range module beside a fitting.
 
@@ -242,7 +265,7 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         Generic capability (concrete default: none) in the sense of
         :meth:`uses_graph_lower`: a long-range module, whose interaction has no
         cutoff, declares the topology it is evaluated on (see
-        :func:`~deepmd.dpmodel.utils.neighbor_graph.build_topologies`), and
+        :func:`~deepmd.dpmodel.neighbor.graph.build_topologies`), and
         every caller of the graph forward builds what is declared.
         """
         return ()
@@ -275,7 +298,7 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         with a cell, pair interactions carry placeholders while reciprocal
         topologies are built with :meth:`topology_params`.
         """
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_topologies,
         )
 
@@ -469,25 +492,22 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         aparam: Array | None = None,
         comm_dict: dict | None = None,
         charge_spin: Array | None = None,
+        *,
+        embedding_output: str | None = None,
+        node_mask: Array | None = None,
     ) -> dict[str, Array]:
-        """Common interface for atomic inference.
-
-        This method accept extended coordinates, extended atom typs, neighbor list,
-        and predict the atomic contribution of the fit property.
+        """Evaluate site predictions or features on a bounded neighbor list.
 
         Parameters
         ----------
         extended_coord
             extended coordinates, shape: nf x (nall x 3)
         extended_atype
-            extended atom typs, shape: nf x nall
-            for a type < 0 indicating the atomic is virtual.
+            Extended atom types with shape (nf, nall). Negative types are
+            padded sites.
         nlist
-            neighbor list, shape: nf x nloc x nsel. CONTRACT: model-level
-            ``pair_exclude_types`` is already folded in (excluded entries are
-            ``-1``) — exclusion is a nlist-BUILD transform (decision #18/A4)
-            applied by the NeighborList builders (Python) or
-            ``applyPairExclusionNlist`` (C++ ingestion), never re-applied here.
+            Neighbor list with shape (nf, nloc, nsel). The neighbor builder
+            marks model-level excluded pairs and unused slots with -1.
         mapping
             extended to local index mapping, shape: nf x nall
         fparam
@@ -497,42 +517,62 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         comm_dict
             MPI communication metadata for parallel inference. ``None`` for
             non-parallel inference (default).
+        charge_spin
+            Frame-level charge and spin conditions.
+        embedding_output
+            Select the descriptor, atomic feature or all embeddings instead
+            of predictions for an atomic model with a learned descriptor.
+        node_mask
+            Sites counted by an enclosing model in the structural feature,
+            with shape (nf, nloc). A site must also pass this model's mask.
 
         Returns
         -------
         ret_dict
-            dict of output atomic properties.
-            should implement the definition of `fitting_output_def`.
-            ret_dict["mask"] of shape nf x nloc will be provided.
-            ret_dict["mask"][ff,ii] == 1 indicating the ii-th atom of the ff-th frame is real.
-            ret_dict["mask"][ff,ii] == 0 indicating the ii-th atom of the ff-th frame is virtual.
+            Atomic predictions and a validity mask with shape (nf, nloc),
+            or the requested features. Padded sites have zero features.
+            Excluded atoms retain their features but do not contribute to
+            the structural sum.
 
         """
         xp = array_api_compat.array_namespace(extended_coord, extended_atype, nlist)
         _, nloc, _ = nlist.shape
         atype = xp_take_first_n(extended_atype, 1, nloc)
-        # NOTE: model-level ``pair_exclude_types`` is NOT applied here. It is a
-        # nlist-BUILD transform (decision #18/A4, same as the graph route):
-        # already folded into the nlist by the NeighborList builders (Python)
-        # or ``applyPairExclusionNlist`` (C++ ingestion); this method consumes
-        # a pre-excluded nlist.  Fail-safe (eager only): guard against a caller
-        # that skipped the build seam, which would silently INCLUDE excluded
-        # pairs (fail-open).
         self._assert_nlist_pair_excluded(nlist, extended_atype)
 
         ext_atom_mask = self.make_atom_mask(extended_atype)
+        atom_mask = xp_take_first_n(ext_atom_mask, 1, nloc)
+        safe_atype = xp.where(ext_atom_mask, extended_atype, 0)
+        embedding: dict[str, Any] = {}
+        if embedding_output is not None:
+            embedding["embedding_output"] = embedding_output
+            if embedding_output == "all":
+                counted = atom_mask if node_mask is None else atom_mask & node_mask
+                embedding["node_mask"] = self._exclude_atoms(
+                    counted, xp_take_first_n(safe_atype, 1, nloc)
+                )
         ret_dict = self.forward_atomic(
             extended_coord,
-            xp.where(ext_atom_mask, extended_atype, 0),
+            safe_atype,
             nlist,
             mapping=mapping,
             fparam=fparam,
             aparam=aparam,
             comm_dict=comm_dict,
             charge_spin=charge_spin,
+            **embedding,
         )
-        atom_mask = xp_take_first_n(ext_atom_mask, 1, nloc)
+        if embedding_output is not None:
+            return self._mask_embeddings(ret_dict, atom_mask)
         return self._finalize_atomic_ret(ret_dict, atom_mask, atype)
+
+    def _exclude_atoms(self, mask: Array, safe_atype: Array) -> Array:
+        """Count only non-excluded sites among the real, owned atoms."""
+        if self.atom_excl is None:
+            return mask
+        xp = array_api_compat.array_namespace(mask)
+        keep = self.atom_excl.build_type_exclude_mask(safe_atype)
+        return xp.logical_and(mask, xp.astype(keep, xp.bool, copy=False))
 
     def _prepare_graph_nodes(
         self,
@@ -548,7 +588,7 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         atype_clamped = xp.where(atom_mask, atype, xp.zeros_like(atype))
         output_mask = atom_mask
         if n_local is not None:
-            from deepmd.dpmodel.utils.neighbor_graph import (
+            from deepmd.dpmodel.neighbor.graph import (
                 node_ownership_mask,
             )
 
@@ -557,12 +597,28 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
                 n_local,
                 atype.shape[0],
             )
-        if self.atom_excl is not None:
-            output_mask = xp.logical_and(
-                output_mask,
-                self.atom_excl.build_type_exclude_mask(atype_clamped),
-            )
-        return atype_clamped, output_mask
+        return atype_clamped, self._exclude_atoms(output_mask, atype_clamped)
+
+    def bind_frame_counts(
+        self, graph: "NeighborGraph", atype: Array
+    ) -> "NeighborGraph":
+        """Resolve intensive counts before clamping virtual types on the outer graph.
+
+        A positive global count takes precedence. Prefix differences count
+        real rows inside each owned interval, excluding padding and halos.
+        """
+        if not self.requires_global_count:
+            return graph
+        xp = array_api_compat.array_namespace(atype)
+        nodes = graph.n_node
+        owned = nodes if graph.n_local is None else graph.n_local
+        start = xp.cumulative_sum(nodes) - nodes
+        valid = xp.astype(atype >= 0, nodes.dtype)
+        prefix = xp.concat((xp.zeros_like(nodes[:1]), xp.cumulative_sum(valid)))
+        count = xp.take(prefix, start + owned, axis=0) - xp.take(prefix, start, axis=0)
+        if graph.n_global is not None:
+            count = xp.where(graph.n_global > 0, graph.n_global, count)
+        return dataclasses.replace(graph, n_global=count)
 
     def _prepare_graph_inputs(
         self,
@@ -582,7 +638,9 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             atype,
             graph.edge_vec,
         )
-        if node_mask is not None:
+        if node_mask is None:
+            graph = self.bind_frame_counts(graph, atype)
+        else:
             output_mask = output_mask & node_mask
         self._assert_graph_pair_excluded(graph, atype_clamped)
         return graph, atype_clamped, output_mask
@@ -672,6 +730,8 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         aparam: Array | None = None,
         charge_spin: Array | None = None,
         node_mask: Array | None = None,
+        *,
+        output: str = "all",
     ) -> dict[str, Array]:
         """Embeddings on the flat node axis, from a forward without derivatives.
 
@@ -698,6 +758,9 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             flat mask of the nodes an enclosing model counts (real, owned and
             not excluded there), combined with this model's own; ``None``
             imposes nothing further.
+        output
+            The node descriptor, the last hidden fitting activation
+            (``"atomic_feature"``), or ``"all"`` including their frame sum.
 
         Returns
         -------
@@ -708,7 +771,6 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             ``atomic_feature`` over the counted nodes of every frame, with
             shape (nf, h).
         """
-        xp = array_api_compat.array_namespace(graph.edge_vec)
         graph, atype_clamped, output_mask = self._prepare_graph_inputs(
             graph, atype, node_mask
         )
@@ -719,10 +781,17 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             fparam=fparam,
             aparam=aparam,
             charge_spin=charge_spin,
+            output=output,
         )
-        real = self.make_atom_mask(atype)[:, None]
+        return self._mask_embeddings(ret, self.make_atom_mask(atype))
+
+    @staticmethod
+    def _mask_embeddings(ret: dict[str, Array], real: Array) -> dict[str, Array]:
+        """Zero padded sites while retaining the features of excluded atoms."""
+        xp = array_api_compat.array_namespace(real)
         for key in ("descriptor", "atomic_feature"):
-            ret[key] = xp.where(real, ret[key], xp.zeros_like(ret[key]))
+            if key in ret:
+                ret[key] = xp.where(real[..., None], ret[key], xp.zeros_like(ret[key]))
         return ret
 
     def get_embedding_dim(self) -> int:
@@ -739,6 +808,8 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         fparam: Array | None = None,
         aparam: Array | None = None,
         charge_spin: Array | None = None,
+        *,
+        output: str = "all",
     ) -> dict[str, Array]:
         """Evaluate the embeddings of :meth:`forward_common_embedding_graph`.
 
@@ -760,6 +831,9 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             atomic parameter. N x nda
         charge_spin
             frame-level charge/spin conditioning.
+        output
+            The node descriptor, the last hidden fitting activation
+            (``"atomic_feature"``), or ``"all"`` including their frame sum.
 
         Returns
         -------
@@ -895,11 +969,7 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             xp.zeros_like(atype),
         )
         ret_dict = self.apply_out_stat(ret_dict, safe_atype)
-        if self.atom_excl is not None:
-            atom_mask = xp.logical_and(
-                atom_mask,
-                self.atom_excl.build_type_exclude_mask(safe_atype),
-            )
+        atom_mask = self._exclude_atoms(atom_mask, safe_atype)
         lead = atom_mask.shape  # (nf, nloc) dense | (N,) graph
         for kk in ret_dict.keys():
             out = ret_dict[kk]
@@ -1013,33 +1083,34 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             ``pair_exclude_types``, ``atom_exclude_types`` and default
             ``fparam`` on every sample dict when applicable.
         """
+        from deepmd.dpmodel.stats.samples import (
+            map_stat_sampler,
+        )
 
-        @functools.lru_cache
-        def wrapped_sampler() -> list[dict]:
-            sampled = sampled_func()
+        def prepare(sample: dict) -> dict:
+            # Child samplers inherit the composition's exclusions. Keep the
+            # shared rows unchanged so siblings can use independent masks.
+            row = sample.copy()
             if self.pair_excl is not None:
-                pair_exclude_types = self.pair_excl.get_exclude_types()
-                for sample in sampled:
-                    sample["pair_exclude_types"] = list(pair_exclude_types)
+                row["pair_exclude_types"] = [
+                    *sample.get("pair_exclude_types", ()),
+                    *self.pair_excl.get_exclude_types(),
+                ]
             if self.atom_excl is not None:
-                atom_exclude_types = self.atom_excl.get_exclude_types()
-                for sample in sampled:
-                    sample["atom_exclude_types"] = list(atom_exclude_types)
-            # For systems where fparam is missing (find_fparam == 0),
-            # fill with default fparam if available and mark as found.
-            if self.has_default_fparam():
-                default_fparam = self.get_default_fparam()
-                if default_fparam is not None:
-                    default_fparam_np = np.array(default_fparam)
-                    for sample in sampled:
-                        if "find_fparam" in sample and not sample["find_fparam"]:
-                            nframe = sample["atype"].shape[0]
-                            sample["fparam"] = np.tile(
-                                default_fparam_np.reshape(1, -1), (nframe, 1)
-                            )
-                            sample["find_fparam"] = np.bool_(True)
-            return sampled
+                row["atom_exclude_types"] = [
+                    *sample.get("atom_exclude_types", ()),
+                    *self.atom_excl.get_exclude_types(),
+                ]
+            if self.has_default_fparam() and not row.get("find_fparam", True):
+                default = self.get_default_fparam()
+                if default is not None:
+                    row["fparam"] = np.tile(
+                        np.asarray(default).reshape(1, -1), (row["atype"].shape[0], 1)
+                    )
+                    row["find_fparam"] = np.bool_(True)
+            return row
 
+        wrapped_sampler = map_stat_sampler(sampled_func, prepare)
         # the full-data scanner, when the trainer attached one, is part of the
         # sampler contract and must survive wrapping
         wrapped_sampler.redu_stat_scanner = get_redu_stat_scanner(sampled_func)
@@ -1089,7 +1160,7 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             The elements that occur in the data; derived from the sample when
             not given.
         """
-        from deepmd.dpmodel.utils.stat import (
+        from deepmd.dpmodel.stats.bias import (
             collect_observed_types,
             compute_output_stats,
         )
@@ -1192,10 +1263,10 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         """
         import array_api_compat
 
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_neighbor_graph,
         )
-        from deepmd.dpmodel.utils.nlist import (
+        from deepmd.dpmodel.neighbor.nlist import (
             extend_input_and_build_neighbor_list,
         )
 
@@ -1275,6 +1346,7 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
                     for kk, vv in atomic_ret.items()
                 }
             else:
+                self.check_nlist_lower()
                 if spin is not None:
                     raise NotImplementedError(
                         "native-spin output-bias calibration requires the "

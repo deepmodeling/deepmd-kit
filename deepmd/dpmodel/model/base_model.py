@@ -9,13 +9,57 @@ from typing import (
     Any,
 )
 
-from deepmd.utils.data_system import (
+from deepmd.data.system import (
     DeepmdDataSystem,
+)
+from deepmd.dpmodel.descriptor.base_descriptor import (
+    BaseDescriptor,
+)
+from deepmd.dpmodel.model.model_factory import (
+    DPA4_TYPES,
+    model_type_for_fitting,
 )
 from deepmd.utils.plugin import (
     PluginVariant,
     make_plugin_registry,
 )
+
+
+def get_property_var_name(model: Any) -> str | None:
+    """Read optional property metadata from a live model or a frozen program."""
+    getter = getattr(model, "get_var_name", None)
+    if getter is None:
+        return None
+    try:
+        return getter()
+    except NotImplementedError:
+        return None
+
+
+def model_output_kind(model: Any) -> str:
+    """Identify the physical quantity declared by a model.
+
+    Plugins and serialized programs can describe their outputs through
+    ``model_output_type()`` alone. A property can have the same name as a
+    physical output, so its metadata takes precedence over fixed names.
+    """
+    kind = getattr(model, "output_kind", None)
+    if kind is not None:
+        return kind
+    if get_property_var_name(model) is not None:
+        return "property"
+    names = model.model_output_type()
+    for name, kind in (
+        ("energy", "ener"),
+        ("dos", "dos"),
+        ("dipole", "dipole"),
+        ("polar", "polar"),
+        ("polarizability", "polar"),
+        ("wfc", "wfc"),
+    ):
+        if name in names:
+            return kind
+    raise RuntimeError(f"Unknown model outputs {names!r}")
 
 
 def make_base_model() -> type[object]:
@@ -259,10 +303,14 @@ def make_base_model() -> type[object]:
             float
                 The minimum distance between two atoms
             """
-            # getting model type based on fitting type
+            # Training configurations use fitting_net. Portable records use
+            # fitting and are only interpreted by deserialize.
             model_type = local_jdata.get("type", "standard")
             if model_type == "standard":
-                model_type = local_jdata.get("fitting", {}).get("type", "ener")
+                fitting_type = local_jdata.get("fitting_net", {}).get("type", "ener")
+                model_type = model_type_for_fitting(fitting_type)
+            elif model_type in DPA4_TYPES and model_type not in cls.get_plugins():
+                model_type = "dpa4_ener"
             cls = cls.get_class_by_type(model_type)
             return cls.update_sel(train_data, type_map, local_jdata)
 
@@ -342,4 +390,4 @@ class BaseModel(make_base_model()):
         Backend-independent BaseModel class.
     """
 
-    pass
+    _descriptor_base = BaseDescriptor

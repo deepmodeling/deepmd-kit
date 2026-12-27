@@ -11,9 +11,9 @@ attention aggregation with one operator, and supersedes the Triton stages it
 covers while leaving the attention span to them.
 
 Two things are asserted: that each gate binds exactly the paths it owns, and
-that a training step through them reproduces the dense reference's loss and
-coordinate gradient. The gates are read at construction to decide the
-bindings, so every case builds its own descriptor.
+that the objective, forces and force-loss parameter gradients agree with the
+dense reference at initialization and after a training step. The gates are
+read at construction, so every case builds its own descriptor.
 """
 
 from __future__ import (
@@ -26,7 +26,7 @@ import torch
 
 try:
     # Loads ``libdeepmd_op_pt.so``, which registers the hand-written operators.
-    import deepmd.pt.cxx_op  # noqa: F401
+    import deepmd.pt_expt.runtime.cxx_op  # noqa: F401
 except ImportError:
     pass
 
@@ -64,8 +64,9 @@ from deepmd.pt_expt.kernels.triton.sezm.so2_value_path import (
 )
 from deepmd.pt_expt.kernels.utils import (
     cuda_train_enabled,
+    cuda_train_level,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
 
@@ -75,6 +76,10 @@ from ...common.test_mixins import (
 from ...dpa4_fixtures import (
     four_atom_spin_inputs,
     jitter_zero_arrays,
+)
+from ..kernels.conditioning import (
+    assert_conditioned,
+    deviations,
 )
 
 TRAIN_GATES = ("DP_TRITON_TRAIN", "DP_CUDA_TRAIN")
@@ -112,11 +117,21 @@ def _clear_gates(monkeypatch) -> None:
         monkeypatch.setenv(name, "0")
 
 
-@pytest.mark.parametrize("value", ["1", "true", "YES", "on"])
-def test_cuda_train_gate_accepts_shared_truthy_values(monkeypatch, value: str) -> None:
-    """The CUDA training gate accepts the module's common truthy vocabulary."""
-    monkeypatch.setenv("DP_CUDA_TRAIN", value)
-    assert cuda_train_enabled()
+def test_training_levels(monkeypatch: pytest.MonkeyPatch) -> None:
+    for raw, expected in (
+        ("off", 0),
+        ("1", 1),
+        ("true", 1),
+        ("YES", 1),
+        ("on", 1),
+        ("2", 2),
+    ):
+        monkeypatch.setenv("DP_CUDA_TRAIN", raw)
+        assert cuda_train_level() == expected
+        assert cuda_train_enabled() == (expected > 0)
+    monkeypatch.setenv("DP_CUDA_TRAIN", "3")
+    with pytest.raises(ValueError, match="DP_CUDA_TRAIN"):
+        cuda_train_level()
 
 
 @pytest.mark.parametrize(
@@ -149,8 +164,8 @@ def test_triton_mode_gate_binds_each_stage(
         # Triton is unavailable, so their binding follows the mode gates alone.
         assert (conv._rotate_to_local_fn is not None) is requested
         assert (conv._rotate_back_fn is not None) is requested
-        assert (conv._flash_atten_fn is not None) is requested
-        assert conv._flash_atten_trains is (requested and training)
+        assert (conv._flash_atten_fn is not None) is bool(infer_level)
+        assert (conv._flash_atten_train_fn is not None) is bool(train_level)
         # Segment softmax uses fp32 accumulation and preserves fp64 compute
         # through the descriptor's reference path.
         assert (conv._segment_softmax_fn is not None) is (
@@ -226,7 +241,7 @@ def test_cuda_train_gate_binds_the_value_stream(monkeypatch) -> None:
         # until the Triton gate asks for it.
         assert conv.triton_train_level == 0
         assert conv._segment_softmax_fn is None
-        assert conv._flash_atten_trains is False
+        assert conv._flash_atten_train_fn is None
 
 
 def test_cuda_triton_train_reuses_packed_wigner_runs(monkeypatch) -> None:
@@ -243,8 +258,8 @@ def test_cuda_triton_train_reuses_packed_wigner_runs(monkeypatch) -> None:
     for block in descriptor.blocks:
         conv = block.so2_conv
         assert conv._cuda_value_train is not None
-        assert conv._flash_atten_fn is not None
-        assert conv._flash_atten_trains
+        assert conv._flash_atten_fn is None
+        assert conv._flash_atten_train_fn is not None
 
     descriptor.cpu()
     assert not descriptor._packed_wigner_train
@@ -284,70 +299,100 @@ def test_grid_pair_train_follows_its_gate_and_slot_bound(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 class TestDPA4TrainPathParity(TestCaseSingleFrameWithNlist):
-    """Loss and coordinate gradient of a training step, fused against dense."""
+    """Compare fused and dense BF16 training against shared FP64 weights."""
 
     def setup_method(self) -> None:
         TestCaseSingleFrameWithNlist.setUp(self)
         self.device = env.DEVICE
 
-    def _inputs(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _step(self, descriptor: DescrptDPA4) -> dict[str, torch.Tensor]:
+        """Differentiate a force loss against a harmonic reference field."""
+        descriptor.zero_grad(set_to_none=True)
+        dtype = torch.float64 if descriptor.precision == "float64" else torch.float32
         coord = torch.tensor(
-            self.coord_ext, dtype=torch.float32, device=self.device, requires_grad=True
+            self.coord_ext, dtype=dtype, device=self.device, requires_grad=True
         )
         atype = torch.tensor(self.atype_ext, dtype=torch.int64, device=self.device)
         nlist = torch.tensor(self.nlist, dtype=torch.int64, device=self.device)
-        return coord, atype, nlist
-
-    def _step(self, descriptor: DescrptDPA4) -> tuple[np.ndarray, np.ndarray]:
-        """One training step: a scalar objective and its coordinate gradient.
-
-        The objective is second order in the descriptor output so that the
-        gradient exercises the same double-differentiation a force loss does,
-        which is what the operators' analytic second order serves.
-        """
-        coord, atype, nlist = self._inputs()
         output = descriptor(coord, atype, nlist)[0]
-        objective = (output**2).sum()
-        gradient = torch.autograd.grad(objective, coord)[0]
-        return (
-            objective.detach().cpu().numpy(),
-            gradient.detach().cpu().numpy(),
-        )
+        objective = output.square().sum()
+        force = -torch.autograd.grad(objective, coord, create_graph=True)[0]
+        # The zero-initialized residual projections give zero initial forces.
+        # A spatially varying target drives their gradients even at this point.
+        (force + coord.detach()).square().mean().backward()
+        return {
+            "objective": objective.detach(),
+            "force": force.detach(),
+            **{
+                name: p.grad
+                for name, p in descriptor.named_parameters()
+                if p.grad is not None
+            },
+        }
 
     @pytest.mark.parametrize("path", ["triton", "cuda", "cuda-triton"])
-    def test_training_step_matches_the_dense_path(self, monkeypatch, path) -> None:
-        if path in ("triton", "cuda-triton") and not SO2_VALUE_PATH_TRITON_AVAILABLE:
+    def test_training_step_matches_the_dense_path(
+        self, monkeypatch: pytest.MonkeyPatch, path: str
+    ) -> None:
+        if "triton" in path and not SO2_VALUE_PATH_TRITON_AVAILABLE:
             pytest.skip("Triton is unavailable")
-        if path in ("cuda", "cuda-triton") and not cuda_value_available():
+        if "cuda" in path and not cuda_value_available():
             pytest.skip("the DPA4 CUDA training operators are unavailable")
 
         _clear_gates(monkeypatch)
-        data = _make_descriptor(self.nt, self.sel_mix, self.rcut).serialize()
-        dense = DescrptDPA4.deserialize(data).to(self.device).train()
-        dense_objective, dense_gradient = self._step(dense)
+        args = (self.nt, self.sel_mix, self.rcut)
+        dense = _make_descriptor(*args).to(self.device).train()
+        gold = _make_descriptor(*args, precision="float64").to(self.device).train()
+        gold.use_amp = False
 
-        # The accelerated descriptor is deserialized from the same weights, so
-        # the two runs differ only in dispatch.
-        monkeypatch.setenv(
-            "DP_TRITON_TRAIN", "1" if path in ("triton", "cuda-triton") else "0"
-        )
-        monkeypatch.setenv(
-            "DP_CUDA_TRAIN", "1" if path in ("cuda", "cuda-triton") else "0"
-        )
-        fused = DescrptDPA4.deserialize(data).to(self.device).train()
-        conv = next(
-            module for module in fused.modules() if isinstance(module, SO2Convolution)
-        )
-        if path in ("cuda", "cuda-triton"):
-            assert conv._cuda_value_train is not None
-        if path in ("triton", "cuda-triton"):
-            assert conv._segment_softmax_fn is not None
-        fused_objective, fused_gradient = self._step(fused)
+        if "triton" in path:
+            monkeypatch.setenv("DP_TRITON_TRAIN", "1")
+        if "cuda" in path:
+            monkeypatch.setenv("DP_CUDA_TRAIN", "1")
+        fused = _make_descriptor(*args).to(self.device).train()
+        for block in fused.blocks:
+            if "cuda" in path:
+                assert block.so2_conv._cuda_value_train is not None
+            if "triton" in path:
+                assert block.so2_conv._segment_softmax_fn is not None
 
-        np.testing.assert_allclose(
-            fused_objective, dense_objective, rtol=2e-5, atol=2e-6
+        def compare_step() -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+            # Each comparison starts from identical weights so optimizer
+            # rounding cannot accumulate across the two evaluations.
+            gold.load_state_dict(dense.state_dict())
+            fused.load_state_dict(dense.state_dict())
+            truth = self._step(gold)
+            expected = self._step(dense)
+            actual = self._step(fused)
+            assert truth.keys() == expected.keys() == actual.keys()
+            assert_conditioned(
+                deviations(
+                    list(truth),
+                    list(truth.values()),
+                    [expected[name] for name in truth],
+                    [actual[name] for name in truth],
+                    factor=4.0,
+                    working_dtype=torch.bfloat16,
+                )
+            )
+            return expected, actual
+
+        expected, actual = compare_step()
+        torch.testing.assert_close(
+            actual["objective"], expected["objective"], rtol=2e-5, atol=2e-6
         )
-        np.testing.assert_allclose(fused_gradient, dense_gradient, rtol=2e-4, atol=2e-5)
+        torch.testing.assert_close(
+            actual["force"], expected["force"], rtol=2e-4, atol=2e-5
+        )
+
+        # One update opens the residual projections and carries force-loss
+        # gradients through the SO(2) mixing stack in both blocks.
+        torch.optim.SGD(dense.parameters(), lr=1e-3).step()
+        for result in compare_step():
+            assert result["force"].abs().max() > 1e-6
+            for index in range(len(dense.blocks)):
+                name = f"blocks.{index}.so2_conv.so2_linears.0.weight_m0"
+                assert torch.count_nonzero(result[name]) > 0, name
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")

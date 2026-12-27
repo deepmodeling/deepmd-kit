@@ -2,7 +2,7 @@
 """Correctness of the operator of the latent-charge long range.
 
 For non-periodic frames the CUDA kernel evaluates every pair in float32 from
-positions relative to the first node of each frame, carried as float32 head
+positions relative to the first valid node of each frame, carried as float32 head
 and tail, and sums in compensated float32 before a float64 reduction; the
 total-charge constraint and the per-frame reductions sum in float64 in a fixed
 order. It is held to the float64 evaluation over the explicit pairs, at a
@@ -34,7 +34,7 @@ from deepmd.dpmodel.long_range import (
 from deepmd.dpmodel.long_range.latent_charge import (
     PME_SPACING_FRACTION,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     mesh_dims_of_cells,
 )
 from deepmd.pt_expt.kernels.long_range import (
@@ -158,6 +158,9 @@ def test_matches_float64_pair_sum(
 ) -> None:
     """Every output agrees with the float64 pair sum."""
     system = _system(n_node, channels, padding, 7, 1.0e3)
+    if channels == 1:
+        # Distinct charged nodes at contact interact through the finite K(0).
+        system[0][2] = system[0][1]
     actual, expected = _evaluate(system, KERNELS[kernel_name](), channel)
     _assert_close(actual, expected)
     # Padding nodes join no frame.
@@ -400,8 +403,113 @@ def test_mesh_orders(order: int) -> None:
     """
     system = _system([40, 23], 2, 3, 5, -5.0)
     box = _cells(2, 9.0)
-    actual, expected = _evaluate(system, KERNELS["sog"](), 1, box, order, 0.7)
+    system[0][1].zero_()
+    kernel = KERNELS["sog"]()
+    actual, expected = _evaluate(system, kernel, 1, box, order, 0.7)
     _assert_close(actual, expected, 1e-5)
+    if order == 2:
+        # The linear spline uses the derivative of the interval to the right.
+        step = 1e-7
+        moved = system[0].clone()
+        moved[1, 0] += step
+        shifted = _reference_of((moved, *system[1:]), kernel, 1, box, order, 0.7)
+        derivative = (shifted[0] - expected[0]).sum() / step
+        torch.testing.assert_close(
+            -expected[2][1, 0].double(), derivative, rtol=2e-6, atol=1e-6
+        )
+
+
+@pytest.mark.parametrize(("order", "size"), [(None, 0), (2, 8), (5, 10), (5, 54)])
+def test_external_multipoles(order: int | None, size: int) -> None:
+    """Check both forms of the charge-dipole interaction by differentiating the energy."""
+    from deepmd.dpmodel.long_range.multipole import (
+        MultipoleOperator,
+    )
+    from deepmd.dpmodel.long_range.reciprocal import (
+        prepare_reciprocal,
+    )
+    from deepmd.dpmodel.neighbor.graph import (
+        ALL_PAIRS,
+        PME_MESH,
+        build_topologies,
+    )
+
+    coord, moments, valid, counts, _ = _system([9], 4, 0, 15, 0.0)
+    coord[2] = coord[1]
+    periodic = order is not None
+    spacing = 0.8
+    cell = _cells(1, 7.5) if periodic else None
+    if size == 54:
+        # Each reciprocal axis of this skew grid admits a factored transform.
+        cell = torch.tensor(
+            [[53.0, 0.0, 0.0, 3.0, 53.0, 0.0, -1.0, 2.0, 53.0]], dtype=torch.float64
+        )
+        spacing = 1.0
+    if order == 2:
+        # Fractional x is 1/8 on this skew cell. Rounding below the first
+        # knot selects the opposite linear-spline derivative.
+        cell = torch.tensor(
+            [[9.0, 0.0, 0.0, 5.0, 8.0, 0.0, 0.0, 0.0, 8.0]], dtype=torch.float64
+        )
+        coord[1] = coord.new_tensor([4.25, 5.0, 3.25])
+        spacing = 1.2
+    coord.requires_grad_()
+    source = moments.double().requires_grad_()
+    kernel = LESKernel(alpha=0.8, precision="float64").to(coord.device)
+    code, coefficient = kernel_operator_arguments(kernel)
+    frame = torch.zeros_like(valid, dtype=torch.int64)
+    topologies = build_topologies(
+        (ALL_PAIRS, PME_MESH),
+        coord,
+        counts,
+        None if cell is None else cell.to(coord.device),
+        valid,
+        atype=frame,
+        topology_params={PME_MESH: {"spacing": spacing}},
+    )
+    strain = coord.new_zeros((1, 3, 3), requires_grad=True)
+    topologies[PME_MESH].strain = strain
+    mesh = (
+        prepare_reciprocal(
+            topologies, "pme", frame, kernel, order=order, dipoles=True, node_mask=valid
+        )
+        if periodic
+        else None
+    )
+    operator = MultipoleOperator.prepare(
+        topologies[ALL_PAIRS], frame, kernel, source.dtype, mesh, valid
+    )
+
+    for left in (None, source.detach().roll(1, 0).requires_grad_()):
+        energy = operator.interaction(source, left)
+        if left is None:
+            energy = 0.5 * energy
+        inputs = [source if left is None else left, coord]
+        if periodic:
+            inputs.append(strain)
+        field, gradient, *stress = torch.autograd.grad(
+            energy.sum(), inputs, retain_graph=True
+        )
+        virial = -stress[0] if periodic else -gradient.mT @ coord
+        values, response, force, atom_virial, total = torch.ops.deepmd.multipole_sum(
+            coord.detach(),
+            source.detach(),
+            valid,
+            counts,
+            cell,
+            coefficient,
+            torch.zeros(1, dtype=torch.int64, device="cpu"),
+            code,
+            order or 5,
+            spacing,
+            None if left is None else left.detach(),
+        )
+        torch.testing.assert_close(
+            (values.flatten(), response, force, total.flatten(), atom_virial.sum(0)),
+            (energy, field, -gradient, virial.flatten(), virial.flatten()),
+            atol=2e-10,
+            rtol=2e-10,
+        )
 
 
 def test_cpu_mesh_self_energy_derivatives() -> None:
@@ -430,13 +538,14 @@ def test_cpu_mesh_self_energy_derivatives() -> None:
         assert torch.count_nonzero(value) == 0
 
 
-def test_mesh_stencil_wider_than_the_axis() -> None:
+@pytest.mark.parametrize("kernel_name", ["les", "sog"])
+def test_mesh_stencil_wider_than_the_axis(kernel_name: str) -> None:
     """A stencil wider than an axis of the mesh wraps around it more than once."""
     system = _system([12], 1, 0, 9, 0.0)
     box = _cells(1, 3.0)
     # Four points per axis, against eight of the stencil.
     assert mesh_dims_of_cells(box.numpy(), 1.0) == (4, 4, 4)
-    actual, expected = _evaluate(system, KERNELS["les"](), 0, box, 8, 1.0)
+    actual, expected = _evaluate(system, KERNELS[kernel_name](), 0, box, 8, 1.0)
     _assert_close(actual, expected, 1e-6)
 
 
@@ -446,6 +555,8 @@ def test_frame_without_charged_nodes(periodic: bool) -> None:
     n_node = [40, 6, 50]
     coord, charge, node_mask, n_node_t, total_charge = _system(n_node, 2, 0, 5, 0.0)
     node_mask[40:46] = False
+    coord[~node_mask] = torch.nan
+    charge[~node_mask] = torch.nan
     system = (coord, charge, node_mask, n_node_t, total_charge)
     box = _cells(3, 10.0) if periodic else None
     actual, expected = _evaluate(system, KERNELS["les"](), 0, box, 8, 0.6)

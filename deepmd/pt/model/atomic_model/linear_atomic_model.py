@@ -13,13 +13,16 @@ from deepmd.dpmodel import (
     FittingOutputDef,
     OutputVariableDef,
 )
-from deepmd.pt.utils import (
-    env,
+from deepmd.dpmodel.stats.env_mat import (
+    pair_exclusion_stat_path,
 )
 from deepmd.pt.utils.nlist import (
     build_multiple_neighbor_list,
     get_multiple_nlist_key,
     nlist_distinguish_types,
+)
+from deepmd.pt_expt.runtime import (
+    env,
 )
 from deepmd.utils.path import (
     DPPath,
@@ -610,10 +613,12 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             sampled_func, obs_stat_path, preset_observed_type
         )
 
+        wrapped_sampler = self._make_wrapped_sampler(sampled_func)
         for md in self.models:
+            pairs = [*self.pair_exclude_types, *md.pair_exclude_types]
             md.compute_or_load_stat(
-                sampled_func,
-                stat_file_path,
+                wrapped_sampler,
+                pair_exclusion_stat_path(stat_file_path, pairs),
                 compute_or_load_out_stat=False,
                 preset_observed_type=self._observed_type,
             )
@@ -623,7 +628,6 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             # should not share the same parameters
             stat_file_path /= " ".join(self.type_map)
 
-        wrapped_sampler = self._make_wrapped_sampler(sampled_func)
         self.compute_or_load_out_stat(wrapped_sampler, stat_file_path)
 
 

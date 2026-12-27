@@ -20,8 +20,8 @@
 #include <tuple>
 #include <vector>
 
-#include "../cpu/dispatch.h"
-#include "../cpu/partition.h"
+#include "cpu/dispatch.h"
+#include "cpu/partition.h"
 
 namespace deepmd_dpa4c_cpu {
 

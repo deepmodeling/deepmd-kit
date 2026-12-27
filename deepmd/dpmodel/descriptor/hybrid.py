@@ -14,6 +14,9 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.dpmodel.array_api import (
     Array,
 )
@@ -23,11 +26,8 @@ from deepmd.dpmodel.common import (
 from deepmd.dpmodel.descriptor.base_descriptor import (
     BaseDescriptor,
 )
-from deepmd.dpmodel.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     nlist_distinguish_types,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 from deepmd.utils.path import (
     DPPath,
@@ -61,6 +61,7 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
         The descriptor can be either an object or a dictionary.
     """
 
+    _descriptor_base = BaseDescriptor
     _descriptor_amp_context = staticmethod(nullcontext)
 
     def __init__(
@@ -103,8 +104,13 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
             ), (
                 f"number of atom types in {ii}th descriptor {self.descrpt_list[0].__class__.__name__} does not match others"
             )
-        # if hybrid sel is larger than sub sel, the nlist needs to be cut for each type
-        hybrid_sel = self.get_sel()
+        # A full-neighbor child has no finite selection width. Its parameters
+        # can be serialized without materializing any per-type slice indices.
+        if self.requires_full_neighbor_list():
+            self.nlist_cut_idx = None
+            self.sel_no_mixed_types = None
+            return
+        # If the hybrid selection is larger, slice each type for each child.
         nlist_cut_idx: list[Array] = []
         if self.mixed_types() and not all(
             descrpt.mixed_types() for descrpt in self.descrpt_list
@@ -464,6 +470,11 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
         Array, Array | None, Array | None, Array | None, Array | None, Array | None
     ]:
         """Evaluate every sub-descriptor and sum any additive site energies."""
+        if self.nlist_cut_idx is None:
+            raise NotImplementedError(
+                "A hybrid descriptor requiring a full neighbor list needs a "
+                "graph lower. Its per-type neighbor slices can truncate edges."
+            )
         xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)
         out_descriptor = []
         out_gr = []
@@ -520,7 +531,7 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
         train_data: DeepmdDataSystem,
         type_map: list[str] | None,
         local_jdata: dict,
-    ) -> tuple[Array, Array]:
+    ) -> tuple[dict, float | None]:
         """Update the selection and perform neighbor statistics.
 
         Parameters
@@ -539,18 +550,16 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
         float
             The minimum distance between two atoms
         """
-        local_jdata_cpy = local_jdata.copy()
-        new_list = []
-        min_nbor_dist = None
-        for sub_jdata in local_jdata["list"]:
-            new_sub_jdata, min_nbor_dist_ = BaseDescriptor.update_sel(
-                train_data, type_map, sub_jdata
+        children = []
+        distances = []
+        for child in local_jdata["list"]:
+            child, distance = cls._descriptor_base.update_sel(
+                train_data, type_map, child
             )
-            if min_nbor_dist_ is not None:
-                min_nbor_dist = min_nbor_dist_
-            new_list.append(new_sub_jdata)
-        local_jdata_cpy["list"] = new_list
-        return local_jdata_cpy, min_nbor_dist
+            if distance is not None:
+                distances.append(distance)
+            children.append(child)
+        return {**local_jdata, "list": children}, min(distances, default=None)
 
     def serialize(self) -> dict:
         return {

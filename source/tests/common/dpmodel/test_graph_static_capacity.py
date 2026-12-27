@@ -10,7 +10,7 @@ sees a fixed E.  Edge overflow must raise ValueError.
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     GraphLayout,
     build_neighbor_graph,
 )

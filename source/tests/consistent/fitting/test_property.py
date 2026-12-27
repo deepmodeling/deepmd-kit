@@ -36,14 +36,14 @@ if INSTALLED_PT:
     import torch
 
     from deepmd.pt.model.task.property import PropertyFittingNet as PropertyFittingPT
-    from deepmd.pt.utils.env import DEVICE as PT_DEVICE
+    from deepmd.pt_expt.runtime.env import DEVICE as PT_DEVICE
 else:
     PropertyFittingPT = object
 if INSTALLED_PT_EXPT:
     from deepmd.pt_expt.fitting.property_fitting import (
         PropertyFittingNet as PropertyFittingPTExpt,
     )
-    from deepmd.pt_expt.utils.env import DEVICE as PT_EXPT_DEVICE
+    from deepmd.pt_expt.runtime.env import DEVICE as PT_EXPT_DEVICE
 else:
     PropertyFittingPTExpt = None
 if INSTALLED_JAX:

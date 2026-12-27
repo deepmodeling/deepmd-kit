@@ -29,17 +29,17 @@ from deepmd.dpmodel.common import (
     PRECISION_DICT,
     to_numpy_array,
 )
-from deepmd.dpmodel.utils.expert_linear import (
+from deepmd.dpmodel.nn.expert_linear import (
     ExpertContainer,
     ExpertWeights,
     linear_with_experts,
     map_args,
 )
-from deepmd.dpmodel.utils.network import (
+from deepmd.dpmodel.nn.network import (
     NativeLayer,
     get_activation_fn,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.utils.version import (
@@ -235,7 +235,7 @@ class GLUFittingNet(ExpertContainer, NativeOP):
     experts
         Number of experts and of element increments ``(n_experts, n_elements)``
         of every layer (see
-        :class:`~deepmd.dpmodel.utils.expert_linear.ExpertWeights`); None
+        :class:`~deepmd.dpmodel.nn.expert_linear.ExpertWeights`); None
         builds plain layers. The network is then one unit of a route, whose
         caller enters the route and passes the rows of the layout.
     """

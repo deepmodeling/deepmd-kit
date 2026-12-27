@@ -126,7 +126,7 @@ TENSOR_SIZE = 3
 
 
 def _rnd_t(*shape):
-    """Create a random CPU tensor (device must be explicit to avoid default-device trap)."""
+    """Create a random CPU tensor."""
     return torch.tensor(RNG.standard_normal(shape), dtype=torch.float64, device="cpu")
 
 
@@ -785,12 +785,7 @@ class TestPTTensorLossGlobalGradAccum:
 
 
 class TestInjectAtomMask:
-    """Unit tests for TaskLoss._inject_atom_mask.
-
-    NOTE: source/tests/pt/__init__.py sets torch.set_default_device("cuda:9999999")
-    to catch tests that forget to specify device.  All tensor creations here
-    must pass device="cpu" explicitly.
-    """
+    """Unit tests for TaskLoss._inject_atom_mask."""
 
     def test_injects_mask_from_atype(self) -> None:
         """When model_pred has no mask, recover it from atype (<0 = ghost)."""

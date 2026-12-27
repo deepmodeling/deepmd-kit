@@ -488,8 +488,16 @@ SlabProfile detect_canonical_slab(const std::string& path) {
   SlabProfile profile;
   const bool complete =
       visit_pt2_json(path, false, [&](Part, const json& node) {
+        // The C API reports the graph layout and halo requirements. The
+        // archive also declares replica support and a full-frame count slot.
+        const auto enabled = [&](const char* name) {
+          const auto flag = node.find(name);
+          return flag != node.end() && flag->is_boolean() && flag->get<bool>();
+        };
         const auto slab = node.find("canonical_slab");
-        if (profile.hops || slab == node.end() || !slab->is_object()) {
+        if (profile.hops || slab == node.end() || !slab->is_object() ||
+            !enabled("graph_replicated_domain") ||
+            !enabled("graph_reads_n_global")) {
           return false;
         }
         auto extent = [&](const char* name) -> std::int64_t {

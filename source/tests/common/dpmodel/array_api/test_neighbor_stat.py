@@ -3,7 +3,7 @@ import unittest
 
 import array_api_strict as xp
 
-from deepmd.dpmodel.utils.neighbor_stat import (
+from deepmd.dpmodel.neighbor.neighbor_stat import (
     NeighborStatOP,
 )
 

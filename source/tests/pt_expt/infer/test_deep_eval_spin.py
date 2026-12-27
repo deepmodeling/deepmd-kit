@@ -1,28 +1,37 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Tests for spin model inference via the DeepPot high-level API.
-
-Verifies that .pt2 and .pte spin models produce correct results when loaded
-through the pt_expt inference backend (DeepEval → DeepPot).
-"""
+"""Compare virtual-spin checkpoints and exported models with the same eager weights."""
 
 import copy
-import os
-import tempfile
-import zipfile
+from pathlib import (
+    Path,
+)
 
 import numpy as np
 import pytest
 import torch
 
 from deepmd.dpmodel.model.model import get_model as get_model_dp
+from deepmd.infer import (
+    DeepPot,
+)
+from deepmd.pt_expt.export.serialization import (
+    deserialize_to_file,
+)
+from deepmd.pt_expt.infer.deep_eval import (
+    DeepEval,
+)
 from deepmd.pt_expt.model.spin_ener_model import (
     SpinEnergyModel,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.model.state import (
+    ModelState,
+)
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt_expt.utils.serialization import (
-    deserialize_to_file,
+
+from .test_deep_eval_metadata_only import (
+    _strip_extra_model_json,
 )
 
 SPIN_CONFIG = {
@@ -106,16 +115,7 @@ ATYPE = [0, 1, 1, 0, 1, 1]
 BOX = np.array([13.0, 0.0, 0.0, 0.0, 13.0, 0.0, 0.0, 0.0, 13.0], dtype=np.float64)
 
 
-def _strip_extra_model_json(src: str, dst: str) -> None:
-    """Copy ``src`` to ``dst`` dropping any ``extra/model.json`` entry."""
-    with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w") as zout:
-        for info in zin.infolist():
-            if info.filename.endswith("extra/model.json"):
-                continue
-            zout.writestr(info, zin.read(info.filename))
-
-
-def _assert_fitting_output_defs_match(full_eval, meta_eval) -> None:
+def _assert_fitting_output_defs_match(full_eval: DeepEval, meta_eval: DeepEval) -> None:
     """Assert that metadata rebuilds the same fitting output definitions."""
     full_defs = full_eval._model_output_def.def_outp.get_data()
     meta_defs = meta_eval._model_output_def.def_outp.get_data()
@@ -137,407 +137,129 @@ def _assert_fitting_output_defs_match(full_eval, meta_eval) -> None:
             assert getattr(meta_def, attr) == getattr(full_def, attr)
 
 
-def _build_reference():
-    """Build pt_expt model and run eager reference inference.
+@pytest.fixture(scope="module", params=[False, True], ids=["plain", "conditioned"])
+def spin_model(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> tuple[SpinEnergyModel, Path, dict]:
+    """Build the checkpoint and portable record from a single set of weights."""
+    config = copy.deepcopy(SPIN_CONFIG)
+    if request.param:
+        config["fitting_net"].update(numb_fparam=1, default_fparam=[0.5], numb_aparam=2)
+    record = get_model_dp(copy.deepcopy(config)).serialize()
+    model = SpinEnergyModel.deserialize(copy.deepcopy(record)).to(env.DEVICE).eval()
+    path = tmp_path_factory.mktemp("spin") / "model.pt"
+    wrapper = ModelState(model, model_params=copy.deepcopy(config))
+    torch.save({"model": wrapper.state_dict()}, path)
+    return model, path, {"model": record, "model_def_script": config}
 
-    Returns data dict, and reference dicts for PBC and NoPBC.
-    """
-    dp_model = get_model_dp(copy.deepcopy(SPIN_CONFIG))
-    model_dict = dp_model.serialize()
-    data = {
-        "model": model_dict,
-        "model_def_script": SPIN_CONFIG,
-        "backend": "dpmodel",
-        "software": "deepmd-kit",
-        "version": "3.0.0",
-    }
 
-    # Build pt_expt model for eager reference
-    pt_model = SpinEnergyModel.deserialize(dp_model.serialize()).to(env.DEVICE)
-    pt_model.eval()
+@pytest.mark.parametrize("suffix", [".pte", ".pt2"])
+def test_spin_inference(
+    spin_model: tuple[SpinEnergyModel, Path, dict], suffix: str
+) -> None:
+    """Energy, forces, virial, magnetism and per-atom energies match eager."""
+    model, checkpoint, data = spin_model
+    output = checkpoint.with_suffix(suffix)
+    deserialize_to_file(str(output), copy.deepcopy(data))
 
+    direct = DeepPot(str(checkpoint))
+    frozen = DeepPot(str(output))
     natoms = len(ATYPE)
-    coord_t = torch.tensor(
-        COORD.reshape(1, natoms, 3), dtype=torch.float64, device=env.DEVICE
-    )
-    coord_t.requires_grad_(True)
-    atype_t = torch.tensor([ATYPE], dtype=torch.int64, device=env.DEVICE)
-    spin_t = torch.tensor(
-        SPIN.reshape(1, natoms, 3), dtype=torch.float64, device=env.DEVICE
-    )
-    box_t = torch.tensor(BOX.reshape(1, 9), dtype=torch.float64, device=env.DEVICE)
-
-    # PBC reference
-    ref_pbc = pt_model(coord_t, atype_t, spin_t, box_t)
-    ref_pbc = {k: v.detach().cpu().numpy() for k, v in ref_pbc.items()}
-
-    # NoPBC reference
-    ref_nopbc = pt_model(coord_t, atype_t, spin_t, None)
-    ref_nopbc = {k: v.detach().cpu().numpy() for k, v in ref_nopbc.items()}
-
-    return data, ref_pbc, ref_nopbc
-
-
-@pytest.fixture(scope="module")
-def spin_model_files():
-    """Create .pt2 and .pte spin model files and compute reference values."""
-    data, ref_pbc, ref_nopbc = _build_reference()
-    files = {}
-    tmpdir = tempfile.mkdtemp()
-    for ext in (".pt2", ".pte"):
-        path = os.path.join(tmpdir, f"spin_test{ext}")
-        # AOTInductor (.pt2) internally creates tensors using the PyTorch
-        # default device.  Clear it so compilation stays on CPU.
-        prev = torch.get_default_device()
-        torch.set_default_device(None)
-        try:
-            deserialize_to_file(path, copy.deepcopy(data))
-        finally:
-            torch.set_default_device(prev)
-        files[ext] = path
-    meta_path = os.path.join(tmpdir, "spin_test_metadata_only.pte")
-    _strip_extra_model_json(files[".pte"], meta_path)
-    files[".pte.meta"] = meta_path
-    yield files, ref_pbc, ref_nopbc
-    for path in files.values():
-        if os.path.exists(path):
-            os.unlink(path)
-    os.rmdir(tmpdir)
-
-
-@pytest.mark.parametrize("ext", [".pt2", ".pte"])  # model format
-class TestSpinInference:
-    """Test spin model inference through DeepPot high-level API."""
-
-    def test_get_has_spin(self, spin_model_files, ext) -> None:
-        """Test that get_has_spin returns True for spin models."""
-        from deepmd.infer import (
-            DeepPot,
-        )
-
-        files, _, _ = spin_model_files
-        dp = DeepPot(files[ext])
-        assert dp.has_spin
-
-    def test_get_use_spin(self, spin_model_files, ext) -> None:
-        """Test that use_spin returns per-type spin usage."""
-        from deepmd.infer import (
-            DeepPot,
-        )
-
-        files, _, _ = spin_model_files
-        dp = DeepPot(files[ext])
-        use_spin = dp.use_spin
-        assert use_spin == [True, False]
-
-    def test_get_ntypes_spin(self, spin_model_files, ext) -> None:
-        """Test that get_ntypes_spin returns 0 (new spin implementation)."""
-        from deepmd.infer import (
-            DeepPot,
-        )
-
-        files, _, _ = spin_model_files
-        dp = DeepPot(files[ext])
-        assert dp.get_ntypes_spin() == 0
-
-    def test_eval_spin_model_requires_spin(self, spin_model_files, ext) -> None:
-        """Spin model must raise ValueError when spin is not provided."""
-        from deepmd.infer import (
-            DeepPot,
-        )
-
-        files, _, _ = spin_model_files
-        dp = DeepPot(files[ext])
+    conditioned = bool(model.get_dim_aparam())
+    ap = np.linspace(0.0, 0.5, 2 * natoms) if conditioned else None
+    for dp in (direct, frozen):
+        assert dp.has_spin and dp.use_spin == [True, False]
+        assert dp.has_default_fparam() is conditioned
         with pytest.raises(ValueError, match="no `spin` argument was provided"):
-            dp.eval(COORD, BOX, ATYPE)
+            dp.eval(COORD, BOX, ATYPE, aparam=ap)
+        if conditioned:
+            with pytest.raises(ValueError, match="aparam is required"):
+                dp.eval(COORD, BOX, ATYPE, spin=SPIN)
+            inputs = COORD, BOX, ATYPE
+            default = dp.eval(*inputs, spin=SPIN, aparam=ap)
+            explicit = dp.eval(*inputs, spin=SPIN, aparam=ap, fparam=[0.5])
+            for actual, expected in zip(default, explicit, strict=True):
+                np.testing.assert_allclose(actual, expected, atol=1e-10)
+            for kwargs in ({"aparam": ap + 0.5}, {"aparam": ap, "fparam": [1.0]}):
+                energy = dp.eval(*inputs, spin=SPIN, **kwargs)[0]
+                assert not np.allclose(energy, default[0])
 
-    def test_eval_pbc_atomic(self, spin_model_files, ext) -> None:
-        """Test PBC evaluation with atomic=True."""
-        from deepmd.infer import (
-            DeepPot,
+    assert frozen.get_ntypes_spin() == 0
+    frames = [(COORD, BOX, ATYPE, SPIN), (COORD, None, ATYPE, SPIN)]
+    if not conditioned:
+        # A virtual site lies inside the cutoff although its owner lies
+        # outside. The small periodic cell also requires a second image.
+        pair = np.array([0.0, 0.0, 0.0, 6.1, 0.0, 0.0])
+        moments = np.array([1.0, 0.0, 0.0, -1.0, 0.0, 0.0])
+        cell = np.diag([6.2, 13.0, 13.0]).reshape(-1)
+        frames.extend(
+            [
+                (pair[:3], None, [0], moments[:3]),
+                (pair, None, [0, 0], moments),
+                (pair, cell, [0, 0], -moments),
+            ]
         )
-
-        files, ref, _ = spin_model_files
-        dp = DeepPot(files[ext])
-        natoms = len(ATYPE)
-
-        e, f, v, ae, av, fm, mm = dp.eval(COORD, BOX, ATYPE, atomic=True, spin=SPIN)
-
-        np.testing.assert_allclose(
-            e.reshape(-1), ref["energy"].reshape(-1), rtol=1e-10, atol=1e-10
+    for coord, box, atype, spin in frames:
+        natoms = len(atype)
+        reference = model(
+            torch.as_tensor(
+                coord.reshape(1, natoms, 3), device=env.DEVICE
+            ).requires_grad_(),
+            torch.tensor([atype], dtype=torch.long, device=env.DEVICE),
+            torch.as_tensor(spin.reshape(1, natoms, 3), device=env.DEVICE),
+            None if box is None else torch.as_tensor(box[None], device=env.DEVICE),
+            fparam=torch.tensor([[0.5]], device=env.DEVICE, dtype=torch.float64)
+            if conditioned
+            else None,
+            aparam=torch.as_tensor(ap.reshape(1, natoms, 2), device=env.DEVICE)
+            if conditioned
+            else None,
         )
-        np.testing.assert_allclose(
-            ae.reshape(-1),
-            ref["atom_energy"].reshape(-1),
-            rtol=1e-10,
-            atol=1e-10,
+        eager = direct.eval(coord, box, atype, atomic=True, spin=spin, aparam=ap)
+        observed = frozen.eval(coord, box, atype, atomic=True, spin=spin, aparam=ap)
+        assert [value.shape for value in observed] == [
+            (1, 1),
+            (1, natoms, 3),
+            (1, 9),
+            (1, natoms, 1),
+            (1, natoms, 9),
+            (1, natoms, 3),
+            (1, natoms, 1),
+        ]
+
+        # The eager reference exposes reduced virial only.
+        keys = (
+            "energy",
+            "force",
+            "virial",
+            "atom_energy",
+            None,
+            "force_mag",
+            "mask_mag",
         )
-        np.testing.assert_allclose(
-            f.reshape(-1), ref["force"].reshape(-1), rtol=1e-10, atol=1e-10
-        )
-        np.testing.assert_allclose(
-            fm.reshape(-1),
-            ref["force_mag"].reshape(-1),
-            rtol=1e-10,
-            atol=1e-10,
-        )
-        np.testing.assert_allclose(
-            v.reshape(-1), ref["virial"].reshape(-1), rtol=1e-10, atol=1e-10
-        )
-        np.testing.assert_allclose(mm.reshape(-1), ref["mask_mag"].reshape(-1))
-        # Shape checks
-        assert e.shape == (1, 1)
-        assert f.shape == (1, natoms, 3)
-        assert v.shape == (1, 9)
-        assert ae.shape == (1, natoms, 1)
-        assert av.shape == (1, natoms, 9)
-        assert fm.shape == (1, natoms, 3)
-        assert mm.shape == (1, natoms, 1)
+        for key, actual, expected in zip(keys, observed, eager, strict=True):
+            if key is not None:
+                np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-10)
+                np.testing.assert_allclose(
+                    actual.reshape(-1),
+                    reference[key].detach().cpu().numpy().reshape(-1),
+                    rtol=1e-10,
+                    atol=1e-10,
+                    err_msg=key,
+                )
+        reduced = frozen.eval(coord, box, atype, spin=spin, aparam=ap)
+        for actual, expected in zip(reduced, observed[:3] + observed[5:], strict=True):
+            np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-10)
 
-    def test_eval_pbc_nonatomic(self, spin_model_files, ext) -> None:
-        """Test PBC evaluation with atomic=False."""
-        from deepmd.infer import (
-            DeepPot,
-        )
-
-        files, ref, _ = spin_model_files
-        dp = DeepPot(files[ext])
-
-        e, f, v, fm, mm = dp.eval(COORD, BOX, ATYPE, atomic=False, spin=SPIN)
-
-        np.testing.assert_allclose(
-            e.reshape(-1), ref["energy"].reshape(-1), rtol=1e-10, atol=1e-10
-        )
-        np.testing.assert_allclose(
-            f.reshape(-1), ref["force"].reshape(-1), rtol=1e-10, atol=1e-10
-        )
-        np.testing.assert_allclose(
-            fm.reshape(-1),
-            ref["force_mag"].reshape(-1),
-            rtol=1e-10,
-            atol=1e-10,
-        )
-        np.testing.assert_allclose(
-            v.reshape(-1), ref["virial"].reshape(-1), rtol=1e-10, atol=1e-10
-        )
-
-    def test_eval_nopbc_atomic(self, spin_model_files, ext) -> None:
-        """Test NoPBC evaluation with atomic=True."""
-        from deepmd.infer import (
-            DeepPot,
-        )
-
-        files, _, ref = spin_model_files
-        dp = DeepPot(files[ext])
-
-        e, f, v, ae, av, fm, mm = dp.eval(COORD, None, ATYPE, atomic=True, spin=SPIN)
-
-        np.testing.assert_allclose(
-            e.reshape(-1), ref["energy"].reshape(-1), rtol=1e-10, atol=1e-10
-        )
-        np.testing.assert_allclose(
-            ae.reshape(-1),
-            ref["atom_energy"].reshape(-1),
-            rtol=1e-10,
-            atol=1e-10,
-        )
-        np.testing.assert_allclose(
-            f.reshape(-1), ref["force"].reshape(-1), rtol=1e-10, atol=1e-10
-        )
-        np.testing.assert_allclose(
-            fm.reshape(-1),
-            ref["force_mag"].reshape(-1),
-            rtol=1e-10,
-            atol=1e-10,
-        )
-
-    def test_eval_nopbc_nonatomic(self, spin_model_files, ext) -> None:
-        """Test NoPBC evaluation with atomic=False."""
-        from deepmd.infer import (
-            DeepPot,
-        )
-
-        files, _, ref = spin_model_files
-        dp = DeepPot(files[ext])
-
-        e, f, v, fm, mm = dp.eval(COORD, None, ATYPE, atomic=False, spin=SPIN)
-
-        np.testing.assert_allclose(
-            e.reshape(-1), ref["energy"].reshape(-1), rtol=1e-10, atol=1e-10
-        )
-        np.testing.assert_allclose(
-            f.reshape(-1), ref["force"].reshape(-1), rtol=1e-10, atol=1e-10
-        )
-        np.testing.assert_allclose(
-            fm.reshape(-1),
-            ref["force_mag"].reshape(-1),
-            rtol=1e-10,
-            atol=1e-10,
-        )
-
-
-class TestSpinMetadataOnly:
-    """Test metadata-only spin model inference through DeepPot."""
-
-    def test_metadata_only_spin_pte_parity(self, spin_model_files) -> None:
-        """Metadata-only spin .pte matches full archive metadata and outputs."""
-        from deepmd.infer import (
-            DeepPot,
-        )
-
-        files, _, _ = spin_model_files
-        full_dp = DeepPot(files[".pte"])
-        meta_dp = DeepPot(files[".pte.meta"])
-
-        assert meta_dp.has_spin == full_dp.has_spin
-        assert meta_dp.use_spin == full_dp.use_spin
-        assert meta_dp.get_ntypes_spin() == full_dp.get_ntypes_spin()
-        _assert_fitting_output_defs_match(full_dp.deep_eval, meta_dp.deep_eval)
-
-        full_out = full_dp.eval(COORD, BOX, ATYPE, atomic=True, spin=SPIN)
-        meta_out = meta_dp.eval(COORD, BOX, ATYPE, atomic=True, spin=SPIN)
-
-        assert len(full_out) == len(meta_out)
-        for ref, test in zip(full_out, meta_out, strict=True):
-            np.testing.assert_array_equal(test, ref)
-
-
-SPIN_FPARAM_CONFIG = copy.deepcopy(SPIN_CONFIG)
-SPIN_FPARAM_CONFIG["fitting_net"]["numb_fparam"] = 1
-SPIN_FPARAM_CONFIG["fitting_net"]["default_fparam"] = [0.5]
-
-
-@pytest.fixture(scope="module")
-def spin_fparam_model_files():
-    """Create .pt2 and .pte spin model files with default fparam."""
-    dp_model = get_model_dp(copy.deepcopy(SPIN_FPARAM_CONFIG))
-    model_dict = dp_model.serialize()
-    data = {
-        "model": model_dict,
-        "model_def_script": SPIN_FPARAM_CONFIG,
-        "backend": "dpmodel",
-        "software": "deepmd-kit",
-        "version": "3.0.0",
-    }
-    files = {}
-    tmpdir = tempfile.mkdtemp()
-    for ext in (".pt2", ".pte"):
-        path = os.path.join(tmpdir, f"spin_fparam_test{ext}")
-        prev = torch.get_default_device()
-        torch.set_default_device(None)
-        try:
-            deserialize_to_file(path, copy.deepcopy(data))
-        finally:
-            torch.set_default_device(prev)
-        files[ext] = path
-    yield files
-    for path in files.values():
-        if os.path.exists(path):
-            os.unlink(path)
-    os.rmdir(tmpdir)
-
-
-@pytest.mark.parametrize("ext", [".pt2", ".pte"])  # model format
-class TestSpinDefaultFparam:
-    """Test spin model with default_fparam via DeepPot API."""
-
-    def test_eval_without_fparam_matches_explicit(
-        self, spin_fparam_model_files, ext
-    ) -> None:
-        """Eval without fparam should use default and match explicit fparam."""
-        from deepmd.infer import (
-            DeepPot,
-        )
-
-        files = spin_fparam_model_files
-        dp = DeepPot(files[ext])
-
-        # Eval WITHOUT fparam — should use default_fparam=[0.5]
-        e_no, f_no, v_no, fm_no, mm_no = dp.eval(
-            COORD, BOX, ATYPE, atomic=False, spin=SPIN
-        )
-        # Eval WITH explicit fparam=[0.5]
-        e_ex, f_ex, v_ex, fm_ex, mm_ex = dp.eval(
-            COORD, BOX, ATYPE, atomic=False, spin=SPIN, fparam=[0.5]
-        )
-
-        np.testing.assert_allclose(e_no, e_ex, atol=1e-10)
-        np.testing.assert_allclose(f_no, f_ex, atol=1e-10)
-        np.testing.assert_allclose(v_no, v_ex, atol=1e-10)
-        np.testing.assert_allclose(fm_no, fm_ex, atol=1e-10)
-
-
-SPIN_APARAM_CONFIG = copy.deepcopy(SPIN_CONFIG)
-SPIN_APARAM_CONFIG["fitting_net"]["numb_aparam"] = 2
-
-
-@pytest.fixture(scope="module")
-def spin_aparam_model_files():
-    """Create .pt2 and .pte spin model files with aparam."""
-    dp_model = get_model_dp(copy.deepcopy(SPIN_APARAM_CONFIG))
-    model_dict = dp_model.serialize()
-    data = {
-        "model": model_dict,
-        "model_def_script": SPIN_APARAM_CONFIG,
-        "backend": "dpmodel",
-        "software": "deepmd-kit",
-        "version": "3.0.0",
-    }
-    files = {}
-    tmpdir = tempfile.mkdtemp()
-    for ext in (".pt2", ".pte"):
-        path = os.path.join(tmpdir, f"spin_aparam_test{ext}")
-        prev = torch.get_default_device()
-        torch.set_default_device(None)
-        try:
-            deserialize_to_file(path, copy.deepcopy(data))
-        finally:
-            torch.set_default_device(prev)
-        files[ext] = path
-    yield files
-    for path in files.values():
-        if os.path.exists(path):
-            os.unlink(path)
-    os.rmdir(tmpdir)
-
-
-@pytest.mark.parametrize("ext", [".pt2", ".pte"])  # model format
-class TestSpinAparam:
-    """Test spin model with aparam via DeepPot API (.pt2/.pte)."""
-
-    def test_aparam_takes_effect(self, spin_aparam_model_files, ext) -> None:
-        """Verify that different aparam values produce different outputs."""
-        from deepmd.infer import (
-            DeepPot,
-        )
-
-        files = spin_aparam_model_files
-        dp = DeepPot(files[ext])
-        natoms = len(ATYPE)
-
-        aparam_zero = np.zeros(natoms * 2, dtype=np.float64)
-        aparam_nonzero = np.full(natoms * 2, 0.5, dtype=np.float64)
-
-        e0, f0, v0, fm0, mm0 = dp.eval(
-            COORD, BOX, ATYPE, atomic=False, spin=SPIN, aparam=aparam_zero
-        )
-        e1, f1, v1, fm1, mm1 = dp.eval(
-            COORD, BOX, ATYPE, atomic=False, spin=SPIN, aparam=aparam_nonzero
-        )
-
-        # Different aparam must produce different energy
-        assert not np.allclose(e0, e1), (
-            "Changing aparam did not change output — aparam may be ignored"
-        )
-
-    def test_eval_without_aparam_raises(self, spin_aparam_model_files, ext) -> None:
-        """Model with dim_aparam > 0 must raise when aparam not provided."""
-        from deepmd.infer import (
-            DeepPot,
-        )
-
-        files = spin_aparam_model_files
-        dp = DeepPot(files[ext])
-
-        with pytest.raises(ValueError, match="aparam is required"):
-            dp.eval(COORD, BOX, ATYPE, atomic=False, spin=SPIN)
+    if suffix == ".pte" and not conditioned:
+        meta = checkpoint.with_name("metadata_only.pte")
+        _strip_extra_model_json(output, meta)
+        metadata = DeepPot(str(meta))
+        assert metadata.has_spin == frozen.has_spin
+        assert metadata.use_spin == frozen.use_spin
+        assert metadata.get_ntypes_spin() == frozen.get_ntypes_spin()
+        _assert_fitting_output_defs_match(frozen.deep_eval, metadata.deep_eval)
+        full = frozen.eval(COORD, BOX, ATYPE, atomic=True, spin=SPIN)
+        other = metadata.eval(COORD, BOX, ATYPE, atomic=True, spin=SPIN)
+        for actual, expected in zip(other, full, strict=True):
+            np.testing.assert_array_equal(actual, expected)

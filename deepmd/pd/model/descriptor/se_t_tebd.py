@@ -8,9 +8,19 @@ from typing import (
 
 import paddle
 
-from deepmd.dpmodel.utils import EnvMat as DPEnvMat
-from deepmd.dpmodel.utils.seed import (
+from deepmd.config.type_map import (
+    get_index_between_two_maps,
+    map_pair_exclude_types,
+)
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
+from deepmd.dpmodel.neighbor.env_mat import EnvMat as DPEnvMat
+from deepmd.dpmodel.nn.seed import (
     child_seed,
+)
+from deepmd.dpmodel.stats.environment import (
+    StatItem,
 )
 from deepmd.pd.model.descriptor import (
     DescriptorBlock,
@@ -41,16 +51,6 @@ from deepmd.pd.utils.exclude_mask import (
 )
 from deepmd.pd.utils.update_sel import (
     UpdateSel,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
-)
-from deepmd.utils.env_mat_stat import (
-    StatItem,
-)
-from deepmd.utils.finetune import (
-    get_index_between_two_maps,
-    map_pair_exclude_types,
 )
 from deepmd.utils.path import (
     DPPath,

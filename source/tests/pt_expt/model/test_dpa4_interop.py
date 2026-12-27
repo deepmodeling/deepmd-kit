@@ -16,11 +16,13 @@ import copy
 import pytest
 import torch
 
-from deepmd.pt.model.model import get_model as pt_get_model
-from deepmd.pt.optimizer.hybrid_muon import (
-    HybridMuonOptimizer,
-    get_adam_route,
+from deepmd.config.compat import (
+    update_deepmd_input,
 )
+from deepmd.dpmodel.descriptor.dpa4_serialization import (
+    normalize_sezm_atomic,
+)
+from deepmd.pt.model.model import get_model as pt_get_model
 from deepmd.pt_expt.model import get_model as pt_expt_get_model
 from deepmd.pt_expt.model.ener_model import (
     EnergyModel,
@@ -28,17 +30,15 @@ from deepmd.pt_expt.model.ener_model import (
 from deepmd.pt_expt.model.model import (
     BaseModel,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
+)
+from deepmd.pt_expt.train.optimizer.hybrid_muon import (
+    HybridMuonOptimizer,
+    get_adam_route,
 )
 from deepmd.utils.argcheck import (
     normalize,
-)
-from deepmd.utils.compat import (
-    update_deepmd_input,
-)
-from deepmd.utils.dpa4_serialization import (
-    normalize_sezm_atomic,
 )
 
 # Small fp64 DPA4 config (channels 8, n_radial 4, lmax 1, mmax 1, n_blocks 1)

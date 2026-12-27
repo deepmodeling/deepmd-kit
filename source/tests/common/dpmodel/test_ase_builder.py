@@ -18,7 +18,7 @@ class TestAseCarryAll(unittest.TestCase):
         return s
 
     def test_packed_frames_keep_local_edge_offsets(self) -> None:
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_neighbor_graph_ase,
         )
 
@@ -44,7 +44,7 @@ class TestAseCarryAll(unittest.TestCase):
         self.assertEqual(len(graph.destination_row_ptr), len(coords) + 1)
 
     def test_packed_invalid_axes(self):
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_neighbor_graph_ase,
         )
 
@@ -70,7 +70,7 @@ class TestAseCarryAll(unittest.TestCase):
                 )
 
     def test_periodic_packed_graph_matches_individual_frames(self):
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_neighbor_graph_ase,
         )
 
@@ -113,7 +113,7 @@ class TestAseCarryAll(unittest.TestCase):
         assert edges == int(packed.edge_mask.sum()) == 4
 
     def test_reject_overflowing_node_counts(self):
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_neighbor_graph_ase,
         )
 
@@ -127,10 +127,10 @@ class TestAseCarryAll(unittest.TestCase):
             )
 
     def test_virtual_guard_and_real_pair_exclusion(self):
-        from deepmd.dpmodel.utils.exclude_mask import (
+        from deepmd.dpmodel.neighbor.exclusions import (
             PairExcludeMask,
         )
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_neighbor_graph_ase,
         )
 
@@ -152,10 +152,10 @@ class TestAseCarryAll(unittest.TestCase):
 
     def test_torch_pair_exclusion(self):
         torch = pytest.importorskip("torch")
-        from deepmd.dpmodel.utils.exclude_mask import (
+        from deepmd.dpmodel.neighbor.exclusions import (
             PairExcludeMask,
         )
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_neighbor_graph_ase,
         )
 
@@ -173,10 +173,10 @@ class TestAseCarryAll(unittest.TestCase):
 
     def test_compact_packed_frames_with_empty_nodes(self):
         torch = pytest.importorskip("torch")
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_neighbor_graph_ase,
         )
-        from deepmd.dpmodel.utils.neighbor_graph.graph import (
+        from deepmd.dpmodel.neighbor.graph.graph import (
             compact_nodes,
         )
 
@@ -197,10 +197,10 @@ class TestAseCarryAll(unittest.TestCase):
             assert compacted.edge_mask.sum().item() == size
 
     def test_ase_all_empty_exclusions(self):
-        from deepmd.dpmodel.utils.exclude_mask import (
+        from deepmd.dpmodel.neighbor.exclusions import (
             PairExcludeMask,
         )
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_neighbor_graph_ase,
         )
 
@@ -227,7 +227,7 @@ class TestAseCarryAll(unittest.TestCase):
         """ASE carry-all builder yields the SAME neighbor set as the in-tree
         carry-all build_neighbor_graph (both carry ALL neighbors in rcut).
         """
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_neighbor_graph,
             build_neighbor_graph_ase,
         )
@@ -242,7 +242,7 @@ class TestAseCarryAll(unittest.TestCase):
 
     def test_ase_matches_intree_carry_all_nonperiodic(self) -> None:
         """Non-periodic (box=None): ASE carry-all == in-tree carry-all."""
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_neighbor_graph,
             build_neighbor_graph_ase,
         )
@@ -261,7 +261,7 @@ class TestAseCarryAll(unittest.TestCase):
         the geometric ASE search is type-blind, so the builder must post-filter
         to keep the World-2 "same neighbor set" contract (OutisLi, #5714).
         """
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_neighbor_graph,
             build_neighbor_graph_ase,
         )
@@ -278,11 +278,40 @@ class TestAseCarryAll(unittest.TestCase):
         flat_atype = atype.reshape(-1)
         assert np.all(flat_atype[ei[0]] >= 0) and np.all(flat_atype[ei[1]] >= 0)
 
+    def test_dense_ase_reuses_complete_neighborhoods(self) -> None:
+        """Only real neighbors inside the cutoff can occupy the single slot."""
+        from ase.neighborlist import (
+            NewPrimitiveNeighborList,
+        )
+
+        from deepmd.infer.nlist_builder import (
+            DenseNeighborList,
+        )
+
+        builder = DenseNeighborList(2.0, [1], mixed_types=True)
+        nl = NewPrimitiveNeighborList(2.0, skin=0.3)
+        coords = np.array([[[0.0, 0, 0], [0.5, 0, 0], [1.0, 0, 0]]])
+        types = np.array([[0, -1, 0]])
+        nl.update(np.zeros(3, dtype=bool), np.zeros((3, 3)), coords[0])
+        neighbors = builder.build_ase(nl, coords, None, types)[2]
+        np.testing.assert_array_equal(neighbors, [[[2], [-1], [0]]])
+
+        # Both atoms can move within the skin and close a gap larger than it.
+        pair = np.array([[[0.0, 0, 0], [2.4, 0, 0]]])
+        types = np.array([[0, 0]])
+        neighbors = builder.build_ase(nl, pair, None, types)[2]
+        np.testing.assert_array_equal(neighbors, [[[-1], [-1]]])
+        builds = nl.nupdates
+        pair[0, :, 0] += [0.25, -0.25]
+        neighbors = builder.build_ase(nl, pair, None, types)[2]
+        np.testing.assert_array_equal(neighbors, [[[1], [0]]])
+        self.assertEqual(nl.nupdates, builds)
+
 
 @pytest.mark.parametrize("packed", [False, True])
 def test_periodic_cell_gradient(packed):
     torch = pytest.importorskip("torch")
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         build_neighbor_graph_ase,
     )
 

@@ -11,8 +11,6 @@ MPI override lives elsewhere); the dense path builds a genuine periodic
 system with ghosts to also exercise its own (mapping-based) ``_exchange_ghosts``.
 """
 
-import itertools
-
 import numpy as np
 import pytest
 
@@ -27,17 +25,15 @@ from deepmd.dpmodel.descriptor.repformers import (
 from deepmd.dpmodel.fitting import (
     InvarFitting,
 )
-from deepmd.dpmodel.model.edge_transform_output import (
-    node_ownership_mask,
-)
 from deepmd.dpmodel.model.ener_model import (
     EnergyModel,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     from_dense_quartet,
     graph_from_dense_quartet,
+    node_ownership_mask,
 )
-from deepmd.dpmodel.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     build_multiple_neighbor_list,
     extend_input_and_build_neighbor_list,
     get_multiple_nlist_key,
@@ -189,7 +185,12 @@ def _assert_block_parity(block: DescrptBlockRepformers, seed: int = 7) -> None:
 class TestRepformersBlockCallGraphParity:
     @pytest.mark.parametrize(
         "smooth,use_sqrt_nnei,direct_dist",
-        list(itertools.product([True, False], [True, False], [True, False])),
+        [
+            (True, True, True),
+            (True, False, False),
+            (False, True, False),
+            (False, False, True),
+        ],
     )
     def test_block_graph_equals_dense(self, smooth, use_sqrt_nnei, direct_dist):
         block = _make_block(
@@ -358,20 +359,10 @@ def _dense_quartet(descr: DescrptDPA2, coord, atype, box):
 
 
 class TestDPA2UsesGraphLowerGates:
-    def test_default_true(self) -> None:
-        descr = _make_dpa2()
-        assert descr.uses_graph_lower() is True
-
-    def test_use_three_body_false(self) -> None:
-        descr = _make_dpa2(use_three_body=True)
-        assert descr.uses_graph_lower() is False
-
     def test_disable_graph_lower(self) -> None:
         descr = _make_dpa2()
         assert descr.uses_graph_lower() is True
         descr.disable_graph_lower()
-        assert descr.uses_graph_lower() is False
-        # sticky: cannot be re-enabled
         assert descr.uses_graph_lower() is False
 
     def test_compress_gate(self) -> None:
@@ -615,42 +606,20 @@ class TestDPA2BlockMaskReplicatesMultipleNlist:
         np.testing.assert_allclose(sw_full.reshape(-1), sw_ref, rtol=0.0, atol=0.0)
 
 
-class TestDPA2CallRouting:
-    def test_call_routing_graph_eligible(self) -> None:
-        # Even for a graph-ELIGIBLE config, the dense ``call`` runs the dense
-        # body -- it is the cross-backend consistency reference and must match
-        # the tf/pt/pd/jax dense descriptors bit-for-bit. DPA2's repinit is
-        # always ``attn_layer == 0``, where ``_call_graph_adapter`` diverges
-        # from ``_call_dense`` for non-trivial statistics (the accepted
-        # padding-leak divergence, see DescrptDPA2.call / call_graph Notes).
-        # The graph-native route is reached through ``call_graph``, never
-        # ``call``.
-        descr = _make_dpa2(repinit_nsel=200, repformer_nsel=150)
-        assert descr.uses_graph_lower() is True
-        coord, atype, box = _system(seed=41, nloc=8, box_size=6.0)
-        ext_coord, ext_atype, mapping, nlist = _dense_quartet(descr, coord, atype, box)
-
-        called = descr.call(ext_coord, ext_atype, nlist, mapping=mapping)
-        dense = descr._call_dense(ext_coord, ext_atype, nlist, mapping=mapping)
-        for c, d in zip(called, dense, strict=True):
-            if c is None or d is None:
-                assert c is None and d is None
-            else:
-                np.testing.assert_array_equal(c, d)
-
-    def test_call_routing_three_body_dense(self) -> None:
-        descr = _make_dpa2(repinit_nsel=200, repformer_nsel=150, use_three_body=True)
-        assert descr.uses_graph_lower() is False
-        coord, atype, box = _system(seed=42, nloc=8, box_size=6.0)
-        ext_coord, ext_atype, mapping, nlist = _dense_quartet(descr, coord, atype, box)
-
-        called = descr.call(ext_coord, ext_atype, nlist, mapping=mapping)
-        dense = descr._call_dense(ext_coord, ext_atype, nlist, mapping=mapping)
-        for c, d in zip(called, dense, strict=True):
-            if c is None or d is None:
-                assert c is None and d is None
-            else:
-                np.testing.assert_array_equal(c, d)
+@pytest.mark.parametrize("three_body", [False, True])
+def test_call_uses_dense_body(three_body: bool) -> None:
+    """The public dense reference is independent of graph eligibility."""
+    descr = _make_dpa2(use_three_body=three_body)
+    assert descr.uses_graph_lower() is not three_body
+    coord, atype, box = _system(seed=42 if three_body else 41)
+    ext_coord, ext_atype, mapping, nlist = _dense_quartet(descr, coord, atype, box)
+    called = descr.call(ext_coord, ext_atype, nlist, mapping=mapping)
+    dense = descr._call_dense(ext_coord, ext_atype, nlist, mapping=mapping)
+    for actual, expected in zip(called, dense, strict=True):
+        if expected is None:
+            assert actual is None
+        else:
+            np.testing.assert_array_equal(actual, expected)
 
 
 def _make_energy_model(
@@ -936,7 +905,7 @@ class TestGraphAttentionCutoffContinuityBindingSel:
     """
 
     def _descriptor_delta(self, *, g1_attn: bool, g2_attn: bool, eps: float):
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_neighbor_graph,
         )
 

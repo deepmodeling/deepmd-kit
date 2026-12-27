@@ -1,6 +1,6 @@
 # Formats of a system
 
-Two binary formats, NumPy and HDF5, are supported for training. The raw format is not directly supported, but a tool is provided to convert data from the raw format to the NumPy format.
+DeePMD-kit reads NumPy and HDF5 systems for training. Convert raw frame data to a supported format before training.
 
 ## NumPy format
 
@@ -50,7 +50,7 @@ An HDF5 file with a large number of systems has better performance than multiple
 
 ## Raw format and data conversion
 
-A raw file is a plain text file with each information item written in one file and one frame written on one line. **It's not directly supported**, but we provide a tool to convert them.
+A raw system stores each property in a separate text file, with one line per frame.
 
 In the raw format, the property of one frame is provided per line, ending with `.raw`. Take an example, the default files that provide box, coordinate, force, energy and virial are `box.raw`, `coord.raw`, `force.raw`, `energy.raw` and `virial.raw`, respectively. Here is an example of `force.raw`:
 
@@ -63,23 +63,14 @@ $ cat force.raw
 
 This `force.raw` contains 3 frames with each frame having the forces of 2 atoms, thus it has 3 lines and 6 columns. Each line provides all the 3 force components of 2 atoms in 1 frame. The first three numbers are the 3 force components of the first atom, while the second three numbers are the 3 force components of the second atom. Other files are organized similarly. The number of lines of all raw files should be identical.
 
-One can use the script `$deepmd_source_dir/data/raw/raw_to_set.sh` to convert the prepared raw files to the NumPy format. For example, if we have a raw file that contains 6000 frames,
+To convert a labeled raw system to NumPy with [`dpdata`](https://docs.deepmodeling.com/projects/dpdata/en/latest/), read the source directory and choose a separate output directory. The following example groups up to 2,000 frames in each set.
 
-```bash
-$ ls
-box.raw  coord.raw  energy.raw  force.raw  type.raw  virial.raw
-$ $deepmd_source_dir/data/raw/raw_to_set.sh 2000
-nframe is 6000
-nline per set is 2000
-will make 3 sets
-making set 0 ...
-making set 1 ...
-making set 2 ...
-$ ls
-box.raw  coord.raw  energy.raw  force.raw  set.000  set.001  set.002  type.raw  virial.raw
+```python
+import dpdata
+
+system = dpdata.LabeledSystem("raw_system", fmt="deepmd/raw")
+system.to("deepmd/npy", "npy_system", set_size=2000)
 ```
-
-It generates three sets `set.000`, `set.001` and `set.002`, with each set containing 2000 frames in the NumPy format.
 
 ## Optional LMDB label-availability index
 
@@ -95,4 +86,4 @@ label_availability = {
 
 `frame_ids` is a binary field with one zero-based unsigned index per original frame. Use the smallest of 1, 2, 4 or 8 bytes that can represent the largest signature index, in little-endian order. A uniform dataset can omit the field. An empty dataset can use empty signatures and an empty byte string.
 
-A label is available when its payload exists and an explicit `find_*` flag, if present, is true. Use the reader's canonical names, for example `force` for `forces`. Exclude the `find_*` flags themselves from signatures. Writers must update the index with the successful frame transaction. Filtering must use original frame IDs or rebuild the index; merging must rebuild it or omit it completely. Older datasets and merged outputs without the index use the existing reader-side detection.
+A label is available when its payload exists and an explicit `find_*` flag, if present, is true. Use the reader's canonical names, for example `force` for `forces`. Exclude the `find_*` flags themselves from signatures. Writers must update the index with the successful frame transaction. Filtering must use original frame IDs or rebuild the index; merging must rebuild it or omit it completely. The index lets readers group frames by the availability of requested labels. Without it, readers determine the usable labels as each frame is decoded.

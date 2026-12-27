@@ -48,7 +48,8 @@ def moe_merge(
     charge_spin
         Frame charge and spin multiplicity; None takes the model default.
     head
-        Branch of a multi-task checkpoint, which is the task of the scenario.
+        Branch name or alias of a multi-task checkpoint. The branch name
+        identifies the task of the merged model.
 
     Raises
     ------
@@ -65,29 +66,31 @@ def moe_merge(
         merge_experts,
         merged_model_params,
     )
-    from deepmd.dpmodel.utils.expert_route import (
+    from deepmd.dpmodel.nn.expert_route import (
         ALL_ELEMENTS,
         ExpertScenario,
     )
-    from deepmd.pt_expt.entrypoints.main import (
-        load_checkpoint_model,
+    from deepmd.pt_expt.checkpoint import (
+        CheckpointPath,
     )
     from deepmd.pt_expt.model import (
         BaseModel,
     )
+    from deepmd.pt_expt.model.checkpoint import (
+        restore_checkpoint,
+    )
     from deepmd.pt_expt.model.get_model import (
         get_model,
     )
-    from deepmd.pt_expt.train.wrapper import (
-        ModelWrapper,
+    from deepmd.pt_expt.model.state import (
+        ModelState,
     )
-    from deepmd.pt_expt.utils.env import (
-        DEVICE,
+    from deepmd.pt_expt.runtime import (
+        env,
     )
 
     # === Step 1. Load the MoE model ===
-    state_dict = torch.load(input_file, map_location="cpu", weights_only=True)
-    state_dict = state_dict.get("model", state_dict)
+    state_dict = CheckpointPath.load(input_file)
     extra_state = state_dict.get("_extra_state")
     if not isinstance(extra_state, dict) or "model_params" not in extra_state:
         raise ValueError(
@@ -100,11 +103,7 @@ def moe_merge(
             f"--task selects a branch of a multi-task checkpoint; '{input_file}' "
             "is a single-task checkpoint"
         )
-    if branches is not None and head not in branches:
-        raise ValueError(
-            f"a multi-task checkpoint needs --task among {list(branches)}, got {head!r}"
-        )
-    model, params = load_checkpoint_model(state_dict, head)
+    selected = restore_checkpoint(state_dict, head, require_head=True)
 
     # === Step 2. Merge the experts on the array-API model ===
     elements = list(elements or [])
@@ -117,20 +116,17 @@ def moe_merge(
         charge_spin=charge_spin,
         elements=ALL_ELEMENTS if elements == [ALL_ELEMENTS] else tuple(elements),
     )
-    merged = BaseModelDP.deserialize(model.serialize())
+    merged = BaseModelDP.deserialize(selected.model.serialize())
     merge_experts(merged, scenario)
 
     # === Step 3. Build the merged model from its parameters ===
-    params = merged_model_params(params, merged)
-    if head is not None:
-        # The merged model continues the task of its branch.
-        params["task"] = head
-    result = get_model(deepcopy(params)).to(DEVICE)
+    params = merged_model_params(selected.params, merged)
+    if selected.head is not None:
+        params["task"] = selected.head
+    result = get_model(deepcopy(params)).to(env.DEVICE)
     result.load_state_dict(
-        BaseModel.deserialize(merged.serialize()).to(DEVICE).state_dict()
+        BaseModel.deserialize(merged.serialize()).to(env.DEVICE).state_dict()
     )
-    torch.save(
-        {"model": ModelWrapper(result, model_params=params).state_dict()}, output
-    )
+    torch.save({"model": ModelState(result, model_params=params).state_dict()}, output)
     kept = "no element" if not elements else " ".join(elements)
     log.info("Saved the merged model to %s (weights of their own: %s)", output, kept)

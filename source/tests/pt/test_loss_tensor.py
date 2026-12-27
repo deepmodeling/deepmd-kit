@@ -11,6 +11,9 @@ from pathlib import (
     Path,
 )
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
 from deepmd.pt.loss import TensorLoss as PTTensorLoss
 from deepmd.pt.utils import (
     dp_random,
@@ -20,9 +23,6 @@ from deepmd.pt.utils.dataset import (
     DeepmdDataSetForLoader,
 )
 from deepmd.tf.loss.tensor import TensorLoss as TFTensorLoss
-from deepmd.utils.data import (
-    DataRequirementItem,
-)
 
 from ..seed import (
     GLOBAL_SEED,

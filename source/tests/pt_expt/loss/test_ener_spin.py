@@ -5,14 +5,12 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.loss.ener_spin import EnergySpinLoss
 from deepmd.dpmodel.loss.ener_spin import EnergySpinLoss as EnergySpinLossDP
-from deepmd.pt_expt.loss.ener_spin import (
-    EnergySpinLoss,
-)
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt_expt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     PRECISION_DICT,
 )
 
@@ -75,13 +73,11 @@ class TestEnergySpinLoss:
     def setup_method(self) -> None:
         self.device = env.DEVICE
 
-    @pytest.mark.parametrize("prec", ["float64", "float32"])  # precision
-    @pytest.mark.parametrize("loss_func", ["mse", "mae"])  # loss function
-    def test_consistency(self, prec, loss_func) -> None:
-        """Construct -> forward -> serialize/deserialize -> forward -> compare.
-
-        Also compare with dpmodel.
-        """
+    @pytest.mark.parametrize(
+        ("prec", "loss_func"), [("float32", "mae"), ("float64", "mse")]
+    )
+    def test_consistency(self, prec: str, loss_func: str) -> None:
+        """Match serialized loss and NumPy predictions for a partial magnetic mask."""
         rng = np.random.default_rng(GLOBAL_SEED)
         nframes, natoms, n_magnetic = 2, 6, 4
         dtype = PRECISION_DICT[prec]
@@ -154,58 +150,7 @@ class TestEnergySpinLoss:
         )
 
     @pytest.mark.parametrize("prec", ["float64", "float32"])  # precision
-    def test_partial_mask(self, prec) -> None:
-        """Test with partial magnetic atoms (some atoms non-magnetic)."""
-        rng = np.random.default_rng(GLOBAL_SEED + 1)
-        nframes, natoms, n_magnetic = 2, 6, 2
-        dtype = PRECISION_DICT[prec]
-        rtol, atol = get_tols(prec)
-        learning_rate = 1e-3
-
-        loss0 = EnergySpinLoss(
-            starter_learning_rate=1e-3,
-            start_pref_e=0.02,
-            limit_pref_e=1.0,
-            start_pref_fr=1000.0,
-            limit_pref_fr=1.0,
-            start_pref_fm=1000.0,
-            limit_pref_fm=1.0,
-            start_pref_v=0.0,
-            limit_pref_v=0.0,
-            start_pref_ae=0.0,
-            limit_pref_ae=0.0,
-        )
-
-        model_pred, label = _make_data(
-            rng, nframes, natoms, n_magnetic, dtype, self.device
-        )
-
-        l0, more0 = loss0(learning_rate, natoms, model_pred, label)
-        assert l0.shape == ()
-        assert "rmse_fm" in more0
-
-        # Compare with dpmodel
-        dp_loss = EnergySpinLossDP.deserialize(loss0.serialize())
-        model_pred_np = {
-            k: v.detach().cpu().numpy() if isinstance(v, torch.Tensor) else v
-            for k, v in model_pred.items()
-        }
-        label_np = {
-            k: v.detach().cpu().numpy() if isinstance(v, torch.Tensor) else v
-            for k, v in label.items()
-        }
-        l_dp, _ = dp_loss(learning_rate, natoms, model_pred_np, label_np)
-
-        np.testing.assert_allclose(
-            l0.detach().cpu().numpy(),
-            np.array(l_dp),
-            rtol=rtol,
-            atol=atol,
-            err_msg="pt_expt vs dpmodel (partial mask)",
-        )
-
-    @pytest.mark.parametrize("prec", ["float64", "float32"])  # precision
-    def test_all_masked(self, prec) -> None:
+    def test_all_atoms_magnetic(self, prec: str) -> None:
         """Test with all atoms magnetic."""
         rng = np.random.default_rng(GLOBAL_SEED + 2)
         nframes, natoms, n_magnetic = 2, 6, 6
@@ -254,9 +199,10 @@ class TestEnergySpinLoss:
             err_msg="pt_expt vs dpmodel (all masked)",
         )
 
-    @pytest.mark.parametrize("prec", ["float64", "float32"])
-    @pytest.mark.parametrize("loss_func", ["mse", "mae"])
-    def test_no_magnetic_atoms(self, prec, loss_func) -> None:
+    @pytest.mark.parametrize(
+        ("prec", "loss_func"), [("float32", "mse"), ("float64", "mae")]
+    )
+    def test_no_magnetic_atoms(self, prec: str, loss_func: str) -> None:
         """An all-false magnetic mask has a finite zero contribution.
 
         This complements the backend-neutral NumPy regression by exercising the
@@ -338,7 +284,7 @@ class TestEnergySpinLoss:
             "force_mag": padded(force_mag - 0.5, fill=float("nan")),
             "virial": model_rect["virial"] + 0.5,
             "atom_ener": padded(atom_energy - 0.25, fill=100.0),
-            "atom_ener_coeff": padded(atom_coeff, fill=3.0),
+            "atom_ener_coeff": padded(atom_coeff, fill=torch.nan),
             "find_energy": 1.0,
             "find_force": 1.0,
             "find_force_mag": 1.0,

@@ -48,12 +48,12 @@ from deepmd.dpmodel.common import (
     get_xp_precision,
     to_numpy_array,
 )
-from deepmd.dpmodel.utils.expert_linear import (
+from deepmd.dpmodel.nn.expert_linear import (
     ExpertContainer,
     linear_with_experts,
     map_args,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.utils.version import (
@@ -79,8 +79,11 @@ from .so3 import (
 )
 from .utils import (
     kernels_enabled,
-    layer_variables,
-    load_layer_variables,
+)
+from .variables import (
+    collect_module_variables,
+    restore_module_variables,
+    variables_with_prefix,
 )
 
 if TYPE_CHECKING:
@@ -154,7 +157,7 @@ def _project_frames(
         Number of Wigner-D frames packed along the trailing axis.
     *expert_args
         The route of an expert map (see
-        :func:`~deepmd.dpmodel.utils.expert_linear.map_args`); none for a
+        :func:`~deepmd.dpmodel.nn.expert_linear.map_args`); none for a
         plain map.
 
     Returns
@@ -422,12 +425,7 @@ class GridMLP(ExpertContainer, NativeOP):
         )
         return left, right
 
-    def _sub_layers(self) -> dict[str, NativeOP]:
-        return {
-            "left_proj": self.left_proj,
-            "right_proj": self.right_proj,
-            "out_proj": self.out_proj,
-        }
+    _VARIABLE_MODULES = ("left_proj", "right_proj", "out_proj")
 
     def _expert_members(self) -> list[str]:
         return ["left_proj", "right_proj", "out_proj"]
@@ -446,7 +444,7 @@ class GridMLP(ExpertContainer, NativeOP):
                 "trainable": self.trainable,
                 "seed": None,
             },
-            "@variables": layer_variables(self._sub_layers()),
+            "@variables": collect_module_variables(self, self._VARIABLE_MODULES),
         }
 
     @classmethod
@@ -464,7 +462,7 @@ class GridMLP(ExpertContainer, NativeOP):
         return obj
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
-        load_layer_variables(self, self._sub_layers(), variables)
+        restore_module_variables(self, variables, self._VARIABLE_MODULES)
 
 
 class GridBranch(ExpertContainer, NativeOP):
@@ -724,13 +722,7 @@ class GridBranch(ExpertContainer, NativeOP):
         """Softmax weights of the branches with shape (N, F, n_branches)."""
         return xp_softmax(self.router(scalar_pair, *map_args(route, 2)))
 
-    def _sub_layers(self) -> dict[str, NativeOP]:
-        return {
-            "left_proj": self.left_proj,
-            "right_proj": self.right_proj,
-            "router": self.router,
-            "out_proj": self.out_proj,
-        }
+    _VARIABLE_MODULES = ("left_proj", "right_proj", "router", "out_proj")
 
     def _expert_members(self) -> list[str]:
         # The router of a single branch is frozen and stays a plain map.
@@ -751,7 +743,7 @@ class GridBranch(ExpertContainer, NativeOP):
                 "trainable": self.trainable,
                 "seed": None,
             },
-            "@variables": layer_variables(self._sub_layers()),
+            "@variables": collect_module_variables(self, self._VARIABLE_MODULES),
         }
 
     @classmethod
@@ -769,7 +761,7 @@ class GridBranch(ExpertContainer, NativeOP):
         return obj
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
-        load_layer_variables(self, self._sub_layers(), variables)
+        restore_module_variables(self, variables, self._VARIABLE_MODULES)
 
 
 class FrameContract(NativeOP):
@@ -962,7 +954,7 @@ class BaseGridNet(ExpertContainer, NativeOP):
 
     With ``experts`` the scalar gate and the maps of the grid operation are
     expert maps (see
-    :class:`~deepmd.dpmodel.utils.expert_linear.ExpertWeights`), which the
+    :class:`~deepmd.dpmodel.nn.expert_linear.ExpertWeights`), which the
     route passed to :meth:`call` selects for every row.
     """
 
@@ -1837,7 +1829,7 @@ class BaseGridNet(ExpertContainer, NativeOP):
 
     def _variables(self) -> dict[str, Any]:
         """Collect weights keyed by the pt ``state_dict`` key names."""
-        variables = layer_variables({"scalar_gate": self.scalar_gate})
+        variables = collect_module_variables(self, ("scalar_gate",))
         if self.op_type in {"mlp", "branch"}:
             for key, value in self.grid_op.serialize()["@variables"].items():
                 variables[f"grid_op.{key}"] = value
@@ -1854,15 +1846,9 @@ class BaseGridNet(ExpertContainer, NativeOP):
     def _load_variables(self, variables: dict[str, Any]) -> None:
         """Load weights keyed by the pt ``state_dict`` key names."""
         prec = PRECISION_DICT[self.precision.lower()]
-        load_layer_variables(self, {"scalar_gate": self.scalar_gate}, variables)
+        restore_module_variables(self, variables, ("scalar_gate",))
         if self.op_type in {"mlp", "branch"}:
-            self.grid_op._load_variables(
-                {
-                    key[len("grid_op.") :]: value
-                    for key, value in variables.items()
-                    if key.startswith("grid_op.")
-                }
-            )
+            self.grid_op._load_variables(variables_with_prefix(variables, "grid_op."))
         if self.frame_expand is not None:
             self.frame_expand.weight = np.asarray(
                 variables["frame_expand.weight"], dtype=prec

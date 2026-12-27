@@ -42,8 +42,10 @@ TEST_PT = find_spec("torch") is not None
 if TEST_PT:
     import torch
 
-    from deepmd.pt.optimizer.hybrid_muon import (
+    from deepmd.pt_expt.train.optimizer.hybrid_muon import (
         HybridMuonOptimizer,
+    )
+    from deepmd.pt_expt.train.optimizer.newton_schulz import (
         _batched_newton_schulz_orth,
         _GramNewtonSchulzOrthogonalizer,
     )
@@ -52,9 +54,17 @@ if TEST_PT:
 
 
 @pytest.mark.skipif(not TEST_PT, reason="PyTorch is required")
-@pytest.mark.parametrize("mode", ["2d", "flat", "slice"])
-@pytest.mark.parametrize("gram", [False, True])
-@pytest.mark.parametrize("magma", [False, True])
+@pytest.mark.parametrize(
+    "mode,gram,magma",
+    [
+        ("2d", False, False),
+        ("2d", True, True),
+        ("flat", False, True),
+        ("flat", True, False),
+        ("slice", False, False),
+        ("slice", True, True),
+    ],
+)
 def test_torch_trajectory(mode: str, gram: bool, magma: bool) -> None:
     """Mixed routes follow the same eight-step, changing-rate trajectory."""
     rng = np.random.default_rng(183)

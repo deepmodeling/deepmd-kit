@@ -12,17 +12,17 @@ import h5py
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.utils.dist_check import (
+from deepmd.data.distance import (
     compute_min_pair_margin_single,
     pair_half_thresholds,
 )
-from deepmd.utils import random as dp_random
-from deepmd.utils.data import (
+from deepmd.data.reader import (
     DeepmdData,
 )
-from deepmd.utils.data_system import (
+from deepmd.data.system import (
     DeepmdDataSystem,
 )
+from deepmd.utils import random as dp_random
 
 
 def test_cached_numpy_set_applies_copy_weights_once(tmp_path: Path) -> None:
@@ -32,6 +32,11 @@ def test_cached_numpy_set_applies_copy_weights_once(tmp_path: Path) -> None:
     np.save(set_path / "coord.npy", [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
     np.save(set_path / "box.npy", np.tile(np.eye(3).reshape(1, 9), (2, 1)))
     np.save(set_path / "numb_copy.npy", [2, 1])
+    empty = tmp_path / "set.001"
+    empty.mkdir()
+    np.save(empty / "coord.npy", [[2.0, 0.0, 0.0]])
+    np.save(empty / "box.npy", np.eye(3).reshape(1, 9))
+    np.save(empty / "numb_copy.npy", [0])
     data = DeepmdData(str(tmp_path))
 
     assert data.get_mean_batch_nframes(8) == 3
@@ -52,8 +57,12 @@ def test_shuffled_test_labels_follow_source_frames(
         frames = np.arange(2 * index, 2 * index + 2)
         arrays[prefix + "coord.npy"] = np.repeat(frames[:, None], 6, axis=1)
         arrays[prefix + "box.npy"] = np.tile(np.eye(3).reshape(1, 9), (2, 1))
+        arrays[prefix + "atomic_volume.npy"] = frames
+        arrays[prefix + "atom_atomic_volume.npy"] = np.stack((frames, -frames), axis=1)
         if index != 1:
             arrays[prefix + "force.npy"] = arrays[prefix + "coord.npy"] + 1
+            arrays[prefix + "atomic_pref.npy"] = np.stack((frames, frames + 1), axis=1)
+            arrays[prefix + "fparam.npy"] = np.full((2, 2), index)
         if index != 2:
             arrays[prefix + "hessian.npy"] = matrices[frames]
     arrays["set.000/numb_copy.npy"] = np.array([1, 2])
@@ -74,10 +83,33 @@ def test_shuffled_test_labels_follow_source_frames(
 
     monkeypatch.setattr(dp_random, "shuffle", np.random.RandomState(1).shuffle)
     data = DeepmdData(str(path), shuffle_test=True)
+    data.add("atomic_volume", 1, must=True)
+    data.add("atom_atomic_volume", 1, atomic=True, must=True)
     data.add("force", 3, atomic=True)
+    data.add("atom_pref", 1, atomic=True, repeat=3, default=1)
+    data.add("fparam", 2, default=[3, 4], source_policy="default")
     data.add("hessian", 1, special_shape="hessian")
     order = np.random.RandomState(1).permutation([0, 1, 1, 2, 3, 4, 5])[:6]
     axes = [3, 4, 5, 0, 1, 2]
+    labelled = order // 2 != 1
+    expected = np.stack((order + 1, order), axis=1)
+    expected[~labelled] = 1
+    np.testing.assert_array_equal(data.avg("force"), [3.5, 3.5, 3.5])
+    dense = data.get_test(ntests=len(order))
+    np.testing.assert_array_equal(dense["atomic_volume"][:, 0], order)
+    np.testing.assert_array_equal(
+        dense["atom_atomic_volume"], np.stack((-order, order), axis=1)
+    )
+    np.testing.assert_array_equal(dense["find_force"], labelled)
+    np.testing.assert_array_equal(dense["find_atom_pref"], labelled)
+    np.testing.assert_array_equal(dense["atom_pref"], np.repeat(expected, 3, axis=1))
+    assert dense["find_fparam"] == 1.0
+    np.testing.assert_array_equal(dense["fparam"][~labelled], [[3, 4], [3, 4]])
+    for source, values in ((0, [1, 0]), (2, [1, 1])):
+        frame = data.get_item_torch(source)
+        np.testing.assert_array_equal(
+            frame["atom_pref"], np.repeat(values, 3).reshape(2, 3)
+        )
     for budget in (36, 1_000_000):
         chunks = list(data.iter_test(chunk_atoms=budget, numb_test=6))
         np.testing.assert_array_equal(
@@ -256,6 +288,28 @@ class TestDeepmdDataTypeMap(unittest.TestCase):
                 loaded["real_natoms_vec"].reshape(-1), [4, 4, 1, 1, 1]
             )
 
+    def test_mixed_labels_follow_remapped_types_in_each_frame(self) -> None:
+        np.savetxt(self.root / "type.raw", np.zeros(4, dtype=np.int32), fmt="%d")
+        np.save(self.set_dir / "coord.npy", np.zeros((2, 12)))
+        np.save(self.set_dir / "box.npy", np.tile(np.eye(3), (2, 1, 1)))
+        np.save(self.set_dir / "real_atom_types.npy", [[0, 1, 0, -1], [1, 0, -1, 0]])
+        compact = [[1, 2], [3, 4]]
+        expanded = [[1, 0, 2, 0], [0, 3, 0, 4]]
+        np.save(self.set_dir / "compact.npy", compact)
+        np.save(self.set_dir / "expanded.npy", expanded)
+        data = DeepmdData(str(self.root), type_map=["H", "O", "Si"], shuffle_test=False)
+        data.add(
+            "compact", 1, atomic=True, type_sel=[1], output_natoms_for_type_sel=True
+        )
+        data.add("expanded", 1, atomic=True, type_sel=[1])
+        batch = data.get_test()
+        np.testing.assert_array_equal(batch["compact"], expanded)
+        np.testing.assert_array_equal(batch["expanded"], compact)
+        np.testing.assert_array_equal(
+            data.get_item_torch(1)["compact"][:, 0], expanded[1]
+        )
+        np.testing.assert_array_equal(data.avg("expanded"), [2.5])
+
     def test_mixed_types_reject_non_integer_values(self) -> None:
         np.savetxt(self.root / "type.raw", np.zeros(4, dtype=np.int32), fmt="%d")
         for value in (0.5, np.nan):
@@ -297,7 +351,7 @@ class TestDeepmdDataTypeMap(unittest.TestCase):
             [
                 sys.executable,
                 "-c",
-                "from deepmd.utils.data_system import DeepmdDataSystem",
+                "from deepmd.data.system import DeepmdDataSystem",
             ],
             capture_output=True,
             text=True,

@@ -28,12 +28,26 @@ import logging
 from collections.abc import (
     Callable,
 )
+from functools import (
+    partial,
+)
+from typing import (
+    TYPE_CHECKING,
+)
 
 import torch
 
 from deepmd.pt_expt.kernels.utils import (
     triton_infer_level,
 )
+from deepmd.pt_expt.neighbor.canonical_graph import (
+    CANONICAL_LOWER_KIND,
+)
+
+if TYPE_CHECKING:
+    from deepmd.pt_expt.model.graph_lower import (
+        CanonicalRoute,
+    )
 
 log = logging.getLogger(__name__)
 
@@ -78,7 +92,9 @@ def register_autotuner(
     )
 
 
-def run_autotune(model: torch.nn.Module, device: torch.device, lower_kind: str) -> None:
+def run_autotune(
+    model: torch.nn.Module, device: torch.device, lower_kind: str | CanonicalRoute
+) -> None:
     """Tune every registered kernel family for ``model`` on ``device``.
 
     Called by a freeze path after the model is built and before it is traced,
@@ -92,17 +108,27 @@ def run_autotune(model: torch.nn.Module, device: torch.device, lower_kind: str) 
         The model about to be frozen; tuners walk it for their shape keys.
     device : torch.device
         The target CUDA device the artifact will run on.
-    lower_kind : str
-        The lower kind of the program the freeze exports.
+    lower_kind : str or CanonicalRoute
+        Ordinary lower kind or the compact evaluator selected for this snapshot.
     """
     level = triton_infer_level()
     if device.type != "cuda" or not torch.cuda.is_available():
         return
-    for name, (tuner, min_level, lower_kinds) in _AUTOTUNERS.items():
-        if level < min_level or (
-            lower_kinds is not None and lower_kind not in lower_kinds
-        ):
-            continue
+    route = None if isinstance(lower_kind, str) else lower_kind
+    if route is not None:
+        lower_kind = "graph" if route.evaluator == "graph" else CANONICAL_LOWER_KIND
+    tuners = {
+        name: tuner
+        for name, (tuner, min_level, kinds) in _AUTOTUNERS.items()
+        if level >= min_level and (kinds is None or lower_kind in kinds)
+    }
+    if route is not None and route.fitting_networks:
+        from deepmd.pt_expt.kernels.fitting_routes import (
+            tune_fitting_routes,
+        )
+
+        tuners["graph_fitting_routes"] = partial(tune_fitting_routes, route=route)
+    for name, tuner in tuners.items():
         # A tuning failure must degrade to the built-in / default tables rather
         # than abort the freeze; the frozen artifact stays correct, only its
         # launch choices are untuned for uncovered keys.

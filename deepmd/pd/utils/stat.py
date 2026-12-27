@@ -18,15 +18,18 @@ from paddle.io import (
     DataLoader,
 )
 
-from deepmd.pd.utils.auto_batch_size import (
-    AutoBatchSize,
+from deepmd.config.output_bias import (
+    make_preset_out_bias,
+    override_assigned_bias,
 )
-from deepmd.pd.utils.utils import (
-    dict_to_device,
-    to_numpy_array,
-    to_paddle_tensor,
+from deepmd.data.stat_file import (
+    load_output_stats,
+    output_stat_mask,
+    resolve_stat_exclusions,
+    retained_type_mask,
+    save_output_stats,
 )
-from deepmd.utils.out_stat import (
+from deepmd.dpmodel.stats.output import (
     ReduScanResult,
     ReduStatAccumulator,
     ReduStatScanner,
@@ -39,19 +42,16 @@ from deepmd.utils.out_stat import (
     sampled_fit_rmse,
     sampled_redu_stats,
 )
+from deepmd.pd.utils.auto_batch_size import (
+    AutoBatchSize,
+)
+from deepmd.pd.utils.utils import (
+    dict_to_device,
+    to_numpy_array,
+    to_paddle_tensor,
+)
 from deepmd.utils.path import (
     DPPath,
-)
-from deepmd.utils.preset_out_bias import (
-    make_preset_out_bias,
-    override_assigned_bias,
-)
-from deepmd.utils.stat_file import (
-    load_output_stats,
-    output_stat_mask,
-    resolve_stat_exclusions,
-    retained_type_mask,
-    save_output_stats,
 )
 
 log = logging.getLogger(__name__)

@@ -7,10 +7,10 @@ namespace deepmd {
 thread_local LocalNodeExtent::Bound LocalNodeExtent::current_{};
 LocalNodeExtent::LocalNodeExtent(const void* counts,
                                  std::int64_t rows,
-                                 Virial virial,
+                                 Tally tally,
                                  Species* species)
     : previous_(current_) {
-  current_ = {counts, rows, virial, species};
+  current_ = {counts, rows, tally, species};
 }
 LocalNodeExtent::~LocalNodeExtent() { current_ = previous_; }
 std::int64_t LocalNodeExtent::lookup(const void* counts,
@@ -19,8 +19,8 @@ std::int64_t LocalNodeExtent::lookup(const void* counts,
              ? std::min(current_.rows, fallback)
              : fallback;
 }
-LocalNodeExtent::Virial LocalNodeExtent::virial(const void* counts) {
-  return counts && counts == current_.counts ? current_.virial : Virial::Atomic;
+LocalNodeExtent::Tally LocalNodeExtent::tally(const void* counts) {
+  return counts && counts == current_.counts ? current_.tally : Tally::Atomic;
 }
 LocalNodeExtent::Species* LocalNodeExtent::species(const void* counts) {
   return counts && counts == current_.counts ? current_.species : nullptr;
@@ -50,6 +50,7 @@ template class CanonicalBinding<std::int32_t>;
 template class CanonicalBinding<std::int64_t>;
 template class CanonicalBinding<std::uint64_t>;
 template class CanonicalBinding<bool>;
+template class CanonicalBinding<double*>;
 template class CanonicalBinding<CanonicalRetry*>;
 template class CanonicalBinding<CanonicalWorkspace*>;
 

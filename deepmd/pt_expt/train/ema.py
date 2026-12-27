@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
 from __future__ import (
@@ -23,14 +22,11 @@ from typing import (
 import torch
 
 from deepmd.dpmodel.train.ema import (
-    EMA_CHECKPOINT_KEY,
     EMA_DECAY_KEY,
     EMA_MODEL_STATE_KEY,
     EMA_VALIDATION_STATE_KEY,
-    get_ema_checkpoint_prefix,
-    get_ema_validation_log_path,
 )
-from deepmd.pt.optimizer.utils.triton_runtime import (
+from deepmd.pt_expt.train.triton_runtime import (
     TRITON_AVAILABLE,
     device_table,
 )
@@ -39,7 +35,7 @@ if TRITON_AVAILABLE:
     import triton
     import triton.language as tl
 
-    from deepmd.pt.optimizer.utils.triton_runtime import (
+    from deepmd.pt_expt.train.triton_runtime import (
         lerp,
         tile_owner,
     )
@@ -73,16 +69,6 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-__all__ = [
-    "EMA_CHECKPOINT_KEY",
-    "EMA_DECAY_KEY",
-    "EMA_MODEL_STATE_KEY",
-    "EMA_VALIDATION_STATE_KEY",
-    "ModelEMA",
-    "get_ema_checkpoint_prefix",
-    "get_ema_validation_log_path",
-]
-
 
 def _foreach_compatible(shadow: torch.Tensor, param: torch.Tensor) -> bool:
     """Match the foreach fast path, including transposed/channels-last pairs.
@@ -97,7 +83,7 @@ def _foreach_compatible(shadow: torch.Tensor, param: torch.Tensor) -> bool:
         and all(
             size == 1 or shadow_stride == param_stride
             for size, shadow_stride, param_stride in zip(
-                param.shape, shadow.stride(), param.stride()
+                param.shape, shadow.stride(), param.stride(), strict=True
             )
         )
     )

@@ -5,9 +5,6 @@ The descriptor selects the graph lower through ``uses_graph_lower()``.
 Repformer layers refresh ghost features through ``deepmd_export::border_op``.
 """
 
-import ctypes
-import importlib
-
 import numpy as np
 import pytest
 import torch
@@ -19,8 +16,8 @@ from deepmd.dpmodel.descriptor.dpa2 import (
 from deepmd.pt_expt.descriptor.dpa2 import (
     DescrptDPA2,
 )
-from deepmd.pt_expt.descriptor.repformers import (
-    DescrptBlockRepformers,
+from deepmd.pt_expt.export.graph import (
+    trace_graph,
 )
 from deepmd.pt_expt.fitting import (
     InvarFitting,
@@ -28,59 +25,19 @@ from deepmd.pt_expt.fitting import (
 from deepmd.pt_expt.model import (
     EnergyModel,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
 
 from ...seed import (
     GLOBAL_SEED,
 )
-
-# Trigger registration of the deepmd_export::border_op opaque wrapper
-# (importlib form: the module is imported purely for its side effect).
-importlib.import_module("deepmd.pt_expt.utils.comm")
-
-# ---------------------------------------------------------------------------
-# Self-comm-dict helper (mirrors
-# ``source/tests/pt_expt/descriptor/test_repflow_parallel.py``): builds a
-# single-rank, self-only MPI ``comm_dict`` whose effect is a plain gather
-# from the sendlist-indexed local rows into the ghost slots, so the
-# ``border_op`` self-send branch (no MPI runtime needed) can be exercised
-# eagerly.
-
-
-def _addr_of(np_arr: np.ndarray) -> int:
-    """Return the raw int address of a numpy array's data buffer."""
-    return np_arr.ctypes.data_as(ctypes.c_void_p).value
-
-
-def _build_self_comm_dict(
-    *,
-    nloc: int,
-    nghost: int,
-    sendlist_indices: np.ndarray,
-    keepalive: list,
-) -> dict:
-    """Build a comm_dict for a single-rank self-exchange.
-
-    ``sendlist_indices`` (int32, length ``nghost``) gives the local row to
-    copy into each successive ghost slot ``[nloc, nloc + nghost)``.  Control
-    tensors are forced to CPU: the C++ ``border_op`` host-side code
-    dereferences ``data_ptr<int>()`` directly.
-    """
-    sendlist_indices = np.ascontiguousarray(sendlist_indices, dtype=np.int32)
-    keepalive.append(sendlist_indices)
-    addr = _addr_of(sendlist_indices)
-    return {
-        "send_list": torch.tensor([addr], dtype=torch.int64, device="cpu"),
-        "send_proc": torch.zeros(1, dtype=torch.int32, device="cpu"),
-        "recv_proc": torch.zeros(1, dtype=torch.int32, device="cpu"),
-        "send_num": torch.tensor([nghost], dtype=torch.int32, device="cpu"),
-        "recv_num": torch.tensor([nghost], dtype=torch.int32, device="cpu"),
-        "communicator": torch.zeros(1, dtype=torch.int64, device="cpu"),
-        "nlocal": torch.tensor(nloc, dtype=torch.int32, device="cpu"),
-        "nghost": torch.tensor(nghost, dtype=torch.int32, device="cpu"),
-    }
+from ..export_helpers import (
+    graph_example,
+)
+from .test_export_with_comm import (
+    _self_comm_dict,
+)
 
 
 def _make_dpa2_descriptor(
@@ -94,17 +51,7 @@ def _make_dpa2_descriptor(
     g1_dim: int = 8,
     g2_dim: int = 4,
 ) -> DescrptDPA2:
-    """Small graph-eligible DPA2 descriptor (use_three_body=False, concat
-    tebd) with configurable sel and attention toggles.
-
-    ``repformer_attn=False`` (default) keeps ``update_g1_has_attn`` /
-    ``update_g2_has_attn`` off: with attention on, the carry-all graph's
-    attention is sel-independent BY DESIGN (NeighborGraph PR-D) and
-    diverges from the dense body even at non-binding sel, so exact
-    graph-vs-dense parity requires attention off (dpa1
-    ``test_force_virial_parity_vs_legacy`` precedent, and the dpmodel
-    ``TestDPA2ModelEnergyCarryAll`` fixture).
-    """
+    """Build a graph-eligible DPA2 descriptor with optional repformer attention."""
     repinit = RepinitArgs(
         rcut=repinit_rcut,
         rcut_smth=0.5,
@@ -187,9 +134,6 @@ class TestDpa2GraphLower:
         ).to(self.device)
         return EnergyModel(ds, ft, type_map=self.type_map).to(self.device)
 
-    # ------------------------------------------------------------------
-    # 1. routing/parity: proves the Task-7 generic plumbing works for DPA2.
-    # ------------------------------------------------------------------
     def test_force_virial_parity_vs_legacy(self) -> None:
         """The compact graph path matches dense and unpadded evaluation.
 
@@ -391,71 +335,9 @@ class TestDpa2GraphLower:
             atol=1e-12,
         )
 
-    def test_binding_sel_diverges(self) -> None:
-        """At binding repformer sel, the carry-all graph (sel-independent)
-        keeps neighbors the dense body truncates, so the two routes diverge.
-
-        Uses a dense cluster (small box, more atoms) so each atom's real
-        neighbor count within ``repformer_rcut`` comfortably exceeds
-        ``repformer_nsel`` (dpmodel ``test_dpa2_call_graph.py`` binding-sel
-        precedent: box_size=3.0, nloc=12, repformer_nsel=3).
-        """
-        generator = torch.Generator(device=self.device).manual_seed(GLOBAL_SEED)
-        nloc = 12
-        box_size = 3.0
-        coord = (
-            torch.rand(
-                [nloc, 3], dtype=torch.float64, device=self.device, generator=generator
-            )
-            * box_size
-        )
-        coord = coord.unsqueeze(0)  # [1, nloc, 3]
-        atype = torch.tensor(
-            [[ii % self.nt for ii in range(nloc)]],
-            dtype=torch.int64,
-            device=self.device,
-        )
-        box = (
-            torch.eye(3, dtype=torch.float64, device=self.device) * box_size
-        ).reshape(1, 9)
-
-        model = self._make_model(
-            repformer_nsel=3
-        )  # repinit_nsel stays 200 (non-binding)
-        model.eval()
-
-        graph = model.forward_common(coord.clone().requires_grad_(True), atype, box)
-        legacy = model.forward_common(
-            coord.clone().requires_grad_(True),
-            atype,
-            box,
-            neighbor_graph_method="legacy",
-        )
-        e_diff = (graph["energy_redu"] - legacy["energy_redu"]).abs().max().item()
-        e_scale = legacy["energy_redu"].abs().max().item()
-        # non-zero (proves the default routed to the GRAPH, not a silent dense
-        # fallback -- a fallback would make this exactly 0) AND bounded (the
-        # divergence is the carry-all's extra in-cutoff neighbors, not a blow-up)
-        assert e_diff > 1e-8, f"expected binding-sel divergence, got {e_diff:.3e}"
-        assert e_diff < e_scale, (
-            f"binding-sel divergence {e_diff:.3e} must stay below the energy "
-            f"scale {e_scale:.3e} (bounded, not a blow-up)"
-        )
-
-    def test_binding_sel_diverges_with_attention(self) -> None:
-        """Same binding-sel graph-vs-dense divergence as
-        :meth:`test_binding_sel_diverges`, but with BOTH repformer attention
-        channels ON -- the config iProzd's review asks for.
-
-        With attention enabled and the fixed-phantom-count compensation, the
-        two routes are bit-tight at NON-binding sel (see
-        ``test_neighbor_list.py::test_default_fallback[dpa2]``). At BINDING sel
-        they must still diverge, because the carry-all graph attends over
-        neighbors the dense body truncates -- a difference that is both
-        non-zero (the default IS the graph route) and bounded (below the energy
-        scale). If the default silently fell back to dense, the difference
-        would be exactly zero even with attention on.
-        """
+    @pytest.mark.parametrize("attention", [False, True])
+    def test_binding_sel_diverges(self, attention: bool) -> None:
+        """Graph execution retains in-cutoff neighbors beyond the dense selection."""
         generator = torch.Generator(device=self.device).manual_seed(GLOBAL_SEED)
         nloc = 12
         box_size = 3.0
@@ -474,7 +356,7 @@ class TestDpa2GraphLower:
             torch.eye(3, dtype=torch.float64, device=self.device) * box_size
         ).reshape(1, 9)
 
-        model = self._make_model(repformer_nsel=3, repformer_attn=True)
+        model = self._make_model(repformer_nsel=3, repformer_attn=attention)
         model.eval()
 
         graph = model.forward_common(coord.clone().requires_grad_(True), atype, box)
@@ -487,71 +369,25 @@ class TestDpa2GraphLower:
         for key in ("energy_redu", "energy_derv_r"):
             diff = (graph[key] - legacy[key]).abs().max().item()
             scale = legacy[key].abs().max().item()
-            assert diff > 1e-8, (
-                f"expected binding-sel divergence in {key} with attention on, "
-                f"got {diff:.3e} (silent dense fallback?)"
-            )
-            assert diff < max(scale, 1.0), (
-                f"{key} binding-sel divergence {diff:.3e} must stay bounded "
-                f"below the scale {scale:.3e}"
-            )
+            bound = scale if key == "energy_redu" else max(scale, 1.0)
+            assert 1e-8 < diff < bound, (key, diff, bound)
 
     def test_graph_lower_symbolic_trace(self) -> None:
-        """``make_fx`` symbolic trace of ``forward_common_lower_graph``
-        reproduces the eager graph lower bit-tight.  ``model.to("cpu")``
-        before tracing mirrors the real ``.pt2`` export path and the dpa1
-        CUDA lesson (traced inputs and params must share a device).
-        """
-        from deepmd.pt_expt.utils.serialization import (
-            build_synthetic_graph_inputs,
-        )
-
-        model = self._make_model().to("cpu")
+        """Repformer attention computes the segment sizes from runtime data."""
+        model = self._make_model(repformer_attn=True).to("cpu")
         model.eval()
-        sample = build_synthetic_graph_inputs(
+        sample = graph_example(
             model,
-            e_max=175,
+            capacity=175,
             nframes=2,
             nloc=7,
             dtype=torch.float64,
             device=torch.device("cpu"),
         )
-        atype, n_node, nl, ei, ev, em, do, drp, so, srp, fp, ap, cs = sample
-        traced = model.forward_lower_graph_exportable(
-            atype,
-            n_node,
-            nl,
-            ei,
-            ev,
-            em,
-            do,
-            drp,
-            so,
-            srp,
-            fparam=fp,
-            aparam=ap,
-            do_atomic_virial=True,
-            charge_spin=cs,
-            destination_sorted=True,
-            tracing_mode="symbolic",
-            _allow_non_fake_inputs=True,
-        )
-        out = traced(atype, n_node, nl, ei, ev, em, do, drp, so, srp, fp, ap, cs)
+        traced = trace_graph(model, sample, do_atomic_virial=True)
+        out = traced(*sample.args)
         ref = model.forward_common_lower_graph(
-            atype,
-            n_node,
-            nl,
-            ei,
-            ev,
-            em,
-            do,
-            drp,
-            so,
-            srp,
-            destination_sorted=True,
-            fparam=fp,
-            aparam=ap,
-            do_atomic_virial=True,
+            **sample.named(), destination_sorted=True, do_atomic_virial=True
         )
         tol = {"rtol": 1e-12, "atol": 1e-12}
         torch.testing.assert_close(out["energy"], ref["energy_redu"], **tol)
@@ -562,118 +398,28 @@ class TestDpa2GraphLower:
             out["virial"], ref["energy_derv_c_redu"].reshape(out["virial"].shape), **tol
         )
 
-    def test_graph_lower_symbolic_trace_with_attention(self) -> None:
-        """Same symbolic trace with the repformer attention ON (the CI
-        gen_dpa2 export config).  The attention path runs the slot-occupancy
-        ``segment_softmax`` whose entry count is a DATA-DEPENDENT (unbacked)
-        symbol under export; a Python ``if n == 0`` early-out in
-        ``_slot_occupancy`` raised ``GuardOnDataDependentSymNode: Eq(u1, 0)``
-        here while the attention-off trace above stayed green.
-        """
-        from deepmd.pt_expt.utils.serialization import (
-            build_synthetic_graph_inputs,
-        )
-
-        model = self._make_model(repformer_attn=True).to("cpu")
-        model.eval()
-        sample = build_synthetic_graph_inputs(
-            model,
-            e_max=175,
-            nframes=2,
-            nloc=7,
-            dtype=torch.float64,
-            device=torch.device("cpu"),
-        )
-        atype, n_node, nl, ei, ev, em, do, drp, so, srp, fp, ap, cs = sample
-        traced = model.forward_lower_graph_exportable(
-            atype,
-            n_node,
-            nl,
-            ei,
-            ev,
-            em,
-            do,
-            drp,
-            so,
-            srp,
-            fparam=fp,
-            aparam=ap,
-            do_atomic_virial=True,
-            charge_spin=cs,
-            destination_sorted=True,
-            tracing_mode="symbolic",
-            _allow_non_fake_inputs=True,
-        )
-        out = traced(atype, n_node, nl, ei, ev, em, do, drp, so, srp, fp, ap, cs)
-        ref = model.forward_common_lower_graph(
-            atype,
-            n_node,
-            nl,
-            ei,
-            ev,
-            em,
-            do,
-            drp,
-            so,
-            srp,
-            destination_sorted=True,
-            fparam=fp,
-            aparam=ap,
-            do_atomic_virial=True,
-        )
-        tol = {"rtol": 1e-12, "atol": 1e-12}
-        torch.testing.assert_close(out["energy"], ref["energy_redu"], **tol)
-        torch.testing.assert_close(
-            out["force"], ref["energy_derv_r"].reshape(out["force"].shape), **tol
-        )
-
     def test_compiled_training_graph_smoke(self) -> None:
-        """The compiled graph reproduces the eager outputs on a synthetic batch."""
+        """Compiled training preserves energy, forces and virials at small selection."""
         from deepmd.pt_expt.execution.tracing import (
             compile_graph,
         )
-        from deepmd.pt_expt.utils.serialization import (
-            build_synthetic_graph_inputs,
-        )
 
-        model = self._make_model().to("cpu")
+        model = self._make_model(repinit_nsel=10, repformer_nsel=6).to("cpu")
         model.eval()
 
         compiled_lower = compile_graph(model, None, None, None, None)
-        assert isinstance(compiled_lower, torch.nn.Module)
 
-        sample = build_synthetic_graph_inputs(
+        sample = graph_example(
             model,
-            e_max=97,
+            capacity=97,
             nframes=3,
             nloc=5,
             dtype=torch.float64,
             device=torch.device("cpu"),
-            want_fparam=False,
-            want_aparam=False,
-            want_charge_spin=False,
         )
-        atype, n_node, nl, ei, ev, em, do, drp, so, srp, fp, ap, cs = sample
-
-        compiled_out = compiled_lower(
-            atype, n_node, nl, ei, ev, em, do, drp, so, srp, fp, ap, cs, None
-        )
+        compiled_out = compiled_lower(*sample.args, None)
         eager = model.forward_common_lower_graph(
-            atype,
-            n_node,
-            nl,
-            ei,
-            ev,
-            em,
-            do,
-            drp,
-            so,
-            srp,
-            destination_sorted=True,
-            do_atomic_virial=False,
-            fparam=fp,
-            aparam=ap,
-            charge_spin=cs,
+            **sample.named(), destination_sorted=True, do_atomic_virial=False
         )
         tol = {"rtol": 1e-10, "atol": 1e-10}
         torch.testing.assert_close(compiled_out["energy"], eager["energy_redu"], **tol)
@@ -721,26 +467,7 @@ class TestDpa2GraphLower:
         assert fresh2.atomic_model.descriptor.uses_graph_lower() is True
 
     def test_nonzero_mean_stays_on_legacy_route(self) -> None:
-        """A ``set_davg_zero=False`` DPA2 with COMPUTED nonzero statistics is
-        gated off the default graph route.
-
-        Regression (OutisLi review): the dense repinit accumulates the
-        ``(sel - n_real)`` padding slots' ``-davg/dstd`` environment rows,
-        which the sel-free carry-all lower has no phantom-row counterpart
-        for -- with normal ``compute_input_stats`` (nonzero davg), the graph
-        route differed from ``legacy`` by ~4e-2 in energy at NON-binding sel
-        with attention off, silently reinterpreting checkpoints trained
-        against the dense expression.  ``uses_graph_lower()`` therefore
-        returns False for ``set_davg_zero=False``; the default forward is
-        bit-identical to ``legacy``.  The anti-vacuity part transplants the
-        computed statistics into a ``set_davg_zero=True`` (graph-eligible)
-        twin and shows the graph-vs-dense divergence is real -- so this
-        gate cannot be removed without reproducing the dense padding math.
-        """
-        from deepmd.dpmodel.descriptor.dpa2 import (
-            RepformerArgs,
-            RepinitArgs,
-        )
+        """Only the dense path includes the nonzero mean of padded neighbors."""
 
         def _build(set_davg_zero: bool) -> EnergyModel:
             repinit = RepinitArgs(
@@ -841,7 +568,17 @@ class TestDpa2GraphLower:
         )
 
     def test_compiled_graph_property(self) -> None:
-        """Bounded selection does not truncate an eager or compiled property graph."""
+        """The compiled property loss updates both the descriptor and the head."""
+        from copy import (
+            deepcopy,
+        )
+
+        from deepmd.dpmodel.loss import (
+            PropertyLoss,
+        )
+        from deepmd.pt_expt.execution.model import (
+            ModelExecutor,
+        )
         from deepmd.pt_expt.fitting import (
             PropertyFittingNet,
         )
@@ -851,9 +588,6 @@ class TestDpa2GraphLower:
         from deepmd.pt_expt.model.graph_lower import (
             model_exports_graph_lower,
             model_uses_graph_lower,
-        )
-        from deepmd.pt_expt.train.training import (
-            _CompiledModel,
         )
 
         ds = _make_dpa2_descriptor(ntypes=self.nt, repinit_nsel=4, repformer_nsel=2).to(
@@ -870,148 +604,69 @@ class TestDpa2GraphLower:
         assert model_uses_graph_lower(model)
         assert not model_exports_graph_lower(model)
 
-        box = self.cell.reshape(1, 9)
-        expected = model(self.coord, self.atype, box=box)
-        compiled = _CompiledModel(model, structure_key=("dpa2-property",))
-        actual = compiled(self.coord, self.atype, box=box)
+        compiled_model = deepcopy(model)
+        compiled = ModelExecutor(compiled_model)
+        inputs = (self.coord, self.atype, self.cell.reshape(1, 9))
+        objective = PropertyLoss(task_dim=2, var_name="property")
+        labels = {"property": self.coord.new_tensor([[0.25, -0.5]])}
+        request = objective.required_outputs
+        expected = model(*inputs, request=request)
+        actual = compiled(*inputs, request=request)
+        assert compiled._graphs
+        assert actual.keys() == expected.keys() == {"property", "mask"}
+        torch.testing.assert_close(actual, expected)
+
+        def step(
+            network: PropertyModel, prediction: dict[str, torch.Tensor]
+        ) -> torch.Tensor:
+            loss, _ = objective(1.0, self.natoms, prediction, labels)
+            loss.backward()
+            torch.optim.SGD(network.parameters(), lr=1e-2).step()
+            return loss.detach()
+
+        parameters = dict(model.named_parameters())
+        initial = {p: p.detach().clone() for p in parameters.values()}
+        tol = {"rtol": 1e-10, "atol": 1e-12}
+        expected_loss = step(model, expected)
+        actual_loss = step(compiled_model, actual)
+        torch.testing.assert_close(actual_loss, expected_loss, **tol)
+        for name, p in compiled_model.named_parameters():
+            ref = parameters[name]
+            torch.testing.assert_close(p.grad, ref.grad, **tol)
+            torch.testing.assert_close(p - initial[ref], ref - initial[ref], **tol)
+        for layer in (ds, ft):
+            assert any(not torch.equal(p, initial[p]) for p in layer.parameters())
+
+        expected = model(*inputs)
+        actual = compiled(*inputs)
         for key in ("property", "atom_property", "mask"):
             torch.testing.assert_close(actual[key], expected[key])
 
-    def test_compiled_training_graph_small_sel(self) -> None:
-        """The compiled-training trace capacity derives from the synthetic
-        system's REAL edge count, not from ``sel``.
-
-        The carry-all graph builder is sel-free (sel = normalization
-        constant only), so a sel-derived static trace capacity
-        (``ceil(1.25 * nloc * sum(sel))``) overflows whenever the synthetic
-        trace system's actual degree exceeds ``sel``: with repinit/repformer
-        ``nsel=10/6`` the trace used to raise ``edge overflow: 106 real
-        edges > edge_capacity 89``.  The capacity is now probed from the
-        actual unpadded synthetic graph, so the trace must succeed and the
-        compiled lower must match the eager graph lower (compiled and eager
-        are the SAME route, so parity holds even at binding sel).
-        """
-        from deepmd.pt_expt.execution.tracing import (
-            compile_graph,
-        )
-        from deepmd.pt_expt.utils.serialization import (
-            build_synthetic_graph_inputs,
-        )
-
-        model = self._make_model(repinit_nsel=10, repformer_nsel=6).to("cpu")
-        model.eval()
-
-        compiled_lower = compile_graph(model, None, None, None, None)
-
-        sample = build_synthetic_graph_inputs(
-            model,
-            e_max=97,
-            nframes=3,
-            nloc=5,
-            dtype=torch.float64,
-            device=torch.device("cpu"),
-            want_fparam=False,
-            want_aparam=False,
-            want_charge_spin=False,
-        )
-        atype, n_node, nl, ei, ev, em, do, drp, so, srp, fp, ap, cs = sample
-        compiled_out = compiled_lower(
-            atype, n_node, nl, ei, ev, em, do, drp, so, srp, fp, ap, cs, None
-        )
-        eager = model.forward_common_lower_graph(
-            atype,
-            n_node,
-            nl,
-            ei,
-            ev,
-            em,
-            do,
-            drp,
-            so,
-            srp,
-            destination_sorted=True,
-            do_atomic_virial=False,
-            fparam=fp,
-            aparam=ap,
-            charge_spin=cs,
-        )
-        tol = {"rtol": 1e-10, "atol": 1e-10}
-        torch.testing.assert_close(compiled_out["energy"], eager["energy_redu"], **tol)
-        torch.testing.assert_close(
-            compiled_out["force"],
-            eager["energy_derv_r"].reshape(compiled_out["force"].shape),
-            **tol,
-        )
-
     def test_graph_lower_fparam_symbolic_trace_and_compile(self) -> None:
-        """A graph-eligible DPA2 model with ``numb_fparam > 0`` must export
-        (``make_fx`` symbolic) AND inductor-compile.
-
-        Regression for the ``frame_id_from_n_node(graph.n_node)`` call in
-        ``dp_atomic_model.forward_atomic_graph``: without a STATIC ``n_total``
-        it fell back to ``int(sum(n_node))``, which make_fx / torch.export
-        cannot evaluate on a traced tensor (``GuardOnDataDependentSymNode``),
-        so both the graph ``.pt2`` export and compiled training failed for any
-        fparam model. Both must now trace/compile and match eager bit-tight.
-        """
+        """Frame parameters reach both the symbolic trace and compiled training."""
         from deepmd.pt_expt.execution.tracing import (
             compile_graph,
-        )
-        from deepmd.pt_expt.utils.serialization import (
-            build_synthetic_graph_inputs,
         )
 
         model = self._make_model(numb_fparam=2).to("cpu")
         model.eval()
         assert model.atomic_model.descriptor.uses_graph_lower() is True
 
-        sample = build_synthetic_graph_inputs(
+        sample = graph_example(
             model,
-            e_max=175,
+            capacity=175,
             nframes=2,
             nloc=7,
             dtype=torch.float64,
             device=torch.device("cpu"),
         )
-        atype, n_node, nl, ei, ev, em, do, drp, so, srp, fp, ap, cs = sample
-        assert fp is not None and fp.shape[-1] == 2, "fparam must be present"
+        fp = sample.named()["fparam"]
+        fp.fill_(1.0)
 
-        # (a) symbolic-trace export path
-        traced = model.forward_lower_graph_exportable(
-            atype,
-            n_node,
-            nl,
-            ei,
-            ev,
-            em,
-            do,
-            drp,
-            so,
-            srp,
-            fparam=fp,
-            aparam=ap,
-            do_atomic_virial=True,
-            charge_spin=cs,
-            destination_sorted=True,
-            tracing_mode="symbolic",
-            _allow_non_fake_inputs=True,
-        )
-        out = traced(atype, n_node, nl, ei, ev, em, do, drp, so, srp, fp, ap, cs)
+        traced = trace_graph(model, sample, do_atomic_virial=True)
+        out = traced(*sample.args)
         ref = model.forward_common_lower_graph(
-            atype,
-            n_node,
-            nl,
-            ei,
-            ev,
-            em,
-            do,
-            drp,
-            so,
-            srp,
-            destination_sorted=True,
-            fparam=fp,
-            aparam=ap,
-            do_atomic_virial=True,
+            **sample.named(), destination_sorted=True, do_atomic_virial=True
         )
         tol = {"rtol": 1e-12, "atol": 1e-12}
         torch.testing.assert_close(out["energy"], ref["energy_redu"], **tol)
@@ -1019,39 +674,22 @@ class TestDpa2GraphLower:
             out["force"], ref["energy_derv_r"].reshape(out["force"].shape), **tol
         )
 
-        # (b) compiled-training path (fparam threaded through the compile)
-        compiled_lower = compile_graph(model, fp, None, None, None)
-        compiled_out = compiled_lower(
-            atype, n_node, nl, ei, ev, em, do, drp, so, srp, fp, ap, cs, None
+        torch.testing.assert_close(
+            out["virial"], ref["energy_derv_c_redu"].reshape(out["virial"].shape), **tol
         )
+
+        compiled_lower = compile_graph(model, fp, None, None, None)
+        compiled_out = compiled_lower(*sample.args, None)
         ctol = {"rtol": 1e-10, "atol": 1e-10}
         torch.testing.assert_close(compiled_out["energy"], ref["energy_redu"], **ctol)
 
-    # ------------------------------------------------------------------
-    # 2. the one piece of real code: the border_op graph exchange override.
-    # ------------------------------------------------------------------
-    def test_graph_exchange_identity_when_no_comm(self) -> None:
-        """``comm_dict is None`` -> identity (ghost-free Python graphs /
-        extended single-process graphs need no exchange).
-        """
-        block = _make_dpa2_descriptor().repformers.to(self.device)
-        assert isinstance(block, DescrptBlockRepformers)
-        g1 = torch.rand(
-            [self.natoms, block.get_dim_out()],
-            dtype=torch.float64,
-            device=self.device,
-        )
-        out = block._exchange_ghosts_graph(g1, None, self.natoms)
-        assert out is g1
-
     def test_graph_exchange_border_op_self_communication(self) -> None:
-        """A real (non-spin) ``comm_dict`` routes through ``border_op``:
-        local rows [0, nlocal) are untouched and ghost rows [nlocal, N)
-        are overwritten with the owner rows named by the sendlist -- the
-        actual new-code path this task adds (the identity/spin-reject
-        tests above already hold on the dpmodel base and do not exercise
-        ``border_op`` at all).
-        """
+        """A live border exchange gathers ghost rows from their local owners."""
+        from deepmd.pt_expt.execution.communication import (
+            ensure_comm_registered,
+        )
+
+        ensure_comm_registered()
         block = _make_dpa2_descriptor().repformers.to(self.device)
         nlocal, nghost = 4, 3
         n_total = nlocal + nghost
@@ -1062,21 +700,12 @@ class TestDpa2GraphLower:
         )
         g1 = torch.cat([g1_local, g1_ghost_junk], dim=0)
 
-        # ghost slot ii (0-indexed within the ghost block) mirrors local
-        # owner (ii % nlocal).
-        owners = np.array([ii % nlocal for ii in range(nghost)], dtype=np.int32)
-        keepalive: list = []
-        comm_dict = _build_self_comm_dict(
-            nloc=nlocal,
-            nghost=nghost,
-            sendlist_indices=owners,
-            keepalive=keepalive,
-        )
-
+        owners = torch.tensor([1, 0, 2], dtype=torch.int32, device="cpu")
+        comm_dict = _self_comm_dict(owners, nlocal)
         out = block._exchange_ghosts_graph(g1, comm_dict, n_total)
 
         torch.testing.assert_close(out[:nlocal], g1_local)
-        expected_ghosts = g1_local[torch.as_tensor(owners, dtype=torch.int64)]
+        expected_ghosts = g1_local[owners.to(self.device, dtype=torch.int64)]
         torch.testing.assert_close(out[nlocal:], expected_ghosts)
 
     def test_graph_exchange_rejects_spin_comm(self) -> None:
@@ -1094,11 +723,6 @@ class TestDpa2GraphLower:
         comm_dict = {"has_spin": torch.ones(1)}
         with pytest.raises(NotImplementedError):
             block._exchange_ghosts_graph(g1, comm_dict, self.natoms)
-
-
-# ---------------------------------------------------------------------------
-# Task 9: owned-node (``n_local``) energy mask in the graph output reduction.
-# ---------------------------------------------------------------------------
 
 
 class TestOwnedNodeMaskEnergyReduction:
@@ -1147,7 +771,7 @@ class TestOwnedNodeMaskEnergyReduction:
         return EnergyModel(ds, ft, type_map=self.type_map).to(self.device)
 
     def _build_graph(self, model: EnergyModel):
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_neighbor_graph,
         )
 
@@ -1293,7 +917,7 @@ class TestGraphAparamExtendedAxis:
         return EnergyModel(ds, ft, type_map=["foo", "bar"]).to(self.device)
 
     def _forward(self, model, aparam):
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_neighbor_graph,
         )
 

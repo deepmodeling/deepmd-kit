@@ -9,7 +9,7 @@ from unittest import (
 
 import torch
 
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.neighbor import (
     auto_neighbor_list,
 )
 

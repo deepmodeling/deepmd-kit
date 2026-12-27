@@ -13,11 +13,11 @@ from deepmd.dpmodel import (
     FittingOutputDef,
     OutputVariableDef,
 )
-from deepmd.pt.utils import (
-    env,
-)
-from deepmd.utils.pair_tab import (
+from deepmd.dpmodel.pair_tab import (
     PairTab,
+)
+from deepmd.pt_expt.runtime import (
+    env,
 )
 from deepmd.utils.path import (
     DPPath,

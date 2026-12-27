@@ -82,6 +82,49 @@ def check_domain_rows(lmp: lammps, model: str, reusable: bool) -> None:
         )
 
 
+def check_ghost_regrowth(lmp: lammps, shift: float) -> None:
+    """Compare an interacting pair before and after one ghost leaves and returns."""
+
+    # Each rank owns one atom. Reinitialize with no ghost on the left rank,
+    # then restore the pair during a rebuild without another initialization.
+    def counts() -> list[tuple[int, int]]:
+        return comm.allgather(
+            (lmp.extract_setting("nlocal"), lmp.extract_setting("nghost"))
+        )
+
+    lmp.command("run 0")
+    assert counts() == [(1, 1), (1, 1)]
+    coord = np.array(lmp.gather_atoms("x", 1, 3))
+    force = np.array(lmp.gather_atoms("f", 1, 3))
+    energy = lmp.get_thermo("pe")
+    assert np.max(np.abs(force)) > 1e-5
+    lmp.command("group right type 2")
+    lmp.command(f"displace_atoms right move {shift} 0 0 units box")
+    lmp.command(f"velocity right set {-shift / lmp.get_thermo('dt')} 0 0 units box")
+    lmp.command("run 0")
+    assert counts() == [(1, 0), (1, 1)]
+    lmp.command("run 1 pre no post no")
+    assert counts() == [(1, 1), (1, 1)]
+    np.testing.assert_allclose(lmp.gather_atoms("x", 1, 3), coord, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(lmp.gather_atoms("f", 1, 3), force, rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(lmp.get_thermo("pe"), energy, rtol=1e-5, atol=1e-5)
+
+
+def check_null_exchange(lmp: lammps, nsteps: int) -> None:
+    """Check the owner of each NULL atom on both sides of the second rebuild."""
+    for step in range(nsteps + 1):
+        if step:
+            lmp.command("run 1 pre no post no")
+            assert lmp.get_thermo("nbuild") == step
+        # The two atoms trade owners without changing either rank's atom count.
+        nlocal = lmp.extract_setting("nlocal")
+        ids = lmp.numpy.extract_atom("id")[:nlocal]
+        types = lmp.numpy.extract_atom("type")[:nlocal]
+        owners = comm.allgather(ids[types == 3].tolist())
+        expected = [[7], [8]] if step < 2 else [[8], [7]]
+        assert owners == expected, (step, owners)
+
+
 comm = MPI.COMM_WORLD
 rank = comm.Get_rank()
 
@@ -148,26 +191,9 @@ parser.add_argument(
     "to with-comm (multi-rank, with-comm artifact present).",
 )
 parser.add_argument(
-    "--null-vx",
-    type=float,
-    default=None,
-    help="Optional initial x-velocity (units: Angstrom/ps in metal "
-    "units) for LAMMPS atom type 3 atoms. Real atoms stay at v=0. "
-    "Used by the NULL-type rebuild test to make NULL atoms cross the "
-    "rank boundary in a few MD steps without destabilising real-atom "
-    "dynamics — the deepmd model never sees NULL atoms (filtered by "
-    "``select_real_atoms_coord``) so their unphysical velocity is "
-    "harmless.",
-)
-parser.add_argument(
-    "--null-vx-split",
-    action="store_true",
-    help="With ``--null-vx X``, split type-3 atoms into two groups by "
-    "their LAMMPS atom-id parity: even ids get +X, odd ids get -X. "
-    "Used by the NULL-type rebuild test to send different NULLs in "
-    "opposite directions, so the cross-rank sendlist composition "
-    "changes in BOTH directions per rebuild (rank 0 loses one NULL, "
-    "gains another simultaneously).",
+    "--check-null",
+    choices=["exchange", "isolated"],
+    help="Check the two-rank ownership exchange or the absence of NULL ghosts.",
 )
 parser.add_argument(
     "--pair-extra",
@@ -182,11 +208,7 @@ parser.add_argument(
     "--real-temp",
     type=float,
     default=None,
-    help="Optional initial thermal temperature (Kelvin) for non-NULL "
-    "atoms via ``velocity realgroup create T seed``. Each real atom "
-    "gets a random thermal velocity in a different direction — used "
-    "to exercise sendlist composition changes from real-atom motion "
-    "rather than only from NULL motion.",
+    help="Initial temperature of types 1 and 2 in K, seeded by atom ID.",
 )
 parser.add_argument(
     "--kokkos",
@@ -206,6 +228,17 @@ parser.add_argument(
     "--check-domain-rows",
     action="store_true",
     help="Check single-block force return with a reused or rebuilt neighbor list.",
+)
+parser.add_argument(
+    "--check-ghost-regrowth",
+    type=float,
+    metavar="SHIFT",
+    help="Move the right atom out of the ghost layer and return it in one step.",
+)
+parser.add_argument(
+    "--check-mesh-reentry",
+    action="store_true",
+    help="Move the periodic system onto one rank before restoring the reference cell.",
 )
 args = parser.parse_args()
 if args.check_halo_cadence:
@@ -247,30 +280,14 @@ if args.mass3 is not None:
     lmp.command(f"mass 3 {args.mass3}")
 lmp.command("timestep 0.0005")
 lmp.command("fix 1 all nve")
-# Initial velocities. Order matters: thermalize real atoms first
-# (``velocity all create`` would also affect type 3, so we restrict
-# it to a real-atom group), then set the NULL bias on type 3.
 if args.real_temp is not None:
     lmp.command("group realgroup type 1 2")
     lmp.command(f"velocity realgroup create {args.real_temp:.6f} 12345 mom yes rot yes")
-if args.null_vx is not None:
-    # Restrict initial velocity to LAMMPS type 3 atoms (NULL-type
-    # in the deepmd plugin's pair_coeff mapping). Real atoms stay
-    # at v=0 (or thermal); only the NULL atoms get the high vx, so
-    # the deepmd model's force outputs on real atoms remain bounded
-    # and the NVE integrator stays stable.
-    lmp.command("group nullgroup type 3")
-    if args.null_vx_split:
-        # Send NULL atoms with even/odd LAMMPS atom-id in opposite
-        # directions. Hardcoded to the null_type fixture's NULL ids
-        # (7, 8); sufficient because the runner is only used by this
-        # branch's tests, not as a general utility.
-        lmp.command("group null_id7 id 7")
-        lmp.command("group null_id8 id 8")
-        lmp.command(f"velocity null_id7 set {-args.null_vx:.6f} 0.0 0.0 units box")
-        lmp.command(f"velocity null_id8 set {args.null_vx:.6f} 0.0 0.0 units box")
-    else:
-        lmp.command(f"velocity nullgroup set {args.null_vx:.6f} 0.0 0.0 units box")
+if args.check_null == "exchange":
+    assert args.nsteps == 3 and args.neigh_every == 1
+    # Each atom moves 0.75 Å per step and passes x = 6.5 Å between steps 1 and 2.
+    lmp.command("set atom 7 vx 1500")
+    lmp.command("set atom 8 vx -1500")
 
 # The Kokkos style is named explicitly, so that a plugin without it fails
 # instead of falling back to the host style.
@@ -279,13 +296,36 @@ if args.pair_extra:
     pair_style_line += f" {args.pair_extra}"
 lmp.command(f"pair_style {pair_style_line}")
 lmp.command(f"pair_coeff {args.pair_coeff}")
-if args.check_domain_rows:
-    check_domain_rows(lmp, args.PB_FILE, args.neigh_every > 1)
-    library = lmp.lib
-    lmp.close()
-    library.lammps_kokkos_finalize()
-    MPI.Finalize()
+if args.check_domain_rows or args.check_ghost_regrowth is not None:
+    try:
+        if args.check_domain_rows:
+            check_domain_rows(lmp, args.PB_FILE, args.neigh_every > 1)
+        else:
+            check_ghost_regrowth(lmp, args.check_ghost_regrowth)
+    finally:
+        library = lmp.lib
+        lmp.close()
+        library.lammps_kokkos_finalize()
+        MPI.Finalize()
     raise SystemExit(0)
+
+if args.check_mesh_reentry:
+    # A rank without nodes can miss a mesh change. When it rejoins,
+    # every rank must still enter the same collective replay vote.
+    lmp.command("unfix 1")
+    lmp.command("change_box all x delta 0 80 units box")
+    lmp.command("displace_atoms all move 20 0 0 units box")
+    lmp.command("run 0")
+    sizes = comm.allgather(
+        lmp.extract_setting("nlocal") + lmp.extract_setting("nghost")
+    )
+    assert min(sizes) == 0
+    lmp.command("displace_atoms all move -20 0 0 units box")
+    lmp.command("change_box all x delta 0 -80 units box")
+    lmp.command("neigh_modify every 32 delay 0 check no")
+    lmp.command("run 16")
+    assert min(comm.allgather(lmp.extract_setting("nlocal"))) > 0
+    replay_force = np.array(lmp.gather_atoms("f", 1, 3))
 
 # Per-atom virial from the pair contribution. ``centroid/stress/atom``
 # is parallel-safe (rank-local data, gathered below). LAMMPS computes
@@ -295,11 +335,15 @@ if args.check_domain_rows:
 lmp.command("compute virial all centroid/stress/atom NULL pair")
 lmp.command("run 0")
 
-# Optional: run additional MD steps to exercise the with-comm
-# dispatch across neighbor-list rebuilds (LAMMPS rebuilds every
-# 10 steps with our neigh_modify config, so any nsteps >= 10
-# triggers at least one rebuild).
-if args.check_halo_cadence:
+if args.check_null == "exchange":
+    check_null_exchange(lmp, args.nsteps)
+elif args.check_null == "isolated":
+    nlocal = lmp.extract_setting("nlocal")
+    nall = nlocal + lmp.extract_setting("nghost")
+    ids = lmp.numpy.extract_atom("id")[:nall]
+    presence = comm.allgather((7 in ids[:nlocal], 7 in ids[nlocal:]))
+    assert presence == [(True, False), (False, False)], presence
+elif args.check_halo_cadence:
     assert lmp.extract_global("pair_style") == "deepmd/kk"
     assert lmp.extract_setting("kokkos_active") == 1
     counts = [comm.allgather(lmp.extract_setting("nlocal"))]
@@ -323,6 +367,10 @@ elif args.nsteps > 0:
 # is robust against subdomain layout, empty subdomains, and any
 # future LAMMPS change in gather ordering.
 forces_global = lmp.gather_atoms("f", 1, 3)
+if args.check_mesh_reentry:
+    np.testing.assert_allclose(
+        replay_force, np.asarray(forces_global), atol=1e-5, rtol=0
+    )
 ids_global = lmp.gather_atoms("id", 0, 1)
 # Gather the per-atom virial across ranks. ``lmp.gather`` accepts
 # named per-atom computes (``c_<id>``) and returns the global,

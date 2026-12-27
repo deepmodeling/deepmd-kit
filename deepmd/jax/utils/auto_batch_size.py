@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
 
+from deepmd.infer.batch_size import AutoBatchSize as AutoBatchSizeBase
 from deepmd.jax.env import (
     jax,
 )
-from deepmd.utils.batch_size import AutoBatchSize as AutoBatchSizeBase
 
 
 class AutoBatchSize(AutoBatchSizeBase):

@@ -17,6 +17,13 @@ from unittest.mock import (
 import numpy as np
 import torch
 
+from deepmd.data.reader import (
+    DeepmdData,
+)
+from deepmd.data.stat_file import (
+    StatFileSpec,
+    open_stat_file,
+)
 from deepmd.entrypoints.test import test as dp_test
 from deepmd.infer.deep_density import (
     DeepDensity,
@@ -57,15 +64,8 @@ from deepmd.pt.model.task.density import (
 from deepmd.utils.argcheck import (
     normalize,
 )
-from deepmd.utils.data import (
-    DeepmdData,
-)
 from deepmd.utils.path import (
     DPPath,
-)
-from deepmd.utils.stat_file import (
-    StatFileSpec,
-    open_stat_file,
 )
 
 model_density = {

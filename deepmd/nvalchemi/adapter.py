@@ -7,6 +7,7 @@ from __future__ import (
 
 from dataclasses import (
     dataclass,
+    field,
 )
 from typing import (
     TYPE_CHECKING,
@@ -37,6 +38,7 @@ class GraphBatch:
     moments: torch.Tensor | None = None
     # Packed single systems and regrouped frames rebuild their matrices per call.
     transient_neighbors: bool = False
+    active_outputs: frozenset[str] = field(kw_only=True)
 
     @property
     def frames(self) -> int:
@@ -47,8 +49,8 @@ class GraphBatch:
 class Predictions:
     """Physical predictions in eV and angstrom before stress conversion."""
 
-    energy: torch.Tensor
-    forces: torch.Tensor
+    energy: torch.Tensor | None
+    forces: torch.Tensor | None
     virial: torch.Tensor | None = None
     magnetic_forces: torch.Tensor | None = None
     magnetic_mask: torch.Tensor | None = None
@@ -82,7 +84,7 @@ class NValchemiAdapter(Protocol):
     @property
     def embedding_dim(self) -> int: ...
 
-    def evaluate(self, batch: GraphBatch, *, stress: bool) -> Predictions: ...
+    def evaluate(self, batch: GraphBatch) -> Predictions: ...
 
     def embeddings(self, batch: GraphBatch) -> torch.Tensor: ...
 

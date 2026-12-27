@@ -18,11 +18,18 @@ from deepmd.common import (
     expand_sys_str,
     j_loader,
 )
+from deepmd.data.config import (
+    EmptyDataGroupError,
+)
+from deepmd.data.sampling import (
+    compute_total_numb_batch,
+)
+from deepmd.data.system import (
+    DeepmdDataSystem,
+    get_data,
+)
 from deepmd.dpmodel.train.schedule import (
     resolve_step_schedule,
-)
-from deepmd.dpmodel.utils import (
-    compute_total_numb_batch,
 )
 from deepmd.tf.entrypoints.freeze import (
     freeze,
@@ -47,13 +54,6 @@ from deepmd.tf.utils.compat import (
 )
 from deepmd.tf.utils.sess import (
     run_sess,
-)
-from deepmd.utils.data_config import (
-    EmptyDataGroupError,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
-    get_data,
 )
 
 __all__ = ["change_bias"]

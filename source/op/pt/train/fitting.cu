@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-#include "../cuda_reduction.cuh"
+#include "device/cuda_reduction.cuh"
 #include "fitting.cuh"
 
 namespace deepmd::training {
 namespace {
+
+enum class Activation { SiLU, SwiGLU, Tanh };
+
 __global__ void repeat_case(Field code, Field rows) {
   for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < rows.size();
        i += Index(gridDim.x) * blockDim.x) {
@@ -120,15 +123,6 @@ __global__ void activate(
     }
   }
 }
-}  // namespace
-
-void reduce_channels(Run run, Index rows, Field first, Field second) {
-  const Index width = first.size() + second.size();
-  const Index blocks = (width + channel_tile - 1) / channel_tile;
-  reduce_affine<<<blocks, reduction_threads, 0, run.stream>>>(
-      run.scratch, rows, first.size(), width, run.dual() ? first.h : first.g,
-      run.dual() ? second.h : second.g);
-}
 
 Var fitting_activation(
     Program& p, Var x, Var bias, Activation activation, Var skip) {
@@ -166,63 +160,158 @@ Var fitting_activation(
   return y;
 }
 
-void fold_case_embedding(
-    Program& p, int features, Var code, Var& weight, Var& bias) {
-  require(code->rows == 1 && weight->rows == features + code->width,
-          "Invalid case embedding width");
-  auto scope = p.parameters();
-  Var tail = p.weight_rows(weight, features, code->width);
-  Var offset = p.mm(code, tail);
-  bias = bias ? p.add(bias, offset) : offset;
-  weight = p.weight_rows(weight, 0, features);
+// One warp per strength handles the two feature-wise factors. A case code
+// and its factors are shared by the physical nodes and the vacuum rows.
+template <class S, bool Backward>
+__global__ void film_factors(
+    Field raw, Field scale, Field shift, int index, Field factors) {
+  Field log_strength = blockIdx.x == 0 ? scale : shift;
+  S strength = exp_s(log_strength.get<S>(index));
+  const int width = raw.width / 2;
+  const Index base = Index(blockIdx.x) * width;
+  S grad{};
+  for (int j = threadIdx.x; j < width; j += blockDim.x) {
+    Index k = base + j;
+    S value = tanh_s(raw.get<S>(k));
+    if constexpr (Backward) {
+      S g = factors.grad<S>(k);
+      raw.add(k, (g * strength) * (1.f - value * value));
+      grad += g * value;
+    } else {
+      factors.put(k, strength * value);
+    }
+  }
+  if constexpr (Backward) {
+    grad = warp_reduce(grad);
+    if (!threadIdx.x) {
+      log_strength.add(index, grad * strength);
+    }
+  }
 }
 
-Var invariant_fitting(Program& p, Var x) {
+struct CaseFilm {
+  Var code{}, scale{}, shift{};
+
+  Var apply(Program& p, Var x, int index) const {
+    if (!code) {
+      return x;
+    }
+    Var raw = p.mm(code, p.weight());
+    const int width = x->width;
+    require(raw->rows == 1 && raw->width == 2 * width &&
+                index < scale->size() && index < shift->size(),
+            "Invalid CaseFiLM projection dimensions");
+    Var factors = p.node(1, 2 * width);
+    p.step(factors, [=, film = *this](Run run) {
+      dispatch(run, [&](auto value, auto backward) {
+        film_factors<decltype(value), backward.value><<<2, 32, 0, run.stream>>>(
+            *raw, *film.scale, *film.shift, index, *factors);
+      });
+    });
+    Var gamma = p.slice(factors, 0, width);
+    Var beta = p.slice(factors, width, width);
+    return p.add(p.add(x, p.mul(x, gamma)), beta);
+  }
+};
+
+// A residual carries the entire input, including the repeated case
+// vector. Only the first affine map can fold those columns into a bias.
+Var residual_input(Program& p, Var x, Var code) {
+  if (!code) {
+    return x;
+  }
+  Var rows;
+  {
+    auto constants = p.parameters();
+    rows = p.temp(x->rows, code->width);
+    p.step(rows, [=](Run run) {
+      if (!run.reverse()) {
+        repeat_case<<<std::min<Index>(65535, (rows->size() + 255) / 256), 256,
+                      0, run.stream>>>(*code, *rows);
+      }
+    });
+  }
+  return p.cat({x, rows});
+}
+
+Var case_offset(Program& p, int features, Var code, Var& weight) {
+  require(weight->rows == features + code->width,
+          "Invalid case embedding width");
+  Var tail = p.weight_rows(weight, features, code->width);
+  Var offset = p.mm(code, tail);
+  weight = p.weight_rows(weight, 0, features);
+  return offset;
+}
+
+}  // namespace
+
+void reduce_channels(Run run, Index rows, Field first, Field second) {
+  const Index width = first.size() + second.size();
+  const Index blocks = (width + channel_tile - 1) / channel_tile;
+  reduce_affine<<<blocks, reduction_threads, 0, run.stream>>>(
+      run.scratch, rows, first.size(), width, run.dual() ? first.h : first.g,
+      run.dual() ? second.h : second.g);
+}
+
+Var invariant_fitting(Program& p, Var x, bool gated) {
   if (p.cfg.head == Head::Descriptor) {
     return x;
   }
   const int depth = p.integer();
   const int case_dim = p.integer();
-  const auto activation = p.integer() ? Activation::Tanh : Activation::SiLU;
   require(depth >= 0 && case_dim >= 0, "Invalid invariant fitting dimensions");
-  Var code = case_dim ? p.weight() : nullptr;
+  const auto activation = gated         ? Activation::SwiGLU
+                          : p.integer() ? Activation::Tanh
+                                        : Activation::SiLU;
+  Var embedding = case_dim ? p.weight() : nullptr;
+  require(!embedding || (embedding->rows == 1 && embedding->width == case_dim),
+          "Invalid invariant case embedding");
+  CaseFilm film;
+  if (gated && embedding && p.integer()) {
+    Var hidden = p.silu(p.mm(embedding, p.weight()));
+    film.code = p.mm(hidden, p.weight());
+    film.scale = p.weight();
+    film.shift = p.weight();
+  }
+  const bool output_bias = !gated || p.integer();
   for (int i = 0; i <= depth; ++i) {
-    Var w = p.weight(), bias = p.weight();
+    const bool last = i == depth;
+    x = film.apply(p, x, i);
+    Var w = p.weight();
+    Var bias = (!last || output_bias) ? p.weight() : nullptr;
+    Var code = !i && !film.code ? embedding : nullptr;
     const auto input = w->rows;
     const bool residual =
-        i < depth && (input == w->width || 2 * input == w->width);
-    Var skip = residual ? x : nullptr;
-    if (!i && code) {
-      require(code->width == case_dim, "Invalid invariant case embedding");
-      if (residual) {
-        // A residual may carry the task code itself. Only that case needs
-        // the expanded input rows.
-        Var rows;
-        {
-          auto constants = p.parameters();
-          rows = p.temp(x->rows, code->width);
-          p.step(rows, [=](Run run) {
-            if (!run.reverse()) {
-              repeat_case<<<std::min<Index>(65535, (rows->size() + 255) / 256),
-                            256, 0, run.stream>>>(*code, *rows);
-            }
-          });
-        }
-        skip = p.cat({x, rows});
+        !gated && !last && (input == w->width || 2 * input == w->width);
+    Var skip = residual ? residual_input(p, x, code) : nullptr;
+    {
+      auto constants = p.parameters();
+      Var offset = code ? case_offset(p, x->width, code, w) : nullptr;
+      if (last && p.graph.real != p.graph.nodes) {
+        // Reference subtraction cancels the output bias. A linear gated
+        // head includes the case projection in the value before subtraction.
+        bias = gated ? offset : nullptr;
+      } else if (offset) {
+        bias = bias ? p.add(bias, offset) : offset;
       }
-      fold_case_embedding(p, x->width, code, w, bias);
     }
     if (skip && 2 * input == w->width) {
       skip = p.cat({skip, skip});
     }
-    if (i == depth) {
+    if (last) {
       Var value = p.mm(x, w);
-      // A constant energy offset cancels exactly against its reference.
-      return p.graph.nodes == p.graph.real ? p.add(value, bias) : value;
+      return bias ? p.add(value, bias) : value;
     }
-    auto scope = p.temporary();
-    Var value = p.consume(p.mm(x, w, p.cfg.precision));
-    x = fitting_activation(p, value, bias, activation, skip);
+    // SwiGLU retains the FP32 projection for its two coupled derivatives.
+    // The residual MLP replays its projection in the selected precision.
+    Var projection;
+    if (gated) {
+      projection = p.mm(x, w);
+    } else {
+      auto scope = p.temporary();
+      projection = p.consume(p.mm(x, w, p.cfg.precision));
+    }
+    x = fitting_activation(p, projection, bias, activation, skip);
   }
   return x;
 }

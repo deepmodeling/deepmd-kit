@@ -17,7 +17,7 @@ from deepmd.pt_expt.kernels.utils import (
     cuda_infer_level,
     triton_train_level,
 )
-from deepmd.pt_expt.utils.amp import (
+from deepmd.pt_expt.runtime.precision import (
     supports_block_kernels,
 )
 
@@ -73,7 +73,7 @@ def prepare_sphere_grid(module: Any) -> None:
     entries outside that split vanish for an inversion-closed rule and are
     never evaluated by the parity kernel.
     """
-    from deepmd.dpmodel.utils.lebedev import (
+    from deepmd.dpmodel.math.lebedev import (
         product_quadrature,
     )
 

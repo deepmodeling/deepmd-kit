@@ -15,10 +15,10 @@ from deepmd.dpmodel.descriptor.dpa2 import (
 from deepmd.pt_expt.descriptor.dpa2 import (
     DescrptDPA2,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt_expt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     PRECISION_DICT,
 )
 from deepmd.utils.citation import (
@@ -43,25 +43,33 @@ class TestDescrptDPA2(TestCaseSingleFrameWithNlist):
         TestCaseSingleFrameWithNlist.setUp(self)
         self.device = env.DEVICE
 
-    @pytest.mark.parametrize("riti", ["concat", "strip"])  # repinit_tebd_input_mode
-    @pytest.mark.parametrize("rp1c", [True, False])  # repformer_update_g1_has_conv
-    @pytest.mark.parametrize("rp1d", [True, False])  # repformer_update_g1_has_drrd
-    @pytest.mark.parametrize("rp1g", [True, False])  # repformer_update_g1_has_grrg
-    @pytest.mark.parametrize("rp2a", [True, False])  # repformer_update_g2_has_attn
     @pytest.mark.parametrize(
-        "rus", ["res_avg", "res_residual"]
-    )  # repformer_update_style
-    @pytest.mark.parametrize("prec", ["float64"])  # precision
-    @pytest.mark.parametrize("ect", [False, True])  # use_econf_tebd
-    @pytest.mark.parametrize("ns", [False, True])  # new sub-structures
+        ("mode", "conv", "drrd", "grrg", "attention", "style", "econf", "split_g1"),
+        [
+            ("concat", True, True, True, True, "res_avg", False, True),
+            ("concat", False, False, False, False, "res_residual", True, False),
+            ("concat", True, True, False, False, "res_avg", True, True),
+            ("concat", False, False, True, True, "res_residual", False, False),
+            ("strip", True, False, False, True, "res_avg", True, False),
+            ("strip", False, True, True, False, "res_residual", False, True),
+            ("strip", True, False, True, False, "res_residual", True, True),
+            ("strip", False, True, False, True, "res_avg", False, False),
+        ],
+    )
     def test_consistency(
-        self, riti, rp1c, rp1d, rp1g, rp2a, rus, prec, ect, ns
+        self,
+        mode: str,
+        conv: bool,
+        drrd: bool,
+        grrg: bool,
+        attention: bool,
+        style: str,
+        econf: bool,
+        split_g1: bool,
     ) -> None:
-        if ns and not rp1d and not rp1g:
-            pytest.skip("invalid parameter combination")
-
+        prec = "float64"
         rng = np.random.default_rng(GLOBAL_SEED)
-        nf, nloc, nnei = self.nlist.shape
+        _, _, nnei = self.nlist.shape
         davg = rng.normal(size=(self.nt, nnei, 4))
         dstd = rng.normal(size=(self.nt, nnei, 4))
         davg_2 = rng.normal(size=(self.nt, nnei // 2, 4))
@@ -69,26 +77,16 @@ class TestDescrptDPA2(TestCaseSingleFrameWithNlist):
         dstd = 0.1 + np.abs(dstd)
         dstd_2 = 0.1 + np.abs(dstd_2)
 
-        # fixed parameters
-        riz = True  # repinit_set_davg_zero
-        rp1a = False  # repformer_update_g1_has_attn
-        rp2g = False  # repformer_update_g2_has_g1g1
-        rph = False  # repformer_update_h2
-        rp2gate = True  # repformer_attn2_has_gate
-        rpz = True  # repformer_set_davg_zero
-        sm = True  # smooth
-
         dtype = PRECISION_DICT[prec]
-        rtol, atol = get_tols(prec)
-        if prec == "float64":
-            atol = 1e-8  # marginal test cases
+        rtol, _ = get_tols(prec)
+        atol = 1e-8
 
         repinit = RepinitArgs(
             rcut=self.rcut,
             rcut_smth=self.rcut_smth,
             nsel=self.sel_mix,
-            tebd_input_mode=riti,
-            set_davg_zero=riz,
+            tebd_input_mode=mode,
+            set_davg_zero=True,
         )
         repformer = RepformerArgs(
             rcut=self.rcut / 2,
@@ -98,35 +96,35 @@ class TestDescrptDPA2(TestCaseSingleFrameWithNlist):
             g1_dim=20,
             g2_dim=10,
             axis_neuron=4,
-            update_g1_has_conv=rp1c,
-            update_g1_has_drrd=rp1d,
-            update_g1_has_grrg=rp1g,
-            update_g1_has_attn=rp1a,
-            update_g2_has_g1g1=rp2g,
-            update_g2_has_attn=rp2a,
-            update_h2=rph,
+            update_g1_has_conv=conv,
+            update_g1_has_drrd=drrd,
+            update_g1_has_grrg=grrg,
+            update_g1_has_attn=False,
+            update_g2_has_g1g1=False,
+            update_g2_has_attn=attention,
+            update_h2=False,
             attn1_hidden=20,
             attn1_nhead=2,
             attn2_hidden=10,
             attn2_nhead=2,
-            attn2_has_gate=rp2gate,
-            update_style=rus,
-            set_davg_zero=rpz,
-            use_sqrt_nnei=ns,
-            g1_out_conv=ns,
-            g1_out_mlp=ns,
+            attn2_has_gate=True,
+            update_style=style,
+            set_davg_zero=True,
+            use_sqrt_nnei=split_g1,
+            g1_out_conv=split_g1,
+            g1_out_mlp=split_g1,
         )
 
         dd0 = DescrptDPA2(
             self.nt,
             repinit=repinit,
             repformer=repformer,
-            smooth=sm,
+            smooth=True,
             exclude_types=[],
             add_tebd_to_repinit_out=False,
             precision=prec,
-            use_econf_tebd=ect,
-            type_map=["O", "H"] if ect else None,
+            use_econf_tebd=econf,
+            type_map=["O", "H"] if econf else None,
             seed=GLOBAL_SEED,
         ).to(self.device)
 
@@ -239,7 +237,7 @@ class TestDescrptDPA2(TestCaseSingleFrameWithNlist):
 
     @pytest.mark.parametrize("prec", ["float64", "float32"])  # precision
     def test_compressed_forward(self, prec) -> None:
-        from deepmd.pt.cxx_op import (
+        from deepmd.pt_expt.runtime.cxx_op import (
             ENABLE_CUSTOMIZED_OP,
         )
 

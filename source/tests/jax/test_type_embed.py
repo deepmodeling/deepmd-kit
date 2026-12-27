@@ -19,7 +19,7 @@ class TestJAXTypeEmbedNet(unittest.TestCase):
     def test_change_type_map_while_tracing(self) -> None:
         import jax
 
-        from deepmd.dpmodel.utils.type_embed import TypeEmbedNet as DPTypeEmbedNet
+        from deepmd.dpmodel.nn.type_embed import TypeEmbedNet as DPTypeEmbedNet
 
         @jax.jit
         def remap(weights):

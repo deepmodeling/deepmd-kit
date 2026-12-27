@@ -14,7 +14,7 @@ from deepmd.pt.utils.nlist import (
     extend_coord_with_ghosts,
     get_multiple_nlist_key,
 )
-from deepmd.pt.utils.region import (
+from deepmd.pt_expt.neighbor.region import (
     inter2phys,
 )
 

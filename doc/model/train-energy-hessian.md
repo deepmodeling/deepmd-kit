@@ -173,7 +173,7 @@ The Hessian is the last result, including when `atomic=True`. It has shape `(nfr
 Set `DP_COMPILE_INFER=1` to compile this evaluation. Compilation requires a traceable model. For two-sided `se_e2_a` embeddings, use eager execution.
 Frozen `.pt2` and `.pte` models do not support on-demand Hessians.
 
-`dp test` evaluates Hessians for labeled frames when the model supports them. The PyTorch-TorchScript frozen model exposes ordinary energy outputs. For JAX, freeze with `--hessian`.
+`dp test` evaluates Hessians for labeled frames when the model supports them. The PyTorch-TorchScript frozen model exposes ordinary energy outputs.
 
 ::::{tab-set}
 
@@ -221,10 +221,9 @@ freezing:
 dp --pt test -m model.pt -s test_system -d ${output_prefix} -a -n 1
 ```
 
-The JAX training checkpoint (`.jax`) cannot be tested directly: the JAX
-`dp test` route accepts only frozen `.hlo` or `.savedmodel` artifacts, so a
-JAX Hessian model must be frozen with `dp --jax freeze --hessian` (as shown
-above) before testing.
+For a JAX checkpoint with Hessian output enabled, pass the `.jax` file
+directly to `dp test`. To add Hessian output at export time, use
+`dp --jax freeze --hessian` as shown above.
 
 With `-d ${output_prefix}`, reference and predicted Hessians for labeled frames are written to:
 

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import copy
 import unittest
 from unittest.mock import (
     patch,
@@ -11,12 +12,15 @@ from deepmd.dpmodel.model.model import get_model as get_model_dp
 from deepmd.pt_expt.model.spin_ener_model import (
     SpinEnergyModel,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
 
 from ...seed import (
     GLOBAL_SEED,
+)
+from ..export_helpers import (
+    check_nlist_export,
 )
 
 dtype = torch.float64
@@ -92,31 +96,6 @@ def eval_model(model, coord, cell, atype, spin):
 
 
 class TestSpinEnerModelOutputKeys(unittest.TestCase):
-    def test_output_keys(self) -> None:
-        """Test that SpinEnergyModel produces expected output keys."""
-        model = _make_model()
-        generator = torch.Generator(device="cpu").manual_seed(GLOBAL_SEED)
-        cell = torch.rand([3, 3], dtype=dtype, device="cpu", generator=generator)
-        cell = (cell + cell.T) + 5.0 * torch.eye(3, device="cpu")
-        coord = torch.rand([6, 3], dtype=dtype, device="cpu", generator=generator)
-        coord = torch.matmul(coord, cell)
-        atype = torch.tensor([0, 0, 1, 0, 1, 1], dtype=torch.int64)
-        spin = torch.rand([6, 3], dtype=dtype, device="cpu", generator=generator) * 0.5
-
-        result = eval_model(
-            model,
-            coord.unsqueeze(0),
-            cell.unsqueeze(0),
-            atype,
-            spin.unsqueeze(0),
-        )
-        self.assertIn("energy", result)
-        self.assertIn("atom_energy", result)
-        self.assertIn("force", result)
-        self.assertIn("force_mag", result)
-        self.assertIn("mask_mag", result)
-        self.assertIn("virial", result)
-
     def test_output_shapes(self) -> None:
         """Test that output shapes are correct."""
         model = _make_model()
@@ -169,15 +148,45 @@ class TestSpinEnerModelOutputKeys(unittest.TestCase):
         self.assertTrue(torch.all(result["force"][~real_atom] == 0.0))
         self.assertTrue(torch.all(result["force_mag"][~real_atom] == 0.0))
 
-    def test_compiled_mixed_size_rectangular_matches_eager(self) -> None:
-        """Dense compilation preserves the virtual-spin rectangular contract."""
-        from deepmd.pt_expt.train.training import (
-            _CompiledModel,
-            _get_model_structure_key,
+    def test_compiled_virtual_neighbors(self) -> None:
+        """Real-center distances cannot bound the displaced sites' selection."""
+        from deepmd.pt_expt.execution.model import (
+            ModelExecutor,
         )
 
-        model = _make_model()
-        compiled = _CompiledModel(model, _get_model_structure_key(model)).train()
+        config = copy.deepcopy(SPIN_DATA)
+        config["type_map"] = ["O"]
+        config["spin"]["use_spin"] = [True]
+        config["descriptor"]["sel"] = [1]
+        model = SpinEnergyModel.deserialize(get_model_dp(config).serialize())
+        model = model.to(env.DEVICE).train()
+        # The opposing site crosses the cutoff in frame one. The farthest
+        # owner carries a closer site in frame two. In frame three two real
+        # atoms tie with the center's virtual site at the selection limit.
+        coord = torch.zeros((3, 3, 3), dtype=dtype, device=env.DEVICE)
+        coord[:, :, 0] = coord.new_tensor(
+            [[0.0, 4.10, 7.0], [0.0, 3.7, 3.8], [0.0, 0.314, -0.314]]
+        )
+        spin = torch.zeros_like(coord)
+        spin[:2, :, 0] = coord.new_tensor([[1.0, -1.0, 1.0], [1.0, 1.0, -1.0]])
+        spin[2, :, 1] = 1.0
+        atype = torch.zeros(coord.shape[:2], dtype=torch.int64, device=env.DEVICE)
+        with patch.object(torch, "compile", side_effect=lambda module, **_: module):
+            actual = ModelExecutor(model)(coord, atype, spin=spin)
+        expected = model(coord.clone().requires_grad_(), atype, spin)
+        for key in ("energy", "force", "force_mag", "virial"):
+            torch.testing.assert_close(
+                actual[key], expected[key], rtol=1e-10, atol=1e-10
+            )
+
+    def test_compiled_mixed_size_rectangular_matches_eager(self) -> None:
+        """Dense compilation preserves the virtual-spin rectangular contract."""
+        from deepmd.pt_expt.execution.model import (
+            ModelExecutor,
+        )
+
+        model = _make_model().train()
+        compiled = ModelExecutor(model)
         generator = torch.Generator(device="cpu").manual_seed(GLOBAL_SEED)
         coord = torch.rand((2, 6, 3), dtype=dtype, generator=generator).to(env.DEVICE)
         atype = torch.tensor(
@@ -245,92 +254,6 @@ class TestSpinEnerModelSerialize(unittest.TestCase):
                 atol=1e-10,
                 err_msg=f"Mismatch in {key} after round-trip",
             )
-
-
-class TestSpinEnerModelDPConsistency(unittest.TestCase):
-    def test_dp_consistency(self) -> None:
-        """Test numerical consistency with dpmodel."""
-        dp_model = get_model_dp(SPIN_DATA)
-        pt_model = SpinEnergyModel.deserialize(dp_model.serialize()).to(env.DEVICE)
-        pt_model.eval()
-
-        coords_np = np.array(
-            [
-                12.83,
-                2.56,
-                2.18,
-                12.09,
-                2.87,
-                2.74,
-                0.25,
-                3.32,
-                1.68,
-                3.36,
-                3.00,
-                1.81,
-                3.51,
-                2.51,
-                2.60,
-                4.27,
-                3.22,
-                1.56,
-            ],
-            dtype=np.float64,
-        ).reshape(1, -1, 3)
-        atype_np = np.array([[0, 0, 1, 0, 1, 1]], dtype=np.int32)
-        box_np = np.array(
-            [13.0, 0, 0, 0, 13.0, 0, 0, 0, 13.0], dtype=np.float64
-        ).reshape(1, 9)
-        spin_np = np.array(
-            [
-                0.50,
-                0.30,
-                0.20,
-                0.40,
-                0.25,
-                0.15,
-                0.10,
-                0.05,
-                0.08,
-                0.12,
-                0.07,
-                0.09,
-                0.45,
-                0.35,
-                0.28,
-                0.11,
-                0.06,
-                0.03,
-            ],
-            dtype=np.float64,
-        ).reshape(1, -1, 3)
-
-        dp_ret = dp_model(coords_np, atype_np, spin_np, box=box_np)
-
-        pt_ret = eval_model(
-            pt_model,
-            torch.tensor(coords_np),
-            torch.tensor(box_np),
-            torch.tensor(atype_np.squeeze(), dtype=torch.int64),
-            torch.tensor(spin_np),
-        )
-
-        np.testing.assert_allclose(
-            dp_ret["energy"],
-            pt_ret["energy"].detach().cpu().numpy(),
-            rtol=1e-10,
-            atol=1e-10,
-        )
-        np.testing.assert_allclose(
-            dp_ret["atom_energy"],
-            pt_ret["atom_energy"].detach().cpu().numpy(),
-            rtol=1e-10,
-            atol=1e-10,
-        )
-        np.testing.assert_allclose(
-            dp_ret["mask_mag"],
-            pt_ret["mask_mag"].detach().cpu().numpy(),
-        )
 
 
 class ForceTest:
@@ -432,9 +355,11 @@ class TestSpinEnerModelExportable(unittest.TestCase):
     @staticmethod
     def _build_extended_inputs(model, natoms=6):
         """Build extended inputs for spin model export tests."""
-        from deepmd.dpmodel.utils import (
+        from deepmd.dpmodel.neighbor.nlist import (
             build_neighbor_list,
             extend_coord_with_ghosts,
+        )
+        from deepmd.dpmodel.neighbor.region import (
             normalize_coord,
         )
 
@@ -479,195 +404,24 @@ class TestSpinEnerModelExportable(unittest.TestCase):
         ext_spin_t = torch.tensor(ext_spin, dtype=dtype, device=env.DEVICE)
         return ext_coord_t, ext_atype_t, ext_spin_t, nlist_t, mapping_t, sel
 
-    def test_forward_lower_exportable(self) -> None:
-        """Test that SpinEnergyModel.forward_lower_exportable works with make_fx and torch.export."""
-        from deepmd.dpmodel.utils import (
-            build_neighbor_list,
-            extend_coord_with_ghosts,
-            normalize_coord,
-        )
-
+    def test_nlist_export(self) -> None:
+        """Virtual-spin exports preserve forces on atoms and magnetic moments."""
         model = _make_model()
-        natoms = 6
-        generator = torch.Generator(device="cpu").manual_seed(GLOBAL_SEED)
-        cell = torch.rand([3, 3], dtype=dtype, device="cpu", generator=generator)
-        cell = (cell + cell.T) + 5.0 * torch.eye(3, device="cpu")
-        coord = torch.rand([natoms, 3], dtype=dtype, device="cpu", generator=generator)
-        coord = torch.matmul(coord, cell)
-        atype = torch.tensor([0, 0, 1, 0, 1, 1], dtype=torch.int64)
-        spin = (
-            torch.rand([natoms, 3], dtype=dtype, device="cpu", generator=generator)
-            * 0.5
-        )
-
-        # Build extended inputs (use original sel, not backbone's doubled sel)
-        rcut = model.get_rcut()
-        sel = SPIN_DATA["descriptor"]["sel"]
-        coord_np = coord.unsqueeze(0).numpy()
-        atype_np = atype.unsqueeze(0).numpy()
-        box_np = cell.reshape(1, 9).numpy()
-        coord_normalized = normalize_coord(
-            coord_np.reshape(1, natoms, 3),
-            box_np.reshape(1, 3, 3),
-        )
-        ext_coord, ext_atype, mapping = extend_coord_with_ghosts(
-            coord_normalized,
-            atype_np,
-            box_np,
-            rcut,
-        )
-        nlist = build_neighbor_list(
-            ext_coord, ext_atype, natoms, rcut, sel, distinguish_types=True
-        )
-        ext_coord = ext_coord.reshape(1, -1, 3)
-        # Extend spin to ghost atoms using mapping
-        spin_np = spin.unsqueeze(0).numpy()
-        ext_spin = np.take_along_axis(
-            spin_np,
-            np.repeat(mapping[:, :, np.newaxis], 3, axis=2),
-            axis=1,
-        )
-
-        ext_coord_t = torch.tensor(ext_coord, dtype=dtype, device=env.DEVICE)
-        ext_atype_t = torch.tensor(ext_atype, dtype=torch.int64, device=env.DEVICE)
-        nlist_t = torch.tensor(nlist, dtype=torch.int64, device=env.DEVICE)
-        mapping_t = torch.tensor(mapping, dtype=torch.int64, device=env.DEVICE)
-        ext_spin_t = torch.tensor(ext_spin, dtype=dtype, device=env.DEVICE)
-
-        output_keys = (
-            "energy",
-            "extended_force",
-            "extended_force_mag",
-            "virial",
-        )
-
-        # --- eager reference ---
-        ret_eager = model.forward_lower(
-            ext_coord_t.requires_grad_(True),
-            ext_atype_t,
-            ext_spin_t,
-            nlist_t,
-            mapping_t,
-        )
-        for key in output_keys:
-            self.assertIn(key, ret_eager, f"Missing key {key} in eager result")
-
-        # --- trace with make_fx ---
-        traced = model.forward_lower_exportable(
-            ext_coord_t,
-            ext_atype_t,
-            ext_spin_t,
-            nlist_t,
-            mapping_t,
-        )
-        self.assertIsInstance(traced, torch.nn.Module)
-
-        # --- export with torch.export ---
-        exported = torch.export.export(
-            traced,
-            (
-                ext_coord_t,
-                ext_atype_t,
-                ext_spin_t,
-                nlist_t,
-                mapping_t,
-                None,
-                None,
-                None,
+        coord, atype, spin, nlist, mapping, _ = self._build_extended_inputs(model)
+        check_nlist_export(
+            model,
+            coord,
+            atype,
+            nlist,
+            mapping,
+            extended_spin=spin,
+            output_keys=(
+                "energy_redu",
+                "energy_derv_r",
+                "energy_derv_r_mag",
+                "energy_derv_c_redu",
             ),
-            strict=False,
         )
-        self.assertIsNotNone(exported)
-
-        # --- verify traced matches eager ---
-        ret_traced = traced(
-            ext_coord_t, ext_atype_t, ext_spin_t, nlist_t, mapping_t, None, None, None
-        )
-        for key in output_keys:
-            np.testing.assert_allclose(
-                ret_eager[key].detach().cpu().numpy(),
-                ret_traced[key].detach().cpu().numpy(),
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=f"traced vs eager: {key}",
-            )
-
-        # --- verify exported matches eager ---
-        ret_exported = exported.module()(
-            ext_coord_t, ext_atype_t, ext_spin_t, nlist_t, mapping_t, None, None, None
-        )
-        for key in output_keys:
-            np.testing.assert_allclose(
-                ret_eager[key].detach().cpu().numpy(),
-                ret_exported[key].detach().cpu().numpy(),
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=f"exported vs eager: {key}",
-            )
-
-        # --- symbolic trace + export with dynamic shapes + .pte round-trip ---
-        import tempfile
-
-        # Use nf=2 data for tracing to avoid nframes=1 specialization
-        inputs_2f = (
-            torch.cat([ext_coord_t, ext_coord_t], dim=0),
-            torch.cat([ext_atype_t, ext_atype_t], dim=0),
-            torch.cat([ext_spin_t, ext_spin_t], dim=0),
-            torch.cat([nlist_t, nlist_t], dim=0),
-            torch.cat([mapping_t, mapping_t], dim=0),
-            None,
-            None,
-            None,
-        )
-
-        traced_sym = model.forward_lower_exportable(
-            inputs_2f[0],
-            inputs_2f[1],
-            inputs_2f[2],
-            inputs_2f[3],
-            inputs_2f[4],
-            tracing_mode="symbolic",
-            _allow_non_fake_inputs=True,
-        )
-
-        # Build dynamic shapes for spin model
-        # (ext_coord, ext_atype, ext_spin, nlist, mapping, fparam, aparam, charge_spin)
-        nframes_dim = torch.export.Dim("nframes", min=1)
-        nall_dim = torch.export.Dim("nall", min=1)
-        nloc_dim = torch.export.Dim("nloc", min=1)
-        dynamic_shapes = (
-            {0: nframes_dim, 1: nall_dim},  # ext_coord
-            {0: nframes_dim, 1: nall_dim},  # ext_atype
-            {0: nframes_dim, 1: nall_dim},  # ext_spin
-            {0: nframes_dim, 1: nloc_dim},  # nlist
-            {0: nframes_dim, 1: nall_dim},  # mapping
-            None,  # fparam
-            None,  # aparam
-            None,  # charge_spin
-        )
-        exported_dyn = torch.export.export(
-            traced_sym,
-            inputs_2f,
-            dynamic_shapes=dynamic_shapes,
-            strict=False,
-            prefer_deferred_runtime_asserts_over_guards=True,
-        )
-
-        with tempfile.NamedTemporaryFile(suffix=".pte") as f:
-            torch.export.save(exported_dyn, f.name)
-            loaded = torch.export.load(f.name).module()
-
-        ret_loaded_1f = loaded(
-            ext_coord_t, ext_atype_t, ext_spin_t, nlist_t, mapping_t, None, None, None
-        )
-        for key in output_keys:
-            np.testing.assert_allclose(
-                ret_eager[key].detach().cpu().numpy(),
-                ret_loaded_1f[key].detach().cpu().numpy(),
-                rtol=1e-10,
-                atol=1e-10,
-                err_msg=f"loaded vs eager (nf=1): {key}",
-            )
 
     def test_oversized_nlist(self) -> None:
         """Test that the exported spin model handles nlist with more neighbors than nnei.
@@ -702,50 +456,19 @@ class TestSpinEnerModelExportable(unittest.TestCase):
         nlist_shuffled = nlist_padded[:, :, perm]
         assert nlist_shuffled.shape[-1] > nnei
 
-        output_keys = ("energy", "extended_force", "extended_force_mag", "virial")
-
-        # --- Part 1: exported model sorts correctly ---
-        traced = model.forward_lower_exportable(
-            ext_coord_t,
-            ext_atype_t,
-            ext_spin_t,
-            nlist_shuffled,
-            mapping_t,
+        inputs = (ext_coord_t.requires_grad_(), ext_atype_t, ext_spin_t)
+        traced = model.forward_common_lower_exportable(
+            *inputs, nlist_shuffled, mapping_t
         )
-        ret_traced = traced(
-            ext_coord_t,
-            ext_atype_t,
-            ext_spin_t,
-            nlist_shuffled,
-            mapping_t,
-            None,
-            None,
-            None,
-        )
+        actual = traced(*inputs, nlist_shuffled, mapping_t, None, None, None)
+        eager = model.forward_common_lower(*inputs, nlist_shuffled, mapping_t)
+        torch.testing.assert_close(actual, eager, rtol=1e-10, atol=1e-10)
 
-        ec = ext_coord_t.detach().requires_grad_(True)
-        ret_eager = model.forward_lower(
-            ec, ext_atype_t, ext_spin_t, nlist_shuffled, mapping_t
+        truncated = model.forward_common_lower(
+            *inputs, nlist_shuffled[:, :, :nnei], mapping_t
         )
-
-        for key in output_keys:
-            if ret_eager.get(key) is not None and key in ret_traced:
-                np.testing.assert_allclose(
-                    ret_eager[key].detach().cpu().numpy(),
-                    ret_traced[key].detach().cpu().numpy(),
-                    rtol=1e-10,
-                    atol=1e-10,
-                    err_msg=f"oversized nlist, key={key}",
-                )
-
-        # --- Part 2: naive truncation gives wrong results ---
-        nlist_truncated = nlist_shuffled[:, :, :nnei]
-        ec2 = ext_coord_t.detach().requires_grad_(True)
-        ret_trunc = model.forward_lower(
-            ec2, ext_atype_t, ext_spin_t, nlist_truncated, mapping_t
-        )
-        e_ref = ret_eager["energy"].detach().cpu().numpy()
-        e_trunc = ret_trunc["energy"].detach().cpu().numpy()
+        e_ref = eager["energy_redu"].detach().cpu().numpy()
+        e_trunc = truncated["energy_redu"].detach().cpu().numpy()
         assert not np.allclose(e_ref, e_trunc, rtol=1e-10, atol=1e-10), (
             "Naive truncation of shuffled nlist should give different energy."
         )

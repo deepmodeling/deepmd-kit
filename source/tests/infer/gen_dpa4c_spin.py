@@ -250,7 +250,7 @@ def _write_ref(pt2_path: str, ref_path: str) -> None:
 
 
 def main():
-    from deepmd.pt_expt.utils.serialization import (
+    from deepmd.pt_expt.export.serialization import (
         deserialize_to_file as pt_expt_deserialize_to_file,
     )
 

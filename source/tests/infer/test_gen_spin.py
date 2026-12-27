@@ -28,7 +28,7 @@ def generator(monkeypatch, tmp_path):
     from deepmd import (
         infer,
     )
-    from deepmd.dpmodel.utils import (
+    from deepmd.dpmodel import (
         serialization,
     )
     from deepmd.entrypoints import (
@@ -276,7 +276,7 @@ def test_cli_modes_are_mutually_exclusive(monkeypatch):
 
 def test_committed_model0_reuses_for_baseline_but_seed2_is_rejected(tmp_path):
     pytest.importorskip("torch")
-    from deepmd.dpmodel.utils.serialization import (
+    from deepmd.dpmodel.serialization import (
         load_dp_model,
         model_to_array_records,
     )

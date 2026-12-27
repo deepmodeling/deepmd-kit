@@ -21,6 +21,7 @@ from collections.abc import (
     Iterator,
 )
 from functools import (
+    cache,
     wraps,
 )
 from itertools import (
@@ -28,6 +29,7 @@ from itertools import (
 )
 from typing import (
     Any,
+    TypeVar,
     overload,
 )
 
@@ -41,94 +43,49 @@ from deepmd.dpmodel.common import (
 # ---------------------------------------------------------------------------
 # dpmodel → pt_expt converter registry
 # ---------------------------------------------------------------------------
-_DPMODEL_TO_PT_EXPT: dict[type[NativeOP], Callable[[NativeOP], torch.nn.Module]] = {}
-"""Registry mapping dpmodel classes to their pt_expt converter functions.
-
-This registry is populated at module import time via `register_dpmodel_mapping`
-calls in each pt_expt wrapper module (e.g., exclude_mask.py, network.py). When
-dpmodel_setattr encounters a dpmodel object, it looks up the object's type in
-this registry to find the appropriate converter.
-
-Examples of registered mappings:
-- AtomExcludeMaskDP → lambda v: AtomExcludeMask(v.ntypes, exclude_types=...)
-- NetworkCollectionDP → lambda v: NetworkCollection.deserialize(v.serialize())
-"""
+_Component = TypeVar("_Component")
+_DPMODEL_TO_PT_EXPT: dict[type, Callable[[Any], torch.nn.Module | NativeOP]] = {}
 
 
 def register_dpmodel_mapping(
-    dpmodel_cls: type[NativeOP], converter: Callable[[NativeOP], torch.nn.Module]
+    dpmodel_cls: type[_Component],
+    converter: Callable[[_Component], torch.nn.Module | NativeOP],
 ) -> None:
-    """Register a converter that turns a dpmodel instance into a pt_expt Module.
+    """Register an exact-type converter for a dpmodel component.
 
-    This function is called at module import time by each pt_expt wrapper to
-    register how dpmodel objects should be converted when they're assigned as
-    attributes. The converter is a callable that takes a dpmodel instance and
-    returns the corresponding pt_expt torch.nn.Module wrapper.
-
-    Parameters
-    ----------
-    dpmodel_cls : type[NativeOP]
-        The dpmodel class to register (e.g., AtomExcludeMaskDP, NetworkCollectionDP).
-        This is the key used for lookup in dpmodel_setattr.
-    converter : Callable[[NativeOP], torch.nn.Module]
-        A callable that converts a dpmodel instance to a pt_expt module.
-        Common patterns:
-        - Reconstruct from constructor args: lambda v: PtExptClass(v.ntypes, ...)
-        - Round-trip via serialization: lambda v: PtExptClass.deserialize(v.serialize())
-
-    Notes
-    -----
-    This function must be called AFTER the pt_expt wrapper class is defined but
-    BEFORE dpmodel_setattr might encounter instances of dpmodel_cls. In practice,
-    this means calling it immediately after the wrapper class definition at module
-    import time.
-
-    Examples
-    --------
-    >>> register_dpmodel_mapping(
-    ...     AtomExcludeMaskDP,
-    ...     lambda v: AtomExcludeMask(
-    ...         v.ntypes, exclude_types=list(v.get_exclude_types())
-    ...     ),
-    ... )
+    The converter produces a PyTorch module for stateful components. Stateless
+    operations can keep their original implementation.
     """
     _DPMODEL_TO_PT_EXPT[dpmodel_cls] = converter
 
 
-def try_convert_module(value: Any) -> torch.nn.Module | None:
-    """Convert a dpmodel object to its pt_expt wrapper.
+@cache
+def _register_converters() -> None:
+    """Initialize shared converters independently of backend entry points."""
+    from deepmd.dpmodel.neighbor.env_mat import (
+        EnvMat,
+    )
+    from deepmd.pt_expt.neighbor import (  # noqa: F401
+        contact_clamp,
+        exclude_mask,
+    )
+    from deepmd.pt_expt.nn import (  # noqa: F401
+        inner_potential,
+        network,
+        type_embed,
+    )
 
-    This function looks up the exact type of *value* in the _DPMODEL_TO_PT_EXPT
-    registry. If a converter is found, it invokes it to produce a torch.nn.Module
-    wrapper.  Otherwise, if *value* is a ``NativeOP``, it is automatically
-    wrapped via ``_auto_wrap_native_op`` so that internal helper classes
-    (e.g. ``RepformerLayer``, ``DescrptBlockRepformers``) don't need explicit
-    registrations.
+    # EnvMat is stateless and needs no PyTorch wrapper.
+    register_dpmodel_mapping(EnvMat, lambda v: v)
 
-    Returns None only for non-NativeOP values.
 
-    Parameters
-    ----------
-    value : Any
-        The value to potentially convert. Typically a dpmodel object like
-        AtomExcludeMaskDP or NetworkCollectionDP.
+def try_convert_module(value: Any) -> torch.nn.Module | NativeOP | None:
+    """Convert a component by exact type, auto-wrapping unregistered NativeOPs.
 
-    Returns
-    -------
-    torch.nn.Module or None
-        The converted pt_expt module if a converter is registered for value's
-        type or if the value is a NativeOP (auto-wrapped), otherwise None.
-
-    Notes
-    -----
-    For explicitly registered types, exact type matching is used (not isinstance
-    checks).  For unregistered types, isinstance(value, NativeOP) triggers the
-    auto-wrap fallback.
-
-    The function is called by dpmodel_setattr when it encounters an object that
-    might be a dpmodel instance. If conversion succeeds, the caller should use
-    the converted module instead of the original value.
+    Registered components such as exclusion masks need not inherit NativeOP.
+    Return None for values that require no conversion.
     """
+    _register_converters()
     converter = _DPMODEL_TO_PT_EXPT.get(type(value))
     if converter is not None:
         return converter(value)
@@ -169,14 +126,26 @@ def auto_wrapped_class(cls: type) -> type:
             "forward": lambda self, *args, **kwargs: self.call(*args, **kwargs)
         }
         if hasattr(cls, "_descriptor_amp_context"):
-            from deepmd.pt_expt.utils.amp import (
+            from deepmd.pt_expt.runtime.precision import (
                 descriptor_amp_context,
             )
 
             namespace["_descriptor_amp_context"] = staticmethod(descriptor_amp_context)
+        if hasattr(cls, "_deserialize_child"):
+            namespace["_deserialize_child"] = staticmethod(_deserialize_atomic_child)
         wrapped = type(cls.__name__, (cls,), namespace)
         _AUTO_WRAPPED_CLASSES[cls] = torch_module(wrapped)
     return _AUTO_WRAPPED_CLASSES[cls]
+
+
+def _deserialize_atomic_child(data: dict) -> torch.nn.Module:
+    """Validate each child against the capabilities of its PyTorch descriptor."""
+    from deepmd.dpmodel.atomic_model.base_atomic_model import (
+        BaseAtomicModel,
+    )
+
+    child_cls = BaseAtomicModel.get_class_by_type(data["type"])
+    return auto_wrapped_class(child_cls).deserialize(data)
 
 
 def _auto_wrap_native_op(value: NativeOP) -> torch.nn.Module:
@@ -265,9 +234,11 @@ def _try_convert_list(name: str, value: list) -> torch.nn.Module | None:
     # an index table: a module's parameters are what an optimizer receives, and
     # sharded optimizers require them to share one floating-point type.
     if all(isinstance(v, np.ndarray) for v in value):
-        from deepmd.pt_expt.utils import env  # deferred - avoids circular import
+        from deepmd.pt_expt.kernels.utils import (
+            parameter_device,
+        )
 
-        tensors = [torch.as_tensor(v, device=env.DEVICE) for v in value]
+        tensors = [torch.as_tensor(v, device=parameter_device()) for v in value]
         if not any(t.is_floating_point() or t.is_complex() for t in tensors):
             return BufferList(tensors)
         return torch.nn.ParameterList(
@@ -286,10 +257,12 @@ def _module_buffer_device(obj: torch.nn.Module, name: str) -> torch.device:
 
     Prefer the existing buffer of the same name when it already holds a
     tensor, then any parameter or non-None buffer on the module, then
-    ``env.DEVICE``. Assignments after ``Module.to`` therefore keep residency
+    the current parameter device. Assignments after ``Module.to`` therefore keep residency
     with the module rather than jumping back to the process default device.
     """
-    from deepmd.pt_expt.utils import env  # deferred - avoids circular import
+    from deepmd.pt_expt.kernels.utils import (
+        parameter_device,
+    )
 
     if "_buffers" in obj.__dict__:
         existing = obj._buffers.get(name)
@@ -300,7 +273,7 @@ def _module_buffer_device(obj: torch.nn.Module, name: str) -> torch.device:
     for tensor in obj.buffers():
         if tensor is not None:
             return tensor.device
-    return env.DEVICE
+    return parameter_device()
 
 
 def dpmodel_setattr(obj: torch.nn.Module, name: str, value: Any) -> tuple[bool, Any]:
@@ -355,17 +328,10 @@ def dpmodel_setattr(obj: torch.nn.Module, name: str, value: Any) -> tuple[bool, 
       process default device.
     - torch.Tensor values assigned to existing buffers fall through to
       torch.nn.Module.__setattr__, which correctly updates them.
-    - dpmodel objects are identified by registry lookup (exact type match), so
-      only explicitly registered types are converted.
+    - Exact-type converters take precedence over automatic wrapping of
+      unregistered NativeOP instances.
     - The function checks `"_buffers" in obj.__dict__` to ensure the object has
       been initialized as a torch.nn.Module before attempting buffer operations.
-
-    **Circular import resolution:**
-
-    Device resolution and related helpers defer
-    ``from deepmd.pt_expt.utils import env`` so this module does not import
-    ``utils`` at load time (common.py → utils/__init__.py → exclude_mask.py →
-    common.py). The import is cached after the first call.
 
     **Usage pattern:**
 
@@ -522,6 +488,45 @@ def module_tensor_versions(module: torch.nn.Module) -> list[tuple[int, int]] | N
     return versions
 
 
+_Packed = TypeVar("_Packed")
+
+
+def cached_inference_weights(
+    owner: torch.nn.Module,
+    prepare: Callable[[], _Packed],
+    *,
+    device: torch.device,
+    layout: tuple[Any, ...],
+    dependencies: tuple[torch.nn.Module, ...] = (),
+) -> _Packed:
+    """Reuse one set of derived weights on an evaluation module.
+
+    The layout identifies all non-tensor choices, including requested
+    features. Independent modules that contribute to the same packing,
+    such as a pair potential, participate in the version check. Derived
+    tensors are never registered as model parameters or buffers.
+    """
+    sources = (owner, *dependencies)
+    key = []
+    for module in sources:
+        versions = None if module.training else module_tensor_versions(module)
+        if versions is None:
+            owner.__dict__.pop("_inference_weights", None)
+            return prepare()
+        key.append((id(module), versions))
+    stamp = (device, layout, key)
+    entry = owner.__dict__.get("_inference_weights")
+    if entry is not None and entry[0] == stamp:
+        return entry[1]
+
+    # Drop stale tensors before preparing another device or a wider layout.
+    owner.__dict__.pop("_inference_weights", None)
+    del entry
+    weights = prepare()
+    owner.__dict__["_inference_weights"] = (stamp, weights)
+    return weights
+
+
 @overload
 def to_torch_array(array: np.ndarray) -> torch.Tensor: ...
 
@@ -569,21 +574,21 @@ def to_torch_array(array: Any) -> torch.Tensor | None:
     >>> tensor.device
     device(type='cpu')  # or whatever env.DEVICE is set to
     """
-    from deepmd.pt_expt.utils import env  # deferred - avoids circular import
+    from deepmd.pt_expt.kernels.utils import (
+        parameter_device,
+    )
 
     if array is None:
         return None
     if torch.is_tensor(array):
-        return array.to(device=env.DEVICE)
-    return torch.as_tensor(array, device=env.DEVICE)
+        return array.to(device=parameter_device())
+    return torch.as_tensor(array, device=parameter_device())
 
 
-def torch_module(
-    module: type[NativeOP],
-) -> type[torch.nn.Module]:
-    """Convert a NativeOP to a torch.nn.Module.
+def torch_module(module: type) -> type[torch.nn.Module]:
+    """Convert a dpmodel component to a torch.nn.Module.
 
-    This decorator wraps a NativeOP class to make it a PyTorch module, handling
+    This decorator wraps a dpmodel class to make it a PyTorch module, handling
     initialization, attribute setting, and method delegation automatically.
 
     **Auto-generated methods:**
@@ -599,8 +604,8 @@ def torch_module(
 
     Parameters
     ----------
-    module : type[NativeOP]
-        The NativeOP to convert.
+    module : type
+        The dpmodel component class to wrap.
 
     Returns
     -------
@@ -638,6 +643,11 @@ def torch_module(
             if not handled:
                 super().__setattr__(name, value)
 
+        def train(self, mode: bool = True) -> "TorchModule":
+            if mode:
+                self.__dict__.pop("_inference_weights", None)
+            return super().train(mode)
+
         def _load_from_state_dict(
             self, state_dict: dict, prefix: str, *args: Any, **kwargs: Any
         ) -> None:
@@ -657,7 +667,7 @@ def torch_module(
     if hasattr(module, "_get_forward_wrapper_func"):
 
         def _get_forward_wrapper_func(self: Any) -> Callable:
-            from deepmd.pt_expt.utils.stat import (
+            from deepmd.pt_expt.infer.auto_batch_size import (
                 batch_stat_forward,
             )
 
@@ -701,18 +711,3 @@ def torch_module(
                 _DPMODEL_TO_PT_EXPT[base] = _converter
 
     return TorchModule
-
-
-# Import utils to trigger dpmodel→pt_expt converter registrations
-# This must happen after the functions above are defined to avoid circular imports
-def _ensure_registrations() -> None:
-    """Import pt_expt.utils modules to register converters.
-
-    This function is called on module import to ensure all dpmodel→pt_expt
-    converters are registered before any descriptors/fittings try to use them.
-    """
-    # Import triggers registration of NetworkCollection, ExcludeMask, EnvMat
-    from deepmd.pt_expt import utils  # noqa: F401
-
-
-_ensure_registrations()

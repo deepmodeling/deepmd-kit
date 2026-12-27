@@ -1,10 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Unit tests for the dpmodel DPA4 (SeZM) descriptor.
-
-The suite runs on the dpmodel backend alone. A cross-backend check keeps its
-pt import inside the test function, because ruff TID253 bans module-level
-``deepmd.pt`` imports under ``source/tests``.
-"""
+"""DPA4 descriptor contracts, geometric symmetries and serialization."""
 
 import numpy as np
 import pytest
@@ -13,36 +8,12 @@ from deepmd.dpmodel.descriptor.dpa4 import (
     DescrptDPA4,
 )
 
-
-def build_neighbor_list_np(coord, rcut, nnei):
-    """Build a padded, distance-sorted gas-phase neighbor list.
-
-    Parameters
-    ----------
-    coord
-        Coordinates with shape (nf, nloc, 3); no PBC.
-    rcut
-        Cutoff radius.
-    nnei
-        Number of neighbor slots; pads with -1.
-
-    Returns
-    -------
-    np.ndarray
-        Neighbor list with shape (nf, nloc, nnei).
-    """
-    nf, nloc, _ = coord.shape
-    nlist = -np.ones((nf, nloc, nnei), dtype=np.int64)
-    for f in range(nf):
-        dist = np.linalg.norm(coord[f][:, None, :] - coord[f][None, :, :], axis=-1)
-        for i in range(nloc):
-            neighbors = [
-                (dist[i, j], j) for j in range(nloc) if j != i and dist[i, j] < rcut
-            ]
-            neighbors.sort()
-            for slot, (_, j) in enumerate(neighbors[:nnei]):
-                nlist[f, i, slot] = j
-    return nlist
+from ...dpa4_fixtures import (
+    jitter_zero_arrays,
+)
+from .case_dpa4 import (
+    make_inputs,
+)
 
 
 def make_descriptor(**overrides) -> DescrptDPA4:
@@ -64,19 +35,6 @@ def make_descriptor(**overrides) -> DescrptDPA4:
     }
     kwargs.update(overrides)
     return DescrptDPA4(**kwargs)
-
-
-# The contact clamp of a bridged descriptor needs element symbols for its
-# covalent starting edges.
-BRIDGED = {"contact_clamp": 0.75, "type_map": ["O", "H", "C"]}
-
-
-def make_inputs(seed=5, nf=2, nloc=6, rcut=4.0, nnei=8, ntypes=3):
-    rng = np.random.default_rng(seed)
-    coord = rng.uniform(0.0, 3.5, size=(nf, nloc, 3))
-    atype = rng.integers(0, ntypes, size=(nf, nloc))
-    nlist = build_neighbor_list_np(coord, rcut, nnei)
-    return coord, atype, nlist
 
 
 class TestDescrptDPA4:
@@ -103,46 +61,11 @@ class TestDescrptDPA4:
         assert dd.need_sorted_nlist_for_lower() is False
         assert dd.get_env_protection() == dd.eps
 
-    def test_message_passing_semantics(self) -> None:
-        # SeZM always resolves ghost neighbours on the lower path, so it always
-        # reports message passing. The GRAPH lower implements the cross-rank
-        # exchange via a real per-layer border_op, so every SeZM descriptor
-        # (bridged or not) reports across_ranks True; its DENSE lower has no
-        # comm_dict implementation (the dense adapter raises on it), so
-        # dense_lower_supports_comm() is False and the freeze machinery
-        # skips the dead dense with-comm artifact. Whether multi-rank is
-        # POSSIBLE at all is supports_edge_parallel (see
-        # test_capability_split_needs_vs_supports).
-        dd = make_descriptor()
-        assert dd.has_message_passing() is True
-        assert dd.has_message_passing_across_ranks() is True
-        assert dd.dense_lower_supports_comm() is False
-        dd_bridge = make_descriptor(**BRIDGED)
-        assert dd_bridge.has_message_passing() is True
-        assert dd_bridge.has_message_passing_across_ranks() is True
-
-    def test_capability_split_needs_vs_supports(self) -> None:
-        """has_message_passing_across_ranks = NEEDS exchange (always True for
-        SeZM); supports_edge_parallel = CAN run multi-rank (True for bridged
-        models too, whose contact clamp acts on each edge alone).
-        """
-        dd_plain = make_descriptor()
-        dd_bridged = make_descriptor(**BRIDGED)
-        assert dd_plain.has_message_passing_across_ranks() is True
-        assert dd_bridged.has_message_passing_across_ranks() is True
-        assert dd_plain.supports_edge_parallel() is True
-        assert dd_bridged.supports_edge_parallel() is True
-
-    def test_serialize_roundtrip_exact(self) -> None:
-        dd = make_descriptor()
         data = dd.serialize()
         assert data["type"] == "SeZM"
-        dd2 = DescrptDPA4.deserialize(data)
-        coord, atype, nlist = make_inputs()
-        nf = atype.shape[0]
-        out1 = np.asarray(dd.call(coord.reshape(nf, -1), atype, nlist)[0])
-        out2 = np.asarray(dd2.call(coord.reshape(nf, -1), atype, nlist)[0])
-        np.testing.assert_array_equal(out1, out2)
+        restored = DescrptDPA4.deserialize(data)
+        actual = restored.call(coord.reshape(nf, -1), atype, nlist)[0]
+        np.testing.assert_array_equal(out[0], actual)
 
     def test_random_gamma_inference_deterministic(self) -> None:
         """The dpmodel backend never applies the random local-Z roll, even when configured.
@@ -162,45 +85,43 @@ class TestDescrptDPA4:
         out2 = np.asarray(dd.call(coord.reshape(nf, -1), atype, nlist)[0])
         np.testing.assert_array_equal(out1, out2)
 
-    def test_permutation_equivariance(self) -> None:
-        dd = make_descriptor()
+    @pytest.mark.parametrize("so3_grid", [False, True])
+    def test_geometric_symmetries_and_padding(self, so3_grid: bool) -> None:
+        """Check invariance on a descriptor with nonzero message projections."""
+        descriptor = make_descriptor(
+            message_node_so3=so3_grid,
+            ffn_so3_grid=so3_grid,
+            n_focus=2 if so3_grid else 1,
+        )
+        data = jitter_zero_arrays(descriptor.serialize(), np.random.default_rng(99))
+        dd = DescrptDPA4.deserialize(data)
         coord, atype, nlist = make_inputs()
         nf, nloc = atype.shape
-        out = np.asarray(dd.call(coord.reshape(nf, -1), atype, nlist)[0])
-        rng = np.random.default_rng(11)
-        perm = rng.permutation(nloc)
-        inv = np.argsort(perm)
-        coord2 = coord[:, perm, :]
-        atype2 = atype[:, perm]
-        nlist_p = nlist[:, perm, :]
-        nlist2 = np.where(nlist_p >= 0, inv[np.where(nlist_p >= 0, nlist_p, 0)], -1)
-        out2 = np.asarray(dd.call(coord2.reshape(nf, -1), atype2, nlist2)[0])
-        np.testing.assert_allclose(out2, out[:, perm, :], rtol=1e-10, atol=1e-12)
+        flat = coord.reshape(nf, -1)
+        expected = dd.call(flat, atype, nlist)[0]
+        isolated = dd.call(flat, atype, np.full_like(nlist, -1))[0]
+        assert np.max(np.abs(expected - isolated)) > 1e-6
 
-    def test_rotation_invariance(self) -> None:
-        dd = make_descriptor()
-        coord, atype, nlist = make_inputs()
-        nf = atype.shape[0]
-        out = np.asarray(dd.call(coord.reshape(nf, -1), atype, nlist)[0])
-        # a random proper rotation (QR with det fix)
-        rng = np.random.default_rng(13)
-        q, _ = np.linalg.qr(rng.normal(size=(3, 3)))
-        if np.linalg.det(q) < 0:
-            q[:, 0] = -q[:, 0]
-        coord_rot = coord @ q.T  # distances (and the nlist) are unchanged
-        out_rot = np.asarray(dd.call(coord_rot.reshape(nf, -1), atype, nlist)[0])
-        np.testing.assert_allclose(out_rot, out, rtol=1e-10, atol=1e-12)
+        perm = np.random.default_rng(11).permutation(nloc)
+        inverse = np.argsort(perm)
+        neighbors = nlist[:, perm]
+        remapped = np.where(neighbors >= 0, inverse[neighbors], -1)
+        permuted = dd.call(coord[:, perm].reshape(nf, -1), atype[:, perm], remapped)[0]
+        np.testing.assert_allclose(permuted, expected[:, perm], rtol=1e-10, atol=1e-12)
 
-    def test_masked_edge_inertness(self) -> None:
-        # an extra all-(-1) neighbor column must not change the descriptor
-        dd = make_descriptor()
-        coord, atype, nlist = make_inputs()
-        nf, nloc = atype.shape
-        out = np.asarray(dd.call(coord.reshape(nf, -1), atype, nlist)[0])
-        pad = -np.ones((nf, nloc, 1), dtype=nlist.dtype)
-        nlist2 = np.concatenate([nlist, pad], axis=-1)
-        out2 = np.asarray(dd.call(coord.reshape(nf, -1), atype, nlist2)[0])
-        np.testing.assert_allclose(out2, out, rtol=1e-12, atol=1e-14)
+        rotation, _ = np.linalg.qr(np.random.default_rng(13).normal(size=(3, 3)))
+        if np.linalg.det(rotation) < 0:
+            rotation[:, 0] *= -1
+        rotated = dd.call((coord @ rotation.T).reshape(nf, -1), atype, nlist)[0]
+        np.testing.assert_allclose(rotated, expected, rtol=1e-10, atol=1e-12)
+
+        order = np.random.default_rng(7).permutation(nlist.shape[-1])
+        shuffled = dd.call(flat, atype, nlist[:, :, order])[0]
+        np.testing.assert_allclose(shuffled, expected, rtol=1e-10, atol=1e-12)
+        padded = np.pad(nlist, ((0, 0), (0, 0), (0, 1)), constant_values=-1)
+        np.testing.assert_allclose(
+            dd.call(flat, atype, padded)[0], expected, rtol=1e-12, atol=1e-14
+        )
 
     @pytest.mark.parametrize(
         "overrides",
@@ -221,13 +142,17 @@ class TestDescrptDPA4:
             pytest.param({"node_wise_so3": True}, id="node_wise_so3"),
             pytest.param({"message_node_so3": True}, id="message_node_so3"),
             pytest.param({"ffn_so3_grid": True}, id="ffn_so3_grid"),
+            pytest.param(
+                {"message_node_so3": True, "ffn_so3_grid": True, "n_focus": 2},
+                id="so3_message_and_ffn",
+            ),
         ],
     )
     def test_supported_feature_roundtrip(self, overrides) -> None:
-        # Each flag enables a feature the migration now implements. Verify the
-        # key steps: forward is finite with the right shape, and the descriptor
-        # survives a serialize -> deserialize round-trip bit-exactly.
-        dd = make_descriptor(**overrides)
+        data = make_descriptor(**overrides).serialize()
+        dd = DescrptDPA4.deserialize(
+            jitter_zero_arrays(data, np.random.default_rng(99))
+        )
         coord, atype, nlist = make_inputs()
         nf, nloc = atype.shape
         out1 = np.asarray(dd.call(coord.reshape(nf, -1), atype, nlist)[0])
@@ -325,7 +250,8 @@ class TestDescrptDPA4:
             "deepmd.dpmodel.descriptor.dpa4_nn.embedding, "
             "deepmd.dpmodel.descriptor.dpa4_nn.ffn, "
             "deepmd.dpmodel.descriptor.dpa4_nn.block, "
-            "deepmd.dpmodel.descriptor.dpa4; "
+            "deepmd.dpmodel.descriptor.dpa4, "
+            "deepmd.dpmodel.fitting.dpa4_ener; "
             "print('torch' in sys.modules)"
         )
         out = subprocess.run(

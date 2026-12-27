@@ -11,12 +11,16 @@ import unittest
 from pathlib import (
     Path,
 )
+from unittest.mock import (
+    patch,
+)
 
 import numpy as np
 
-from deepmd.utils.data import (
+from deepmd.data.reader import (
     DeepmdData,
 )
+from deepmd.utils import random as dp_random
 
 NATOMS = 3
 NGRID = 5
@@ -175,43 +179,24 @@ class TestDeepmdDataGridDensity(unittest.TestCase):
     def test_ragged_mixed_batch_clear_error(self) -> None:
         # mixed batching across systems with different ngrid must fail with
         # a clear message instead of a raw numpy shape error
-        from deepmd.utils.data_system import (
+        from deepmd.data.system import (
             DeepmdDataSystem,
         )
 
-        class StubDS(DeepmdDataSystem):
-            """Test double: instantiated via __new__ to skip the heavy init."""
-
-            def get_ntypes(self) -> int:
-                return 2
-
-            def get_data_dict(self, idx: int) -> dict:
-                return {
-                    "density": {
-                        "atomic": False,
-                        "special_shape": "frame_major",
-                        "ndof": 1,
-                    }
-                }
-
-        batch_data = [
-            {
-                "type": np.zeros((1, 3), dtype=np.int32),
-                "natoms_vec": np.array([3, 3, 1, 1], dtype=np.int32),
-                "default_mesh": np.zeros(9),
-                "density": np.zeros((1, 5), dtype=np.float32),
-                "find_density": 1.0,
-            },
-            {
-                "type": np.zeros((1, 3), dtype=np.int32),
-                "natoms_vec": np.array([3, 3, 1, 1], dtype=np.int32),
-                "default_mesh": np.zeros(9),
-                "density": np.zeros((1, 6), dtype=np.float32),
-                "find_density": 1.0,
-            },
-        ]
-        with self.assertRaisesRegex(ValueError, "extent"):
-            StubDS.__new__(StubDS)._merge_batch_data(batch_data)
+        other = self.root / "other"
+        folder = other / "set.000"
+        folder.mkdir(parents=True)
+        np.savetxt(other / "type.raw", np.zeros(NATOMS), fmt="%d")
+        for key in ("coord.npy", "box.npy"):
+            np.save(folder / key, np.load(self.set_dir / key))
+        np.save(folder / "density.npy", np.zeros((NFRAMES, NGRID + 1, 1)))
+        data = DeepmdDataSystem([str(self.root), str(other)], "mixed:2", 1)
+        data.add("density", 1, special_shape="frame_major")
+        with (
+            patch.object(dp_random, "choice", side_effect=[0, 1]),
+            self.assertRaisesRegex(ValueError, "extent"),
+        ):
+            data.get_batch()
 
     def test_grid_density_extent_mismatch(self) -> None:
         # grid and density must carry the same number of points per frame

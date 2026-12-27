@@ -10,42 +10,44 @@ from deepmd.pt.loss import (
 )
 
 from ....consistent.common import (
-    parameterized,
+    parameterized_cases,
 )
 from ...common.cases.loss.loss import (
-    LossTest,
+    LossParamDos,
+    LossParamEnergy,
+    LossParamEnergySpin,
+    LossParamProperty,
+    LossParamTensor,
 )
-from ...dpmodel.loss.test_loss import (
-    LossParamDosList,
-    LossParamEnergyList,
-    LossParamEnergySpinList,
-    LossParamPropertyList,
-    LossParamTensorList,
+from ...common.cases.loss.utils import (
+    LossTestCase,
 )
 from ..backend import (
-    PTTestCase,
+    PTModule,
 )
 
 
-@parameterized(
-    (
-        *[(param_func, EnergyStdLoss) for param_func in LossParamEnergyList],
-        *[(param_func, EnergySpinLoss) for param_func in LossParamEnergySpinList],
-        *[(param_func, DOSLoss) for param_func in LossParamDosList],
-        *[(param_func, TensorLoss) for param_func in LossParamTensorList],
-        *[(param_func, PropertyLoss) for param_func in LossParamPropertyList],
-    )  # class_param & class
+@parameterized_cases(
+    (EnergyStdLoss, LossParamEnergy, {}),
+    (EnergyStdLoss, LossParamEnergy, {"use_huber": True}),
+    (EnergyStdLoss, LossParamEnergy, {"pref_e": 0.0, "pref_ae": 0.0}),
+    (EnergyStdLoss, LossParamEnergy, {"pref_f": 0.0, "pref_v": 0.0}),
+    (EnergyStdLoss, LossParamEnergy, {"pref_e": 0.0, "pref_v": 0.0}),
+    (EnergySpinLoss, LossParamEnergySpin, {}),
+    (EnergySpinLoss, LossParamEnergySpin, {"pref_fr": 0.0, "pref_ae": 0.0}),
+    (EnergySpinLoss, LossParamEnergySpin, {"pref_fm": 0.0, "pref_v": 0.0}),
+    (EnergySpinLoss, LossParamEnergySpin, {"pref_e": 0.0, "pref_ae": 0.0}),
+    (DOSLoss, LossParamDos, {}),
+    (DOSLoss, LossParamDos, {"pref_dos": 0.0}),
+    (DOSLoss, LossParamDos, {"pref_ados": 0.0}),
+    (TensorLoss, LossParamTensor, {}),
+    (TensorLoss, LossParamTensor, {"pref": 0.0}),
+    (TensorLoss, LossParamTensor, {"pref_atomic": 0.0}),
+    (PropertyLoss, LossParamProperty, {}),
 )
-class TestLossPT(unittest.TestCase, LossTest, PTTestCase):
-    def setUp(self):
-        (LossParam, Loss) = self.param[0]
-        LossTest.setUp(self)
-        self.module_class = Loss
-        self.input_dict = LossParam()
-        self.key_to_pref_map = self.input_dict.pop("key_to_pref_map")
-        self.module = Loss(**self.input_dict)
-        self.skip_test_jit = True
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        PTTestCase.tearDownClass()
+class TestLossPT(LossTestCase, PTModule, unittest.TestCase):
+    def setUp(self) -> None:
+        loss, params, weights = self.param
+        self.inputs = params(**weights)
+        self.key_to_pref_map = self.inputs.pop("key_to_pref_map")
+        self.module = loss(**self.inputs)

@@ -18,11 +18,11 @@ from typing import (
 from deepmd.common import (
     j_get_type,
 )
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.dpmodel.array_api import (
     Array,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 from deepmd.utils.path import (
     DPPath,
@@ -33,7 +33,7 @@ from deepmd.utils.plugin import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.utils.expert_route import (
+    from deepmd.dpmodel.nn.expert_route import (
         ExpertScenario,
     )
 
@@ -79,6 +79,7 @@ def make_base_descriptor(
         # attributes in __init__ (issue #5897). Mirrors the same defaults on
         # ``DescriptorBlock``.
         manages_amp: ClassVar[bool] = False
+        requires_global_count: bool = False
         set_davg_zero: bool = False
         set_stddev_constant: bool = False
 
@@ -162,7 +163,7 @@ def make_base_descriptor(
 
             The atomic model resolves the condition of the reference atom of
             every type from the preset of its fitting (see
-            :mod:`deepmd.utils.vacuum_reference`) and passes it here. A
+            :mod:`deepmd.dpmodel.elements.vacuum_reference`) and passes it here. A
             descriptor that measures a learned quantity from that condition
             stores the table; a descriptor without such a quantity ignores it,
             which is the concrete default.
@@ -294,6 +295,10 @@ def make_base_descriptor(
             """Return the number of Cartesian vector channels in the final state."""
             return 0
 
+        def supports_compressed_l1(self) -> bool:
+            """Whether compression preserves all vectors requested by ``return_l1``."""
+            return False
+
         def call_graph(
             self,
             graph: Any,
@@ -327,9 +332,9 @@ def make_base_descriptor(
             MoE makes the weights of a linear map depend on the
             task of the model, on the element of the atom and on the
             conditions of the frame (see
-            :mod:`deepmd.dpmodel.utils.expert_linear`). Declaring ``True``
+            :mod:`deepmd.dpmodel.nn.expert_linear`). Declaring ``True``
             obliges ``call_graph`` to accept a ``condition`` keyword carrying
-            the :class:`~deepmd.dpmodel.utils.expert_route.ExpertCondition`
+            the :class:`~deepmd.dpmodel.nn.expert_route.ExpertCondition`
             of the nodes, which the atomic model builds, and obliges the
             descriptor to implement :meth:`merge_experts` and
             :meth:`expert_options`. The reference of an isolated atom then
@@ -397,36 +402,26 @@ def make_base_descriptor(
             yield self
 
         def uses_graph_lower(self) -> bool:
-            """Returns whether the descriptor supports the graph-native (NeighborGraph) lower.
+            """Whether the descriptor implements graph evaluation via ``call_graph``.
 
-            Declaring ``True`` obliges the descriptor to implement
-            ``call_graph``; the model layer routes ``forward_lower`` through
-            the NeighborGraph path only for descriptors that declare the
-            capability, and falls back to the legacy dense (nlist) lower
-            otherwise.
-
-            Concrete default ``False`` so descriptors across all backends
-            (which subclass this same base) stay on the dense lower until
-            they implement a graph-native forward; such descriptors override
-            this method (typically conditioning on their configuration and
-            on :meth:`disable_graph_lower`).
+            Graph export additionally requires :meth:`supports_graph_export`.
+            A bounded list is an alternative only when the descriptor does
+            not require every neighbor in the cutoff.
             """
             return False
 
         def disable_graph_lower(self) -> None:
-            """Force the legacy dense (nlist) lower for this descriptor.
+            """Select the bounded neighbor-list lower when available.
 
-            An explicit opt-out knob used by contexts where the graph-native
-            lower is unsupported or undesirable. After calling this,
-            :meth:`uses_graph_lower` must return ``False`` regardless of the
-            descriptor configuration.
-
-            Concrete default: a no-op, since a descriptor without a graph
-            lower is already dense-only. Descriptors overriding
-            :meth:`uses_graph_lower` must also override this to set their
-            escape hatch.
+            Descriptors with both lowers override this method to disable
+            graph evaluation. A full neighborhood cannot be represented by
+            a list truncated to the configured selection counts.
             """
-            return None
+            if self.requires_full_neighbor_list():
+                raise NotImplementedError(
+                    "A descriptor requiring a full neighbor list has no dense "
+                    "lower. The graph lower cannot be disabled."
+                )
 
         def uses_compact_edge_pairs(self) -> bool:
             """Returns whether the descriptor's graph lower traces compact edge pairs.
@@ -495,8 +490,8 @@ def make_base_descriptor(
             """Whether every neighbor inside the cutoff must be retained.
 
             This requirement is independent of graph-lower availability and
-            spin conditioning. A selection count in such a descriptor sets
-            normalization, rather than a maximum number of neighbors.
+            spin conditioning. Selection counts cannot bound the neighborhood
+            of a descriptor that requires every neighbor.
             """
             return False
 
@@ -616,6 +611,10 @@ def make_base_descriptor(
         def serialize(self) -> dict:
             """Serialize the obj to dict."""
             pass
+
+        @staticmethod
+        def validate_config(config: dict[str, Any]) -> None:
+            """Validate constraints between descriptor options before construction."""
 
         @classmethod
         def property_head_defaults(

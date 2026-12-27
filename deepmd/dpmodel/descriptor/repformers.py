@@ -21,25 +21,27 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
-from deepmd.dpmodel.utils import (
+from deepmd.dpmodel.math.safe_gradient import (
+    safe_for_vector_norm,
+)
+from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
+)
+from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
-from deepmd.dpmodel.utils.env_mat_stat import (
-    EnvMatStatSe,
-)
-from deepmd.dpmodel.utils.network import (
+from deepmd.dpmodel.nn.network import (
     LayerNorm,
     NativeLayer,
     get_activation_fn,
 )
-from deepmd.dpmodel.utils.safe_gradient import (
-    safe_for_vector_norm,
-)
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
-from deepmd.utils.env_mat_stat import (
+from deepmd.dpmodel.stats.env_mat import (
+    EnvMatStatSe,
+)
+from deepmd.dpmodel.stats.environment import (
     StatItem,
 )
 from deepmd.utils.path import (
@@ -575,7 +577,7 @@ class DescrptBlockRepformers(NativeOP, DescriptorBlock):
         Parameters
         ----------
         graph
-            A :class:`~deepmd.dpmodel.utils.neighbor_graph.NeighborGraph` whose
+            A :class:`~deepmd.dpmodel.neighbor.graph.NeighborGraph` whose
             ``edge_index = [src, dst]`` (src = neighbor local owner, dst = center),
             ``edge_vec = r_src - r_dst`` and ``edge_mask`` marks real edges.
         atype
@@ -609,7 +611,7 @@ class DescrptBlockRepformers(NativeOP, DescriptorBlock):
         sw : Array
             (E,) smooth switch, zeroed on padding edges.
         """
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             apply_pair_exclusion,
             center_edge_pairs,
             edge_env_mat,
@@ -1166,7 +1168,7 @@ def _cal_hg_graph(
     hg : Array
         Transposed rotation matrix per node, with shape [n_total, 3, ng].
     """
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         segment_sum,
     )
 
@@ -1443,7 +1445,7 @@ class Atten2Map(NativeOP):
         ``O(exp(-attnw_shift))`` energy/force discontinuity -- and differ from
         dense by ``O(sel * exp(-attnw_shift))``.
         """
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             segment_softmax,
             segment_sum,
         )
@@ -1629,7 +1631,7 @@ class Atten2MultiHeadApply(NativeOP):
         g2_new : Array
             Attention-updated edge channel, with shape [n_edge, ng2].
         """
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             segment_sum,
         )
 
@@ -1761,7 +1763,7 @@ class Atten2EquiVarApply(NativeOP):
             Attention-updated equivariant edge channel, with shape
             [n_edge, 3].
         """
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             segment_sum,
         )
 
@@ -1965,7 +1967,7 @@ class LocalAtten(NativeOP):
         term count geometry-independent (continuous at the cutoff, and equal
         to the dense softmax at non-binding ``sel``).
         """
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             segment_softmax,
             segment_sum,
         )
@@ -2467,7 +2469,7 @@ class RepformerLayer(NativeOP):
         g1_conv : Array
             Convolution-updated node channel, with shape [n_total, ng1].
         """
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             segment_sum,
         )
 
@@ -2746,7 +2748,7 @@ class RepformerLayer(NativeOP):
             compensation (see :meth:`Atten2Map.call_graph`).
         pairs
             ``(q_e, k_e, pair_mask)`` from
-            :func:`~deepmd.dpmodel.utils.neighbor_graph.center_edge_pairs`.
+            :func:`~deepmd.dpmodel.neighbor.graph.center_edge_pairs`.
             Required iff ``self.update_g2_has_attn or self.update_h2``.
 
         Returns

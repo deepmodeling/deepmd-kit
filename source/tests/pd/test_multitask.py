@@ -13,6 +13,9 @@ from pathlib import (
 import numpy as np
 import paddle
 
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
 from deepmd.pd.entrypoints.main import (
     get_trainer,
 )
@@ -25,15 +28,11 @@ from deepmd.pd.utils.multi_task import (
 from deepmd.utils.argcheck import (
     normalize,
 )
-from deepmd.utils.compat import (
-    update_deepmd_input,
-)
 
 from .model.test_permutation import (
     model_dpa1,
     model_dpa2,
     model_dpa2tebd,
-    model_dpa3,
     model_se_e2_a,
 )
 
@@ -53,11 +52,37 @@ def setUpModule() -> None:
 
 
 class MultiTaskTrainTest:
+    share_fitting = False
+
+    def setUp(self) -> None:
+        template = (
+            multitask_sharefit_template if self.share_fitting else multitask_template
+        )
+        self.config = deepcopy(template)
+        self.config["model"]["shared_dict"]["my_descriptor"] = deepcopy(
+            self.model_params["descriptor"]
+        )
+        data_file = [str(Path(__file__).parent / "water/data/data_0")]
+        os.makedirs(self.stat_files, exist_ok=True)
+        training = self.config["training"]
+        for name in ("model_1", "model_2"):
+            data = training["data_dict"][name]
+            data["training_data"]["systems"] = data_file
+            data["validation_data"]["systems"] = data_file
+            data["stat_file"] = f"{self.stat_files}/{name}"
+        training["numb_steps"] = 1
+        training["save_freq"] = 1
+        self.origin_config = deepcopy(self.config)
+        self.config["model"], self.shared_links = preprocess_shared_params(
+            self.config["model"]
+        )
+        if self.share_fitting:
+            self.config["learning_rate"]["start_lr"] = 1e-5
+
     def test_multitask_train(self) -> None:
         # test multitask training
         self.config = update_deepmd_input(self.config, warning=True)
         self.config = normalize(self.config, multi_task=True)
-        self.share_fitting = getattr(self, "share_fitting", False)
         trainer = get_trainer(deepcopy(self.config), shared_links=self.shared_links)
         trainer.run()
         # check model keys
@@ -83,61 +108,21 @@ class MultiTaskTrainTest:
                     multi_state_dict[state_key.replace("model_1", "model_2")].numpy(),
                 )
 
-        # test multitask fine-tuning
-        # add model_3
-        self.origin_config["model"]["model_dict"]["model_3"] = deepcopy(
-            self.origin_config["model"]["model_dict"]["model_2"]
-        )
-        self.origin_config["loss_dict"]["model_3"] = deepcopy(
-            self.origin_config["loss_dict"]["model_2"]
-        )
-        self.origin_config["training"]["model_prob"]["model_3"] = deepcopy(
-            self.origin_config["training"]["model_prob"]["model_2"]
-        )
-        self.origin_config["training"]["data_dict"]["model_3"] = deepcopy(
-            self.origin_config["training"]["data_dict"]["model_2"]
-        )
-        self.origin_config["training"]["data_dict"]["model_3"]["stat_file"] = (
-            self.origin_config["training"]["data_dict"]["model_3"]["stat_file"].replace(
-                "model_2", "model_3"
-            )
-        )
-
-        # add model_4
-        self.origin_config["model"]["model_dict"]["model_4"] = deepcopy(
-            self.origin_config["model"]["model_dict"]["model_2"]
-        )
-        self.origin_config["loss_dict"]["model_4"] = deepcopy(
-            self.origin_config["loss_dict"]["model_2"]
-        )
-        self.origin_config["training"]["model_prob"]["model_4"] = deepcopy(
-            self.origin_config["training"]["model_prob"]["model_2"]
-        )
-        self.origin_config["training"]["data_dict"]["model_4"] = deepcopy(
-            self.origin_config["training"]["data_dict"]["model_2"]
-        )
-        self.origin_config["training"]["data_dict"]["model_4"]["stat_file"] = (
-            self.origin_config["training"]["data_dict"]["model_4"]["stat_file"].replace(
-                "model_2", "model_4"
-            )
-        )
-
-        # set finetune rules
-        # model_1 resuming from model_1
-        # pass
-
-        # model_2 fine-tuning from model_2
-        self.origin_config["model"]["model_dict"]["model_2"]["finetune_head"] = (
-            "model_2"
-        )
-
-        # new model_3 fine-tuning from model_2
-        self.origin_config["model"]["model_dict"]["model_3"]["finetune_head"] = (
-            "model_2"
-        )
-
-        # new model_4 fine-tuning with randomly initialized fitting net
-        # pass
+        # Model 1 resumes its own head, models 2 and 3 fine-tune from head 2,
+        # and model 4 starts with a randomly initialized fitting network.
+        models = self.origin_config["model"]["model_dict"]
+        training = self.origin_config["training"]
+        for name in ("model_3", "model_4"):
+            for branches in (
+                models,
+                self.origin_config["loss_dict"],
+                training["model_prob"],
+                training["data_dict"],
+            ):
+                branches[name] = deepcopy(branches["model_2"])
+            training["data_dict"][name]["stat_file"] = f"{self.stat_files}/{name}"
+        for name in ("model_2", "model_3"):
+            models[name]["finetune_head"] = "model_2"
 
         self.origin_config["model"], shared_links_finetune = preprocess_shared_params(
             self.origin_config["model"]
@@ -187,7 +172,6 @@ class MultiTaskTrainTest:
 
         # check running
         trainer_finetune.run()
-        self.tearDown()
 
     def tearDown(self) -> None:
         for f in os.listdir("."):
@@ -199,40 +183,12 @@ class MultiTaskTrainTest:
                 shutil.rmtree(f)
 
 
-class TestMultiTaskSeA(unittest.TestCase, MultiTaskTrainTest):
+class TestMultiTaskSeA(MultiTaskTrainTest, unittest.TestCase):
+    model_params = model_se_e2_a
+    stat_files = "se_e2_a"
+
     def setUp(self) -> None:
-        multitask_se_e2_a = deepcopy(multitask_template)
-        multitask_se_e2_a["model"]["shared_dict"]["my_descriptor"] = model_se_e2_a[
-            "descriptor"
-        ]
-        data_file = [str(Path(__file__).parent / "water/data/data_0")]
-        self.stat_files = "se_e2_a"
-        os.makedirs(self.stat_files, exist_ok=True)
-        self.config = multitask_se_e2_a
-        self.config["training"]["data_dict"]["model_1"]["training_data"]["systems"] = (
-            data_file
-        )
-        self.config["training"]["data_dict"]["model_1"]["validation_data"][
-            "systems"
-        ] = data_file
-        self.config["training"]["data_dict"]["model_1"]["stat_file"] = (
-            f"{self.stat_files}/model_1"
-        )
-        self.config["training"]["data_dict"]["model_2"]["training_data"]["systems"] = (
-            data_file
-        )
-        self.config["training"]["data_dict"]["model_2"]["validation_data"][
-            "systems"
-        ] = data_file
-        self.config["training"]["data_dict"]["model_2"]["stat_file"] = (
-            f"{self.stat_files}/model_2"
-        )
-        self.config["training"]["numb_steps"] = 1
-        self.config["training"]["save_freq"] = 1
-        self.origin_config = deepcopy(self.config)
-        self.config["model"], self.shared_links = preprocess_shared_params(
-            self.config["model"]
-        )
+        super().setUp()
         if not paddle.device.is_compiled_with_cuda():
             self.FLAGS_use_stride_kernel = paddle.get_flags("FLAGS_use_stride_kernel")[
                 "FLAGS_use_stride_kernel"
@@ -242,214 +198,27 @@ class TestMultiTaskSeA(unittest.TestCase, MultiTaskTrainTest):
     def tearDown(self) -> None:
         if not paddle.device.is_compiled_with_cuda():
             paddle.set_flags({"FLAGS_use_stride_kernel": self.FLAGS_use_stride_kernel})
-        MultiTaskTrainTest.tearDown(self)
+        super().tearDown()
 
 
-class TestMultiTaskSeASharefit(unittest.TestCase, MultiTaskTrainTest):
-    def setUp(self) -> None:
-        multitask_se_e2_a = deepcopy(multitask_sharefit_template)
-        multitask_se_e2_a["model"]["shared_dict"]["my_descriptor"] = model_se_e2_a[
-            "descriptor"
-        ]
-        data_file = [str(Path(__file__).parent / "water/data/data_0")]
-        self.stat_files = "se_e2_a_share_fit"
-        os.makedirs(self.stat_files, exist_ok=True)
-        self.config = multitask_se_e2_a
-        self.config["training"]["data_dict"]["model_1"]["training_data"]["systems"] = (
-            data_file
-        )
-        self.config["training"]["data_dict"]["model_1"]["validation_data"][
-            "systems"
-        ] = data_file
-        self.config["training"]["data_dict"]["model_1"]["stat_file"] = (
-            f"{self.stat_files}/model_1"
-        )
-        self.config["training"]["data_dict"]["model_2"]["training_data"]["systems"] = (
-            data_file
-        )
-        self.config["training"]["data_dict"]["model_2"]["validation_data"][
-            "systems"
-        ] = data_file
-        self.config["training"]["data_dict"]["model_2"]["stat_file"] = (
-            f"{self.stat_files}/model_2"
-        )
-        self.config["training"]["numb_steps"] = 1
-        self.config["training"]["save_freq"] = 1
-        self.origin_config = deepcopy(self.config)
-        self.config["model"], self.shared_links = preprocess_shared_params(
-            self.config["model"]
-        )
-        self.config["learning_rate"]["start_lr"] = 1e-5
-        self.share_fitting = True
-        if not paddle.device.is_compiled_with_cuda():
-            self.FLAGS_use_stride_kernel = paddle.get_flags("FLAGS_use_stride_kernel")[
-                "FLAGS_use_stride_kernel"
-            ]
-            paddle.set_flags({"FLAGS_use_stride_kernel": False})
-
-    def tearDown(self) -> None:
-        if not paddle.device.is_compiled_with_cuda():
-            paddle.set_flags({"FLAGS_use_stride_kernel": self.FLAGS_use_stride_kernel})
-        MultiTaskTrainTest.tearDown(self)
+class TestMultiTaskSeASharefit(TestMultiTaskSeA):
+    share_fitting = True
+    stat_files = "se_e2_a_share_fit"
 
 
-class TestMultiTaskDPA1(unittest.TestCase, MultiTaskTrainTest):
-    def setUp(self) -> None:
-        multitask_DPA1 = deepcopy(multitask_template)
-        multitask_DPA1["model"]["shared_dict"]["my_descriptor"] = model_dpa1[
-            "descriptor"
-        ]
-        data_file = [str(Path(__file__).parent / "water/data/data_0")]
-        self.stat_files = "DPA1"
-        os.makedirs(self.stat_files, exist_ok=True)
-        self.config = multitask_DPA1
-        self.config["training"]["data_dict"]["model_1"]["training_data"]["systems"] = (
-            data_file
-        )
-        self.config["training"]["data_dict"]["model_1"]["validation_data"][
-            "systems"
-        ] = data_file
-        self.config["training"]["data_dict"]["model_1"]["stat_file"] = (
-            f"{self.stat_files}/model_1"
-        )
-        self.config["training"]["data_dict"]["model_2"]["training_data"]["systems"] = (
-            data_file
-        )
-        self.config["training"]["data_dict"]["model_2"]["validation_data"][
-            "systems"
-        ] = data_file
-        self.config["training"]["data_dict"]["model_2"]["stat_file"] = (
-            f"{self.stat_files}/model_2"
-        )
-        self.config["training"]["numb_steps"] = 1
-        self.config["training"]["save_freq"] = 1
-        self.origin_config = deepcopy(self.config)
-        self.config["model"], self.shared_links = preprocess_shared_params(
-            self.config["model"]
-        )
-
-    def tearDown(self) -> None:
-        MultiTaskTrainTest.tearDown(self)
+class TestMultiTaskDPA1(MultiTaskTrainTest, unittest.TestCase):
+    model_params = model_dpa1
+    stat_files = "DPA1"
 
 
-class TestMultiTaskDPA2(unittest.TestCase, MultiTaskTrainTest):
-    def setUp(self) -> None:
-        multitask_DPA2 = deepcopy(multitask_template)
-        multitask_DPA2["model"]["shared_dict"]["my_descriptor"] = model_dpa2[
-            "descriptor"
-        ]
-        data_file = [str(Path(__file__).parent / "water/data/data_0")]
-        self.stat_files = "DPA2"
-        os.makedirs(self.stat_files, exist_ok=True)
-        self.config = multitask_DPA2
-        self.config["training"]["data_dict"]["model_1"]["training_data"]["systems"] = (
-            data_file
-        )
-        self.config["training"]["data_dict"]["model_1"]["validation_data"][
-            "systems"
-        ] = data_file
-        self.config["training"]["data_dict"]["model_1"]["stat_file"] = (
-            f"{self.stat_files}/model_1"
-        )
-        self.config["training"]["data_dict"]["model_2"]["training_data"]["systems"] = (
-            data_file
-        )
-        self.config["training"]["data_dict"]["model_2"]["validation_data"][
-            "systems"
-        ] = data_file
-        self.config["training"]["data_dict"]["model_2"]["stat_file"] = (
-            f"{self.stat_files}/model_2"
-        )
-        self.config["training"]["numb_steps"] = 1
-        self.config["training"]["save_freq"] = 1
-        self.origin_config = deepcopy(self.config)
-        self.config["model"], self.shared_links = preprocess_shared_params(
-            self.config["model"]
-        )
-
-    def tearDown(self) -> None:
-        MultiTaskTrainTest.tearDown(self)
+class TestMultiTaskDPA2(MultiTaskTrainTest, unittest.TestCase):
+    model_params = model_dpa2
+    stat_files = "DPA2"
 
 
-class TestMultiTaskDPA2Tebd(unittest.TestCase, MultiTaskTrainTest):
-    def setUp(self) -> None:
-        multitask_DPA2 = deepcopy(multitask_template)
-        multitask_DPA2["model"]["shared_dict"]["my_descriptor"] = model_dpa2tebd[
-            "descriptor"
-        ]
-        data_file = [str(Path(__file__).parent / "water/data/data_0")]
-        self.stat_files = "DPA2Tebd"
-        os.makedirs(self.stat_files, exist_ok=True)
-        self.config = multitask_DPA2
-        self.config["training"]["data_dict"]["model_1"]["training_data"]["systems"] = (
-            data_file
-        )
-        self.config["training"]["data_dict"]["model_1"]["validation_data"][
-            "systems"
-        ] = data_file
-        self.config["training"]["data_dict"]["model_1"]["stat_file"] = (
-            f"{self.stat_files}/model_1"
-        )
-        self.config["training"]["data_dict"]["model_2"]["training_data"]["systems"] = (
-            data_file
-        )
-        self.config["training"]["data_dict"]["model_2"]["validation_data"][
-            "systems"
-        ] = data_file
-        self.config["training"]["data_dict"]["model_2"]["stat_file"] = (
-            f"{self.stat_files}/model_2"
-        )
-        self.config["training"]["numb_steps"] = 1
-        self.config["training"]["save_freq"] = 1
-        self.origin_config = deepcopy(self.config)
-        self.config["model"], self.shared_links = preprocess_shared_params(
-            self.config["model"]
-        )
-
-    def tearDown(self) -> None:
-        MultiTaskTrainTest.tearDown(self)
-
-
-@unittest.skip(
-    "Paddle does not support gradient clipping with a mix of float32 and float64 data types."
-)
-class TestMultiTaskDPA3(unittest.TestCase, MultiTaskTrainTest):
-    def setUp(self) -> None:
-        multitask_DPA3 = deepcopy(multitask_template)
-        multitask_DPA3["model"]["shared_dict"]["my_descriptor"] = model_dpa3[
-            "descriptor"
-        ]
-        data_file = [str(Path(__file__).parent / "water/data/data_0")]
-        self.stat_files = "DPA3"
-        os.makedirs(self.stat_files, exist_ok=True)
-        self.config = multitask_DPA3
-        self.config["training"]["data_dict"]["model_1"]["training_data"]["systems"] = (
-            data_file
-        )
-        self.config["training"]["data_dict"]["model_1"]["validation_data"][
-            "systems"
-        ] = data_file
-        self.config["training"]["data_dict"]["model_1"]["stat_file"] = (
-            f"{self.stat_files}/model_1"
-        )
-        self.config["training"]["data_dict"]["model_2"]["training_data"]["systems"] = (
-            data_file
-        )
-        self.config["training"]["data_dict"]["model_2"]["validation_data"][
-            "systems"
-        ] = data_file
-        self.config["training"]["data_dict"]["model_2"]["stat_file"] = (
-            f"{self.stat_files}/model_2"
-        )
-        self.config["training"]["numb_steps"] = 1
-        self.config["training"]["save_freq"] = 1
-        self.origin_config = deepcopy(self.config)
-        self.config["model"], self.shared_links = preprocess_shared_params(
-            self.config["model"]
-        )
-
-    def tearDown(self) -> None:
-        MultiTaskTrainTest.tearDown(self)
+class TestMultiTaskDPA2Tebd(MultiTaskTrainTest, unittest.TestCase):
+    model_params = model_dpa2tebd
+    stat_files = "DPA2Tebd"
 
 
 if __name__ == "__main__":

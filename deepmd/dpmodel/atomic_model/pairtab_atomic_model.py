@@ -14,14 +14,14 @@ from deepmd.dpmodel.array_api import (
     Array,
     xp_take_along_axis,
 )
+from deepmd.dpmodel.math.safe_gradient import (
+    safe_for_sqrt,
+)
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     OutputVariableDef,
 )
-from deepmd.dpmodel.utils.safe_gradient import (
-    safe_for_sqrt,
-)
-from deepmd.utils.pair_tab import (
+from deepmd.dpmodel.pair_tab import (
     PairTab,
 )
 from deepmd.utils.path import (

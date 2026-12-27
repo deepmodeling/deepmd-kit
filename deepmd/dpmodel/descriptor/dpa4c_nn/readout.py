@@ -27,10 +27,10 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
 )
-from deepmd.dpmodel.utils.network import (
+from deepmd.dpmodel.nn.network import (
     NativeLayer,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.utils.version import (

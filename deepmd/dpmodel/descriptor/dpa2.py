@@ -9,6 +9,13 @@ from typing import (
 
 import array_api_compat
 
+from deepmd.config.type_map import (
+    get_index_between_two_maps,
+    map_pair_exclude_types,
+)
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.dpmodel import (
     NativeOP,
 )
@@ -22,34 +29,28 @@ from deepmd.dpmodel.common import (
     get_xp_precision,
     to_numpy_array,
 )
-from deepmd.dpmodel.utils import (
+from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
-    NetworkCollection,
 )
-from deepmd.dpmodel.utils.network import (
-    Identity,
-    NativeLayer,
-)
-from deepmd.dpmodel.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     build_multiple_neighbor_list,
     get_multiple_nlist_key,
 )
-from deepmd.dpmodel.utils.seed import (
-    child_seed,
-)
-from deepmd.dpmodel.utils.type_embed import (
-    TypeEmbedNet,
-    take_type_embedding,
-)
-from deepmd.dpmodel.utils.update_sel import (
+from deepmd.dpmodel.neighbor.update_sel import (
     UpdateSel,
 )
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
+from deepmd.dpmodel.nn.network import (
+    Identity,
+    NativeLayer,
+    NetworkCollection,
 )
-from deepmd.utils.finetune import (
-    get_index_between_two_maps,
-    map_pair_exclude_types,
+from deepmd.dpmodel.nn.seed import (
+    child_seed,
+)
+from deepmd.dpmodel.nn.type_embed import (
+    TypeEmbedNet,
+    remap_type_rows,
+    take_type_embedding,
 )
 from deepmd.utils.path import (
     DPPath,
@@ -861,15 +862,19 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
         repformers.ntypes = self.ntypes
         repinit.reinit_exclude(self.exclude_types)
         repformers.reinit_exclude(self.exclude_types)
-        repinit["davg"] = repinit["davg"][remap_index]
-        repinit["dstd"] = repinit["dstd"][remap_index]
-        repformers["davg"] = repformers["davg"][remap_index]
-        repformers["dstd"] = repformers["dstd"][remap_index]
+        repinit["davg"] = remap_type_rows(repinit["davg"], remap_index)
+        repinit["dstd"] = remap_type_rows(repinit["dstd"], remap_index)
+        repformers["davg"] = remap_type_rows(repformers["davg"], remap_index)
+        repformers["dstd"] = remap_type_rows(repformers["dstd"], remap_index)
         if self.use_three_body:
             repinit_three_body.ntypes = self.ntypes
             repinit_three_body.reinit_exclude(self.exclude_types)
-            repinit_three_body["davg"] = repinit_three_body["davg"][remap_index]
-            repinit_three_body["dstd"] = repinit_three_body["dstd"][remap_index]
+            repinit_three_body["davg"] = remap_type_rows(
+                repinit_three_body["davg"], remap_index
+            )
+            repinit_three_body["dstd"] = remap_type_rows(
+                repinit_three_body["dstd"], remap_index
+            )
 
     @property
     def dim_out(self) -> int:
@@ -1064,7 +1069,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
             from the repformer sub-nlist, narrower than the outer ``nlist``).
             shape: nf x nloc x repformers.get_nsel()
         """
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             graph_from_dense_quartet,
         )
 
@@ -1134,7 +1139,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
         Parameters
         ----------
         graph
-            A :class:`~deepmd.dpmodel.utils.neighbor_graph.NeighborGraph`.
+            A :class:`~deepmd.dpmodel.neighbor.graph.NeighborGraph`.
         atype
             (N,) flat LOCAL atom types where ``N = sum(n_node)``.
         type_embedding
@@ -1175,7 +1180,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
         """Return the node features and the repformer edge switch for dense use."""
         import dataclasses
 
-        from deepmd.dpmodel.utils.safe_gradient import (
+        from deepmd.dpmodel.math.safe_gradient import (
             safe_for_vector_norm,
         )
 
@@ -1624,7 +1629,7 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
         train_data: DeepmdDataSystem,
         type_map: list[str] | None,
         local_jdata: dict,
-    ) -> tuple[Array, Array]:
+    ) -> tuple[dict, float]:
         """Update the selection and perform neighbor statistics.
 
         Parameters
@@ -1643,30 +1648,20 @@ class DescrptDPA2(NativeOP, BaseDescriptor):
         float
             The minimum distance between two atoms
         """
-        local_jdata_cpy = local_jdata.copy()
+        updated = local_jdata.copy()
         update_sel = cls._update_sel_cls()
-        min_nbor_dist, repinit_sel = update_sel.update_one_sel(
-            train_data,
-            type_map,
-            local_jdata_cpy["repinit"]["rcut"],
-            local_jdata_cpy["repinit"]["nsel"],
-            True,
-        )
-        local_jdata_cpy["repinit"]["nsel"] = repinit_sel[0]
-        min_nbor_dist, repinit_three_body_sel = update_sel.update_one_sel(
-            train_data,
-            type_map,
-            local_jdata_cpy["repinit"]["three_body_rcut"],
-            local_jdata_cpy["repinit"]["three_body_sel"],
-            True,
-        )
-        local_jdata_cpy["repinit"]["three_body_sel"] = repinit_three_body_sel[0]
-        min_nbor_dist, repformer_sel = update_sel.update_one_sel(
-            train_data,
-            type_map,
-            local_jdata_cpy["repformer"]["rcut"],
-            local_jdata_cpy["repformer"]["nsel"],
-            True,
-        )
-        local_jdata_cpy["repformer"]["nsel"] = repformer_sel[0]
-        return local_jdata_cpy, min_nbor_dist
+        distances = []
+        updated["repinit"] = local_jdata["repinit"].copy()
+        updated["repformer"] = local_jdata["repformer"].copy()
+        for block, cutoff, capacity in (
+            ("repinit", "rcut", "nsel"),
+            ("repinit", "three_body_rcut", "three_body_sel"),
+            ("repformer", "rcut", "nsel"),
+        ):
+            options = updated[block]
+            distance, sel = update_sel.update_one_sel(
+                train_data, type_map, options[cutoff], options[capacity], True
+            )
+            options[capacity] = sel[0]
+            distances.append(distance)
+        return updated, min(distances)

@@ -106,18 +106,12 @@ Every option, with its default and full description, is listed in the
 carry the accuracy–cost trade-off:
 
 - **Depth** — {ref}`n_blocks <model[standard]/descriptor[dpa4c]/n_blocks>`.
-  A second block makes the model more accurate than a single-block model one
-  or two sizes up, and costs several times as much per step once compressed
-  (see [Presets](#presets)); choose the depth with deployment in mind. `rcut`
-  then takes either one cutoff for every block or a list of non-increasing
-  cutoffs, one per block, such as `[6.0, 5.0]`. A further block evaluates only
-  the neighbors within its own cutoff, so a smaller cutoff makes it markedly
-  cheaper; the default of 6 Å for both blocks is the most accurate.
-- **Width** — {ref}`channels <model[standard]/descriptor[dpa4c]/channels>`, one
-  of 8, 16, 32, 64, or 128. This is the primary scaling knob. It widens the
-  scalar and edge features, the per-atom angular state, and the descriptor
-  output together, so it costs both throughput and the largest system that fits
-  in memory.
+  A second block extends the range of the model and increases the cost of
+  each step. `rcut` takes either one cutoff for every block or a list of
+  non-increasing cutoffs, one per block, such as `[6.0, 5.0]`.
+- **Width** — {ref}`channels <model[standard]/descriptor[dpa4c]/channels>`.
+  More channels increase the size of the per-atom state and the cost of each
+  step.
 - **Angular degree** — {ref}`lmax <model[standard]/descriptor[dpa4c]/lmax>`, one
   of 2, 3, or 4. Each additional degree adds angular components to the per-atom
   state. Its absolute cost is fixed by the degree, so its *relative* cost is
@@ -197,9 +191,10 @@ and `fitting_net`. Run-specific settings are written alongside the preset:
 }
 ```
 
-Explicit settings override the preset: `type_map` is replaced as a whole,
-while `descriptor` and `fitting_net` are merged key by key. See the
-[DPA4 preset rules](dpa4.md#presets) for expansion details and multi-task use.
+An explicit `type_map` replaces the full list. Within `descriptor` or
+`fitting_net`, settings override individual keys. Changing the component's
+`type` replaces its entire configuration. See the
+[DPA4 preset rules](dpa4.md#presets) for aliases, lists and multi-task use.
 
 ## Training
 
@@ -375,8 +370,8 @@ Compression requires:
 
 - the PyTorch Exportable backend;
 - `precision: "float32"`;
-- `channels`, `lmax` and `radial_modes` inside the supported sets listed under
-  [Options that matter](#options-that-matter);
+- a supported [descriptor shape](#options-that-matter);
+- `default_chg_spin` if `add_chg_spin_ebd` is enabled;
 - an empty
   {ref}`exclude_types <model[standard]/descriptor[dpa4c]/exclude_types>`.
 
@@ -389,9 +384,10 @@ runs compressed on one GPU or several, also with zone bridging, native spin or
 a [latent-charge long-range module](long-range.md). For a GPU, its compressed
 export additionally requires:
 
-- a fitting network with `float32` weights, `tanh` or `silu` hidden layers whose
-  widths are multiples of four, no `resnet_dt`, and no frame or atomic
-  parameters;
+- a `float32` energy fitting network with `tanh` or `silu` hidden layers of
+  widths divisible by four, no residual connections that double the input
+  width (including in the first hidden layer), no `resnet_dt`, and no frame
+  or atomic parameters;
 - no `pair_exclude_types` or `atom_exclude_types`;
 - for a branch of a multi-task model, widths with which the branch compresses
   like a single-task model, as described above;
@@ -400,8 +396,9 @@ export additionally requires:
   single charge channel.
 
 The compressed GPU export of any such model that violates these conditions
-reports an error; deploy it as an uncompressed archive instead. On a CPU host,
-these models run through the slower general path (see [CPU hosts](#cpu-hosts)).
+reports an error. For a multi-block model on a CPU, freeze without
+compression if the descriptor uses charge and spin multiplicity as inputs.
+Other multi-block models can use the general [CPU path](#cpu-hosts).
 
 ## Running in LAMMPS
 
@@ -412,17 +409,16 @@ pair_style deepmd compressed_model.pt2
 pair_coeff * * O H
 ```
 
-A model with several message-passing blocks needs `atom_modify map yes` when it
-runs on a single MPI rank.
+Use `atom_modify map yes` for `deepmd/kk` or for a model with several
+message-passing blocks on a single MPI rank.
 
 ### Choosing a pair style
 
-On a GPU, the fastest runs take three things together: a LAMMPS build with the
-KOKKOS package on its GPU backend, running the `/kk` pair styles; a compressed
-archive; and `DP_CUDA_INFER` set when the archive is exported, as described
-under [Inference settings](#inference-settings). The other pair styles run the
-same archive more slowly, because they copy the data of every step through
-host memory. For a host without a GPU, see [CPU hosts](#cpu-hosts).
+For GPU inference, export a compressed archive on CUDA and run the `/kk` pair
+styles with the KOKKOS CUDA backend. Export selects CUDA acceleration
+automatically. See [Inference settings](#inference-settings) for precision
+options. The host pair styles copy data through host memory at every step.
+For a host without a GPU, see [CPU hosts](#cpu-hosts).
 
 | Pair style    | LAMMPS build                            | Archive                    | Use                                               |
 | ------------- | --------------------------------------- | -------------------------- | ------------------------------------------------- |
@@ -444,9 +440,8 @@ only.
 
 ### CPU hosts
 
-A compressed archive also runs fast on a host without a GPU. The CPU path is
-selected automatically; there is no setting to choose it. Run with one thread
-per physical core:
+For CPU inference, freeze and compress on a CPU. On a host with GPUs, set
+`DEVICE=cpu` during export. Run with one thread per physical core.
 
 ```bash
 export OMP_NUM_THREADS=$(nproc --all)
@@ -459,7 +454,7 @@ The fast CPU path serves compressed models with one message-passing block and
 without native spin. A model with several blocks or with native spin runs on a
 CPU host through the slower general path. Use `deepmd` for models without
 native spin, or `dpa4spin` with `atom_style spin` for native-spin models.
-The Kokkos pair styles bring no speedup on a CPU host.
+The `/kk` pair styles require CUDA.
 
 Two settings are worth knowing:
 
@@ -509,25 +504,20 @@ Environment variables control inference:
 
 | Environment variable   | Default | Effect                                                                                                                                |
 | ---------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `DP_CUDA_INFER`        | `0`     | Fast GPU kernels: `0` off, `1` on, `2` on also for the forces and virials, the fastest level. Levels 1 and 2 give identical results.  |
+| `DP_CUDA_INFER`        | `0`     | Select CUDA acceleration. Level `1` enables individual operators and level `2` enables fused energy, force and virial evaluation.     |
 | `DP_AMP_INFER`         | off     | bfloat16 automatic mixed precision over the per-neighbor computations during inference. Independent of the training option `use_amp`. |
 | `DP_TF32_INFER`        | `0`     | float32 matrix-multiplication precision: `0` highest, `1` high, `2` medium.                                                           |
 | `DP_CPU_MALLOC_RETAIN` | `1`     | Whether the CPU path keeps the memory it reuses from step to step. See [CPU hosts](#cpu-hosts).                                       |
 
-For eager inference, a compressed model runs fast on a GPU only with
-`DP_CUDA_INFER` of at least `1`; at `0` compression brings no speedup there.
-CUDA-host exports of DPA4C graph and compact canonical lowers select the
-complete level-2 pipeline, including when `DP_CUDA_INFER` is `0` or `1`.
-A CPU host needs no such setting. For molecular dynamics sensitive to the
-smoothness of the potential energy surface, keep `DP_TF32_INFER=0` and
-`DP_AMP_INFER=0`.
+For eager inference on a GPU, set `DP_CUDA_INFER` to at least `1` to
+accelerate compressed models. CUDA export automatically selects level `2`,
+even with `DP_CUDA_INFER=0` or `1`. A CPU host needs no such setting.
 
 > [!IMPORTANT]
-> Set `DP_CUDA_INFER`, `DP_AMP_INFER` and `DP_TF32_INFER` **before** running
-> `dp --pt-expt freeze` or `dp --pt-expt compress`. They are fixed into the
-> `.pt2` archive when it is exported, with the DPA4C CUDA level-2 selection
-> described above, and LAMMPS does **not** read them when it loads the archive.
-> `DP_CPU_MALLOC_RETAIN` is read when the model runs.
+> Set `DP_AMP_INFER` and `DP_TF32_INFER` before running `dp --pt-expt freeze`
+> or `dp --pt-expt compress`. For molecular dynamics, keep both at `0` when
+> force smoothness matters. The `.pt2` file retains the settings used during
+> export. `DP_CPU_MALLOC_RETAIN` is read when the model runs.
 
 ### Multi-block graph inputs
 
@@ -712,21 +702,16 @@ downstream `pair_coeff` mapping.
 ## Limitations
 
 - DPA4C is implemented for the PyTorch Exportable backend (`dp --pt-expt`).
-- Export uses `.pt2` (AOTInductor); the TorchScript freeze path is not used.
-- Model compression requires `float32` and supported values of `channels`,
-  `lmax` and `radial_modes` (see [Model compression](#model-compression)). A
-  compressed archive runs fast on a GPU or a CPU host; a spin model and a model
-  with several blocks run fast on GPUs only.
+- Freezing defaults to `.pt2` on CPU and CUDA. Keep `--lower-kind auto`.
+  DPA4C requires the full neighbor graph and rejects
+  `--lower-kind nlist`.
+- [Model compression](#model-compression) requires `float32` and a supported
+  descriptor shape.
 - The fastest GPU runs require a LAMMPS build with the KOKKOS package on its
   GPU backend.
-- A single-block descriptor is one-hop local: interactions beyond `rcut` are
-  not represented. Each further block extends the range by its own cutoff.
-- A model with several blocks costs several times its single-block size per
-  step even when compressed, and on a GPU it compresses only under the
-  conditions given under [Model compression](#model-compression). In pair
-  contacts closer than about 0.45 of the covalent bond length, which no
-  training set samples, it extrapolates worse than a single block; enable
-  [zone bridging](#zone-bridging) wherever such contacts can occur.
+- The short-range descriptor covers `rcut` for one block. Each further block
+  extends its range by its own cutoff.
+- Enable [zone bridging](#zone-bridging) wherever close contacts can occur.
 - Native spin requires the `native` scheme; the virtual-atom `deepspin` scheme
   is not supported. The Dzyaloshinskii-Moriya interaction is not representable,
   as explained under [Native spin](#native-spin).

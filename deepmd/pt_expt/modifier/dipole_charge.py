@@ -14,7 +14,7 @@ from deepmd.dpmodel.modifier.dipole_charge import (
     extend_dplr_system,
     validate_charge_maps,
 )
-from deepmd.dpmodel.utils.serialization import (
+from deepmd.dpmodel.serialization import (
     load_dp_model,
 )
 from deepmd.pt_expt.model.model import (

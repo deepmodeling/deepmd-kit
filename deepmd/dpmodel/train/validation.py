@@ -7,60 +7,85 @@ from __future__ import (
 
 import logging
 import re
-import shutil
 import traceback
 from abc import (
     ABC,
     abstractmethod,
 )
 from contextlib import (
+    ExitStack,
     nullcontext,
 )
 from dataclasses import (
     dataclass,
+    replace,
 )
 from pathlib import (
     Path,
 )
+from tempfile import (
+    TemporaryDirectory,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
+    TypeVar,
 )
 
 import numpy as np
 
-from deepmd.utils.argcheck import (
-    normalize_full_validation_metric,
-    resolve_full_validation_start_step,
-)
-from deepmd.utils.data import (
-    test_chunk_atoms,
-)
-from deepmd.utils.data_group import (
+from deepmd.data.group import (
     iter_data_sources,
 )
-from deepmd.utils.eval_metrics import (
+from deepmd.data.progress import (
+    preserve_training_data_progress,
+)
+from deepmd.data.sampling import (
+    test_chunk_atoms,
+)
+from deepmd.dpmodel.loss.ener import (
+    weighted_energy,
+)
+from deepmd.dpmodel.train.checkpoint import (
+    _DIRECTORY_CHECKPOINTS,
+    _check_destination,
+    _checkpoint_transaction,
+    _CheckpointTransaction,
+    _is_checkpoint,
+    publish_checkpoint,
+)
+from deepmd.dpmodel.train.ema import (
+    get_ema_validation_log_path,
+)
+from deepmd.evaluation.metrics import (
     ENERGY_FULL_VALIDATION_PROFILE,
     FullValidationMetricProfile,
     metric_family_label,
+    normalize_full_validation_metric,
+    resolve_full_validation_start_step,
 )
-from deepmd.utils.weight_avg import (
+from deepmd.evaluation.reduction import (
     merge_weighted_errors,
 )
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Callable,
         Iterator,
     )
+    from types import (
+        TracebackType,
+    )
 
-    from deepmd.utils.batch_size import (
+    from typing_extensions import (
+        Self,
+    )
+
+    from deepmd.infer.batch_size import (
         AutoBatchSize,
     )
 
 log = logging.getLogger(__name__)
-
-# Energy is the default profile; backends may supply a spin-aware profile.
-FULL_VALIDATION_PROFILE = ENERGY_FULL_VALIDATION_PROFILE
 
 TOPK_RECORDS_INFO_KEY = "full_validation_topk_records"
 BEST_METRIC_NAME_INFO_KEY = "full_validation_metric"
@@ -71,8 +96,8 @@ STALE_FULL_VALIDATION_INFO_KEYS = (
     "full_validation_best_records",
 )
 BEST_CKPT_PREFIX = "best.ckpt"
+EMA_BEST_CKPT_PREFIX = "best_ema.ckpt"
 VAL_LOG_SIGNIFICANT_DIGITS = 5
-VAL_LOG_COLUMN_GAP = "   "
 VAL_LOG_HEADER_PREFIX = "# "
 VAL_LOG_DATA_PREFIX = "  "
 
@@ -96,12 +121,39 @@ class BestCheckpointRecord:
     step: int
 
 
-def build_best_checkpoint_glob(
-    best_checkpoint_prefix: str,
-    best_checkpoint_suffix: str,
-) -> str:
-    """Build the glob pattern for managed best checkpoints."""
-    return f"{best_checkpoint_prefix}-*.t-*{best_checkpoint_suffix}"
+@dataclass
+class ValidationStage:
+    """Exchange a chief decision or collect failures before the next operation.
+
+    The chief shares the restored ranking at startup and the proposed ranking
+    and staging path after evaluation. A failed rank must still participate in
+    the exchange before any peer enters the next collective.
+    """
+
+    action: str
+    collective: bool = False
+    records: list[BestCheckpointRecord] | None = None
+    path: Path | None = None
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        message = None
+        if isinstance(exc, Exception):
+            message = f"Full validation failed {self.action}:\n{traceback.format_exc()}"
+        message = self.synchronize(message)
+        if message is not None:
+            raise RuntimeError(message) from exc
+
+    def synchronize(self, error: str | None) -> str | None:
+        """Return the first failure across participating processes."""
+        return error
 
 
 def build_best_checkpoint_pattern(
@@ -128,7 +180,7 @@ def resolve_best_checkpoint_dir(
 
 def parse_validation_metric(
     metric: str,
-    profile: FullValidationMetricProfile = FULL_VALIDATION_PROFILE,
+    profile: FullValidationMetricProfile = ENERGY_FULL_VALIDATION_PROFILE,
 ) -> tuple[str, str]:
     """Parse the configured full validation metric."""
     normalized_metric = normalize_full_validation_metric(metric)
@@ -145,7 +197,7 @@ def parse_validation_metric(
 def format_metric_for_log(
     metric_name: str,
     metric_value: float,
-    profile: FullValidationMetricProfile = FULL_VALIDATION_PROFILE,
+    profile: FullValidationMetricProfile = ENERGY_FULL_VALIDATION_PROFILE,
     *,
     symm_virial: bool = False,
 ) -> tuple[str, float, str]:
@@ -160,7 +212,7 @@ def format_metric_for_log(
 def format_metric_value_for_table(
     metric_key: str,
     metric_value: float,
-    profile: FullValidationMetricProfile = FULL_VALIDATION_PROFILE,
+    profile: FullValidationMetricProfile = ENERGY_FULL_VALIDATION_PROFILE,
 ) -> tuple[float, str]:
     """Format one table metric value and its unit for `val.log`."""
     metric_family = profile.metric_family_by_key.get(metric_key)
@@ -194,17 +246,15 @@ def format_metric_number_for_log(metric_value: float) -> str:
     return f"{rounded_value:.0f}"
 
 
-def validation_checkpoint_prefix(
-    state: dict[str, Any], metric_key: str, records_key: str, prefix: str
-) -> str:
+def validation_checkpoint_prefix(state: dict[str, Any], prefix: str) -> str:
     """Keep rankings based on padded atom counts separate from real-atom rankings."""
-    version_key = f"{records_key}_normalization"
+    version_key = f"{TOPK_RECORDS_INFO_KEY}_normalization"
     if (
         version_key not in state
-        and state.get(metric_key, "").split(":")[0].lower() in ("e", "v")
-        and state.get(records_key)
+        and state.get(BEST_METRIC_NAME_INFO_KEY, "").split(":")[0].lower() in ("e", "v")
+        and state.get(TOPK_RECORDS_INFO_KEY)
     ):
-        state.pop(records_key)
+        state.pop(TOPK_RECORDS_INFO_KEY)
         state[version_key] = "real_atoms"
     if state.get(version_key) == "real_atoms":
         return f"{prefix}.real_atoms"
@@ -216,10 +266,14 @@ def record_virial_convention(
     state: dict[str, Any],
     symmetric: bool,
     restarting: bool,
-    history_keys: tuple[str, ...],
 ) -> None:
     """Check that restored validation scores use the current virial convention."""
     key = "full_validation_symm_virial"
+    history_keys = (
+        BEST_METRIC_NAME_INFO_KEY,
+        TOPK_RECORDS_INFO_KEY,
+        *STALE_FULL_VALIDATION_INFO_KEYS,
+    )
     previous = state.get(key, False)
     if (
         restarting
@@ -235,8 +289,13 @@ def record_virial_convention(
         state[key] = symmetric
 
 
-class FullValidationEvaluator(ABC):
-    """Evaluate homogeneous batches and weight each metric by its valid entries."""
+class FullValidatorBase(ABC):
+    """Run independent full validation during backend-specific training."""
+
+    stage = ValidationStage
+    collective_checkpoint = False
+    column_width = 18
+    column_gap = "   "
 
     auto_batch_size: AutoBatchSize
     model: Any
@@ -244,6 +303,196 @@ class FullValidationEvaluator(ABC):
     profile: FullValidationMetricProfile
     symm_virial: bool
     table_column_specs: list[tuple[str, str, int]]
+
+    def __init__(
+        self,
+        *,
+        validating_params: dict[str, Any],
+        state_store: dict[str, Any],
+        num_steps: int,
+        rank: int,
+        restart_training: bool,
+        loss: Any = None,
+        checkpoint_dir: Path | None = None,
+        full_val_file: str | Path | None = None,
+        best_checkpoint_prefix: str = BEST_CKPT_PREFIX,
+        best_checkpoint_suffix: str,
+        emit_best_save_log: bool = True,
+        profile: FullValidationMetricProfile = ENERGY_FULL_VALIDATION_PROFILE,
+    ) -> None:
+        self.profile = profile
+        self.symm_virial = getattr(loss, "symm_virial", False)
+        self.enable_atom_ener_coeff = loss is not None and loss.enable_atom_ener_coeff
+        record_virial_convention(state_store, self.symm_virial, restart_training)
+        self.state_store = state_store
+        self.rank = rank
+        self.checkpoint_dir = (
+            Path(checkpoint_dir) if checkpoint_dir is not None else Path(".")
+        )
+        self.best_checkpoint_prefix = validation_checkpoint_prefix(
+            state_store, best_checkpoint_prefix
+        )
+        self.best_checkpoint_suffix = best_checkpoint_suffix
+        self.best_checkpoint_pattern = build_best_checkpoint_pattern(
+            self.best_checkpoint_prefix, best_checkpoint_suffix
+        )
+        self.emit_best_save_log = emit_best_save_log
+
+        self.validation_freq = int(validating_params.get("validation_freq", 5000))
+        self.save_best = bool(validating_params.get("save_best", True))
+        self.max_best_ckpt = int(validating_params.get("max_best_ckpt", 1))
+        self.metric_name, self.metric_key = parse_validation_metric(
+            str(validating_params.get("validation_metric", "E:MAE")), self.profile
+        )
+        resolved_log_file = (
+            full_val_file
+            if full_val_file is not None
+            else validating_params.get("full_val_file", "val.log")
+        )
+        self.full_val_file = Path(resolved_log_file)
+        self.start_step = _validation_start(
+            validating_params, num_steps, "full_validation"
+        )
+        self.step_column_width = max(len("step"), len(str(num_steps)))
+        self._write_mode = "a" if restart_training else "w"
+        self._should_write_header = True
+        self.table_column_specs = []
+        for column_name, metric_key in self.profile.columns(
+            self.metric_name, symm_virial=self.symm_virial
+        ):
+            _, metric_unit = format_metric_value_for_table(
+                metric_key, 1.0, self.profile
+            )
+            header_label = f"{column_name}({metric_unit})"
+            self.table_column_specs.append(
+                (metric_key, header_label, max(len(header_label), self.column_width))
+            )
+
+        history = self._load_topk_records() if restart_training else []
+        with self.stage("while restoring best checkpoints") as restored:
+            restored.records = history[: self.max_best_ckpt]
+            if self.rank == 0:
+                self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+                if self.save_best and history:
+                    restored.records = self._restore_best_checkpoints(history)
+        self.topk_records = restored.records or []
+        for key in STALE_FULL_VALIDATION_INFO_KEYS:
+            self.state_store.pop(key, None)
+        self.state_store.update(self._ranking_state(self.topk_records))
+
+    def should_run(self, display_step: int) -> bool:
+        """Check whether the current step should trigger full validation."""
+        if self.start_step is None or display_step < self.start_step:
+            return False
+        return (display_step - self.start_step) % self.validation_freq == 0
+
+    def run(
+        self,
+        *,
+        step_id: int,
+        display_step: int,
+        lr: float,
+        save_checkpoint: Callable[..., None],
+        prepare_checkpoint: Callable[[], dict[str, Any] | None] | None = None,
+    ) -> FullValidationResult | None:
+        """Evaluate on the chief, then publish only a successfully written candidate.
+
+        Every rank prepares a selected checkpoint. The callback may return
+        rank-local keyword arguments for the writer, such as sampler progress.
+        The writer receives proposed ranking metadata separately from the live
+        state and writes a file or a directory with the final basename.
+        """
+        if not self.should_run(display_step):
+            return None
+
+        result = None
+        with ExitStack() as workspace:
+            with self.stage("during evaluation") as selection:
+                if self.rank == 0:
+                    result = self._evaluate(display_step)
+                    self._select_checkpoint(result, selection, workspace)
+                    if selection.path is None:
+                        self._log_result(result)
+
+            if selection.records is None:
+                return result
+
+            proposed = self._ranking_state(selection.records)
+            if selection.path is not None:
+                result = self._save_selected_checkpoint(
+                    selection.path,
+                    result=result,
+                    step_id=step_id,
+                    lr=lr,
+                    validation_state=proposed,
+                    records=selection.records,
+                    prepare_checkpoint=prepare_checkpoint,
+                    save_checkpoint=save_checkpoint,
+                )
+            self.topk_records = selection.records
+            self.state_store.update(proposed)
+            return result
+
+    def _save_selected_checkpoint(
+        self,
+        staged: Path,
+        *,
+        step_id: int,
+        lr: float,
+        validation_state: dict[str, Any],
+        result: FullValidationResult | None,
+        records: list[BestCheckpointRecord],
+        prepare_checkpoint: Callable[[], dict[str, Any] | None] | None,
+        save_checkpoint: Callable[..., None],
+    ) -> FullValidationResult | None:
+        """Check all ranks before serialization, then publish on the chief."""
+        prepared = None
+        if prepare_checkpoint is not None:
+            with self.stage("while preparing the best checkpoint", collective=True):
+                prepared = prepare_checkpoint()
+        with self.stage(
+            "while saving the best checkpoint", collective=self.collective_checkpoint
+        ):
+            if self.rank == 0 or self.collective_checkpoint:
+                save_checkpoint(
+                    staged,
+                    lr=lr,
+                    step=step_id,
+                    validation_state=validation_state,
+                    **(prepared or {}),
+                )
+        with self.stage("while publishing the best checkpoint"):
+            if result is not None:
+                destination = self.checkpoint_dir / staged.name
+                with _checkpoint_transaction() as transaction:
+                    publish_checkpoint(staged, destination, transaction=transaction)
+                    self._reconcile_best_checkpoints(
+                        records, self._best_checkpoint_paths(), transaction
+                    )
+                    result = replace(result, saved_best_path=str(destination))
+                    self._log_result(result)
+        return result
+
+    def _evaluate(self, display_step: int) -> FullValidationResult:
+        """Isolate validation-data draws from the checkpointed training RNG."""
+        with preserve_training_data_progress({}), self.evaluation_context():
+            metrics = self.evaluate_all_systems()
+        if self.metric_key not in metrics or np.isnan(metrics[self.metric_key]):
+            raise RuntimeError(
+                "The selected full validation metric is unavailable on the "
+                f"validation dataset: {self.metric_name.upper()}."
+            )
+        return FullValidationResult(
+            display_step=display_step,
+            metrics=metrics,
+            selected_metric_key=self.metric_key,
+            selected_metric_value=float(metrics[self.metric_key]),
+            saved_best_path=None,
+        )
+
+    def evaluation_context(self) -> Any:
+        """Return a context manager active during model evaluation."""
+        return nullcontext()
 
     def evaluate_all_systems(self) -> dict[str, float]:
         """Aggregate the selected metrics across all validation systems."""
@@ -263,8 +512,9 @@ class FullValidationEvaluator(ABC):
             yield from self._iter_source_systems(source)
 
     def _iter_source_systems(self, data: Any) -> Iterator[Any]:
-        if hasattr(data, "data_systems"):
-            yield from data.data_systems
+        systems = getattr(data, "data_systems", None)
+        if systems is not None:
+            yield from systems
         elif hasattr(data, "iter_test"):
             yield data
         elif hasattr(data, "systems"):
@@ -287,6 +537,7 @@ class FullValidationEvaluator(ABC):
         natoms = int(test_data["type"].shape[1])
         nframes = int(test_data["coord"].shape[0])
         spin_inputs = {"spin": test_data["spin"]} if self.profile.needs_spin else {}
+        weighted = self.enable_atom_ener_coeff and bool(test_data.get("find_energy"))
         prediction = self._predict_outputs(
             coord=test_data["coord"].reshape(nframes, -1),
             atom_types=test_data["type"],
@@ -298,257 +549,82 @@ class FullValidationEvaluator(ABC):
             charge_spin=test_data["charge_spin"].reshape(nframes, 2)
             if test_data.get("find_charge_spin") and self.model.has_chg_spin_ebd()
             else None,
+            include_atom_energy=weighted,
             include_virial=has_pbc and bool(test_data.get("find_virial")),
             natoms=natoms,
             nframes=nframes,
             **spin_inputs,
         )
+        if weighted:
+            prediction["energy"] = weighted_energy(
+                prediction, test_data["atom_ener_coeff"], natoms
+            )
         return self.profile.compute_system_metrics(
             prediction, test_data, natoms, has_pbc, symm_virial=self.symm_virial
         )
+
+    def _prediction_widths(
+        self, natoms: int, *, include_atom_energy: bool, include_virial: bool
+    ) -> dict[str, int]:
+        """Select per-frame fields before transferring predictions to the host."""
+        widths = {"force": natoms * 3}
+        if include_atom_energy:
+            widths.update(atom_energy=natoms, mask=natoms)
+        else:
+            widths["energy"] = 1
+        if self.profile.needs_spin:
+            widths.update(force_mag=natoms * 3, mask_mag=natoms)
+        if include_virial:
+            widths["virial"] = 9
+        return widths
 
     @abstractmethod
     def _predict_outputs(self, **inputs: Any) -> dict[str, np.ndarray]:
         """Predict one validation chunk with the backend's device batch limit."""
 
-
-class FullValidatorBase(FullValidationEvaluator):
-    """Run independent full validation during backend-specific training."""
-
-    def __init__(
+    def _select_checkpoint(
         self,
-        *,
-        validating_params: dict[str, Any],
-        state_store: dict[str, Any],
-        num_steps: int,
-        rank: int,
-        restart_training: bool,
-        symm_virial: bool = False,
-        checkpoint_dir: Path | None = None,
-        full_val_file: str | Path | None = None,
-        best_checkpoint_prefix: str = BEST_CKPT_PREFIX,
-        best_checkpoint_suffix: str,
-        metric_name_info_key: str = BEST_METRIC_NAME_INFO_KEY,
-        topk_records_info_key: str = TOPK_RECORDS_INFO_KEY,
-        stale_state_keys: tuple[str, ...] = STALE_FULL_VALIDATION_INFO_KEYS,
-        emit_best_save_log: bool = True,
-        profile: FullValidationMetricProfile = FULL_VALIDATION_PROFILE,
+        result: FullValidationResult,
+        selection: ValidationStage,
+        workspace: ExitStack,
     ) -> None:
-        self.profile = profile
-        self.symm_virial = symm_virial
-        record_virial_convention(
-            state_store,
-            symm_virial,
-            restart_training,
-            (metric_name_info_key, topk_records_info_key, *stale_state_keys),
-        )
-        self.state_store = state_store
-        self.rank = rank
-        self.checkpoint_dir = (
-            Path(checkpoint_dir) if checkpoint_dir is not None else Path(".")
-        )
-        self.metric_name_info_key = metric_name_info_key
-        self.topk_records_info_key = topk_records_info_key
-        self.stale_state_keys = stale_state_keys
-        best_checkpoint_prefix = validation_checkpoint_prefix(
-            state_store,
-            metric_name_info_key,
-            topk_records_info_key,
-            best_checkpoint_prefix,
-        )
-        self.best_checkpoint_prefix = best_checkpoint_prefix
-        self.best_checkpoint_suffix = best_checkpoint_suffix
-        self.best_checkpoint_glob = build_best_checkpoint_glob(
-            best_checkpoint_prefix, best_checkpoint_suffix
-        )
-        self.best_checkpoint_pattern = build_best_checkpoint_pattern(
-            best_checkpoint_prefix, best_checkpoint_suffix
-        )
-        self.emit_best_save_log = emit_best_save_log
-
-        self.full_validation = bool(validating_params.get("full_validation", False))
-        self.validation_freq = int(validating_params.get("validation_freq", 5000))
-        self.save_best = bool(validating_params.get("save_best", True))
-        self.max_best_ckpt = int(validating_params.get("max_best_ckpt", 1))
-        self.metric_name, self.metric_key = parse_validation_metric(
-            str(validating_params.get("validation_metric", "E:MAE")), self.profile
-        )
-        resolved_log_file = (
-            full_val_file
-            if full_val_file is not None
-            else validating_params.get("full_val_file", "val.log")
-        )
-        self.full_val_file = Path(resolved_log_file)
-        self.start_step = resolve_full_validation_start_step(
-            validating_params.get("full_val_start", 0.5),
-            num_steps,
-        )
-        self.enabled = (
-            self.full_validation
-            and self.start_step is not None
-            and self.start_step <= num_steps
-        )
-        self.step_column_width = max(len("step"), len(str(num_steps)))
-        self._write_mode = "a" if restart_training else "w"
-        self._should_write_header = True
-        self.table_column_specs = []
-        for column_name, metric_key in self.profile.columns(
-            self.metric_name, symm_virial=self.symm_virial
-        ):
-            _, metric_unit = format_metric_value_for_table(
-                metric_key, 1.0, self.profile
-            )
-            header_label = f"{column_name}({metric_unit})"
-            self.table_column_specs.append(
-                (metric_key, header_label, max(len(header_label), 18))
-            )
-
-        self.topk_records = self._load_topk_records()
-        self._sync_state_store()
-        if self.rank == 0:
-            self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
-            self._initialize_best_checkpoints(restart_training=restart_training)
-
-    def should_run(self, display_step: int) -> bool:
-        """Check whether the current step should trigger full validation."""
-        if not self.enabled or self.start_step is None:
-            return False
-        if display_step < self.start_step:
-            return False
-        return (display_step - self.start_step) % self.validation_freq == 0
-
-    def run(
-        self,
-        *,
-        step_id: int,
-        display_step: int,
-        lr: float,
-        save_checkpoint: Any,
-    ) -> FullValidationResult | None:
-        """Run full validation if the current step is due."""
-        if not self.should_run(display_step):
-            return None
-
-        result: FullValidationResult | None = None
-        caught_exception: Exception | None = None
-        error_message = None
-        save_path: str | None = None
-        if self.rank == 0:
-            try:
-                result = self._evaluate(display_step)
-                save_path = result.saved_best_path
-            except Exception as exc:
-                caught_exception = exc
-                error_message = (
-                    "Full validation failed during evaluation:\n"
-                    f"{traceback.format_exc()}"
-                )
-
-        self._raise_if_error(error_message, caught_exception)
-
-        if save_path is not None and self.rank == 0:
-            try:
-                save_checkpoint(Path(save_path), lr=lr, step=step_id)
-                self._reconcile_best_checkpoints()
-            except Exception as exc:
-                caught_exception = exc
-                error_message = (
-                    "Full validation failed while saving the best checkpoint:\n"
-                    f"{traceback.format_exc()}"
-                )
-            else:
-                error_message = None
-                caught_exception = None
-
-        self._raise_if_error(error_message, caught_exception)
-
-        if self.rank == 0:
-            try:
-                self._log_result(result)
-            except Exception as exc:
-                caught_exception = exc
-                error_message = (
-                    "Full validation failed while writing logs:\n"
-                    f"{traceback.format_exc()}"
-                )
-            else:
-                error_message = None
-                caught_exception = None
-
-        self._raise_if_error(error_message, caught_exception)
-
-        return result if self.rank == 0 else None
-
-    def _evaluate(self, display_step: int) -> FullValidationResult:
-        """Evaluate all validation systems and update best state."""
-        with self.evaluation_context():
-            metrics = self.evaluate_all_systems()
-
-        if self.metric_key not in metrics or np.isnan(metrics[self.metric_key]):
-            raise RuntimeError(
-                "The selected full validation metric is unavailable on the "
-                f"validation dataset: {self.metric_name.upper()}."
-            )
-
-        selected_metric_value = float(metrics[self.metric_key])
-        saved_best_path = self._update_best_state(
-            display_step=display_step,
-            selected_metric_value=selected_metric_value,
-        )
-        return FullValidationResult(
-            display_step=display_step,
-            metrics=metrics,
-            selected_metric_key=self.metric_key,
-            selected_metric_value=selected_metric_value,
-            saved_best_path=saved_best_path,
-        )
-
-    def evaluation_context(self) -> Any:
-        """Return a context manager active during model evaluation."""
-        return nullcontext()
-
-    def _update_best_state(
-        self,
-        *,
-        display_step: int,
-        selected_metric_value: float,
-    ) -> str | None:
-        """Update the top-K records and return the checkpoint path to save."""
+        """Propose a ranking without publishing it or touching retained checkpoints."""
         candidate = BestCheckpointRecord(
-            metric=selected_metric_value,
-            step=display_step,
+            result.selected_metric_value, result.display_step
         )
-        updated_records = [
-            record for record in self.topk_records if record.step != display_step
+        records = [
+            record for record in self.topk_records if record.step != candidate.step
         ]
-        updated_records.append(candidate)
-        updated_records.sort()
-        updated_records = updated_records[: self.max_best_ckpt]
-        if candidate not in updated_records:
-            return None
+        records.append(candidate)
+        records.sort()
+        records = records[: self.max_best_ckpt]
+        if candidate not in records:
+            return
+        selection.records = records
+        if self.save_best:
+            ranked = self._ranked_paths(records)
+            is_directory = self.best_checkpoint_suffix in _DIRECTORY_CHECKPOINTS
+            for destination in ranked.values():
+                _check_destination(destination, directory=is_directory)
+            directory = workspace.enter_context(
+                TemporaryDirectory(dir=self.checkpoint_dir, prefix=".validation-")
+            )
+            selection.path = Path(directory) / ranked[candidate.step].name
 
-        self.topk_records = updated_records
-        self._sync_state_store()
-        if not self.save_best:
-            return None
-        candidate_rank = self.topk_records.index(candidate) + 1
-        return str(self._best_checkpoint_path(display_step, candidate_rank))
-
-    def _sync_state_store(self) -> None:
-        """Synchronize top-K validation state into the configured state store."""
-        for key in self.stale_state_keys:
-            self.state_store.pop(key, None)
-        self.state_store[self.metric_name_info_key] = self.metric_name
-        self.state_store[self.topk_records_info_key] = [
-            {"metric": record.metric, "step": record.step}
-            for record in self.topk_records
-        ]
+    def _ranking_state(self, records: list[BestCheckpointRecord]) -> dict[str, Any]:
+        """Encode the ranking fields shared by the writer and the live state."""
+        return {
+            BEST_METRIC_NAME_INFO_KEY: self.metric_name,
+            TOPK_RECORDS_INFO_KEY: [
+                {"metric": record.metric, "step": record.step} for record in records
+            ],
+        }
 
     def _load_topk_records(self) -> list[BestCheckpointRecord]:
         """Load top-K records from the configured state store."""
-        if self.state_store.get(self.metric_name_info_key) != self.metric_name:
+        if self.state_store.get(BEST_METRIC_NAME_INFO_KEY) != self.metric_name:
             return []
-        raw_records = self.state_store.get(self.topk_records_info_key, [])
+        raw_records = self.state_store.get(TOPK_RECORDS_INFO_KEY, [])
         if not isinstance(raw_records, list):
             return []
         records = []
@@ -564,134 +640,74 @@ class FullValidatorBase(FullValidationEvaluator):
                 )
             )
         records.sort()
-        return records[: self.max_best_ckpt]
+        return records
 
     def _best_checkpoint_name(self, step: int, rank: int) -> str:
         """Build the best-checkpoint filename for one step."""
-        return f"{self.best_checkpoint_prefix}-{step}.t-{rank}{self.best_checkpoint_suffix}"
+        stem = f"{self.best_checkpoint_prefix}-{step}.t-{rank}"
+        return stem + self.best_checkpoint_suffix
 
-    def _best_checkpoint_path(self, step: int, rank: int) -> Path:
-        """Build the best-checkpoint path for one step."""
-        return self.checkpoint_dir / self._best_checkpoint_name(step, rank)
+    def _best_checkpoint_paths(self) -> dict[Path, int]:
+        """Index managed files and directories by their step, independent of rank."""
+        paths = {}
+        for path in sorted(self.checkpoint_dir.iterdir()):
+            match = self.best_checkpoint_pattern.fullmatch(path.name)
+            if match is not None and _is_checkpoint(path):
+                paths[path] = int(match.group(1))
+        return paths
 
-    def _list_best_checkpoints(self) -> list[Path]:
-        """List all managed best checkpoints in the checkpoint directory."""
-        best_checkpoints = [
-            path
-            for path in self.checkpoint_dir.glob(self.best_checkpoint_glob)
-            if path.exists() and not path.is_symlink()
-        ]
-        best_checkpoints.sort(key=lambda path: path.stat().st_mtime)
-        return best_checkpoints
+    def _restore_best_checkpoints(
+        self, history: list[BestCheckpointRecord]
+    ) -> list[BestCheckpointRecord]:
+        """Rank only recorded steps that still have a checkpoint on disk."""
+        paths = self._best_checkpoint_paths()
+        available = set(paths.values())
+        records = [record for record in history if record.step in available]
+        records = records[: self.max_best_ckpt]
+        # An older snapshot may predate every retained checkpoint. Their scores
+        # are unknown, so leave them intact until a replacement is published.
+        if records:
+            with _checkpoint_transaction() as transaction:
+                self._reconcile_best_checkpoints(records, paths, transaction)
+        return records
 
-    @staticmethod
-    def _remove_checkpoint_path(path: Path) -> None:
-        """Remove one managed checkpoint path, file or directory."""
-        if path.is_dir() and not path.is_symlink():
-            shutil.rmtree(path)
-        else:
-            path.unlink(missing_ok=True)
-
-    def _expected_topk_checkpoint_names(self) -> dict[int, str]:
-        """Return the expected checkpoint filename for each retained step."""
+    def _ranked_paths(self, records: list[BestCheckpointRecord]) -> dict[int, Path]:
         return {
-            record.step: self._best_checkpoint_name(record.step, rank)
-            for rank, record in enumerate(self.topk_records, start=1)
+            record.step: self.checkpoint_dir.joinpath(
+                self._best_checkpoint_name(record.step, rank)
+            )
+            for rank, record in enumerate(records, start=1)
         }
 
-    def _reconcile_best_checkpoints(self) -> None:
-        """Rename retained best checkpoints to ranked names and delete stale ones."""
-        expected_names = self._expected_topk_checkpoint_names()
-        current_files = self._list_best_checkpoints()
-        files_by_step: dict[int, list[Path]] = {}
-        stale_files: list[Path] = []
-        for checkpoint_path in current_files:
-            match = self.best_checkpoint_pattern.match(checkpoint_path.name)
-            if match is None:
-                stale_files.append(checkpoint_path)
-                continue
-            step = int(match.group(1))
-            files_by_step.setdefault(step, []).append(checkpoint_path)
-
-        temp_moves: list[tuple[Path, Path]] = []
-        for step, checkpoint_paths in files_by_step.items():
-            expected_name = expected_names.get(step)
-            if expected_name is None:
-                stale_files.extend(checkpoint_paths)
-                continue
-
-            keep_path = next(
-                (
-                    checkpoint_path
-                    for checkpoint_path in checkpoint_paths
-                    if checkpoint_path.name == expected_name
-                ),
-                checkpoint_paths[0],
-            )
-            for checkpoint_path in checkpoint_paths:
-                if checkpoint_path != keep_path:
-                    stale_files.append(checkpoint_path)
-            if keep_path.name != expected_name:
-                temp_path = keep_path.with_name(f"{keep_path.name}.tmp")
-                keep_path.rename(temp_path)
-                temp_moves.append((temp_path, keep_path.with_name(expected_name)))
-
-        for checkpoint_path in stale_files:
-            self._remove_checkpoint_path(checkpoint_path)
-        for temp_path, final_path in temp_moves:
-            self._remove_checkpoint_path(final_path)
-            temp_path.rename(final_path)
-
-    def _initialize_best_checkpoints(self, restart_training: bool) -> None:
-        """Align on-disk best checkpoints with the current training mode."""
-        if restart_training and self.save_best and self.topk_records:
-            self._reconcile_best_checkpoints()
-            return
-        for checkpoint_path in self._list_best_checkpoints():
-            self._remove_checkpoint_path(checkpoint_path)
-
-    def _raise_if_error(
+    def _reconcile_best_checkpoints(
         self,
-        error_message: str | None,
-        local_exception: Exception | None = None,
+        records: list[BestCheckpointRecord],
+        paths: dict[Path, int],
+        transaction: _CheckpointTransaction,
     ) -> None:
-        """Raise a full-validation error if one occurred."""
-        propagated_error = self.propagate_error(error_message)
-        if propagated_error is None:
-            return
-        if local_exception is not None:
-            raise RuntimeError(propagated_error) from local_exception
-        raise RuntimeError(propagated_error)
+        """Restore ranked names and remove only this validator's managed paths."""
+        expected = self._ranked_paths(records)
+        # Each name includes the step, so a rank change never collides with
+        # another retained step. A matching destination takes precedence over
+        # stale duplicates of that same step.
+        for path, step in paths.items():
+            destination = expected.get(step)
+            if destination == path:
+                continue
+            if destination is None or _is_checkpoint(destination):
+                transaction.remove(path)
+            elif destination.is_symlink() or destination.exists():
+                raise FileExistsError(f"Cannot rank checkpoint at {destination}")
+            else:
+                transaction.move(path, destination)
 
-    def propagate_error(self, error_message: str | None) -> str | None:
-        """Propagate a rank-0 full-validation error to backend peers if needed."""
-        return error_message
-
-    def _log_result(self, result: FullValidationResult | None) -> None:
-        """Log and persist full validation results on rank 0."""
-        if result is None:
-            raise ValueError("Full validation logging requires a result on rank 0.")
-        self._write_log_file(result)
-        if self.emit_best_save_log and result.saved_best_path is not None:
-            metric_label, metric_value, metric_unit = format_metric_for_log(
-                self.metric_name,
-                result.selected_metric_value,
-                self.profile,
-                symm_virial=self.symm_virial,
-            )
-            log.info(
-                f"Saved best model to {result.saved_best_path} "
-                f"with {metric_label} = {format_metric_number_for_log(metric_value)} "
-                f"{metric_unit}"
-            )
-
-    def _write_log_file(self, result: FullValidationResult) -> None:
-        """Append one full validation entry to the dedicated log file."""
+    def _log_result(self, result: FullValidationResult) -> None:
+        """Append one validation entry and announce successfully saved models."""
         with self.full_val_file.open(self._write_mode, buffering=1) as fout:
             if self._should_write_header:
                 header = VAL_LOG_HEADER_PREFIX + f"{'step':^{self.step_column_width}s}"
                 for _, header_label, column_width in self.table_column_specs:
-                    header += VAL_LOG_COLUMN_GAP + f"{header_label:^{column_width}s}"
+                    header += self.column_gap + f"{header_label:^{column_width}s}"
                 header += "\n"
                 header += self.profile.log_header_note
                 fout.write(header)
@@ -709,7 +725,7 @@ class FullValidatorBase(FullValidationEvaluator):
                         metric_key, metric_value, self.profile
                     )
                 metric_text = format_metric_number_for_log(metric_value)
-                line += VAL_LOG_COLUMN_GAP + f"{metric_text:^{column_width}s}"
+                line += self.column_gap + f"{metric_text:^{column_width}s}"
             line += "\n"
             fout.write(line)
             if result.saved_best_path is not None:
@@ -719,8 +735,81 @@ class FullValidatorBase(FullValidationEvaluator):
                     self.profile,
                     symm_virial=self.symm_virial,
                 )
-                fout.write(
-                    "# saved best checkpoint: "
-                    f"{result.saved_best_path} ({metric_label} = "
-                    f"{format_metric_number_for_log(metric_value)} {metric_unit})\n"
+                score = (
+                    f"{metric_label} = {format_metric_number_for_log(metric_value)} "
+                    f"{metric_unit}"
                 )
+                fout.write(
+                    f"# saved best checkpoint: {result.saved_best_path} ({score})\n"
+                )
+                if self.emit_best_save_log:
+                    log.info(
+                        "Saved best model to %s with %s", result.saved_best_path, score
+                    )
+
+
+_Validator = TypeVar("_Validator", bound=FullValidatorBase)
+
+
+def _validation_start(
+    validating_params: dict[str, Any], num_steps: int, flag: str
+) -> int | None:
+    """Resolve the first active validation step within the run."""
+    if not validating_params.get(flag, False):
+        return None
+    start = resolve_full_validation_start_step(
+        validating_params.get("full_val_start", 0.5), num_steps
+    )
+    return start if start is not None and start <= num_steps else None
+
+
+def validation_requested(
+    validating_params: dict[str, Any],
+    num_steps: int,
+    flag: str = "full_validation",
+) -> bool:
+    """Whether a validation flow starts within the run."""
+    return _validation_start(validating_params, num_steps, flag) is not None
+
+
+def build_full_validators(
+    *,
+    validating_params: dict[str, Any],
+    num_steps: int,
+    state_store: dict[str, Any],
+    ema_state_store: dict[str, Any] | None,
+    ensure_supported: Callable[[], None],
+    make_validator: Callable[..., _Validator],
+) -> tuple[_Validator | None, _Validator | None]:
+    """Configure independent live and EMA rankings on a common schedule."""
+    live = validation_requested(validating_params, num_steps)
+    ema = ema_state_store is not None and validation_requested(
+        validating_params, num_steps, "ema_full_validation"
+    )
+    if not (live or ema):
+        return None, None
+    ensure_supported()
+    log_file = validating_params.get("full_val_file", "val.log")
+    live_validator = (
+        make_validator(
+            ema=False,
+            validating_params=validating_params,
+            state_store=state_store,
+            full_val_file=log_file,
+            best_checkpoint_prefix=BEST_CKPT_PREFIX,
+        )
+        if live
+        else None
+    )
+    ema_validator = (
+        make_validator(
+            ema=True,
+            validating_params=dict(validating_params, full_validation=True),
+            state_store=ema_state_store,
+            full_val_file=get_ema_validation_log_path(log_file),
+            best_checkpoint_prefix=EMA_BEST_CKPT_PREFIX,
+        )
+        if ema
+        else None
+    )
+    return live_validator, ema_validator

@@ -36,12 +36,16 @@ from functools import (
 )
 from typing import (
     TYPE_CHECKING,
+    NamedTuple,
 )
 
 import torch
 
 from deepmd.dpmodel.train.inference import (
     infer_amp_enabled,
+)
+from deepmd.pt_expt.runtime.precision import (
+    hvp_method,
 )
 
 if TYPE_CHECKING:
@@ -55,25 +59,69 @@ _TRUE_VALUES = ("1", "true", "yes", "on")
 TRITON_INFER_LEVELS = (0, 1, 2, 3)
 
 
-# Bindings describe available operators. The active objective determines
-# which derivative orders an invocation of a shared module must support.
-_hvp_method: ContextVar[str | None] = ContextVar("hvp_method", default=None)
+class _Target(NamedTuple):
+    device: torch.device
+    # A deployment traces host examples under the target kernel policy.
+    trace_levels: dict[str, str] | None
+
+
+_target: ContextVar[_Target | None] = ContextVar("kernel_target", default=None)
+
+
+def backend_device(device: torch.device | str | None = None) -> torch.device:
+    """Resolve the execution device independently of CPU tracing tensors."""
+    from deepmd.pt_expt.runtime import (
+        env,
+    )
+
+    active = _target.get()
+    if device is None:
+        target = active.device if active else env.DEVICE
+    else:
+        target = torch.device(device)
+    if target.type == "cuda" and target.index is None and torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return target
+
+
+def parameter_device() -> torch.device:
+    """Load a tracing snapshot on the host and live parameters on their target."""
+    active = _target.get()
+    if active is not None and active.trace_levels is not None:
+        return torch.device("cpu")
+    return backend_device()
 
 
 @contextmanager
-def hvp_scope(method: str) -> Iterator[None]:
-    """Select the coordinate derivative contract of one objective."""
-    token = _hvp_method.set(method)
+def kernel_target(
+    device: torch.device, *, trace_levels: dict[str, str] | None = None
+) -> Iterator[None]:
+    """Bind device and optional export settings to the current execution context."""
+    active = _target.get()
+    if trace_levels is None and active is not None:
+        trace_levels = active.trace_levels
+    token = _target.set(_Target(device, trace_levels))
     try:
         yield
     finally:
-        _hvp_method.reset(token)
+        _target.reset(token)
 
 
 @torch.compiler.assume_constant_result
-def hvp_method() -> str | None:
-    """Return the active Hessian projection method, if any."""
-    return _hvp_method.get()
+def kernel_setting(name: str) -> str:
+    """Read an operator policy without mutating the process environment."""
+    active = _target.get()
+    if active is not None:
+        if active.device.type == "cpu" and name in (
+            "DP_CUDA_INFER",
+            "DP_TRITON_INFER",
+            "DP_CUTE_INFER",
+            "DP_CUTILE_INFER",
+        ):
+            return "0"
+        if active.trace_levels is not None and name in active.trace_levels:
+            return active.trace_levels[name]
+    return os.environ.get(name, "0")
 
 
 def triton_infer_level() -> int:
@@ -129,7 +177,7 @@ def triton_infer_level() -> int:
     ValueError
         If ``DP_TRITON_INFER`` is not an integer in ``{0, 1, 2, 3}``.
     """
-    raw = os.environ.get("DP_TRITON_INFER", "0").strip()
+    raw = kernel_setting("DP_TRITON_INFER").strip()
     try:
         level = int(raw)
     except ValueError:
@@ -156,15 +204,15 @@ def triton_train_level() -> int:
     and its backward carries an autograd formula of its own, which the
     second-order force-loss traversal requires.
 
-    - ``0`` -- Triton disabled; training uses the dense reference path.
+    - ``0`` -- Triton training kernels are disabled.
     - ``1`` -- the second-order-complete universal kernels: the block-diagonal
       rotations, the radial degree mixer, the ``SO2Linear`` block GEMM and the
       flash-attention aggregation. Profitable on the wider shapes, where the
       device time they save exceeds the host cost of dispatching them from a
       backward that the compiler does not fuse.
 
-    The fused CUDA value path is a separate, mutually exclusive training
-    dispatch selected by ``DP_CUDA_TRAIN`` (see :func:`cuda_train_enabled`).
+    CUDA training kernels have an independent gate. A fused operator takes
+    precedence over the individual kernels for the stages it covers.
 
     Returns
     -------
@@ -176,7 +224,7 @@ def triton_train_level() -> int:
     ValueError
         If ``DP_TRITON_TRAIN`` is not an integer in ``{0, 1}``.
     """
-    raw = os.environ.get("DP_TRITON_TRAIN", "0").strip()
+    raw = kernel_setting("DP_TRITON_TRAIN").strip()
     try:
         level = int(raw)
     except ValueError:
@@ -202,7 +250,7 @@ def cuda_train_level() -> int:
     Level two also enables whole-model CUDA training for models whose
     descriptor provides a training engine.
     """
-    raw = os.environ.get("DP_CUDA_TRAIN", "0").strip().lower()
+    raw = kernel_setting("DP_CUDA_TRAIN").strip().lower()
     if raw in _TRUE_VALUES:
         return 1
     if raw in ("0", "false", "no", "off"):
@@ -287,7 +335,7 @@ def cuda_infer_level() -> int:
     ValueError
         If ``DP_CUDA_INFER`` is not an integer in ``{0, 1, 2}``.
     """
-    raw = os.environ.get("DP_CUDA_INFER", "0").strip()
+    raw = kernel_setting("DP_CUDA_INFER").strip()
     try:
         level = int(raw)
     except ValueError:
@@ -316,24 +364,10 @@ def set_dpa4_export_device(model: torch.nn.Module, device: torch.device) -> None
             module._grid_pair_fn = partial(grid_pair, target_device=device)
 
 
+@torch.compiler.assume_constant_result
 def backend_device_type() -> str:
-    """Return the device type the graph will execute on.
-
-    Every export traces on CPU and moves the program to the backend device
-    afterwards, so an operator selection cannot read the device of a traced
-    tensor. It reads the backend device instead, which is the one the
-    artifact is built for and the one an eager session runs on.
-
-    Returns
-    -------
-    str
-        ``"cuda"`` or ``"cpu"``.
-    """
-    from deepmd.pt_expt.utils.env import (
-        DEVICE,
-    )
-
-    return DEVICE.type
+    """Return the execution device type for operator selection."""
+    return backend_device().type
 
 
 def fused_operators_enabled() -> bool:
@@ -425,14 +459,14 @@ def use_cute_infer() -> bool:
     The flag is controlled by the ``DP_CUTE_INFER`` environment variable and is
     read at module construction time. It selects the fused CuTe SO(2) value-path
     operator (an independent path from ``DP_TRITON_INFER``) and only takes effect
-    during inference; training always uses the dense reference path.
+    during inference. Training uses its own kernel selection.
 
     Returns
     -------
     bool
         ``True`` when ``DP_CUTE_INFER`` is set to a truthy value.
     """
-    return os.environ.get("DP_CUTE_INFER", "0").strip().lower() in _TRUE_VALUES
+    return kernel_setting("DP_CUTE_INFER").strip().lower() in _TRUE_VALUES
 
 
 def use_cutile_infer() -> bool:
@@ -440,8 +474,7 @@ def use_cutile_infer() -> bool:
 
     The flag is controlled by the ``DP_CUTILE_INFER`` environment variable and is
     read at module construction time. It selects a complete SeZM inference path
-    written in the ``cuda.tile`` DSL and only takes effect during inference;
-    training always uses the dense reference path.
+    written in the ``cuda.tile`` DSL. The setting applies only to inference.
 
     The path is mutually exclusive with ``DP_TRITON_INFER`` and
     ``DP_CUTE_INFER``: when it is enabled no Triton kernel executes, and a
@@ -454,7 +487,7 @@ def use_cutile_infer() -> bool:
     bool
         ``True`` when ``DP_CUTILE_INFER`` is set to a truthy value.
     """
-    return os.environ.get("DP_CUTILE_INFER", "0").strip().lower() in _TRUE_VALUES
+    return kernel_setting("DP_CUTILE_INFER").strip().lower() in _TRUE_VALUES
 
 
 def use_amp_infer() -> bool:
@@ -470,4 +503,4 @@ def use_amp_infer() -> bool:
     bool
         ``True`` when ``DP_AMP_INFER`` is set to a truthy value.
     """
-    return infer_amp_enabled()
+    return infer_amp_enabled(kernel_setting("DP_AMP_INFER"))

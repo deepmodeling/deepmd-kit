@@ -6,7 +6,6 @@
 
 #include "AtomMap.h"
 #include "common.h"
-#include "device.h"
 
 using namespace deepmd;
 

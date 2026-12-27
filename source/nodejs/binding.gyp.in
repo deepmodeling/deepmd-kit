@@ -4,13 +4,10 @@
       "target_name": "deepmd-kit",
       "sources": [ "deepmdJAVASCRIPT_wrap.cxx" ],
       "cflags_cc!" : [ "-fno-exceptions" ],
-      "include_dirs":[
-        "@CMAKE_INSTALL_PREFIX@/include/deepmd"
-      ],
+      "include_dirs": [ "@node_includes@" ],
       "libraries": [
-        "-ldeepmd_c",
-        "-L@CMAKE_INSTALL_PREFIX@/lib",
-        "-Wl,-rpath=@CMAKE_INSTALL_PREFIX@/lib"
+        "@node_library@",
+        "-Wl,-rpath,@node_libdir@"
       ]
     }
   ]

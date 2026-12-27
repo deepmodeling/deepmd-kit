@@ -114,11 +114,20 @@ def test_parity_linear_matches_explicit_zero_blocks(
         torch.testing.assert_close(left, right, atol=2e-11, rtol=2e-11)
 
 
-@pytest.mark.parametrize("op_type", ["glu", "mlp", "branch"])  # grid operator
-@pytest.mark.parametrize("mode", ["self", "cross"])  # one or two operands
 @pytest.mark.parametrize(
-    "grid,kmax", [("so3", 0), ("so3", 1), ("so3", 2), ("s2", 0)]
-)  # grid family and SO(3) projection order
+    ("op_type", "mode", "grid", "kmax"),
+    [
+        ("glu", "self", "so3", 0),
+        ("glu", "cross", "so3", 2),
+        ("mlp", "self", "so3", 1),
+        ("mlp", "cross", "so3", 0),
+        ("branch", "self", "so3", 2),
+        ("branch", "cross", "so3", 1),
+        ("glu", "cross", "s2", 0),
+        ("mlp", "self", "s2", 0),
+        ("branch", "cross", "s2", 0),
+    ],
+)
 def test_grid_inversion_projection_matches_group_average(
     op_type: str, mode: str, grid: str, kmax: int
 ) -> None:

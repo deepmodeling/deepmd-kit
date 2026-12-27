@@ -7,13 +7,13 @@ import torch
 from deepmd.dpmodel.atomic_model import (
     DPAtomicModel,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     graph_from_dense_quartet,
 )
 from deepmd.pt_expt.common import (
     auto_wrapped_class,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
 

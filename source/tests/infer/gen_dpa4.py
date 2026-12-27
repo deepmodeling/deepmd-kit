@@ -1,393 +1,176 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Generate the DPA4 test archives and verify them against eager PyTorch.
+"""Generate the DPA4 graph archive and eager references for C++ and LAMMPS."""
 
-Creates a DPA4/SeZM model from a pt_expt config, serializes, and exports
-to both .pt2 (pt_expt / AOTInductor) and .pt (eager pt) from the same weights.
-Also writes a sidecar reference file (PBC and NoPbc per-atom energy/force/
-virial) consumed by the C++ tests.
-"""
+from __future__ import (
+    annotations,
+)
 
 import copy
 import os
-import shutil
 import sys
-from tempfile import (
-    TemporaryDirectory,
+from pathlib import (
+    Path,
+)
+from typing import (
+    TYPE_CHECKING,
 )
 
 import numpy as np
 
-# Ensure the source tree is on the path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+# The standalone generator shares the model and weights with the Python tests.
+_BASE = Path(__file__).resolve().parent
+sys.path.insert(0, str(_BASE.parents[2]))
+sys.path.insert(0, str(_BASE.parent))
 
+from dpa4_fixtures import (
+    dpa4_model_config,
+    jitter_zero_arrays,
+)
 from gen_common import (
     ensure_inductor_compiler,
     load_custom_ops,
     write_expected_ref,
 )
 
+if TYPE_CHECKING:
+    from deepmd.infer import (
+        DeepPot,
+    )
+    from deepmd.pt_expt.model.model import (
+        BaseModel,
+    )
 
-def main():
+
+def _check_system(
+    frozen: DeepPot,
+    eager: BaseModel,
+    coord: np.ndarray,
+    atype: np.ndarray,
+    box_length: float,
+    *,
+    atol: float,
+    rtol: float,
+) -> dict[str, dict[str, np.ndarray]]:
+    """Compare all graph outputs with eager inference in both boundary conditions."""
+    import torch
+
+    box = (box_length * np.eye(3)).reshape(1, 9)
+    keys = ("energy", "force", "virial", "atom_energy", "atom_virial")
+    sections = {}
+    for label, cell in (("pbc", box), ("nopbc", None)):
+        result = eager(
+            torch.from_numpy(coord),
+            torch.from_numpy(atype[None]),
+            box=None if cell is None else torch.from_numpy(cell),
+            do_atomic_virial=True,
+        )
+        expected = {k: result[k].detach().numpy() for k in keys}
+        assert np.max(np.abs(expected["force"])) > 1e-6
+        observed = frozen.eval(coord, cell, atype, atomic=True)
+        for key, value in zip(keys, observed, strict=True):
+            assert np.isfinite(expected[key]).all(), f"{label}: {key}"
+            np.testing.assert_allclose(
+                value, expected[key], atol=atol, rtol=rtol, err_msg=f"{label}: {key}"
+            )
+        sections[label] = {
+            "expected_e": expected["atom_energy"][0, :, 0],
+            "expected_f": expected["force"][0],
+            "expected_v": expected["atom_virial"][0],
+        }
+    return sections
+
+
+def main() -> None:
+    archive = _BASE / "deeppot_dpa4_graph.pt2"
+    reference = archive.with_suffix(".expected")
+    # LeakSanitizer can crash the AOTInductor backward kernel. A reused
+    # workspace must not expose a prior archive to the sanitizer tests.
+    if (
+        os.environ.get("DP_GEN_UNDER_SANITIZER") == "lsan"
+        or "lsan" in os.environ.get("LD_PRELOAD", "").lower()
+    ):
+        archive.unlink(missing_ok=True)
+        reference.unlink(missing_ok=True)
+        print("Skipping DPA4 graph export under LeakSanitizer.")  # noqa: T201
+        return
+
+    from deepmd.infer import (
+        DeepPot,
+    )
+    from deepmd.pt_expt.export.serialization import (
+        deserialize_to_file,
+        serialize_from_file,
+    )
     from deepmd.pt_expt.model.get_model import (
         get_model,
     )
+    from deepmd.pt_expt.model.model import (
+        BaseModel,
+    )
 
     ensure_inductor_compiler()
+    load_custom_ops()
 
-    # ---- 1. DPA4/SeZM model config (small, fast to compile) ----
-    # Mirrors test_dpa4_export.py: channels 16, n_radial 8, lmax 2, mmax 1,
-    # n_blocks 2 — large enough to exercise the SO(2)/SO(3) + attention +
-    # embedding paths, small enough to keep the AOTInductor compile bounded.
-    config = {
-        "type": "dpa4",
-        "type_map": ["O", "H"],
-        "descriptor": {
-            "type": "dpa4",
-            "sel": 20,
-            "rcut": 4.0,
-            "channels": 16,
-            "n_radial": 8,
-            "lmax": 2,
-            "mmax": 1,
-            "n_blocks": 2,
-            "precision": "float64",
-            "seed": 1,
-        },
-        "fitting_net": {
-            "type": "dpa4_ener",
-            "neuron": [16],
-            "precision": "float64",
-            "seed": 1,
-        },
-    }
+    # Activate the residual projections and output biases so the fixture
+    # exercises both message passing and the atomic energy offsets.
+    config = dpa4_model_config()
+    model = get_model(copy.deepcopy(config)).to("cpu").eval()
+    weights = jitter_zero_arrays(model.serialize(), np.random.default_rng(20240615))
+    eager = BaseModel.deserialize(copy.deepcopy(weights)).to("cpu").eval()
+    assert eager.get_sel() == [20]
 
-    # ---- 2. Build the pt_expt model and serialize ----
-    # dpmodel ``get_model`` has no DPA4 dispatch; the model-type alias lives
-    # in pt_expt ``get_model``.  Build there, then serialize to a backend-
-    # neutral dict that both pt_expt and pt can deserialize.
-    model = get_model(copy.deepcopy(config))
-    model.to("cpu")
-    model.eval()
-
-    # ---- 2b. Activate zero-initialized parameters and output biases ----
-    # Keep the graph fixture's original serialized-array perturbation. In
-    # addition to the residual branches, this makes the model out_bias and
-    # fitting bias_atom_e nonzero; perturbing only named_parameters would
-    # silently lose that graph coverage. Dense and graph exports share these
-    # weights, so the dense archive can serve as the independent graph oracle.
-    def _jitter_zero_arrays(node, rng: np.random.Generator):
-        # Pure rebuild, matching source/tests/dpa4_fixtures.py.
-        if isinstance(node, dict):
-            return {k: _jitter_zero_arrays(v, rng) for k, v in node.items()}
-        if isinstance(node, list):
-            return [_jitter_zero_arrays(v, rng) for v in node]
-        if (
-            isinstance(node, np.ndarray)
-            and node.dtype.kind == "f"
-            and node.size > 0
-            and np.all(node == 0.0)
-        ):
-            return rng.normal(0.0, 0.05, size=node.shape).astype(node.dtype)
-        return node
-
-    model_dict = _jitter_zero_arrays(model.serialize(), np.random.default_rng(20240615))
-
+    # Several atoms have multiple neighbors within 4 angstrom even without
+    # periodic images. The full graph must give the same result for sel=1
+    # as the eager model with sel=20.
+    config["descriptor"]["sel"] = 1
+    weights["descriptor"]["config"]["sel"] = [1]
     data = {
-        "model": model_dict,
+        "model": weights,
         "model_def_script": config,
         "backend": "dpmodel",
         "software": "deepmd-kit",
         "version": "3.0.0",
     }
-
-    # ---- 3. Export the dense archive ----
-    from deepmd.pt.utils.serialization import (
-        deserialize_to_file as pt_deserialize_to_file,
-    )
-    from deepmd.pt_expt.utils.serialization import (
-        deserialize_to_file as pt_expt_deserialize_to_file,
-    )
-
-    # Load custom ops after deepmd.pt import to avoid double registration
-    load_custom_ops()
-
-    base_dir = os.path.dirname(__file__)
-
-    pt2_path = os.path.join(base_dir, "deeppot_dpa4.pt2")
-    print(f"Exporting to {pt2_path} ...")  # noqa: T201
-    # Pinned explicitly: DPA4 is graph-native end-to-end, so
-    # ``lower_kind="auto"`` now resolves to "graph" (_resolve_lower_kind).
-    # This dense fixture must keep testing the dense-nlist ABI regardless of
-    # that default; the graph ABI is exercised separately by Section B below.
-    pt_expt_deserialize_to_file(
-        pt2_path, copy.deepcopy(data), do_atomic_virial=True, lower_kind="nlist"
-    )
-
-    print("Export done.")  # noqa: T201
-
-    # ---- 4. Run inference for PBC test ----
-    from deepmd.infer import (
-        DeepPot,
-    )
-
-    dp = DeepPot(pt2_path)
+    deserialize_to_file(str(archive), data, do_atomic_virial=True, lower_kind="graph")
+    portable = serialize_from_file(str(archive))
+    assert portable["lower_input_kind"] == "graph"
+    restored = BaseModel.deserialize(portable["model"]).to("cpu").eval()
+    assert restored.get_sel() == [1]
 
     coord = np.array(
         [
-            12.83,
-            2.56,
-            2.18,
-            12.09,
-            2.87,
-            2.74,
-            0.25,
-            3.32,
-            1.68,
-            3.36,
-            3.00,
-            1.81,
-            3.51,
-            2.51,
-            2.60,
-            4.27,
-            3.22,
-            1.56,
-        ],
-        dtype=np.float64,
-    )
-    atype = [0, 1, 1, 0, 1, 1]
-    box = np.array([13.0, 0.0, 0.0, 0.0, 13.0, 0.0, 0.0, 0.0, 13.0], dtype=np.float64)
+            [12.83, 2.56, 2.18],
+            [12.09, 2.87, 2.74],
+            [0.25, 3.32, 1.68],
+            [3.36, 3.00, 1.81],
+            [3.51, 2.51, 2.60],
+            [4.27, 3.22, 1.56],
+        ]
+    )[None]
+    atype = np.array([0, 1, 1, 0, 1, 1], dtype=np.int64)
 
-    e1, f1, v1, ae1, av1 = dp.eval(coord, box, atype, atomic=True)
-    print(f"\n// PBC total energy: {e1[0, 0]:.18e}")  # noqa: T201
-
-    # ---- 5. Run inference for NoPbc test ----
-    e_np, f_np, v_np, ae_np, av_np = dp.eval(coord, None, atype, atomic=True)
-    print(f"\n// NoPbc total energy: {e_np[0, 0]:.18e}")  # noqa: T201
-
-    # ---- 5b. Write sidecar reference file consumed by C++ tests ----
-    ref_path = os.path.join(base_dir, "deeppot_dpa4.expected")
+    # Each atom has five neighbors inside the cutoff before periodic images.
+    # The portable weights and the compiled graph must retain all of them.
+    dense_coord = np.array(
+        [
+            [1.0, 1.0, 1.0],
+            [3.2, 1.4, 1.1],
+            [1.3, 1.8, 1.0],
+            [0.4, 1.2, 1.6],
+            [3.6, 2.0, 1.3],
+            [3.4, 0.7, 1.7],
+        ]
+    )[None]
+    dense_atype = np.array([0, 0, 1, 1, 1, 1], dtype=np.int64)
+    with DeepPot(str(archive)) as frozen:
+        sections = _check_system(frozen, eager, coord, atype, 13.0, atol=1e-10, rtol=0)
+        _check_system(
+            frozen, restored, dense_coord, dense_atype, 6.0, atol=1e-8, rtol=1e-8
+        )
     write_expected_ref(
-        ref_path,
-        sections={
-            "pbc": {
-                "expected_e": ae1[0, :, 0],
-                "expected_f": f1[0],
-                "expected_v": av1[0],
-            },
-            "nopbc": {
-                "expected_e": ae_np[0, :, 0],
-                "expected_f": f_np[0],
-                "expected_v": av_np[0],
-            },
-        },
-        source_script="source/tests/infer/gen_dpa4.py",
+        reference, sections, source_script="source/tests/infer/gen_dpa4.py"
     )
-    print(f"Wrote {ref_path}")  # noqa: T201
-
-    # The edge-force scatter and the dense lower can assign different virials
-    # to individual atoms. The total energy, forces and total virial agree.
-    with TemporaryDirectory() as tmp:
-        pt_path = os.path.join(tmp, "deeppot_dpa4.pt")
-        pt_deserialize_to_file(pt_path, copy.deepcopy(data))
-        eager = DeepPot(pt_path)
-        for cell, expected in ((box, (e1, f1, v1)), (None, (e_np, f_np, v_np))):
-            observed = eager.eval(coord, cell, atype, atomic=True)[:3]
-            for result, reference in zip(observed, expected, strict=True):
-                assert np.isfinite(reference).all()
-                np.testing.assert_allclose(result, reference, atol=1e-10, rtol=0.0)
-        eager.close()
-
-    # ============================================================
-    # Section B: graph .pt2 export (jittered weights, non-vacuous)
-    # ============================================================
-    # DPA4 is graph-native end-to-end: there is no dense-only sub-block to
-    # toggle off for graph-eligibility (unlike DPA2's use_three_body), so
-    # the SAME config as Section A is graph-eligible and, before the pin
-    # above, ``lower_kind="auto"`` already resolved to "graph" for it (see
-    # deepmd/pt_expt/utils/serialization.py:_resolve_lower_kind).
-    #
-    # Skip the whole graph section under LeakSanitizer. The C++ memleak
-    # matrix runs these gen scripts with ``LD_PRELOAD=liblsan`` (the
-    # sanitizer-instrumented deepmd op .so requires the LSAN runtime; see
-    # source/install/test_cc_local.sh). Evaluating the AOTInductor-compiled
-    # graph .pt2's BACKWARD (forces) under that runtime INTERMITTENTLY
-    # segfaults -- an AOTI-compiled-code vs LeakSanitizer allocator
-    # incompatibility, NOT a graph-code bug (see gen_dpa2.py's identical
-    # section for the full rationale -- dpa2's repformer trips the same
-    # issue). The dense DPA4 .pt2 (Section A) is unaffected and still
-    # generated. The C++ dpa4_graph_pytorch_pt2 row GTEST_SKIPs when this
-    # artifact is absent (skip_if_artifact_missing).
-    #
-    # Detection is via the explicit DP_GEN_UNDER_SANITIZER flag set by
-    # test_cc_local.sh next to the preload: sniffing LD_PRELOAD here does
-    # NOT reliably work -- the LSAN runtime removes its own entry from the
-    # process environment during startup on some platforms. The LD_PRELOAD
-    # check is kept only as a belt-and-braces fallback for manual
-    # invocations where the runtime leaves the variable intact.
-    if (
-        os.environ.get("DP_GEN_UNDER_SANITIZER", "") == "lsan"
-        or "lsan" in os.environ.get("LD_PRELOAD", "").lower()
-    ):
-        # remove any graph artifacts left by a previous non-LSAN run of a
-        # REUSED workspace: skipping regeneration alone leaves them present,
-        # and the C++ tests' skip_if_artifact_missing would then execute
-        # them under LSAN and hit the very crash this branch avoids
-        for name in (
-            "deeppot_dpa4_graph_nlist_ref.pt2",
-            "deeppot_dpa4_graph.pt2",
-            "deeppot_dpa4_graph.expected",
-        ):
-            stale = os.path.join(base_dir, name)
-            if os.path.exists(stale):
-                os.remove(stale)
-        print(  # noqa: T201
-            "\n// Skipping DPA4 graph section under LeakSanitizer "
-            "(AOTInductor .pt2 backward is incompatible with the LSAN runtime; "
-            "covered by the non-memleak C++/LAMMPS matrix)."
-        )
-        print("\nDone!")  # noqa: T201
-        return
-
-    print("\n---- Building graph DPA4 (jittered weights) ----")  # noqa: T201
-
-    # ---- B.1  Reuse the non-vacuous weights from Section A ----
-    # Both lowers support the same DPA4 configuration. Section A already
-    # uses the original graph fixture's perturbed parameters and biases, so
-    # rebuilding that model would require another identical dense AOT compile.
-    # Keep the dense and graph artifacts on the same serialized weights;
-    # their different lowers remain independent numerical cross-checks.
-    data_g = copy.deepcopy(data)
-
-    # ---- B.2  Independent cross-check via nlist .pt2 (dense-quartet) ----
-    # Like gen_dpa2.py's Section B.2: deeppot_dpa4_graph.expected is NOT
-    # copied from the nlist artifact (see B.5), since DPA4's graph path
-    # assigns each edge's force/virial contribution fully to the source atom
-    # (edge_force_virial full-to-src), a different (equally valid)
-    # decomposition than the dense per-atom one -- only the SUM agrees. The
-    # nlist .pt2 is instead used here as the independent gen-time oracle:
-    # atomic energies, forces and the TOTAL virial of the graph .pt2 must
-    # match it (checked in B.4) or generation aborts.
-    #
-    # The nlist .pt2 is PERSISTED (deeppot_dpa4_graph_nlist_ref.pt2), reused
-    # directly by the LAMMPS graph-vs-nlist-ref test and by the DeepEval
-    # graph parity test, both exercised on the SAME jittered weights as the
-    # graph model, so at non-binding sel the two paths must agree.
-    nlist_ref_pt2 = os.path.join(base_dir, "deeppot_dpa4_graph_nlist_ref.pt2")
-    # The reference has exactly Section A's weights and lower. Preserve its
-    # established filename for C++/LAMMPS/Python consumers without compiling
-    # the same dense artifact again. Reload the copy below to keep the
-    # persisted-reference check independent of the in-process evaluator.
-    shutil.copyfile(pt2_path, nlist_ref_pt2)
-    dp_nlist_ref = DeepPot(nlist_ref_pt2)
-
-    # PBC reference from nlist path
-    e_r1, f_r1, v_r1, ae_r1, av_r1 = dp_nlist_ref.eval(coord, box, atype, atomic=True)
-    # NoPBC reference from nlist path
-    e_rnp, f_rnp, v_rnp, ae_rnp, av_rnp = dp_nlist_ref.eval(
-        coord, None, atype, atomic=True
-    )
-
-    print(f"Nlist ref PBC energy: {e_r1[0, 0]:.18e}")  # noqa: T201
-    print(f"Nlist ref NoPBC energy: {e_rnp[0, 0]:.18e}")  # noqa: T201
-    max_ref_force_pbc = float(np.max(np.abs(f_r1)))
-    max_ref_force_nopbc = float(np.max(np.abs(f_rnp)))
-    print(f"Nlist ref PBC max |force|: {max_ref_force_pbc:.6e}")  # noqa: T201
-    print(f"Nlist ref NoPBC max |force|: {max_ref_force_nopbc:.6e}")  # noqa: T201
-    # Anti-vacuity guard: a fresh DPA4 is edge-independent (zero-init
-    # residual projections), so a broken (or accidentally skipped) jitter
-    # above would silently produce a degenerate, geometry-insensitive
-    # fixture. ``not (x >= th)`` (rather than ``x < th``) so NaN forces --
-    # e.g. from an inductor SIMD miscompile of the AOTI artifact -- fail the
-    # check instead of slipping through.
-    if (
-        not (max_ref_force_pbc > 1e-6)
-        or not (max_ref_force_nopbc > 1e-6)
-        or not (np.all(np.isfinite(f_r1)) and np.all(np.isfinite(f_rnp)))
-    ):
-        raise RuntimeError(
-            f"BLOCKED: graph DPA4 nlist-ref forces are degenerate or "
-            f"non-finite (PBC max={max_ref_force_pbc:.2e}, "
-            f"NoPBC max={max_ref_force_nopbc:.2e}); the zero-init-residual "
-            f"jitter may have failed to perturb the descriptor, or the AOTI "
-            f"compile is broken (known inductor CPU-SIMD bug; workaround: "
-            f"torch._inductor.config.cpp.simdlen = 1)."
-        )
-
-    # ---- B.3  Export graph-form .pt2 (SAME jittered weights) ----
-    graph_pt2_path = os.path.join(base_dir, "deeppot_dpa4_graph.pt2")
-    print(f"Exporting to {graph_pt2_path} (lower_kind='graph') ...")  # noqa: T201
-    # has_message_passing_across_ranks() is True -> the graph export
-    # auto-embeds model/data/deepmd/forward_lower_with_comm.pt2 (multi-rank
-    # LAMMPS).
-    pt_expt_deserialize_to_file(
-        graph_pt2_path,
-        copy.deepcopy(data_g),
-        do_atomic_virial=True,
-        lower_kind="graph",
-    )
-    print("Graph .pt2 export done.")  # noqa: T201
-
-    # ---- B.4  Cross-check: graph .pt2 vs independent nlist reference ----
-    # Both use the SAME weights; at non-binding sel the math is equivalent.
-    # Atomic energies, forces and the TOTAL virial must agree. The per-atom
-    # virial is deliberately NOT compared: see B.2.
-    dp_graph = DeepPot(graph_pt2_path)
-
-    e_g1, f_g1, v_g1, ae_g1, av_g1 = dp_graph.eval(coord, box, atype, atomic=True)
-    e_gnp, f_gnp, v_gnp, ae_gnp, av_gnp = dp_graph.eval(coord, None, atype, atomic=True)
-
-    cross_tol = 1e-8
-    for label, (f_g, ae_g, v_g), (f_r, ae_r, v_r) in (
-        ("PBC", (f_g1, ae_g1, v_g1), (f_r1, ae_r1, v_r1)),
-        ("NoPBC", (f_gnp, ae_gnp, v_gnp), (f_rnp, ae_rnp, v_rnp)),
-    ):
-        f_diff = float(np.max(np.abs(f_g[0] - f_r[0])))
-        ae_diff = float(np.max(np.abs(ae_g[0] - ae_r[0])))
-        v_diff = float(np.max(np.abs(v_g[0] - v_r[0])))
-        print(  # noqa: T201
-            f"Graph .pt2 vs nlist ref {label}: ae {ae_diff:.2e}, "
-            f"f {f_diff:.2e}, total-virial {v_diff:.2e}"
-        )
-        # NaN-safe: NaN fails ``<=``
-        if not (f_diff <= cross_tol and ae_diff <= cross_tol and v_diff <= cross_tol):
-            raise RuntimeError(
-                f"BLOCKED: graph .pt2 {label} differs from nlist reference "
-                f"(ae {ae_diff:.2e}, f {f_diff:.2e}, v {v_diff:.2e}; "
-                f"threshold {cross_tol:.0e})."
-            )
-
-    # ---- B.5  Write sidecar reference file from the graph .pt2 eval ----
-    # Self-referential like the dense fixtures' .expected (the C++ gtest is a
-    # regression test of the C++ inference path against the Python eval of
-    # the same artifact); independence from the graph path is enforced above
-    # in B.4. Sourcing e/f/v from the nlist artifact instead would break the
-    # per-atom virial comparison (convention, see B.2) and sit at the
-    # gtest's 1e-10 double tolerance for energies/forces (cross-path noise
-    # is only checked to 1e-8 here).
-    graph_ref_path = os.path.join(base_dir, "deeppot_dpa4_graph.expected")
-    write_expected_ref(
-        graph_ref_path,
-        sections={
-            "pbc": {
-                "expected_e": ae_g1[0, :, 0],
-                "expected_f": f_g1[0],
-                "expected_v": av_g1[0],
-            },
-            "nopbc": {
-                "expected_e": ae_gnp[0, :, 0],
-                "expected_f": f_gnp[0],
-                "expected_v": av_gnp[0],
-            },
-        },
-        source_script="source/tests/infer/gen_dpa4.py",
-    )
-    print(f"Wrote {graph_ref_path}")  # noqa: T201
-
-    print("\nAll graph sanity checks passed.")  # noqa: T201
-
-    print("\nDone!")  # noqa: T201
 
 
 if __name__ == "__main__":

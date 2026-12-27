@@ -64,12 +64,19 @@ from typing import (
 )
 
 import torch
-from torch._subclasses.fake_tensor import (
-    FakeTensor,
-)
 
 from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
     destination_operand,
+)
+from deepmd.pt_expt.kernels.so2 import (
+    degree_kernel,
+    mixing_stack_supported,
+    mixing_weights,
+    uniform_mixer,
+)
+
+from .wigner_tables import (
+    wigner_run_tables,
 )
 
 __all__ = [
@@ -80,127 +87,6 @@ __all__ = [
     "op_available",
     "pack_conv_weight",
 ]
-
-_RUN_TABLE_CACHE: dict[int, tuple[torch.Tensor, ...]] = {}
-
-
-def _reduced_rows(lmax: int) -> list[int]:
-    """Row indices of the packed run: ``m = 0``, then ``m = -1``, then ``m = +1``."""
-    rows = [l * l + l for l in range(lmax + 1)]
-    rows += [l * l + l - 1 for l in range(1, lmax + 1)]
-    rows += [l * l + l + 1 for l in range(1, lmax + 1)]
-    return rows
-
-
-def _monomial_exponents(degree: int) -> torch.Tensor:
-    """Exponent tuples of every quaternion monomial of the given total degree.
-
-    Returns
-    -------
-    torch.Tensor
-        Exponents with shape (M, 4), int64.
-    """
-    exps = [
-        (a, b, c, degree - a - b - c)
-        for a in range(degree + 1)
-        for b in range(degree + 1 - a)
-        for c in range(degree + 1 - a - b)
-    ]
-    return torch.tensor(exps, dtype=torch.long, device="cpu")
-
-
-def _monomials(q: torch.Tensor, exps: torch.Tensor) -> torch.Tensor:
-    """Evaluate the monomial basis of quaternions, shape (E, M)."""
-    out = torch.ones(q.shape[0], exps.shape[0], dtype=q.dtype, device=q.device)
-    for i in range(4):
-        powers = q[:, i : i + 1] ** torch.arange(
-            int(exps[:, i].max()) + 1, device=q.device, dtype=q.dtype
-        )
-        out = out * powers[:, exps[:, i]]
-    return out
-
-
-def wigner_run_tables(lmax: int) -> tuple[torch.Tensor, ...]:
-    """
-    Polynomial tables that map a unit quaternion onto the packed Wigner run.
-
-    Every entry of the packed block-diagonal run of degree ``l`` is a
-    homogeneous polynomial of degree ``2 l`` in the quaternion; multiplying by
-    powers of ``|q|^2 = 1`` lifts all entries onto the single degree
-    ``2 lmax`` monomial basis. The coefficients are fitted once per degree in
-    fp64 against the reference calculator (residual below 1e-11 across the
-    supported degrees), the derivative tables follow by exact exponent
-    manipulation, and the extension ambiguity off the unit sphere is
-    immaterial because the quaternion normalization upstream projects the
-    radial gradient component out.
-
-    Parameters
-    ----------
-    lmax : int
-        Maximum spherical-harmonic degree of the run.
-
-    Returns
-    -------
-    tuple of torch.Tensor
-        ``(mono_coeff, dmono_coeff, mono_exp, dmono_exp)`` on the CPU, with
-        shapes (NW, M) fp32, (NW, 4, M') fp32, (M, 4) int8 and (M', 4) int8.
-    """
-    cached = _RUN_TABLE_CACHE.get(lmax)
-    if cached is not None:
-        return cached
-    from deepmd.pt.model.descriptor.sezm_nn.wignerd import (
-        WignerDCalculator,
-        quaternion_normalize,
-    )
-
-    calc = WignerDCalculator(lmax=lmax, dtype=torch.float64)
-    # The calculator's constant buffers follow the package's default device, so
-    # the fit runs there and the finished tables are kept on the CPU.
-    device = next(calc.buffers()).device if any(True for _ in calc.buffers()) else "cpu"
-    exps = _monomial_exponents(2 * lmax)
-    dexps = _monomial_exponents(2 * lmax - 1)
-
-    generator = torch.Generator().manual_seed(2026)
-    n_fit = max(4 * exps.shape[0], 4096)
-    q = quaternion_normalize(
-        torch.randn(n_fit, 4, dtype=torch.float64, generator=generator, device="cpu")
-    ).to(device)
-    d_full, _ = calc(q)
-    pieces = []
-    for r in _reduced_rows(lmax):
-        l = int(r**0.5)
-        pieces.append(d_full[:, r, l * l : l * l + 2 * l + 1])
-    run = torch.cat(pieces, dim=1)  # (n_fit, NW)
-    coeff = torch.linalg.lstsq(
-        _monomials(q, exps.to(device)), run
-    ).solution.cpu()  # (M, NW)
-
-    index = {tuple(int(v) for v in e): i for i, e in enumerate(dexps)}
-    dcoeff = torch.zeros(
-        4, dexps.shape[0], run.shape[1], dtype=torch.float64, device="cpu"
-    )
-    for m, e in enumerate(exps):
-        e = [int(v) for v in e]
-        for i in range(4):
-            if e[i] > 0:
-                lower = list(e)
-                lower[i] -= 1
-                dcoeff[i, index[tuple(lower)]] += e[i] * coeff[m]
-
-    # The run coefficients are stored slot major so the in-kernel reduction
-    # over the basis reads each row contiguously.
-    tables = (
-        coeff.float().t().contiguous(),
-        dcoeff.float().permute(2, 0, 1).contiguous(),
-        exps.to(torch.int8).contiguous(),
-        dexps.to(torch.int8).contiguous(),
-    )
-    # Tables built under a tracing mode are fake tensors bound to that trace;
-    # only real tables are shared across calls.
-    if not any(isinstance(table, FakeTensor) for table in tables):
-        _RUN_TABLE_CACHE[lmax] = tables
-    return tables
-
 
 _SUPPORTED_FOCUS_DIMS = (32, 64)
 _MAX_LMAX = 6
@@ -795,39 +681,6 @@ class SO2ConvCuda:
             return conv.radial_hidden_proj(radial_feat)
         return radial_feat
 
-    def _degree_kernel(
-        self, rad_feat: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return the compact per-edge degree kernel, its channel basis and the l = 0 features.
-
-        Parameters
-        ----------
-        rad_feat : torch.Tensor
-            Projected radial features with shape (E, lmax+1, C_wide), or the
-            precomposed coefficients with shape (E, n_kc + C_wide) (see
-            :func:`~deepmd.pt_expt.kernels.triton.sezm.so2_value_path.split_precomposed_radial`).
-
-        Returns
-        -------
-        tuple of torch.Tensor
-            The compact kernel with shape (E, kc_len), the channel basis with
-            shape (rank, C_wide) and the ``l = 0`` radial features with shape
-            (E, C_wide). Without a mixer the kernel is the radial feature
-            itself and the basis is a placeholder.
-        """
-        mixer = self._conv.radial_degree_mixer
-        if rad_feat.ndim == 2:
-            from deepmd.pt_expt.kernels.triton.sezm.so2_value_path import (
-                split_precomposed_radial,
-            )
-
-            kc, rad_l0 = split_precomposed_radial(self._conv, rad_feat)
-            return kc, mixer.channel_basis.reshape(self._rank, -1), rad_l0[:, 0, :]
-        if mixer is None:
-            return rad_feat.flatten(1), rad_feat.new_zeros(1), rad_feat[:, 0, :]
-        kc = torch.matmul(rad_feat.flatten(1), mixer.weight)
-        return kc, mixer.channel_basis.reshape(self._rank, -1), rad_feat[:, 0, :]
-
     def prepare_inference_weights(self) -> None:
         """Store both immutable reduction-vector layouts before CPU tracing."""
         for name, weight in zip(
@@ -844,31 +697,8 @@ class SO2ConvCuda:
         conv = self._conv
         if hasattr(conv, "_cuda_w0"):
             return conv._cuda_w0, conv._cuda_w1, conv._cuda_gw
-        m0 = (conv.lmax + 1) * conv.so2_focus_dim
-        w0_list, w1_list, gw_list = [], [], []
-        # A parity map has no W_v block, so its |m| = 1 block is
-        # [[W_u, 0], [0, W_u]] and the kernels read the shared W_u of one sign.
-        m1 = (1 if conv.parity else 2) * conv.lmax * conv.so2_focus_dim
-        for layer, linear in enumerate(conv.so2_linears):
-            weight = linear._build_so2_weight().detach().permute(1, 0, 2)
-            w0_list.append(weight[:, :m0, :m0])
-            w1_list.append(weight[:, m0 : m0 + m1, m0 : m0 + m1])
-            non_linear = conv.non_linearities[layer]
-            if type(non_linear).__name__ == "GatedActivation":
-                gw_list.append(
-                    non_linear.gate_linear.weight.detach()
-                    .view(
-                        conv.so2_focus_dim,
-                        conv.n_focus,
-                        conv.lmax * conv.so2_focus_dim,
-                    )
-                    .permute(1, 0, 2)
-                )
-        return (
-            pack_conv_weight(torch.stack(w0_list)),
-            pack_conv_weight(torch.stack(w1_list)),
-            pack_conv_weight(torch.stack(gw_list)),
-        )
+        w0, w1, gw = mixing_weights(conv, differentiable=False)
+        return pack_conv_weight(w0), pack_conv_weight(w1), pack_conv_weight(gw)
 
     def _focus_scale(
         self,
@@ -953,7 +783,9 @@ class SO2ConvCuda:
         conv = self._conv
         n_node = x.shape[0]
         x_dst = destination_operand(conv, edge_cache)
-        kc, cb, rad_l0 = self._degree_kernel(rad_feat)
+        rad_feat, kc, cb, _ = degree_kernel(conv, rad_feat)
+        kc = kc.flatten(1)
+        rad_l0 = rad_feat[:, 0, :]
         if self._compete:
             fscale = self._focus_scale(x, x_dst, edge_cache, rad_l0, kc, cb)
         else:
@@ -1013,12 +845,9 @@ class SO2ConvCuda:
 def _is_supported(conv: Any) -> bool:
     """Return whether ``conv`` matches the fused CUDA configuration."""
     mixer = conv.radial_degree_mixer
-    non_linears = conv.non_linearities
-    last = conv.mixing_layers - 1
     return (
         conv.mmax == 1
         and 1 <= conv.lmax <= _MAX_LMAX
-        and conv.mixing_layers >= 2
         and conv.n_atten_head == 1
         and conv.so2_focus_dim in _SUPPORTED_FOCUS_DIMS
         # The fused softmax shares the attention layout with the value stream.
@@ -1029,30 +858,10 @@ def _is_supported(conv: Any) -> bool:
         # aggregate afterwards and are therefore unconstrained here.
         and conv.node_wise_grid_product is None
         and conv.attn_focus_mix is None
-        and not conv.use_so2_attn_res
-        and not conv.layer_scale
         and not conv.edge_cartesian
+        and mixing_stack_supported(conv)
         and conv.so2_linears[0].weight_m0.dtype is torch.float32
-        # The fused layout contracts a compact kernel with a channel basis.
-        # Rank zero denotes a full matrix in a degree-channel mixer.
-        and (mixer is None or (mixer.mode == "degree_channel" and mixer.rank > 0))
-        and all(type(norm).__name__ == "Identity" for norm in conv.so2_inter_norms)
-        and all(linear.bias0 is None for linear in conv.so2_linears)
-        and all(
-            linear.in_channels == conv.so2_focus_dim
-            and linear.out_channels == conv.so2_focus_dim
-            for linear in conv.so2_linears
-        )
-        and all(
-            type(non_linears[layer]).__name__ == "GatedActivation"
-            and (
-                getattr(non_linears[layer].scalar_act, "activation", None)
-                or getattr(non_linears[layer], "activation_function", None)
-            )
-            == "silu"
-            for layer in range(last)
-        )
-        and type(non_linears[last]).__name__ == "Identity"
+        and (mixer is None or uniform_mixer(mixer))
     )
 
 

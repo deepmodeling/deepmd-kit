@@ -5,7 +5,7 @@ The wrapper overrides ``_exchange_ghosts`` so that, when running under
 LAMMPS multi-rank with a non-None ``comm_dict``, each layer of the
 RepFlow message-passing block exchanges ghost-atom embeddings via the
 opaque ``deepmd_export::border_op`` wrapper (registered in
-``deepmd/pt_expt/utils/comm.py``). This survives ``torch.export`` and
+``deepmd/pt_expt/execution/communication.py``). This survives ``torch.export`` and
 AOTInductor packaging.
 
 When ``comm_dict is None`` (single-rank inference / training), the
@@ -22,12 +22,12 @@ import torch
 from deepmd.dpmodel.descriptor.repflows import (
     DescrptBlockRepflows as DescrptBlockRepflowsDP,
 )
-from deepmd.pt.utils.spin import (
-    concat_switch_virtual,
-)
 from deepmd.pt_expt.common import (
     register_dpmodel_mapping,
     torch_module,
+)
+from deepmd.pt_expt.neighbor.virtual import (
+    concat_switch_virtual,
 )
 
 

@@ -12,7 +12,7 @@ import pytest
 import torch
 
 import deepmd.pt_expt.model.make_model as make_model
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
 )
 from deepmd.pt_expt.descriptor.dpa1 import (
@@ -33,7 +33,7 @@ from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
 from deepmd.pt_expt.model import (
     EnergyModel,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
 

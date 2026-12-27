@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import inspect
 import logging
 from typing import (
     Any,
@@ -39,13 +40,11 @@ def convert_backend(
     that cannot represent an explicit non-dense lower is rejected rather than
     silently changing the model function.
     """
-    inp_backend: Backend = Backend.detect_backend_by_model(INPUT)()
-    out_backend: Backend = Backend.detect_backend_by_model(OUTPUT)()
-    inp_hook = inp_backend.serialize_hook
+    out_backend = Backend.detect_backend_by_output(OUTPUT)()
     out_hook = out_backend.deserialize_hook
-    data = inp_hook(INPUT)
-    import inspect
-
+    data = Backend.read_model(
+        INPUT, training=OUTPUT.endswith(out_backend.training_suffixes)
+    )
     sig = inspect.signature(out_hook)
     hook_kwargs: dict[str, Any] = {}
     lower_input_kind = data.get("lower_input_kind")

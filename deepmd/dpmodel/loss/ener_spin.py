@@ -5,6 +5,9 @@ from typing import (
 
 import array_api_compat
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
 from deepmd.dpmodel.array_api import (
     Array,
 )
@@ -12,11 +15,9 @@ from deepmd.dpmodel.loss.ener import (
     EnergyLoss,
 )
 from deepmd.dpmodel.loss.reduction import (
-    absolute_error,
-    masked_atom_mean,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
+    label_atoms,
+    label_frames,
+    mask_rows,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
@@ -157,51 +158,36 @@ class EnergySpinLoss(EnergyLoss):
         outputs = super().required_outputs
         return outputs.union(("force_mag", "mask_mag")) if self.has_fm else outputs
 
-    def _atom_energy_coefficients(
-        self, coefficients: Array, mask: Array | None
-    ) -> Array:
-        """Exclude masked atomic energies from the weighted spin-energy sum."""
-        if mask is None:
-            return coefficients
-        xp = array_api_compat.array_namespace(coefficients)
-        return coefficients * xp.reshape(mask, coefficients.shape)
-
     def _additional_loss(
         self,
-        learning_rate: float,
-        model_dict: dict[str, Array],
-        label_dict: dict[str, Array],
+        ratio: float,
+        natoms: int,
+        model: dict[str, Array],
+        labels: dict[str, Array],
+        frame_id: Array | None,
+        metrics: dict[str, Array],
         mae: bool,
-    ) -> tuple[Array | int, dict[str, Array]]:
-        """Supervise magnetic forces independently of atomic-energy exclusions."""
+    ) -> Array | None:
+        """Supervise magnetic sites independently of atomic-energy exclusions."""
         if not self.has_fm:
-            return 0, {}
-        prediction = model_dict["force_mag"]
-        xp = array_api_compat.array_namespace(prediction)
-        prediction = xp.reshape(prediction, (-1, 3))
-        reference = xp.reshape(label_dict["force_mag"], (-1, 3))
-        mask = xp.astype(xp.reshape(model_dict["mask_mag"], (-1,)), prediction.dtype)
-        # The magnetic mask describes physical spin degrees of freedom, even
-        # at atoms whose own energy is excluded from the atomic-energy sum.
-        residual = xp.where(
-            mask[:, None] != 0, reference - prediction, xp.zeros_like(prediction)
+            return None
+        xp = array_api_compat.array_namespace(model["force_mag"])
+        frames = label_frames(labels, "force_mag")
+        nodes = label_atoms(frames, model["mask_mag"], natoms, frame_id)
+        diff = xp.reshape(labels["force_mag"], (-1, 3)) - xp.reshape(
+            model["force_mag"], (-1, 3)
         )
-        error = (
-            xp.square(residual) if self.loss_func == "mse" else absolute_error(residual)
+        return self._prefactor("fm", ratio) * self._atomic_loss(
+            mask_rows(diff, nodes), nodes, frames, "fm", metrics, mae
         )
-        mean_error = masked_atom_mean(error, mask, 3)
-        find = label_dict.get("find_force_mag", 0.0)
-        prefactor = self.limit_pref_fm + (self.start_pref_fm - self.limit_pref_fm) * (
-            learning_rate / self.starter_learning_rate
-        )
-        metric = xp.sqrt(mean_error) if self.loss_func == "mse" else mean_error
-        prefix = "rmse" if self.loss_func == "mse" else "mae"
-        metrics = {f"{prefix}_fm": self.display_if_exist(metric, find)}
-        if mae and self.loss_func == "mse":
-            metrics["mae_fm"] = self.display_if_exist(
-                masked_atom_mean(absolute_error(residual), mask, 3), find
-            )
-        return prefactor * find * mean_error, metrics
+
+    @property
+    def metric_labels(self) -> dict[str, tuple[str, ...]]:
+        """Magnetic and real forces are independently labeled."""
+        labels = super().metric_labels
+        if self.has_fm:
+            labels["rmse_fm"] = labels["mae_fm"] = ("force_mag",)
+        return labels
 
     @property
     def training_metric_names(self) -> tuple[str, ...]:

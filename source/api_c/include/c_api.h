@@ -481,9 +481,10 @@ extern void DP_DeepPotComputeEdgesGPUFloat32(DP_DeepPot* dp,
  * their nodes, so that the forces on the halo nodes are the contributions of
  * this rank, which the caller folds onto their owners. Every rank of the
  * decomposition then calls the model at every step, a rank without owned
- * nodes included, and the messages travel on ``world``. Such a node set is
- * evaluated without replay, and the host waits for the stream once before
- * every swap with another rank. Every other model rejects a halo exchange.
+ * nodes included, and the messages travel on ``world``. This entry point
+ * reads only the seven swap fields through ``d_sendlist``. Halo exchanges
+ * run eagerly. MPI waits for the stream per group of independent transfers.
+ * Pass NULL for a model that does not read halo features.
  * @param[in] box The cell of a periodic system in host memory, nine values in
  * the length unit of the model, row-major with the lattice vectors as rows,
  * or NULL for a non-periodic system. A model with a long-range module that
@@ -495,29 +496,26 @@ extern void DP_DeepPotComputeEdgesGPUFloat32(DP_DeepPot* dp,
  * @param[in] edge_storage Number of edge storage slots.
  * @param[in] stream Accelerator stream (``cudaStream_t``) of the model device
  * on which the inputs were produced and the outputs will be consumed; a
- * non-NULL stream requires a CUDA build. The evaluation is enqueued on it
- * without a synchronization of the stream. A graph without halo nodes is
- * captured into a CUDA graph on the second consecutive call with the same
- * buffers and extents and replayed while they stay the same, except where a
- * model with a long-range module receives a communicator. A model whose module
- * serves periodic systems copies the cell into memory of its own, which a
- * replay reads, and the mesh size of the cell counts as an extent: a call with
- * another cell than the previous call first waits for the earlier evaluations,
- * consecutive evaluations on different streams run in call order, and after the
- * mesh size changes, the model evaluates without replay for 64 calls, after
- * which the capture follows as for new extents. The host waits for the device
- * when capturing a graph. Releasing a graph after a change of buffers or
- * extents waits only for work on this model. DP_DeepPotSetChargeSpin waits
+ * non-NULL stream requires a CUDA build. The evaluation is ordered on that
+ * stream and may still be in flight on return. Without a halo exchange,
+ * eligible evaluations can be captured on the second consecutive call with
+ * the same stream, buffers and extents and replayed while they stay the same.
+ * Distributed long-range evaluations run eagerly with this entry point.
+ * A periodic long-range model keeps a copy of the cell for replay. Changing
+ * the cell waits for prior evaluations to finish reading it. Evaluations on
+ * different streams run in call order. A mesh change suspends single-domain
+ * replay for 64 calls. Before capture the host waits for the caller's stream.
+ * Releasing a graph after a change of buffers or extents waits only for
+ * work on this model. DP_DeepPotSetChargeSpin waits
  * for the work in flight on the model device before it replaces the constants
  * and for the replacement before it returns, and the caller completes the work
  * on its stream before it deletes the model. NULL runs on the current stream of
  * the calling thread for the model device and waits for that stream before
- * returning. Models in different threads of one process evaluate concurrently,
- * and their captures and charge-state updates, which wait for the whole device,
- * take turns; CUDA work outside DeePMD-kit that waits for
- * the whole device while a capture is under way invalidates it, and the model
- * then evaluates without replay. The communicator-isolation requirement above
- * also applies to models evaluated by different threads.
+ * returning. Models in different threads of one process evaluate concurrently.
+ * Graph capture and device-wide waits for charge-state updates are serialized.
+ * A device-wide wait outside DeePMD-kit during capture can invalidate it.
+ * The model then evaluates without replay. The communicator-isolation
+ * requirement above also applies to models evaluated by different threads.
  * @note Multi-block DPA4C requires a globally bidirectional neighbor graph:
  *       every u-to-v edge has a v-to-u edge with the opposite displacement,
  *       including periodic images. A domain need store only its owned
@@ -557,12 +555,14 @@ extern void DP_DPA4ComputeCanonicalGraphGPU2(
 /**
  * @brief Evaluate the canonical graph with stream-ordered engine callbacks.
  *
- * Unlike DP_DPA4ComputeCanonicalGraphGPU2, which reads only the seven
- * original swap fields, this entry point takes a fully initialized halo
- * plan. A non-null step replaces the force target and permits null energy
+ * This entry point accepts a fully initialized halo plan. With a partition
+ * communicator, a nonzero ``plan_generation`` and ``collective`` set on every
+ * rank, the ranks can coordinate replay with NCCL for each mesh size.
+ * A partition with an empty domain exchanges eagerly.
+ * A non-null step replaces the force target and permits null energy
  * and virial targets. The step and its context live through this call.
  * The consumer borrows the outputs and enqueues its reads on the bound
- * execution stream before returning. A short-range engine step explicitly
+ * execution stream before returning. An engine step explicitly
  * bound to a collective force return can supply a halo even for a local
  * model. The consumer then reads only the owned rows. A per-atom virial
  * requires the caller to fold the ghost contributions instead.
@@ -672,23 +672,18 @@ extern bool DP_DeepPotHasLongRange(DP_DeepPot* dp);
  * @version 2
  * @param[in] dp The DP to use.
  * @param[in] nframes The number of frames.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] box The cell of the region. The array should be of size 9. Pass
- *NULL if pbc is not used.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- * natoms x dim_aparam.
- * @param[out] energy Output energy.
- * @param[out] force Output force. The array should be of size natoms x 3.
- * @param[out] virial Output virial. The array should be of size 9.
- * @param[out] atomic_energy Output atomic energy. The array should be of size
- *natoms.
- * @param[out] atomic_virial Output atomic virial. The array should be of size
- *natoms x 9.
+ * @param[in] natom Number of atoms per frame.
+ * @param[in] coord Coordinates of size nframes x natom x 3.
+ * @param[in] atype Array of natom atom types shared by all frames.
+ * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
+ * nonperiodic system.
+ * @param[in] fparam Frame parameters of size nframes x dim_fparam.
+ * @param[in] aparam Atomic parameters of size nframes x natom x dim_aparam.
+ * @param[out] energy System energies of size nframes.
+ * @param[out] force Forces of size nframes x natom x 3.
+ * @param[out] virial Virials of size nframes x 9.
+ * @param[out] atomic_energy Atomic energies of size nframes x natom.
+ * @param[out] atomic_virial Atomic virials of size nframes x natom x 9.
  * @warning The output arrays should be allocated before calling this function.
  *Pass NULL if not required.
  **/
@@ -712,27 +707,21 @@ extern void DP_DeepPotCompute2(DP_DeepPot* dp,
  * @version 2
  * @param[in] dp The DP spin model to use.
  * @param[in] nframes The number of frames.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] spin The spins of atoms, [0, 0, 0] if no spin. The array should be
- *of size nframes x natoms x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] box The cell of the region. The array should be of size 9. Pass
- *NULL if pbc is not used.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- * natoms x dim_aparam.
- * @param[out] energy Output energy.
- * @param[out] force Output force. The array should be of size natoms x 3.
- * @param[out] force_mag Output magnetic force on each atom. The array should be
- * of size natoms x 3.
- * @param[out] virial Output virial. The array should be of size 9.
- * @param[out] atomic_energy Output atomic energy. The array should be of size
- *natoms.
- * @param[out] atomic_virial Output atomic virial. The array should be of size
- *natoms x 9.
+ * @param[in] natom Number of atoms per frame.
+ * @param[in] coord Coordinates of size nframes x natom x 3.
+ * @param[in] spin Spins of size nframes x natom x 3. Use a zero vector
+ * for each nonmagnetic atom.
+ * @param[in] atype Array of natom atom types shared by all frames.
+ * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
+ * nonperiodic system.
+ * @param[in] fparam Frame parameters of size nframes x dim_fparam.
+ * @param[in] aparam Atomic parameters of size nframes x natom x dim_aparam.
+ * @param[out] energy System energies of size nframes.
+ * @param[out] force Forces of size nframes x natom x 3.
+ * @param[out] force_mag Magnetic forces of size nframes x natom x 3.
+ * @param[out] virial Virials of size nframes x 9.
+ * @param[out] atomic_energy Atomic energies of size nframes x natom.
+ * @param[out] atomic_virial Atomic virials of size nframes x natom x 9.
  * @warning The output arrays should be allocated before calling this function.
  *Pass NULL if not required.
  * @since API version 24
@@ -758,23 +747,18 @@ extern void DP_DeepSpinCompute2(DP_DeepSpin* dp,
  * @version 2
  * @param[in] dp The DP to use.
  * @param[in] nframes The number of frames.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] box The cell of the region. The array should be of size 9. Pass
- *NULL if pbc is not used.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- * natoms x dim_aparam.
- * @param[out] energy Output energy.
- * @param[out] force Output force. The array should be of size natoms x 3.
- * @param[out] virial Output virial. The array should be of size 9.
- * @param[out] atomic_energy Output atomic energy. The array should be of size
- *natoms.
- * @param[out] atomic_virial Output atomic virial. The array should be of size
- *natoms x 9.
+ * @param[in] natom Number of atoms per frame.
+ * @param[in] coord Coordinates of size nframes x natom x 3.
+ * @param[in] atype Array of natom atom types shared by all frames.
+ * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
+ * nonperiodic system.
+ * @param[in] fparam Frame parameters of size nframes x dim_fparam.
+ * @param[in] aparam Atomic parameters of size nframes x natom x dim_aparam.
+ * @param[out] energy System energies of size nframes.
+ * @param[out] force Forces of size nframes x natom x 3.
+ * @param[out] virial Virials of size nframes x 9.
+ * @param[out] atomic_energy Atomic energies of size nframes x natom.
+ * @param[out] atomic_virial Atomic virials of size nframes x natom x 9.
  * @warning The output arrays should be allocated before calling this function.
  *Pass NULL if not required.
  **/
@@ -798,27 +782,21 @@ extern void DP_DeepPotComputef2(DP_DeepPot* dp,
  * @version 2
  * @param[in] dp The DP to use.
  * @param[in] nframes The number of frames.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] spin The spins of atoms, [0, 0, 0] if no spin. The array should be
- *of size nframes x natoms x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] box The cell of the region. The array should be of size 9. Pass
- *NULL if pbc is not used.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- * natoms x dim_aparam.
- * @param[out] energy Output energy.
- * @param[out] force Output force. The array should be of size natoms x 3.
- * @param[out] force_mag Output magnetic force on each atom. The array should be
- * of size natoms x 3.
- * @param[out] virial Output virial. The array should be of size 9.
- * @param[out] atomic_energy Output atomic energy. The array should be of size
- *natoms.
- * @param[out] atomic_virial Output atomic virial. The array should be of size
- *natoms x 9.
+ * @param[in] natom Number of atoms per frame.
+ * @param[in] coord Coordinates of size nframes x natom x 3.
+ * @param[in] spin Spins of size nframes x natom x 3. Use a zero vector
+ * for each nonmagnetic atom.
+ * @param[in] atype Array of natom atom types shared by all frames.
+ * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
+ * nonperiodic system.
+ * @param[in] fparam Frame parameters of size nframes x dim_fparam.
+ * @param[in] aparam Atomic parameters of size nframes x natom x dim_aparam.
+ * @param[out] energy System energies of size nframes.
+ * @param[out] force Forces of size nframes x natom x 3.
+ * @param[out] force_mag Magnetic forces of size nframes x natom x 3.
+ * @param[out] virial Virials of size nframes x 9.
+ * @param[out] atomic_energy Atomic energies of size nframes x natom.
+ * @param[out] atomic_virial Atomic virials of size nframes x natom x 9.
  * @warning The output arrays should be allocated before calling this function.
  *Pass NULL if not required.
  * @since API version 24
@@ -845,26 +823,23 @@ extern void DP_DeepSpinComputef2(DP_DeepSpin* dp,
  * @version 2
  * @param[in] dp The DP to use.
  * @param[in] nframes The number of frames.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] box The cell of the region. The array should be of size 9. Pass
- *NULL if pbc is not used.
+ * @param[in] natom Number of atoms per frame, including ghosts.
+ * @param[in] coord Coordinates of size nframes x natom x 3.
+ * @param[in] atype Array of natom atom types shared by all frames.
+ * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
+ * nonperiodic system.
  * @param[in] nghost The number of ghost atoms.
  * @param[in] nlist The neighbor list.
  * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- * natoms x dim_aparam.
- * @param[out] energy Output energy.
- * @param[out] force Output force. The array should be of size natoms x 3.
- * @param[out] virial Output virial. The array should be of size 9.
- * @param[out] atomic_energy Output atomic energy. The array should be of size
- *natoms.
- * @param[out] atomic_virial Output atomic virial. The array should be of size
- *natoms x 9.
+ * @param[in] fparam Frame parameters of size nframes x dim_fparam.
+ * @param[in] aparam Atomic parameters of size nframes x nsites x dim_aparam.
+ * nsites is natom if DP_DeepPotIsAParamNAll(dp) is true and
+ * natom - nghost otherwise.
+ * @param[out] energy System energies of size nframes.
+ * @param[out] force Forces of size nframes x natom x 3.
+ * @param[out] virial Virials of size nframes x 9.
+ * @param[out] atomic_energy Atomic energies of size nframes x natom.
+ * @param[out] atomic_virial Atomic virials of size nframes x natom x 9.
  * @warning The output arrays should be allocated before calling this function.
  *Pass NULL if not required.
  **/
@@ -891,30 +866,26 @@ extern void DP_DeepPotComputeNList2(DP_DeepPot* dp,
  * @version 2
  * @param[in] dp The DP spin model to use.
  * @param[in] nframes The number of frames.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] spin The spins of atoms, [0, 0, 0] if no spin. The array should be
- *of size nframes x natoms x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] box The cell of the region. The array should be of size 9. Pass
- *NULL if pbc is not used.
+ * @param[in] natoms Number of atoms per frame, including ghosts.
+ * @param[in] coord Coordinates of size nframes x natoms x 3.
+ * @param[in] spin Spins of size nframes x natoms x 3. Use a zero vector
+ * for each nonmagnetic atom.
+ * @param[in] atype Array of natoms atom types shared by all frames.
+ * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
+ * nonperiodic system.
  * @param[in] nghost The number of ghost atoms.
  * @param[in] nlist The neighbor list.
  * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- * natoms x dim_aparam.
- * @param[out] energy Output energy.
- * @param[out] force Output force. The array should be of size natoms x 3.
- * @param[out] force_mag Output magnetic force on each atom. The array should be
- * of size natoms x 3.
- * @param[out] virial Output virial. The array should be of size 9.
- * @param[out] atomic_energy Output atomic energy. The array should be of size
- *natoms.
- * @param[out] atomic_virial Output atomic virial. The array should be of size
- *natoms x 9.
+ * @param[in] fparam Frame parameters of size nframes x dim_fparam.
+ * @param[in] aparam Atomic parameters of size nframes x nsites x dim_aparam.
+ * nsites is natoms if DP_DeepSpinIsAParamNAll(dp) is true and
+ * natoms - nghost otherwise.
+ * @param[out] energy System energies of size nframes.
+ * @param[out] force Forces of size nframes x natoms x 3.
+ * @param[out] force_mag Magnetic forces of size nframes x natoms x 3.
+ * @param[out] virial Virials of size nframes x 9.
+ * @param[out] atomic_energy Atomic energies of size nframes x natoms.
+ * @param[out] atomic_virial Atomic virials of size nframes x natoms x 9.
  * @warning The output arrays should be allocated before calling this function.
  *Pass NULL if not required.
  * @since API version 24
@@ -944,26 +915,23 @@ extern void DP_DeepSpinComputeNList2(DP_DeepSpin* dp,
  * @version 2
  * @param[in] dp The DP to use.
  * @param[in] nframes The number of frames.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] box The cell of the region. The array should be of size 9. Pass
- *NULL if pbc is not used.
+ * @param[in] natom Number of atoms per frame, including ghosts.
+ * @param[in] coord Coordinates of size nframes x natom x 3.
+ * @param[in] atype Array of natom atom types shared by all frames.
+ * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
+ * nonperiodic system.
  * @param[in] nghost The number of ghost atoms.
  * @param[in] nlist The neighbor list.
  * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- * natoms x dim_aparam.
- * @param[out] energy Output energy.
- * @param[out] force Output force. The array should be of size natoms x 3.
- * @param[out] virial Output virial. The array should be of size 9.
- * @param[out] atomic_energy Output atomic energy. The array should be of size
- *natoms.
- * @param[out] atomic_virial Output atomic virial. The array should be of size
- *natoms x 9.
+ * @param[in] fparam Frame parameters of size nframes x dim_fparam.
+ * @param[in] aparam Atomic parameters of size nframes x nsites x dim_aparam.
+ * nsites is natom if DP_DeepPotIsAParamNAll(dp) is true and
+ * natom - nghost otherwise.
+ * @param[out] energy System energies of size nframes.
+ * @param[out] force Forces of size nframes x natom x 3.
+ * @param[out] virial Virials of size nframes x 9.
+ * @param[out] atomic_energy Atomic energies of size nframes x natom.
+ * @param[out] atomic_virial Atomic virials of size nframes x natom x 9.
  * @warning The output arrays should be allocated before calling this function.
  *Pass NULL if not required.
  **/
@@ -990,27 +958,20 @@ extern void DP_DeepPotComputeNListf2(DP_DeepPot* dp,
  * @version 3
  * @param[in] dp The DP to use.
  * @param[in] nframes The number of frames.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size
- *nframes x natoms x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell The cell of the region. The array should be of size nframes x
- *9. Pass NULL if pbc is not used.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- *natoms x dim_aparam.
- * @param[in] charge_spin The per-frame charge/spin input. The array can be of
- *size nframes x dim_chg_spin. Pass NULL to use the model's stored
- *default_chg_spin.
- * @param[out] energy Output energy. The array should be of size nframes.
- * @param[out] force Output force. The array should be of size nframes x natoms
- *x 3.
- * @param[out] virial Output virial. The array should be of size nframes x 9.
- * @param[out] atomic_energy Output atomic energy. The array should be of size
- *nframes x natoms.
- * @param[out] atomic_virial Output atomic virial. The array should be of size
- *nframes x natoms x 9.
+ * @param[in] natoms Number of atoms per frame.
+ * @param[in] coord Coordinates of size nframes x natoms x 3.
+ * @param[in] atype Array of natoms atom types shared by all frames.
+ * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
+ * nonperiodic system.
+ * @param[in] fparam Frame parameters of size nframes x dim_fparam.
+ * @param[in] aparam Atomic parameters of size nframes x natoms x dim_aparam.
+ * @param[in] charge_spin Charge/spin input of size nframes x dim_chg_spin.
+ * Pass NULL to use the stored default_chg_spin.
+ * @param[out] energy System energies of size nframes.
+ * @param[out] force Forces of size nframes x natoms x 3.
+ * @param[out] virial Virials of size nframes x 9.
+ * @param[out] atomic_energy Atomic energies of size nframes x natoms.
+ * @param[out] atomic_virial Atomic virials of size nframes x natoms x 9.
  * @warning The output arrays should be allocated before calling this function.
  *Pass NULL if not required.
  * @since API version 27
@@ -1036,27 +997,20 @@ extern void DP_DeepPotCompute3(DP_DeepPot* dp,
  * @version 3
  * @param[in] dp The DP to use.
  * @param[in] nframes The number of frames.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size
- *nframes x natoms x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell The cell of the region. The array should be of size nframes x
- *9. Pass NULL if pbc is not used.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- *natoms x dim_aparam.
- * @param[in] charge_spin The per-frame charge/spin input. The array can be of
- *size nframes x dim_chg_spin. Pass NULL to use the model's stored
- *default_chg_spin.
- * @param[out] energy Output energy. The array should be of size nframes.
- * @param[out] force Output force. The array should be of size nframes x natoms
- *x 3.
- * @param[out] virial Output virial. The array should be of size nframes x 9.
- * @param[out] atomic_energy Output atomic energy. The array should be of size
- *nframes x natoms.
- * @param[out] atomic_virial Output atomic virial. The array should be of size
- *nframes x natoms x 9.
+ * @param[in] natoms Number of atoms per frame.
+ * @param[in] coord Coordinates of size nframes x natoms x 3.
+ * @param[in] atype Array of natoms atom types shared by all frames.
+ * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
+ * nonperiodic system.
+ * @param[in] fparam Frame parameters of size nframes x dim_fparam.
+ * @param[in] aparam Atomic parameters of size nframes x natoms x dim_aparam.
+ * @param[in] charge_spin Charge/spin input of size nframes x dim_chg_spin.
+ * Pass NULL to use the stored default_chg_spin.
+ * @param[out] energy System energies of size nframes.
+ * @param[out] force Forces of size nframes x natoms x 3.
+ * @param[out] virial Virials of size nframes x 9.
+ * @param[out] atomic_energy Atomic energies of size nframes x natoms.
+ * @param[out] atomic_virial Atomic virials of size nframes x natoms x 9.
  * @warning The output arrays should be allocated before calling this function.
  *Pass NULL if not required.
  * @since API version 27
@@ -1082,30 +1036,25 @@ extern void DP_DeepPotComputef3(DP_DeepPot* dp,
  * @version 3
  * @param[in] dp The DP to use.
  * @param[in] nframes The number of frames.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size
- *nframes x natoms x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell The cell of the region. The array should be of size nframes x
- *9. Pass NULL if pbc is not used.
+ * @param[in] natoms Number of atoms per frame, including ghosts.
+ * @param[in] coord Coordinates of size nframes x natoms x 3.
+ * @param[in] atype Array of natoms atom types shared by all frames.
+ * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
+ * nonperiodic system.
  * @param[in] nghost The number of ghost atoms.
  * @param[in] nlist The neighbor list.
  * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- *natoms x dim_aparam.
- * @param[in] charge_spin The per-frame charge/spin input. The array can be of
- *size nframes x dim_chg_spin. Pass NULL to use the model's stored
- *default_chg_spin.
- * @param[out] energy Output energy. The array should be of size nframes.
- * @param[out] force Output force. The array should be of size nframes x natoms
- *x 3.
- * @param[out] virial Output virial. The array should be of size nframes x 9.
- * @param[out] atomic_energy Output atomic energy. The array should be of size
- *nframes x natoms.
- * @param[out] atomic_virial Output atomic virial. The array should be of size
- *nframes x natoms x 9.
+ * @param[in] fparam Frame parameters of size nframes x dim_fparam.
+ * @param[in] aparam Atomic parameters of size nframes x nsites x dim_aparam.
+ * nsites is natoms if DP_DeepPotIsAParamNAll(dp) is true and
+ * natoms - nghost otherwise.
+ * @param[in] charge_spin Charge/spin input of size nframes x dim_chg_spin.
+ * Pass NULL to use the stored default_chg_spin.
+ * @param[out] energy System energies of size nframes.
+ * @param[out] force Forces of size nframes x natoms x 3.
+ * @param[out] virial Virials of size nframes x 9.
+ * @param[out] atomic_energy Atomic energies of size nframes x natoms.
+ * @param[out] atomic_virial Atomic virials of size nframes x natoms x 9.
  * @warning The output arrays should be allocated before calling this function.
  *Pass NULL if not required.
  * @since API version 27
@@ -1134,30 +1083,25 @@ extern void DP_DeepPotComputeNList3(DP_DeepPot* dp,
  * @version 3
  * @param[in] dp The DP to use.
  * @param[in] nframes The number of frames.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size
- *nframes x natoms x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell The cell of the region. The array should be of size nframes x
- *9. Pass NULL if pbc is not used.
+ * @param[in] natoms Number of atoms per frame, including ghosts.
+ * @param[in] coord Coordinates of size nframes x natoms x 3.
+ * @param[in] atype Array of natoms atom types shared by all frames.
+ * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
+ * nonperiodic system.
  * @param[in] nghost The number of ghost atoms.
  * @param[in] nlist The neighbor list.
  * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- *natoms x dim_aparam.
- * @param[in] charge_spin The per-frame charge/spin input. The array can be of
- *size nframes x dim_chg_spin. Pass NULL to use the model's stored
- *default_chg_spin.
- * @param[out] energy Output energy. The array should be of size nframes.
- * @param[out] force Output force. The array should be of size nframes x natoms
- *x 3.
- * @param[out] virial Output virial. The array should be of size nframes x 9.
- * @param[out] atomic_energy Output atomic energy. The array should be of size
- *nframes x natoms.
- * @param[out] atomic_virial Output atomic virial. The array should be of size
- *nframes x natoms x 9.
+ * @param[in] fparam Frame parameters of size nframes x dim_fparam.
+ * @param[in] aparam Atomic parameters of size nframes x nsites x dim_aparam.
+ * nsites is natoms if DP_DeepPotIsAParamNAll(dp) is true and
+ * natoms - nghost otherwise.
+ * @param[in] charge_spin Charge/spin input of size nframes x dim_chg_spin.
+ * Pass NULL to use the stored default_chg_spin.
+ * @param[out] energy System energies of size nframes.
+ * @param[out] force Forces of size nframes x natoms x 3.
+ * @param[out] virial Virials of size nframes x 9.
+ * @param[out] atomic_energy Atomic energies of size nframes x natoms.
+ * @param[out] atomic_virial Atomic virials of size nframes x natoms x 9.
  * @warning The output arrays should be allocated before calling this function.
  *Pass NULL if not required.
  * @since API version 27
@@ -1186,30 +1130,26 @@ extern void DP_DeepPotComputeNListf3(DP_DeepPot* dp,
  * @version 2
  * @param[in] dp The DP spin model to use.
  * @param[in] nframes The number of frames.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] spin The spins of atoms, [0, 0, 0] if no spin. The array should be
- *of size nframes x natoms x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] box The cell of the region. The array should be of size 9. Pass
- *NULL if pbc is not used.
+ * @param[in] natoms Number of atoms per frame, including ghosts.
+ * @param[in] coord Coordinates of size nframes x natoms x 3.
+ * @param[in] spin Spins of size nframes x natoms x 3. Use a zero vector
+ * for each nonmagnetic atom.
+ * @param[in] atype Array of natoms atom types shared by all frames.
+ * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
+ * nonperiodic system.
  * @param[in] nghost The number of ghost atoms.
  * @param[in] nlist The neighbor list.
  * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- * natoms x dim_aparam.
- * @param[out] energy Output energy.
- * @param[out] force Output force. The array should be of size natoms x 3.
- * @param[out] force_mag Output magnetic force on each atom. The array should be
- * of size natoms x 3.
- * @param[out] virial Output virial. The array should be of size 9.
- * @param[out] atomic_energy Output atomic energy. The array should be of size
- *natoms.
- * @param[out] atomic_virial Output atomic virial. The array should be of size
- *natoms x 9.
+ * @param[in] fparam Frame parameters of size nframes x dim_fparam.
+ * @param[in] aparam Atomic parameters of size nframes x nsites x dim_aparam.
+ * nsites is natoms if DP_DeepSpinIsAParamNAll(dp) is true and
+ * natoms - nghost otherwise.
+ * @param[out] energy System energies of size nframes.
+ * @param[out] force Forces of size nframes x natoms x 3.
+ * @param[out] force_mag Magnetic forces of size nframes x natoms x 3.
+ * @param[out] virial Virials of size nframes x 9.
+ * @param[out] atomic_energy Atomic energies of size nframes x natoms.
+ * @param[out] atomic_virial Atomic virials of size nframes x natoms x 9.
  * @warning The output arrays should be allocated before calling this function.
  *Pass NULL if not required.
  * @since API version 24
@@ -1238,30 +1178,23 @@ extern void DP_DeepSpinComputeNListf2(DP_DeepSpin* dp,
  *spin model. (double version, with charge_spin)
  * @param[in] dp The DP spin model to use.
  * @param[in] nframes The number of frames.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size
- *nframes x natoms x 3.
- * @param[in] spin The spins of atoms. The array should be of size nframes x
- *natoms x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell The cell of the region. The array should be of size nframes
- *x 9. Pass NULL if pbc is not used.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- *natoms x dim_aparam.
- * @param[in] charge_spin The per-frame charge/spin input. The array can be of
- *size nframes x dim_chg_spin. Pass NULL to use the model's stored
- *default_chg_spin.
- * @param[out] energy Output energy.
- * @param[out] force Output force. The array should be of size natoms x 3.
- * @param[out] force_mag Output magnetic force. The array should be of size
- *natoms x 3.
- * @param[out] virial Output virial. The array should be of size 9.
- * @param[out] atomic_energy Output atomic energy. The array should be of size
- *natoms.
- * @param[out] atomic_virial Output atomic virial. The array should be of size
- *natoms x 9.
+ * @param[in] natoms Number of atoms per frame.
+ * @param[in] coord Coordinates of size nframes x natoms x 3.
+ * @param[in] spin Spins of size nframes x natoms x 3. Use a zero vector
+ * for each nonmagnetic atom.
+ * @param[in] atype Array of natoms atom types shared by all frames.
+ * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
+ * nonperiodic system.
+ * @param[in] fparam Frame parameters of size nframes x dim_fparam.
+ * @param[in] aparam Atomic parameters of size nframes x natoms x dim_aparam.
+ * @param[in] charge_spin Charge/spin input of size nframes x dim_chg_spin.
+ * Pass NULL to use the stored default_chg_spin.
+ * @param[out] energy System energies of size nframes.
+ * @param[out] force Forces of size nframes x natoms x 3.
+ * @param[out] force_mag Magnetic forces of size nframes x natoms x 3.
+ * @param[out] virial Virials of size nframes x 9.
+ * @param[out] atomic_energy Atomic energies of size nframes x natoms.
+ * @param[out] atomic_virial Atomic virials of size nframes x natoms x 9.
  * @warning The output arrays should be allocated before calling this function.
  *Pass NULL if not required.
  * @since API version 29
@@ -1288,30 +1221,23 @@ extern void DP_DeepSpinCompute3(DP_DeepSpin* dp,
  *spin model. (float version, with charge_spin)
  * @param[in] dp The DP spin model to use.
  * @param[in] nframes The number of frames.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size
- *nframes x natoms x 3.
- * @param[in] spin The spins of atoms. The array should be of size nframes x
- *natoms x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell The cell of the region. The array should be of size nframes
- *x 9. Pass NULL if pbc is not used.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- *natoms x dim_aparam.
- * @param[in] charge_spin The per-frame charge/spin input. The array can be of
- *size nframes x dim_chg_spin. Pass NULL to use the model's stored
- *default_chg_spin.
- * @param[out] energy Output energy.
- * @param[out] force Output force. The array should be of size natoms x 3.
- * @param[out] force_mag Output magnetic force. The array should be of size
- *natoms x 3.
- * @param[out] virial Output virial. The array should be of size 9.
- * @param[out] atomic_energy Output atomic energy. The array should be of size
- *natoms.
- * @param[out] atomic_virial Output atomic virial. The array should be of size
- *natoms x 9.
+ * @param[in] natoms Number of atoms per frame.
+ * @param[in] coord Coordinates of size nframes x natoms x 3.
+ * @param[in] spin Spins of size nframes x natoms x 3. Use a zero vector
+ * for each nonmagnetic atom.
+ * @param[in] atype Array of natoms atom types shared by all frames.
+ * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
+ * nonperiodic system.
+ * @param[in] fparam Frame parameters of size nframes x dim_fparam.
+ * @param[in] aparam Atomic parameters of size nframes x natoms x dim_aparam.
+ * @param[in] charge_spin Charge/spin input of size nframes x dim_chg_spin.
+ * Pass NULL to use the stored default_chg_spin.
+ * @param[out] energy System energies of size nframes.
+ * @param[out] force Forces of size nframes x natoms x 3.
+ * @param[out] force_mag Magnetic forces of size nframes x natoms x 3.
+ * @param[out] virial Virials of size nframes x 9.
+ * @param[out] atomic_energy Atomic energies of size nframes x natoms.
+ * @param[out] atomic_virial Atomic virials of size nframes x natoms x 9.
  * @warning The output arrays should be allocated before calling this function.
  *Pass NULL if not required.
  * @since API version 29
@@ -1338,33 +1264,28 @@ extern void DP_DeepSpinComputef3(DP_DeepSpin* dp,
  *spin model with the neighbor list. (double version, with charge_spin)
  * @param[in] dp The DP spin model to use.
  * @param[in] nframes The number of frames.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size
- *nframes x natoms x 3.
- * @param[in] spin The spins of atoms. The array should be of size nframes x
- *natoms x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell The cell of the region. The array should be of size nframes
- *x 9. Pass NULL if pbc is not used.
+ * @param[in] natoms Number of atoms per frame, including ghosts.
+ * @param[in] coord Coordinates of size nframes x natoms x 3.
+ * @param[in] spin Spins of size nframes x natoms x 3. Use a zero vector
+ * for each nonmagnetic atom.
+ * @param[in] atype Array of natoms atom types shared by all frames.
+ * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
+ * nonperiodic system.
  * @param[in] nghost The number of ghost atoms.
  * @param[in] nlist The neighbor list.
  * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- *natoms x dim_aparam.
- * @param[in] charge_spin The per-frame charge/spin input. The array can be of
- *size nframes x dim_chg_spin. Pass NULL to use the model's stored
- *default_chg_spin.
- * @param[out] energy Output energy.
- * @param[out] force Output force. The array should be of size natoms x 3.
- * @param[out] force_mag Output magnetic force. The array should be of size
- *natoms x 3.
- * @param[out] virial Output virial. The array should be of size 9.
- * @param[out] atomic_energy Output atomic energy. The array should be of size
- *natoms.
- * @param[out] atomic_virial Output atomic virial. The array should be of size
- *natoms x 9.
+ * @param[in] fparam Frame parameters of size nframes x dim_fparam.
+ * @param[in] aparam Atomic parameters of size nframes x nsites x dim_aparam.
+ * nsites is natoms if DP_DeepSpinIsAParamNAll(dp) is true and
+ * natoms - nghost otherwise.
+ * @param[in] charge_spin Charge/spin input of size nframes x dim_chg_spin.
+ * Pass NULL to use the stored default_chg_spin.
+ * @param[out] energy System energies of size nframes.
+ * @param[out] force Forces of size nframes x natoms x 3.
+ * @param[out] force_mag Magnetic forces of size nframes x natoms x 3.
+ * @param[out] virial Virials of size nframes x 9.
+ * @param[out] atomic_energy Atomic energies of size nframes x natoms.
+ * @param[out] atomic_virial Atomic virials of size nframes x natoms x 9.
  * @warning The output arrays should be allocated before calling this function.
  *Pass NULL if not required.
  * @since API version 29
@@ -1394,33 +1315,28 @@ extern void DP_DeepSpinComputeNList3(DP_DeepSpin* dp,
  *spin model with the neighbor list. (float version, with charge_spin)
  * @param[in] dp The DP spin model to use.
  * @param[in] nframes The number of frames.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size
- *nframes x natoms x 3.
- * @param[in] spin The spins of atoms. The array should be of size nframes x
- *natoms x 3.
- * @param[in] atype The atom types. The array should contain natoms ints.
- * @param[in] cell The cell of the region. The array should be of size nframes
- *x 9. Pass NULL if pbc is not used.
+ * @param[in] natoms Number of atoms per frame, including ghosts.
+ * @param[in] coord Coordinates of size nframes x natoms x 3.
+ * @param[in] spin Spins of size nframes x natoms x 3. Use a zero vector
+ * for each nonmagnetic atom.
+ * @param[in] atype Array of natoms atom types shared by all frames.
+ * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
+ * nonperiodic system.
  * @param[in] nghost The number of ghost atoms.
  * @param[in] nlist The neighbor list.
  * @param[in] ago Update the internal neighbour list if ago is 0.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- *natoms x dim_aparam.
- * @param[in] charge_spin The per-frame charge/spin input. The array can be of
- *size nframes x dim_chg_spin. Pass NULL to use the model's stored
- *default_chg_spin.
- * @param[out] energy Output energy.
- * @param[out] force Output force. The array should be of size natoms x 3.
- * @param[out] force_mag Output magnetic force. The array should be of size
- *natoms x 3.
- * @param[out] virial Output virial. The array should be of size 9.
- * @param[out] atomic_energy Output atomic energy. The array should be of size
- *natoms.
- * @param[out] atomic_virial Output atomic virial. The array should be of size
- *natoms x 9.
+ * @param[in] fparam Frame parameters of size nframes x dim_fparam.
+ * @param[in] aparam Atomic parameters of size nframes x nsites x dim_aparam.
+ * nsites is natoms if DP_DeepSpinIsAParamNAll(dp) is true and
+ * natoms - nghost otherwise.
+ * @param[in] charge_spin Charge/spin input of size nframes x dim_chg_spin.
+ * Pass NULL to use the stored default_chg_spin.
+ * @param[out] energy System energies of size nframes.
+ * @param[out] force Forces of size nframes x natoms x 3.
+ * @param[out] force_mag Magnetic forces of size nframes x natoms x 3.
+ * @param[out] virial Virials of size nframes x 9.
+ * @param[out] atomic_energy Atomic energies of size nframes x natoms.
+ * @param[out] atomic_virial Atomic virials of size nframes x natoms x 9.
  * @warning The output arrays should be allocated before calling this function.
  *Pass NULL if not required.
  * @since API version 29
@@ -1607,24 +1523,18 @@ extern bool DP_DeepSpinUsesNativeSpinScheme(DP_DeepSpin* dp);
  *type. (double version)
  * @param[in] dp The DP to use.
  * @param[in] nframes The number of frames.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] atype The atom types. The array should contain nframes x natoms
- *ints.
- * @param[in] box The cell of the region. The array should be of size 9. Pass
- *NULL if pbc is not used.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- * natoms x dim_aparam.
- * @param[out] energy Output energy.
- * @param[out] force Output force. The array should be of size natoms x 3.
- * @param[out] virial Output virial. The array should be of size 9.
- * @param[out] atomic_energy Output atomic energy. The array should be of size
- *natoms.
- * @param[out] atomic_virial Output atomic virial. The array should be of size
- *natoms x 9.
+ * @param[in] natoms Number of atoms per frame.
+ * @param[in] coord Coordinates of size nframes x natoms x 3.
+ * @param[in] atype Atom types of size nframes x natoms.
+ * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
+ * nonperiodic system.
+ * @param[in] fparam Frame parameters of size nframes x dim_fparam.
+ * @param[in] aparam Atomic parameters of size nframes x natoms x dim_aparam.
+ * @param[out] energy System energies of size nframes.
+ * @param[out] force Forces of size nframes x natoms x 3.
+ * @param[out] virial Virials of size nframes x 9.
+ * @param[out] atomic_energy Atomic energies of size nframes x natoms.
+ * @param[out] atomic_virial Atomic virials of size nframes x natoms x 9.
  * @warning The output arrays should be allocated before calling this function.
  *Pass NULL if not required.
  **/
@@ -1646,24 +1556,18 @@ extern void DP_DeepPotComputeMixedType(DP_DeepPot* dp,
  *type. (float version)
  * @param[in] dp The DP to use.
  * @param[in] nframes The number of frames.
- * @param[in] natoms The number of atoms.
- * @param[in] coord The coordinates of atoms. The array should be of size natoms
- *x 3.
- * @param[in] atype The atom types. The array should contain nframes x natoms
- *ints.
- * @param[in] box The cell of the region. The array should be of size 9. Pass
- *NULL if pbc is not used.
- * @param[in] fparam The frame parameters. The array can be of size nframes x
- *dim_fparam.
- * @param[in] aparam The atom parameters. The array can be of size nframes x
- * natoms x dim_aparam.
- * @param[out] energy Output energy.
- * @param[out] force Output force. The array should be of size natoms x 3.
- * @param[out] virial Output virial. The array should be of size 9.
- * @param[out] atomic_energy Output atomic energy. The array should be of size
- *natoms.
- * @param[out] atomic_virial Output atomic virial. The array should be of size
- *natoms x 9.
+ * @param[in] natoms Number of atoms per frame.
+ * @param[in] coord Coordinates of size nframes x natoms x 3.
+ * @param[in] atype Atom types of size nframes x natoms.
+ * @param[in] cell Cell vectors of size nframes x 9, or NULL for a
+ * nonperiodic system.
+ * @param[in] fparam Frame parameters of size nframes x dim_fparam.
+ * @param[in] aparam Atomic parameters of size nframes x natoms x dim_aparam.
+ * @param[out] energy System energies of size nframes.
+ * @param[out] force Forces of size nframes x natoms x 3.
+ * @param[out] virial Virials of size nframes x 9.
+ * @param[out] atomic_energy Atomic energies of size nframes x natoms.
+ * @param[out] atomic_virial Atomic virials of size nframes x natoms x 9.
  * @warning The output arrays should be allocated before calling this function.
  *Pass NULL if not required.
  **/

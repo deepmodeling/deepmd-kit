@@ -19,10 +19,10 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
-from deepmd.dpmodel.utils.network import (
+from deepmd.dpmodel.nn.network import (
     NativeLayer,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.utils.version import (
@@ -230,6 +230,10 @@ class SwiGLUMLP(NativeOP):
         """
         return self.layers[-1](hidden) * self.output_scale
 
+    def _parameter_slots(self) -> dict[str, NativeLayer]:
+        """Map checkpoint matrix names to the configured linear layers."""
+        return {f"{index}.matrix": layer for index, layer in enumerate(self.layers)}
+
     def serialize(self) -> dict[str, Any]:
         """Serialize the MLP configuration and linear weights."""
         return {
@@ -240,8 +244,8 @@ class SwiGLUMLP(NativeOP):
             "precision": np.dtype(PRECISION_DICT[self.precision]).name,
             "trainable": self.trainable,
             "@variables": {
-                f"{index}.matrix": to_numpy_array(layer.w)
-                for index, layer in enumerate(self.layers)
+                key: to_numpy_array(layer.w)
+                for key, layer in self._parameter_slots().items()
             },
         }
 
@@ -254,10 +258,20 @@ class SwiGLUMLP(NativeOP):
             raise ValueError("Invalid serialized class for SwiGLUMLP")
         variables = data.pop("@variables")
         obj = cls(**data)
+        layers = obj._parameter_slots()
+        if variables.keys() != layers.keys():
+            raise ValueError(
+                "Invalid parameters for SwiGLUMLP: "
+                f"missing {sorted(layers.keys() - variables.keys())}, "
+                f"unexpected {sorted(variables.keys() - layers.keys())}."
+            )
         dtype = PRECISION_DICT[obj.precision]
-        for key, value in variables.items():
-            index, _, name = key.partition(".")
-            if name != "matrix":
-                raise ValueError(f"Invalid SwiGLUMLP variable {key!r}")
-            obj.layers[int(index)].w = np.asarray(value, dtype=dtype)
+        for key, layer in layers.items():
+            matrix = np.asarray(variables[key], dtype=dtype)
+            if matrix.shape != layer.w.shape:
+                raise ValueError(
+                    f"Invalid shape for SwiGLUMLP.{key}: "
+                    f"expected {layer.w.shape}, got {matrix.shape}."
+                )
+            layer.w = matrix
         return obj

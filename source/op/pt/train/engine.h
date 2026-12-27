@@ -22,6 +22,26 @@ struct Seeds {
   bool explicit_geometry = false;
 };
 
+// Coupled sweeps borrow FP32 rows between evaluation and reverse. The
+// descriptor and Cartesian [x, y, z] channels occupy separate contiguous
+// planes. Replaying a tile reads the same immutable values from the tape.
+struct FeatureRows {
+  struct Plane {
+    const float *value, *direction;
+    float* gradient;
+    Index size;
+    int width;
+
+    void tangent(float* output,
+                 const Exponents* scale,
+                 cudaStream_t stream) const;
+    void accumulate(const float* source, cudaStream_t stream) const;
+  };
+
+  Plane descriptor, l1;
+  FeatureRows(const Program& p, Index first, Index count);
+};
+
 Index build_csr(const Graph& g,
                 const Index* index,
                 void* scratch,
@@ -31,17 +51,15 @@ void initialize(const Program& p,
                 Seeds seed,
                 Index frames,
                 cudaStream_t stream);
+// After tiled accumulation, pass the full planes' gradient pointers as
+// feature seeds. One exponent applies to the whole batch, including the
+// contributions of overlapping tiles and the direct output seed.
 void seed_output(const Program& p,
                  const float* weight,
                  Seeds seed,
                  const float* descriptor,
                  const float* l1,
                  cudaStream_t stream);
-void feature_tangent(const Field& field,
-                     Index rows,
-                     float* output,
-                     const Exponents* scale,
-                     cudaStream_t stream);
 void restore_gradients(float* gradients,
                        Index size,
                        const Exponents* scale,

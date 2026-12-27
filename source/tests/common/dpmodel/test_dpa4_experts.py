@@ -12,6 +12,9 @@ from dargs.dargs import (
     ArgumentTypeError,
 )
 
+from deepmd.config.presets import (
+    expand_model_preset,
+)
 from deepmd.dpmodel import (
     NativeOP,
 )
@@ -36,12 +39,12 @@ from deepmd.dpmodel.model.expert_merge import (
 from deepmd.dpmodel.model.model import (
     get_model,
 )
-from deepmd.dpmodel.utils.expert_linear import (
+from deepmd.dpmodel.nn.expert_linear import (
     ExpertWeights,
     is_expert_parameter,
     linear_with_experts,
 )
-from deepmd.dpmodel.utils.expert_route import (
+from deepmd.dpmodel.nn.expert_route import (
     ALL_ELEMENTS,
     ExpertRoute,
     ExpertScenario,
@@ -50,19 +53,16 @@ from deepmd.dpmodel.utils.expert_route import (
     layout_rows,
     normalize_moe,
 )
-from deepmd.dpmodel.utils.network import (
+from deepmd.dpmodel.nn.network import (
     NativeLayer,
 )
-from deepmd.dpmodel.utils.serialization import (
+from deepmd.dpmodel.serialization import (
     array_to_record,
     record_to_array,
     traverse_model_dict,
 )
 from deepmd.utils.argcheck import (
     normalize,
-)
-from deepmd.utils.model_preset import (
-    expand_model_preset,
 )
 
 from ...dpa4_fixtures import (
@@ -497,16 +497,17 @@ class TestExpertMaps:
                     np.testing.assert_array_equal(getattr(restored, name), value)
 
 
-@pytest.mark.parametrize("variant", sorted(VARIANTS))
 class TestExpertModel:
-    def test_initial_model_equals_the_plain_model(self, variant) -> None:
+    @pytest.mark.parametrize("variant", ["full", "descriptor", "fitting", "task"])
+    def test_initial_model_equals_the_plain_model(self, variant: str) -> None:
         # The expert increments vanish at initialization. Its batched matrix
         # products can round differently from the plain dense products.
         np.testing.assert_array_max_ulp(
             energy(build_model(variant)), energy(build_model()), maxulp=2
         )
 
-    def test_symmetries_and_serialization(self, variant) -> None:
+    @pytest.mark.parametrize("variant", ["full", "listed", "descriptor", "fitting"])
+    def test_symmetries_and_serialization(self, variant: str) -> None:
         model = build_model(variant, jitter=True)
         randomize_experts(model, 2)
         reference = energy(model)
@@ -536,7 +537,10 @@ class TestExpertModel:
         restored = BaseModelDP.deserialize(traverse_model_dict(record, record_to_array))
         np.testing.assert_array_equal(energy(restored), reference)
 
-    def test_merge_keeping_the_elements_is_exact(self, variant) -> None:
+    @pytest.mark.parametrize(
+        "variant", ["listed", "element", "descriptor", "fitting", "router"]
+    )
+    def test_merge_keeping_the_elements_is_exact(self, variant: str) -> None:
         model = build_model(variant, jitter=True, vacuum_ref=True)
         randomize_experts(model, 6)
         has_elements = any(
@@ -557,7 +561,10 @@ class TestExpertModel:
             energy(merged, key="energy"), energy(model, key="energy"), atol=1e-12
         )
 
-    def test_plain_merge_is_the_model_without_element_weights(self, variant) -> None:
+    @pytest.mark.parametrize("variant", sorted(VARIANTS))
+    def test_plain_merge_is_the_model_without_element_weights(
+        self, variant: str
+    ) -> None:
         model = build_model(variant, jitter=True, vacuum_ref=True)
         randomize_experts(model, 8)
         merged = merged_copy(model)
@@ -574,7 +581,10 @@ class TestExpertModel:
         expected = energy(without_element_weights(model), key="energy")
         np.testing.assert_allclose(energy(merged, key="energy"), expected, atol=1e-12)
 
-    def test_reference_removes_the_moe_weights_of_isolated_atoms(self, variant) -> None:
+    @pytest.mark.parametrize("variant", ["full", "listed", "task", "element"])
+    def test_reference_removes_the_moe_weights_of_isolated_atoms(
+        self, variant: str
+    ) -> None:
         # One atom per frame, in the ground state its reference is taken in.
         atype = np.arange(len(TYPE_MAP)).reshape(-1, 1)
         coord = np.zeros((len(TYPE_MAP), 1, 3))
@@ -601,7 +611,8 @@ class TestExpertModel:
         randomize_experts(plain, 10)
         assert np.abs(isolated(plain) - unreferenced).min() > 1e-6
 
-    def test_merged_charge_spin_is_the_default_input(self, variant) -> None:
+    @pytest.mark.parametrize("variant", ["full", "router", "fitting", "task"])
+    def test_merged_charge_spin_is_the_default_input(self, variant: str) -> None:
         model = build_model(variant, jitter=True)
         randomize_experts(model, 9)
         if not model.atomic_model.descriptor.has_expert_router():

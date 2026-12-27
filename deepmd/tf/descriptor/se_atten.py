@@ -14,10 +14,13 @@ from packaging.version import (
     Version,
 )
 
-from deepmd.dpmodel.utils.env_mat import (
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
+from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
 )
-from deepmd.dpmodel.utils.network import (
+from deepmd.dpmodel.nn.network import (
     EmbeddingNet,
     LayerNorm,
     NativeLayer,
@@ -76,9 +79,6 @@ from deepmd.tf.utils.type_embed import (
 )
 from deepmd.tf.utils.update_sel import (
     UpdateSel,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 from deepmd.utils.version import (
     check_version_compatibility,

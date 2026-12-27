@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 import pytest
 
-from deepmd.utils.spin import (
+from deepmd.dpmodel.spin import (
     Spin,
     env_protection_descriptors,
     normalize_spin_use_spin,

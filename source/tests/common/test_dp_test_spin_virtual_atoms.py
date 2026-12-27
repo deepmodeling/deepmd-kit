@@ -8,16 +8,16 @@ from types import (
 import numpy as np
 import pytest
 
+from deepmd.evaluation.metrics import (
+    compute_full_validation_spin_metrics,
+)
+from deepmd.evaluation.reduction import (
+    merge_weighted_errors,
+    weighted_average,
+)
 from deepmd.infer.model_test.ener import (
     SpinEnerTester,
     _OptionalEnerOutputs,
-)
-from deepmd.utils.eval_metrics import (
-    compute_full_validation_spin_metrics,
-)
-from deepmd.utils.weight_avg import (
-    merge_weighted_errors,
-    weighted_average,
 )
 
 pytestmark = pytest.mark.filterwarnings("error::RuntimeWarning")

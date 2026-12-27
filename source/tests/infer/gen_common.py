@@ -64,7 +64,7 @@ def reuse_pt2(src_pt2, dst_pt2, model_data, *, lower_kind="nlist"):
     """
     import numpy as np
 
-    from deepmd.pt_expt.utils.serialization import (
+    from deepmd.pt_expt.export.serialization import (
         serialize_from_file,
     )
 

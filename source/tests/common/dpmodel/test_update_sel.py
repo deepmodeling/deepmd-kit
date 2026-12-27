@@ -8,7 +8,7 @@ from unittest.mock import (
 from deepmd.dpmodel.model.base_model import (
     BaseModel,
 )
-from deepmd.dpmodel.utils.update_sel import (
+from deepmd.dpmodel.neighbor.update_sel import (
     UpdateSel,
 )
 
@@ -30,7 +30,23 @@ class TestTrain(unittest.TestCase):
         self.mock_min_nbor_dist = random.Random(GLOBAL_SEED).random()
         return super().setUp()
 
-    @patch("deepmd.dpmodel.utils.update_sel.UpdateSel.get_nbor_stat")
+    def test_parse_auto_sel(self) -> None:
+        self.assertTrue(self.update_sel.parse_auto_sel("auto"))
+        self.assertTrue(self.update_sel.parse_auto_sel("auto:12"))
+        self.assertTrue(self.update_sel.parse_auto_sel("auto:12:13"))
+        self.assertFalse(self.update_sel.parse_auto_sel([1, 2]))
+        self.assertFalse(self.update_sel.parse_auto_sel("abc:12:13"))
+
+        self.assertEqual(self.update_sel.parse_auto_sel_ratio("auto"), 1.1)
+        self.assertEqual(self.update_sel.parse_auto_sel_ratio("auto:1.2"), 1.2)
+        with self.assertRaises(RuntimeError):
+            self.update_sel.parse_auto_sel_ratio("auto:1.2:1.3")
+        with self.assertRaises(RuntimeError):
+            self.update_sel.parse_auto_sel_ratio("abc")
+        with self.assertRaises(RuntimeError):
+            self.update_sel.parse_auto_sel_ratio([1, 2, 3])
+
+    @patch("deepmd.dpmodel.neighbor.update_sel.UpdateSel.get_nbor_stat")
     def test_update_one_sel(self, sel_mock) -> None:
         sel_mock.return_value = self.mock_min_nbor_dist, [10, 20]
 
@@ -43,7 +59,7 @@ class TestTrain(unittest.TestCase):
         self.assertEqual(sel, [16, 32])
         self.assertAlmostEqual(min_nbor_dist, self.mock_min_nbor_dist)
 
-    @patch("deepmd.dpmodel.utils.update_sel.UpdateSel.get_nbor_stat")
+    @patch("deepmd.dpmodel.neighbor.update_sel.UpdateSel.get_nbor_stat")
     def test_update_sel_hybrid(self, sel_mock) -> None:
         sel_mock.return_value = self.mock_min_nbor_dist, [10, 20]
 
@@ -74,7 +90,7 @@ class TestTrain(unittest.TestCase):
         jdata = update_sel(jdata)
         self.assertEqual(jdata, expected_out)
 
-    @patch("deepmd.dpmodel.utils.update_sel.UpdateSel.get_nbor_stat")
+    @patch("deepmd.dpmodel.neighbor.update_sel.UpdateSel.get_nbor_stat")
     def test_update_sel(self, sel_mock) -> None:
         sel_mock.return_value = self.mock_min_nbor_dist, [10, 20]
 
@@ -89,7 +105,7 @@ class TestTrain(unittest.TestCase):
         jdata = update_sel(jdata)
         self.assertEqual(jdata, expected_out)
 
-    @patch("deepmd.dpmodel.utils.update_sel.UpdateSel.get_nbor_stat")
+    @patch("deepmd.dpmodel.neighbor.update_sel.UpdateSel.get_nbor_stat")
     def test_update_sel_atten_auto(self, sel_mock) -> None:
         sel_mock.return_value = self.mock_min_nbor_dist, [25]
 
@@ -116,7 +132,7 @@ class TestTrain(unittest.TestCase):
         jdata = update_sel(jdata)
         self.assertEqual(jdata, expected_out)
 
-    @patch("deepmd.dpmodel.utils.update_sel.UpdateSel.get_nbor_stat")
+    @patch("deepmd.dpmodel.neighbor.update_sel.UpdateSel.get_nbor_stat")
     def test_update_sel_atten_int(self, sel_mock) -> None:
         sel_mock.return_value = self.mock_min_nbor_dist, [25]
 

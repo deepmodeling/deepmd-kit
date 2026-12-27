@@ -3,6 +3,12 @@ from typing import (
     Any,
 )
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.tf.common import (
     make_default_mesh,
 )
@@ -32,12 +38,6 @@ from deepmd.tf.utils.type_embed import (
 )
 from deepmd.tf.utils.update_sel import (
     UpdateSel,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 from deepmd.utils.path import (
     DPPath,

@@ -4,7 +4,7 @@ DeePMD-kit Node.js package to infer Deep Potential models.
 
 ## Installation
 
-### Install form npm
+### Install from npm
 
 [![Version](https://img.shields.io/npm/v/deepmd-kit.svg)](https://npmjs.com/package/deepmd-kit)
 [![Downloads](https://img.shields.io/npm/dt/deepmd-kit.svg)](https://npmjs.com/package/deepmd-kit)
@@ -17,33 +17,32 @@ npm i -g deepmd-kit
 
 ### Build from source
 
-Firstly, install [Node.js](https://nodejs.org/), [SWIG](https://www.swig.org) (v4.1.0 for Node.js v12-v18 support), and [node-gyp](https://github.com/nodejs/node-gyp) globally.
+Install [Node.js](https://nodejs.org/), [SWIG](https://www.swig.org) with support for your Node.js version, and [node-gyp](https://github.com/nodejs/node-gyp). Set `NODEJS_INCLUDE_DIRS` to the directory containing `node.h`. Set `CMAKE_CXX_STANDARD` if the Node.js headers require a newer C++ standard than the configured build.
 
-When using CMake to build DeePMD-kit, set argument `BUILD_NODEJS_IF=ON` and `NODEJS_INCLUDE_DIRS=/path/to/nodejs/include` (the path to the include directory of Node.js):
+From the repository root, add the Node.js interface to a configured DeePMD-kit C++ build. This example uses `build` as the build directory and `deepmd_root` as the SDK installation prefix.
 
 ```sh
-cmake -D BUILD_NODEJS_IF=ON \
-    -D NODEJS_INCLUDE_DIRS=/path/to/nodejs/include \
-    .. # and other arguments
-make
-make install
+cmake -S source -B build -DBUILD_NODEJS_IF=ON \
+    -DNODEJS_INCLUDE_DIRS=/path/to/node/include/node
+cmake --build build
+cmake --install build --component sdk --prefix "$deepmd_root"
 ```
 
-After installing DeePMD-kit, two files, `bind.gyp` and `deepmdJAVASCRIPT_wrap.cxx` will be generated in `source/nodejs`.
+To use an existing C API installation, pass `-DDEEPMD_C_ROOT=/path/to/prefix` when configuring the build. The Node.js package uses that installation's headers and library.
 
-Go to this directory, and install the package globally:
+The generated npm package is in `build/nodejs/package`. To work in `source/nodejs` instead, copy `binding.gyp` and `deepmdJAVASCRIPT_wrap.cxx` from the generated package into that directory. Run the following commands in the chosen package directory.
 
 ```sh
-cd $deepmd_source_dir/source/nodejs
-npm i
+npm install
 npm link
 ```
 
 ## Simple usage
 
-See [tests/test_deeppot.js](tests/test_deeppot.js) for an simple example.
+In your application directory, run `npm link deepmd-kit` and load the package.
 
-```sh
-cd tests
-node test_deeppot.js
+```js
+const deepmd = require("deepmd-kit");
 ```
+
+The example in `source/nodejs/tests/test_deeppot.js` uses the TensorFlow backend to evaluate a water molecule.

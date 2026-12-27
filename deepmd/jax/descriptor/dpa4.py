@@ -28,14 +28,14 @@ from deepmd.dpmodel.descriptor.dpa4_nn.so2 import SO2Linear as SO2LinearDP
 from deepmd.dpmodel.descriptor.dpa4_nn.wignerd import (
     WignerDCalculator as WignerDCalculatorDP,
 )
-from deepmd.dpmodel.train.inference import (
-    infer_amp_enabled,
-)
-from deepmd.dpmodel.utils.expert_route import (
+from deepmd.dpmodel.nn.expert_route import (
     reject_moe,
 )
-from deepmd.dpmodel.utils.network import (
+from deepmd.dpmodel.nn.network import (
     softplus_t,
+)
+from deepmd.dpmodel.train.inference import (
+    infer_amp_enabled,
 )
 from deepmd.jax.common import (
     ArrayAPIVariable,
@@ -58,6 +58,9 @@ from deepmd.jax.utils.network import (
 )
 from deepmd.jax.utils.precision import (
     autocast_matmul,
+)
+from deepmd.jax.utils.update_sel import (
+    UpdateSel,
 )
 
 
@@ -383,6 +386,8 @@ register_dpmodel_mapping(
 @BaseDescriptor.register("dpa4")
 @flax_module
 class DescrptDPA4(DescrptDPA4DP):
+    _update_sel_cls = UpdateSel
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         from deepmd.dpmodel.descriptor.dpa4 import (
             reject_pt_expt_only_dpa4_options,

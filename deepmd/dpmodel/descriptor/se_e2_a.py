@@ -11,6 +11,9 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.dpmodel import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
@@ -24,30 +27,33 @@ from deepmd.dpmodel.common import (
     to_numpy_array,
     to_numpy_dtype,
 )
-from deepmd.dpmodel.utils import (
-    EmbeddingNet,
-    EnvMat,
-    NetworkCollection,
-    PairExcludeMask,
+from deepmd.dpmodel.compression.tables import (
+    DPTabulate,
+)
+from deepmd.dpmodel.compression.tabulate import (
     tabulate_fusion,
 )
-from deepmd.dpmodel.utils.env_mat_stat import (
-    EnvMatStatSe,
+from deepmd.dpmodel.neighbor.env_mat import (
+    EnvMat,
 )
-from deepmd.dpmodel.utils.seed import (
-    child_seed,
+from deepmd.dpmodel.neighbor.exclusions import (
+    PairExcludeMask,
 )
-from deepmd.dpmodel.utils.update_sel import (
+from deepmd.dpmodel.neighbor.update_sel import (
     UpdateSel,
 )
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
+from deepmd.dpmodel.nn.network import (
+    EmbeddingNet,
+    NetworkCollection,
+)
+from deepmd.dpmodel.nn.seed import (
+    child_seed,
+)
+from deepmd.dpmodel.stats.env_mat import (
+    EnvMatStatSe,
 )
 from deepmd.utils.path import (
     DPPath,
-)
-from deepmd.utils.tabulate_math import (
-    DPTabulate,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
@@ -376,7 +382,7 @@ class DescrptSeA(NativeOP, BaseDescriptor):
     def cal_g(
         self,
         ss: Array,
-        embedding_idx: int,
+        embedding_idx: tuple[int, ...],
     ) -> Array:
         xp = array_api_compat.array_namespace(ss)
         nf_times_nloc, nnei = ss.shape[0:2]
@@ -477,14 +483,6 @@ class DescrptSeA(NativeOP, BaseDescriptor):
         )
         return xp.sum(em[:, :, :, None] * values[:, :, None, :], axis=1)
 
-    def _add_to_slice(self, array: Array, start: int, end: int, value: Array) -> Array:
-        """Return ``array`` with ``value`` added to ``array[start:end]``."""
-        xp = array_api_compat.array_namespace(array, value)
-        return xp.concat(
-            [array[:start], array[start:end] + value, array[end:]],
-            axis=0,
-        )
-
     def reinit_exclude(
         self,
         exclude_types: list[tuple[int, int]] = [],
@@ -536,7 +534,7 @@ class DescrptSeA(NativeOP, BaseDescriptor):
         xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)
         input_dtype = coord_ext.dtype
         # nf x nloc x nnei x 4
-        rr, diff, ww = self.env_mat.call(
+        rr, _, ww = self.env_mat.call(
             coord_ext,
             atype_ext,
             nlist,
@@ -544,166 +542,71 @@ class DescrptSeA(NativeOP, BaseDescriptor):
             self.dstd[...],
         )
         nf, nloc, nnei, _ = rr.shape
-        sec = self.sel_cumsum
-
         ng = self.neuron[-1]
-        exclude_mask = self.emask.build_type_exclude_mask(nlist, atype_ext)
-        if self.compress:
-            gr = self._call_compressed(rr, atype_ext, nlist, exclude_mask)
-            gr = xp.astype(gr, input_dtype)
-            gr = xp.reshape(gr, (nf, nloc, ng, 4))
-            gr /= self.nnei
-            gr1 = gr[:, :, : self.axis_neuron, :]
-            grrg = xp.sum(gr[:, :, :, None, :] * gr1[:, :, None, :, :], axis=4)
-            grrg = xp.reshape(grrg, (nf, nloc, ng * self.axis_neuron))
-            return grrg, gr[..., 1:], None, None, ww
-
-        gr = xp.zeros(
-            [nf * nloc, ng, 4],
-            dtype=input_dtype,
-            device=array_api_compat.device(coord_ext),
-        )
-        # merge nf and nloc axis, so for type_one_side == False,
-        # we don't require atype is the same in all frames
-        exclude_mask = xp.reshape(exclude_mask, (nf * nloc, nnei))
-        rr = xp.reshape(rr, (nf * nloc, nnei, 4))
-        rr = xp.astype(rr, self.dstd.dtype)
-
+        # Each row represents a center, including when the type order differs
+        # between frames. Neighbor columns are already grouped by species.
+        keep = self.emask.build_type_exclude_mask(nlist, atype_ext)
+        rr = rr * xp.astype(keep[..., None], rr.dtype)
+        rr = xp.reshape(xp.astype(rr, self.dstd.dtype), (nf * nloc, nnei, 4))
         if self.type_one_side:
-            for tt in range(self.ntypes):
-                mm = exclude_mask[:, sec[tt] : sec[tt + 1]]
-                tr = rr[:, sec[tt] : sec[tt + 1], :]
-                tr = tr * xp.astype(mm[:, :, None], tr.dtype)
-                ss = tr[..., 0:1]
-                gg = self.cal_g(ss, (tt,))
-                gr += xp.sum(gg[:, :, :, None] * tr[:, :, None, :], axis=1)
+            gr = self._project(rr, None)
         else:
-            # Sort atoms by center type so each type forms a contiguous block.
-            # Slice indexing (arr[s:e]) is array-api compatible and lets us
-            # run cal_g only on atoms of the matching center type, keeping the
-            # same O(nf*nloc) total embedding cost as the original numpy code.
-            atype_loc = xp.reshape(atype_ext[:, :nloc], (nf * nloc,))
-            sort_idx = xp.argsort(atype_loc)
-            unsort_idx = xp.argsort(sort_idx)
-            rr_s = xp.take(rr, sort_idx, axis=0)
-            mask_s = xp.take(exclude_mask, sort_idx, axis=0)
-            dev = array_api_compat.device(coord_ext)
-            gr_s = xp.zeros([nf * nloc, ng, 4], dtype=input_dtype, device=dev)
-            # Per-type boundaries in sorted order
-            type_ends = []
-            offset = 0
-            for ti in range(self.ntypes):
-                offset += int(xp.sum(xp.astype(atype_loc == ti, xp.int32)))
-                type_ends.append(offset)
-            type_starts = [0, *type_ends[:-1]]
-            for ti in range(self.ntypes):
-                s, e = type_starts[ti], type_ends[ti]
-                if s == e:
-                    continue
-                for tt in range(self.ntypes):
-                    mm = mask_s[s:e, sec[tt] : sec[tt + 1]]
-                    tr = rr_s[s:e, sec[tt] : sec[tt + 1], :]
-                    tr = tr * xp.astype(mm[:, :, None], tr.dtype)
-                    ss = tr[..., 0:1]
-                    gg = self.cal_g(ss, (ti, tt))
-                    gr_s = self._add_to_slice(
-                        gr_s,
-                        s,
-                        e,
-                        xp.sum(gg[:, :, :, None] * tr[:, :, None, :], axis=1),
-                    )
-            gr = xp.take(gr_s, unsort_idx, axis=0)
-        gr = xp.reshape(gr, (nf, nloc, ng, 4))
-        # nf x nloc x ng x 4
+            centers = xp.reshape(atype_ext[:, :nloc], (nf * nloc,))
+            gr = self._project_by_center(rr, centers)
+        gr = xp.reshape(xp.astype(gr, input_dtype), (nf, nloc, ng, 4))
         gr /= self.nnei
+        # Contract the four environment components to form the invariant
+        # descriptor, retaining the spatial components for the rotation matrix.
         gr1 = gr[:, :, : self.axis_neuron, :]
-        # nf x nloc x ng x ng1
         grrg = xp.sum(gr[:, :, :, None, :] * gr1[:, :, None, :, :], axis=4)
-        # nf x nloc x (ng x ng1)
         grrg = xp.reshape(grrg, (nf, nloc, ng * self.axis_neuron))
         return grrg, gr[..., 1:], None, None, ww
 
-    def _call_compressed(
-        self,
-        rr: Array,
-        atype_ext: Array,
-        nlist: Array,
-        exclude_mask: Array,
-    ) -> Array:
-        """Compressed forward path for the SE-A descriptor."""
-        xp = array_api_compat.array_namespace(rr, atype_ext, nlist)
-        nf, nloc, nnei, _ = rr.shape
-        sec = self.sel_cumsum
-        ng = self.neuron[-1]
-        nfnl = nf * nloc
+    def _project_by_center(self, rr: Array, centers: Array) -> Array:
+        """Select the embedding for each center without reading device counts."""
+        xp = array_api_compat.array_namespace(rr)
         gr = xp.zeros(
-            [nfnl, 4, ng],
+            (rr.shape[0], self.neuron[-1], 4),
             dtype=rr.dtype,
             device=array_api_compat.device(rr),
         )
-        exclude_mask = xp.reshape(exclude_mask, (nfnl, nnei))
-        rr = xp.reshape(rr, (nfnl, nnei, 4))
-        rr = xp.astype(rr, self.dstd.dtype)
+        for ti in range(self.ntypes):
+            if isinstance(rr, np.ndarray):
+                # Host arrays can select just the matching rows for each net.
+                rows = np.flatnonzero(centers == ti)
+                if rows.size:
+                    gr[rows] = self._project(rr[rows], ti)
+            else:
+                # Compiled arrays require a fixed row axis even for an absent
+                # species. Each center contributes through exactly one network.
+                gr = xp.where((centers == ti)[:, None, None], self._project(rr, ti), gr)
+        return gr
 
-        if self.type_one_side:
-            for embedding_idx, (compress_data_ii, compress_info_ii) in enumerate(
-                zip(self.compress_data, self.compress_info, strict=True)
-            ):
-                if array_api_compat.size(compress_data_ii) == 0:
+    def _project(self, rr: Array, center: int | None) -> Array:
+        """Accumulate G^T R over neighbor species for a fixed center network."""
+        xp = array_api_compat.array_namespace(rr)
+        ng = self.neuron[-1]
+        gr = xp.zeros(
+            (rr.shape[0], ng, 4), dtype=rr.dtype, device=array_api_compat.device(rr)
+        )
+        sec = self.sel_cumsum
+        for tt in range(self.ntypes):
+            tr = rr[:, sec[tt] : sec[tt + 1], :]
+            ss = tr[..., :1]
+            if self.compress:
+                idx = tt if center is None else tt * self.ntypes + center
+                table = self.compress_data[idx]
+                if array_api_compat.size(table) == 0:
                     continue
-                mm = exclude_mask[:, sec[embedding_idx] : sec[embedding_idx + 1]]
-                rr_i = rr[:, sec[embedding_idx] : sec[embedding_idx + 1], :]
-                rr_i = rr_i * xp.astype(mm[:, :, None], rr_i.dtype)
-                ss = rr_i[:, :, :1]
-                gr += self._tabulate_fusion_se_a(
-                    compress_data_ii,
-                    compress_info_ii,
-                    ss,
-                    rr_i,
-                    ng,
+                value = self._tabulate_fusion_se_a(
+                    table, self.compress_info[idx], ss, tr, ng
                 )
-        else:
-            atype_loc = xp.reshape(atype_ext[:, :nloc], (nfnl,))
-            sort_idx = xp.argsort(atype_loc)
-            unsort_idx = xp.argsort(sort_idx)
-            rr_s = xp.take(rr, sort_idx, axis=0)
-            mask_s = xp.take(exclude_mask, sort_idx, axis=0)
-            dev = array_api_compat.device(rr)
-            gr_s = xp.zeros([nfnl, 4, ng], dtype=rr.dtype, device=dev)
-            type_ends = []
-            offset = 0
-            for ti in range(self.ntypes):
-                offset += int(xp.sum(xp.astype(atype_loc == ti, xp.int32)))
-                type_ends.append(offset)
-            type_starts = [0, *type_ends[:-1]]
-            for ti in range(self.ntypes):
-                s, e = type_starts[ti], type_ends[ti]
-                if s == e:
-                    continue
-                for tt in range(self.ntypes):
-                    embedding_idx = tt * self.ntypes + ti
-                    compress_data_ii = self.compress_data[embedding_idx]
-                    if array_api_compat.size(compress_data_ii) == 0:
-                        continue
-                    compress_info_ii = self.compress_info[embedding_idx]
-                    mm = mask_s[s:e, sec[tt] : sec[tt + 1]]
-                    rr_i = rr_s[s:e, sec[tt] : sec[tt + 1], :]
-                    rr_i = rr_i * xp.astype(mm[:, :, None], rr_i.dtype)
-                    ss = rr_i[:, :, :1]
-                    gr_s = self._add_to_slice(
-                        gr_s,
-                        s,
-                        e,
-                        self._tabulate_fusion_se_a(
-                            compress_data_ii,
-                            compress_info_ii,
-                            ss,
-                            rr_i,
-                            ng,
-                        ),
-                    )
-            gr = xp.take(gr_s, unsort_idx, axis=0)
-        return xp.permute_dims(gr, (0, 2, 1))
+                gr += xp.matrix_transpose(value)
+            else:
+                key = (tt,) if center is None else (center, tt)
+                gg = self.cal_g(ss, key)
+                gr += xp.matmul(xp.matrix_transpose(gg), tr)
+        return gr
 
     def serialize(self) -> dict:
         """Serialize the descriptor to dict."""

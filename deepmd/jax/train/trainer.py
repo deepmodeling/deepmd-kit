@@ -4,9 +4,6 @@
 
 import functools
 import logging
-import os
-import platform
-import shutil
 import time
 from collections.abc import (
     Callable,
@@ -29,34 +26,71 @@ from typing import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.utils.exclude_mask import (
+    from deepmd.dpmodel.neighbor.exclusions import (
         PairExcludeMask,
     )
 
 import numpy as np
 import orbax.checkpoint as ocp
 
-from deepmd.dpmodel.loss.ener import (
-    EnergyLoss,
+from deepmd.config.multi_task import (
+    get_case_embd_config,
 )
-from deepmd.dpmodel.loss.ener_spin import (
+from deepmd.data.fields import (
+    DataRequirementItem,
+    has_data_requirement,
+)
+from deepmd.data.progress import (
+    DATA_PROGRESS_CHECKPOINT_KEY,
+    collect_training_data_progress,
+    prepare_training_data_schedule,
+    restore_training_data_progress,
+)
+from deepmd.data.stat_file import (
+    StatFileSpec,
+    open_stat_file,
+    stat_file_specs_by_task,
+)
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
+from deepmd.dpmodel.batch import (
+    split_batch,
+)
+from deepmd.dpmodel.loss import (
+    EnergyLoss,
     EnergySpinLoss,
+)
+from deepmd.dpmodel.loss.factory import (
+    build_losses,
 )
 from deepmd.dpmodel.loss.loss import (
     Loss,
 )
-from deepmd.dpmodel.loss.property import (
-    PropertyLoss,
-)
 from deepmd.dpmodel.model.transform_output import (
     communicate_extended_output,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+)
+from deepmd.dpmodel.neighbor.nlist import (
+    build_neighbor_list,
+    extend_coord_with_ghosts,
+)
+from deepmd.dpmodel.neighbor.region import (
+    normalize_coord,
+)
+from deepmd.dpmodel.sharing import (
+    sanitize_shared_links,
+)
+from deepmd.dpmodel.stats.samples import (
+    make_stat_sampler,
 )
 from deepmd.dpmodel.train import (
     DEFAULT_TASK_KEY,
     AbstractTrainer,
     RankContext,
     TrainerConfig,
-    TrainingMetricAccumulator,
     TrainingTask,
     TrainingTaskCollection,
     TrainStepResult,
@@ -65,53 +99,37 @@ from deepmd.dpmodel.train import (
     change_model_out_bias_by_task,
     resolve_step_schedule,
 )
+from deepmd.dpmodel.train.checkpoint import (
+    checkpoint_files,
+)
 from deepmd.dpmodel.train.data import (
     register_task_data,
     validation_batch_counts,
 )
-from deepmd.dpmodel.train.data_progress import (
-    DATA_PROGRESS_CHECKPOINT_KEY,
-    collect_training_data_progress,
-    preserve_training_data_progress,
-    restore_training_data_progress,
-)
 from deepmd.dpmodel.train.ema import (
     get_ema_checkpoint_prefix,
-    get_ema_validation_log_path,
 )
 from deepmd.dpmodel.train.entrypoint import (
     validate_training_backend,
+)
+from deepmd.dpmodel.train.finetune import (
+    finetune_sharing,
+    warn_configuration_mismatch_during_finetune,
 )
 from deepmd.dpmodel.train.inference import (
     infer_env_defaults,
     scoped_env_defaults,
 )
+from deepmd.dpmodel.train.learning_rate import (
+    BaseLR,
+    make_learning_rate_schedule,
+)
 from deepmd.dpmodel.train.trainer import (
     run_on_chief,
 )
 from deepmd.dpmodel.train.validation import (
+    build_full_validators,
     resolve_best_checkpoint_dir,
-)
-from deepmd.dpmodel.utils.batch import (
-    normalize_batch,
-)
-from deepmd.dpmodel.utils.learning_rate import (
-    BaseLR,
-    make_learning_rate_schedule,
-)
-from deepmd.dpmodel.utils.multi_task import (
-    get_case_embd_config,
-    sanitize_shared_links,
-)
-from deepmd.dpmodel.utils.neighbor_graph import (
-    NeighborGraph,
-)
-from deepmd.dpmodel.utils.nlist import (
-    build_neighbor_list,
-    extend_coord_with_ghosts,
-)
-from deepmd.dpmodel.utils.region import (
-    normalize_coord,
 )
 from deepmd.jax.common import (
     as_pure,
@@ -145,6 +163,7 @@ from deepmd.jax.train.parameter_activity import (
 )
 from deepmd.jax.utils.checkpoint_state import (
     pack_checkpoint_state,
+    read_checkpoint_state,
     restore_checkpoint_state,
 )
 from deepmd.jax.utils.finetune import (
@@ -161,35 +180,37 @@ from deepmd.jax.utils.precision import (
     MatmulPrecisionPolicy,
 )
 from deepmd.jax.utils.serialization import (
+    _set_model_min_nbor_dist_from_data,
+    read_training_metadata,
     resolve_checkpoint_path,
+    restore_checkpoint_models,
     serialize_from_file,
-)
-from deepmd.utils.argcheck import (
-    resolve_full_validation_start_step,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
-    has_data_requirement,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
-)
-from deepmd.utils.finetune import (
-    warn_configuration_mismatch_during_finetune,
-)
-from deepmd.utils.loss import (
-    validate_loss_backend,
-)
-from deepmd.utils.model_stat import (
-    make_stat_input,
-)
-from deepmd.utils.stat_file import (
-    StatFileSpec,
-    open_stat_file,
-    stat_file_specs_by_task,
 )
 
 log = logging.getLogger(__name__)
+
+
+def validate_jax_config(config: Mapping[str, Any]) -> None:
+    """Reject requests for training modes unavailable in the JAX runtime."""
+    training = config.get("training", {})
+    validate_training_backend(training, "jax", optimizer=config.get("optimizer"))
+    if (config.get("nvnmd") or {}).get("enable"):
+        raise NotImplementedError("JAX training does not support NVNMD.")
+    if (config.get("validating") or {}).get("compiled_infer"):
+        raise NotImplementedError(
+            "JAX training does not support validating.compiled_infer."
+        )
+    model = config.get("model", {})
+    for params in model.get("model_dict", {"Default": model}).values():
+        if params.get("modifier") is not None:
+            raise NotImplementedError("JAX training does not support model.modifier.")
+    for key in ("profiling", "enable_profiler", "tensorboard", "enable_compile"):
+        if training.get(key):
+            raise NotImplementedError(f"JAX training does not support training.{key}.")
+    if training.get("neighbor_graph_method", "auto") != "auto":
+        raise NotImplementedError(
+            "JAX training requires training.neighbor_graph_method='auto'."
+        )
 
 
 class PreparedBatch(NamedTuple):
@@ -205,27 +226,29 @@ class DPTrainer(AbstractTrainer):
     def __init__(
         self,
         jdata: dict,
-        init_model: str | None = None,
+        init_model: str | dict[str, Any] | None = None,
         restart: str | None = None,
-        finetune_model: str | None = None,
+        finetune_model: str | dict[str, Any] | None = None,
         finetune_links: dict[str, Any] | None = None,
         shared_links: dict[str, Any] | None = None,
     ) -> None:
         """Initialize the trainer from input data and optional checkpoints."""
-        if finetune_model is not None and (
-            init_model is not None or restart is not None
-        ):
+        sources = (init_model, restart, finetune_model)
+        if sum(source is not None for source in sources) > 1:
             raise ValueError(
-                "finetune_model cannot be combined with init_model or restart."
+                "Choose only one of init_model, restart and finetune_model."
             )
-        self.init_model = init_model
-        self.restart = restart
+        if finetune_model is not None and finetune_links is None:
+            raise ValueError("JAX fine-tuning requires a source task for each model.")
+        self.initializing = init_model is not None
+        self.restart = resolve_checkpoint_path(restart) if restart is not None else None
+        self._training_metadata: dict[str, Any] = {}
         self.finetune_model = finetune_model
         self.finetune_links = finetune_links
         self.shared_links = shared_links
         self.restart_training = restart is not None
         self.training_param = jdata["training"]
-        validate_training_backend(self.training_param, "jax")
+        validate_jax_config(jdata)
         self.optimizer_params = deepcopy(jdata.get("optimizer", {"type": "Adam"}))
         self._portable_training: dict[str, Any] | None = None
         self.validating_param = jdata.get("validating", {}) or {}
@@ -266,77 +289,30 @@ class DPTrainer(AbstractTrainer):
         )
 
         with scoped_env_defaults(infer_env_defaults(self.validating_param)):
-            if init_model is not None or restart is not None:
-                checkpoint_path = init_model if init_model is not None else restart
-                assert checkpoint_path is not None
-                checkpoint_data = serialize_from_file(
-                    checkpoint_path, training=restart is not None
-                )
-                checkpoint_multi_task = (
-                    "model_dict" in checkpoint_data["model_def_script"]
-                )
-                if checkpoint_multi_task != self.multi_task:
-                    raise ValueError(
-                        "JAX init/restart checkpoint task layout does not match input config."
-                    )
-                checkpoint_keys = list(
-                    checkpoint_data["model_def_script"].get(
-                        "model_dict", {DEFAULT_TASK_KEY: None}
-                    )
-                )
-                if checkpoint_keys != self.model_keys:
-                    raise ValueError(
-                        "JAX init/restart checkpoint task keys do not match input config."
-                    )
-                source_models = self._deserialize_models(checkpoint_data)
-                if init_model is not None:
-                    self.models = {
-                        key: self._copy_initial_model_state(
-                            get_model(deepcopy(self.model_params_by_task[key])),
-                            source_models[key],
-                        )
-                        for key in self.model_keys
-                    }
-                else:
-                    self.models = source_models
-                    self._restore_model_state(checkpoint_path)
-                if restart is not None:
-                    self._portable_training = checkpoint_data.get("training")
-                    if self._portable_training is not None:
-                        self.shared_links = self._portable_training.get(
-                            "shared_links", self.shared_links
-                        )
-                        self._adopt_checkpoint_optimizer(
-                            self._portable_training.get("optimizer", {}).get(
-                                "config", self.optimizer_params
-                            )
-                        )
-                    self.model_def_script = checkpoint_data["model_def_script"]
-                    self.model_params_by_task = self._model_params_by_task(
-                        self.model_def_script
-                    )
-                    self.start_step = int(
-                        checkpoint_data.get("model_def_script", {}).get(
-                            "current_step",
-                            checkpoint_data.get("@variables", {}).get(
-                                "current_step", 0
-                            ),
-                        )
-                    )
-                    if self._portable_training is not None:
-                        self.start_step = int(self._portable_training["step"])
+            if self.restart is not None:
+                self._load_restart(self.restart)
             else:
                 self.models = {
-                    model_key: get_model(deepcopy(self.model_params_by_task[model_key]))
-                    for model_key in self.model_keys
+                    key: get_model(deepcopy(self.model_params_by_task[key]))
+                    for key in self.model_keys
                 }
-                if self.multi_task:
-                    do_case_embd, case_indices = get_case_embd_config(
-                        self.model_def_script
+                if init_model is not None:
+                    source = (
+                        init_model
+                        if isinstance(init_model, dict)
+                        else serialize_from_file(init_model, training=False)
                     )
-                    if do_case_embd:
-                        for key, model in self.models.items():
-                            model.set_case_embd(case_indices[key])
+                    self._check_layout(source["model_def_script"])
+                    for key, model in self._deserialize_models(source).items():
+                        self._copy_initial_model_state(self.models[key], model)
+                elif self.multi_task:
+                    _, case_indices = get_case_embd_config(
+                        self.model_def_script,
+                        finetune_links=self.finetune_links,
+                        shared_links=self.shared_links,
+                    )
+                    for key, index in case_indices.items():
+                        self.models[key].set_case_embd(index)
             self.matmul_precision = MatmulPrecisionPolicy(enable_tf32=self.enable_tf32)
         self.model = self.models if self.multi_task else self.models[DEFAULT_TASK_KEY]
         self.distributed = DistributedTraining(
@@ -346,7 +322,7 @@ class DPTrainer(AbstractTrainer):
         learning_rate_param = jdata["learning_rate"]
         self.learning_rate_params = deepcopy(learning_rate_param)
         self.lr = self._get_lr_and_coef(learning_rate_param) if self.num_steps else None
-        self.losses = self._build_losses(jdata, learning_rate_param)
+        self.losses = build_losses(jdata, self.models, backend="jax")
         self.data_requirements_by_task = {
             model_key: list(self.losses[model_key].label_requirement)
             for model_key in self.model_keys
@@ -354,6 +330,16 @@ class DPTrainer(AbstractTrainer):
         self.pair_filter_enabled_by_task: dict[str, bool] = {}
         self.training_data_by_task: dict[str, Any] = {}
         for model_key, requirements in self.data_requirements_by_task.items():
+            loss = self.losses[model_key]
+            if (
+                self.models[model_key].uses_full_neighbor_list()
+                and isinstance(loss, EnergyLoss)
+                and not loss.supports_ragged_batches
+            ):
+                raise NotImplementedError(
+                    f"JAX graph training for task {model_key!r} does not support "
+                    "Hessian or generalized-force supervision."
+                )
             # Hessians are expensive and are only exposed by models whose task
             # loss requests the corresponding label. Enable each multi-task
             # branch independently so unrelated branches keep normal outputs.
@@ -371,26 +357,8 @@ class DPTrainer(AbstractTrainer):
         self.valid_numb_batch_by_task = validation_batch_counts(
             self.training_param, self.model_keys
         )
-        self.valid_numb_batch = (
-            self.valid_numb_batch_by_task
-            if self.multi_task
-            else self.valid_numb_batch_by_task[DEFAULT_TASK_KEY]
-        )
 
         tr_data = self.training_param
-        self.disp_file = tr_data.get("disp_file", "lcurve.out")
-        self.disp_freq = tr_data.get("disp_freq", 1000)
-        self.save_freq = tr_data.get("save_freq", 1000)
-        self.save_ckpt = tr_data.get("save_ckpt", "model.ckpt")
-        self.display_in_training = tr_data.get("disp_training", True)
-        self.timing_in_training = tr_data.get("time_training", True)
-        self.profiling = tr_data.get("profiling", False)
-        self.profiling_file = tr_data.get("profiling_file", "timeline.json")
-        self.enable_profiler = tr_data.get("enable_profiler", False)
-        self.tensorboard = tr_data.get("tensorboard", False)
-        self.tensorboard_log_dir = tr_data.get("tensorboard_log_dir", "log")
-        self.tensorboard_freq = tr_data.get("tensorboard_freq", 1)
-        self.mixed_prec = tr_data.get("mixed_precision", None)
         self.change_bias_after_training = bool(
             tr_data.get("change_bias_after_training", False)
         )
@@ -411,7 +379,7 @@ class DPTrainer(AbstractTrainer):
         self.optimizer: nnx.Optimizer | None = None
         self._active_parameters: dict[str, Any] = {}
         self._train_step_impls: dict[str, Any] = {}
-        self._loss_fn_more_loss: dict[str, Any] = {}
+        self._validation_step_impls: dict[str, Any] = {}
         self._sample_funcs: dict[str, Any] = {}
         self.model_prob: np.ndarray | None = None
         self.full_validator: Any | None = None
@@ -426,16 +394,6 @@ class DPTrainer(AbstractTrainer):
             rank_context=RankContext(
                 rank=int(jax.process_index()),
                 world_size=int(jax.process_count()),
-            ),
-            metric_accumulator=(
-                TrainingMetricAccumulator(
-                    {
-                        key: loss.training_metric_names
-                        for key, loss in self.losses.items()
-                    }
-                )
-                if tr_data.get("disp_avg", False)
-                else None
             ),
         )
 
@@ -461,68 +419,88 @@ class DPTrainer(AbstractTrainer):
         model_params: dict[str, Any],
     ) -> dict[str, dict[str, Any]]:
         if "model_dict" in model_params:
-            return {
-                model_key: model_params["model_dict"][model_key]
-                for model_key in model_params["model_dict"]
-            }
+            return model_params["model_dict"]
         return {DEFAULT_TASK_KEY: model_params}
 
     @staticmethod
     def _deserialize_models(model_data: dict[str, Any]) -> dict[str, BaseModel]:
-        if "model_dict" in model_data["model_def_script"]:
-            models = {
-                model_key: BaseModel.deserialize(
-                    model_data["model"]["model_dict"][model_key]
-                )
-                for model_key in model_data["model_def_script"]["model_dict"]
-            }
-            params = model_data["model_def_script"]["model_dict"]
-        else:
-            models = {DEFAULT_TASK_KEY: BaseModel.deserialize(model_data["model"])}
-            params = {DEFAULT_TASK_KEY: model_data["model_def_script"]}
-        for key, model in models.items():
-            minimum = params[key].get("_min_nbor_dist")
-            if key == DEFAULT_TASK_KEY:
-                minimum = model_data.get("min_nbor_dist", minimum)
-            if minimum is not None:
-                model.min_nbor_dist = float(minimum)
+        script = model_data["model_def_script"]
+        if "model_dict" not in script:
+            model = BaseModel.deserialize(model_data["model"])
+            _set_model_min_nbor_dist_from_data(model, model_data)
+            return {DEFAULT_TASK_KEY: model}
+
+        models = {}
+        for key, params in script["model_dict"].items():
+            model = BaseModel.deserialize(model_data["model"]["model_dict"][key])
+            _set_model_min_nbor_dist_from_data(model, {"model_def_script": params})
+            models[key] = model
         return models
 
-    def _restore_model_state(self, checkpoint_path: str) -> None:
-        """Preserve native runtime variables, including random rotation state."""
-        state_path = resolve_checkpoint_path(checkpoint_path) / "state"
-        if not state_path.is_dir():
-            return
-        model_states = {key: nnx.state(model) for key, model in self.models.items()}
-        target = (
-            {
-                "models": {
-                    key: to_pure_dict(state) for key, state in model_states.items()
-                }
-            }
-            if self.multi_task
-            else to_pure_dict(model_states[DEFAULT_TASK_KEY])
-        )
-        with ocp.Checkpointer(ocp.StandardCheckpointHandler()) as checkpointer:
-            restored = checkpointer.restore(
-                state_path.absolute(),
-                args=ocp.args.StandardRestore(pack_checkpoint_state(target)),
+    def _check_layout(self, script: dict[str, Any]) -> None:
+        """Check task identities before applying a checkpoint."""
+        if self.multi_task != ("model_dict" in script):
+            raise ValueError(
+                "JAX init/restart checkpoint task layout does not match input config."
             )
-        restored = restore_checkpoint_state(restored, target)
-        restored_models = (
-            restored["models"] if self.multi_task else {DEFAULT_TASK_KEY: restored}
-        )
-        for key, state in model_states.items():
-            replace_by_pure_dict(state, restored_models[key])
-            nnx.update(self.models[key], state)
-        metadata_path = state_path.parent / "training_metadata"
-        if self.restart is not None and metadata_path.is_dir():
-            with ocp.Checkpointer(ocp.JsonCheckpointHandler()) as checkpointer:
-                metadata = checkpointer.restore(
-                    metadata_path.absolute(), args=ocp.args.JsonRestore()
+        if list(self._model_params_by_task(script)) != self.model_keys:
+            raise ValueError(
+                "JAX init/restart checkpoint task keys do not match input config."
+            )
+
+    def _load_restart(self, path: Path) -> None:
+        """Restore native runtime variables or import a portable training record."""
+        if path.suffix == ".jax":
+            if (path / "training_state").is_dir():
+                self._training_metadata = read_training_metadata(path)
+            elif (path / "portable_training_state").is_dir():
+                self._portable_training = read_checkpoint_state(
+                    path / "portable_training_state"
                 )
-            self._adopt_checkpoint_optimizer(metadata["optimizer"])
-            self.shared_links = metadata.get("shared_links", self.shared_links)
+            else:
+                raise ValueError(
+                    f"Cannot restart from {path}: missing training state. "
+                    "Use --init-model to initialize weights."
+                )
+            script, self.models = restore_checkpoint_models(path)
+        else:
+            data = serialize_from_file(str(path), training=True)
+            if "training" not in data:
+                raise ValueError(
+                    f"Cannot restart from {path}: missing training state. "
+                    "Use --init-model to initialize weights."
+                )
+            script = data["model_def_script"]
+            self.models = self._deserialize_models(data)
+            self._portable_training = data["training"]
+        self._check_layout(script)
+        for key, params in self.model_params_by_task.items():
+            requested = params.get("type_map")
+            saved = self.models[key].get_type_map()
+            if requested is not None and requested != saved:
+                raise ValueError(
+                    f"Cannot restart {path} for task {key!r} with type_map "
+                    f"{requested}. The checkpoint requires the ordered type_map {saved}."
+                )
+        self.model_def_script = script
+        self.model_params_by_task = self._model_params_by_task(script)
+        if self._portable_training is not None:
+            metadata = self._portable_training
+            self.start_step = int(metadata["step"])
+            optimizer = metadata.get("optimizer", {}).get("config")
+            if optimizer is None:
+                log.warning(
+                    "Portable checkpoint %s has no optimizer state. "
+                    "Optimizer moments start at zero.",
+                    path,
+                )
+        else:
+            metadata = self._training_metadata
+            self.start_step = int(script.get("current_step", 0))
+            optimizer = metadata["optimizer"]
+        self.shared_links = metadata.get("shared_links", self.shared_links)
+        if optimizer is not None:
+            self._adopt_checkpoint_optimizer(optimizer)
 
     def _adopt_checkpoint_optimizer(self, config: Mapping[str, Any]) -> None:
         """Continue a restart with the optimizer settings of its checkpoint.
@@ -544,113 +522,38 @@ class DPTrainer(AbstractTrainer):
         """Construct the schema-selected shared learning-rate schedule."""
         return make_learning_rate_schedule(lr_param, self.num_steps)
 
-    def _build_losses(
-        self,
-        jdata: dict[str, Any],
-        learning_rate_param: dict[str, Any],
-    ) -> dict[str, Loss]:
-        losses: dict[str, Loss] = {}
-        for model_key in self.model_keys:
-            loss_param = deepcopy(
-                jdata["loss_dict"][model_key]
-                if self.multi_task
-                else jdata.get("loss", {})
-            )
-            validate_loss_backend(loss_param, "jax")
-            loss_param["starter_learning_rate"] = learning_rate_param["start_lr"]
-            loss_type = loss_param.get("type", "ener")
-            loss_class = {
-                "ener": EnergyLoss,
-                "ener_spin": EnergySpinLoss,
-                "property": PropertyLoss,
-            }.get(loss_type)
-            if loss_class is None:
-                raise RuntimeError("unknown loss type " + loss_type)
-            if loss_type == "property":
-                model = self.models[model_key]
-                loss_param.update(
-                    task_dim=model.get_task_dim(),
-                    var_name=model.get_var_name(),
-                    intensive=model.get_intensive(),
-                )
-            losses[model_key] = loss_class.get_loss(loss_param)
-        return losses
-
-    def _create_full_validator(
-        self,
-        *,
-        validating_params: dict[str, Any],
-        validation_data: DeepmdDataSystem | None,
-    ) -> Any | None:
-        """Create the runtime full validator when it is active."""
-        if not self._is_validation_requested(validating_params, "full_validation"):
-            return None
-        self._raise_if_full_validation_unsupported(validation_data)
-        if validation_data is None:
-            raise RuntimeError(
-                "validation_data must be available after full validation checks."
-            )
+    def _create_full_validators(self, validation_data: Any) -> None:
+        """Bind live and EMA evaluation graphs to their current model states."""
         from deepmd.jax.train.validation import (
             JAXFullValidator,
         )
 
-        return JAXFullValidator(
-            symm_virial=getattr(self.losses[DEFAULT_TASK_KEY], "symm_virial", False),
-            validating_params=validating_params,
-            validation_data=validation_data,
-            model=self.models[DEFAULT_TASK_KEY],
+        def make_validator(*, ema: bool, **options: Any) -> JAXFullValidator:
+            models = self.ema_models if ema else self.models
+            return JAXFullValidator(
+                model=models[DEFAULT_TASK_KEY],
+                validation_data=validation_data,
+                loss=self.loss,
+                num_steps=self.num_steps,
+                rank=self.rank_context.rank,
+                restart_training=self.restart_training,
+                checkpoint_dir=resolve_best_checkpoint_dir(
+                    self.validating_param, self.trainer_config.save_ckpt
+                ),
+                precision_policy=self.matmul_precision,
+                **options,
+            )
+
+        self.full_validator, self.ema_full_validator = build_full_validators(
+            validating_params=self.validating_param,
+            num_steps=self.num_steps,
             state_store=self.model_def_script,
-            num_steps=self.num_steps,
-            rank=int(jax.process_index()),
-            restart_training=self.restart_training,
-            checkpoint_dir=resolve_best_checkpoint_dir(
-                validating_params, self.save_ckpt
+            ema_state_store=self.ema_validation_state if self.enable_ema else None,
+            ensure_supported=lambda: self._raise_if_full_validation_unsupported(
+                validation_data
             ),
-            precision_policy=self.matmul_precision,
+            make_validator=make_validator,
         )
-
-    def _create_ema_full_validator(self, validation_data: Any) -> Any | None:
-        """Build an independent validator over the EMA parameter trajectory."""
-        if not self.enable_ema or not self._is_validation_requested(
-            self.validating_param, "full_validation_ema"
-        ):
-            return None
-        self._raise_if_full_validation_unsupported(validation_data)
-        from deepmd.jax.train.validation import (
-            JAXFullValidator,
-        )
-
-        params = dict(self.validating_param, full_validation=True)
-        return JAXFullValidator(
-            symm_virial=getattr(self.losses[DEFAULT_TASK_KEY], "symm_virial", False),
-            validating_params=params,
-            validation_data=validation_data,
-            model=self.ema_models[DEFAULT_TASK_KEY],
-            state_store=self.ema_validation_state,
-            num_steps=self.num_steps,
-            rank=self.rank_context.rank,
-            restart_training=self.restart_training,
-            checkpoint_dir=resolve_best_checkpoint_dir(params, self.save_ckpt),
-            full_val_file=get_ema_validation_log_path(
-                params.get("full_val_file", "val.log")
-            ),
-            best_checkpoint_prefix="best_ema.ckpt",
-            precision_policy=self.matmul_precision,
-        )
-
-    def _is_validation_requested(
-        self,
-        validating_params: dict[str, Any],
-        flag_name: str,
-    ) -> bool:
-        """Check whether a full validation flow can trigger during this run."""
-        if not validating_params.get(flag_name, False):
-            return False
-        start_step = resolve_full_validation_start_step(
-            validating_params.get("full_val_start", 0.5),
-            self.num_steps,
-        )
-        return start_step is not None and start_step <= self.num_steps
 
     def _raise_if_full_validation_unsupported(
         self,
@@ -747,6 +650,7 @@ class DPTrainer(AbstractTrainer):
             requirements=self.data_requirements_by_task,
         )
 
+        data_progress = self._prepare_data_progress()
         schedule = resolve_step_schedule(
             self.training_param,
             multi_task=self.multi_task,
@@ -764,21 +668,23 @@ class DPTrainer(AbstractTrainer):
         self.checkpoint_store, self.ema_checkpoint_store = build_checkpoint_stores(
             self.training_param,
             num_steps=self.num_steps,
-            ema_prefix=get_ema_checkpoint_prefix(self.save_ckpt),
+            ema_prefix=get_ema_checkpoint_prefix(self.trainer_config.save_ckpt),
             rank=self.rank_context.rank,
             suffix=".jax",
+            run_on_chief=self._run_on_chief,
         )
 
         for model_key in self.model_keys:
-            self._sample_funcs[model_key] = self._make_sample_func(
+            self._sample_funcs[model_key] = make_stat_sampler(
                 train_data_by_task[model_key],
                 self.model_params_by_task[model_key].get("data_stat_nbatch", 10),
                 filter_enabled=self.pair_filter_enabled_by_task[model_key],
+                asarray=jnp.asarray,
             )
 
         synchronize_model_state = False
         merge_shared_statistics = False
-        if self.init_model is None and self.restart is None:
+        if not self.initializing and self.restart is None:
             for model_key in self.model_keys:
                 finetune_has_new_type = (
                     self.finetune_model is not None
@@ -799,6 +705,7 @@ class DPTrainer(AbstractTrainer):
                 self._apply_finetune,
                 operation="fine-tuning initialization",
             )
+            self.finetune_model = None
             synchronize_model_state = True
 
         self._synchronize_initial_model_state(
@@ -825,159 +732,85 @@ class DPTrainer(AbstractTrainer):
         for model_key in self.model_keys:
             (
                 self._train_step_impls[model_key],
-                self._loss_fn_more_loss[model_key],
+                self._validation_step_impls[model_key],
             ) = self._make_step_functions(self.losses[model_key], model_key)
-        restored_optimizer = self._restore_optimizer_state()
-        restored_ema = False
         if self.enable_ema:
             self.ema_models = nnx.clone(self.models)
             for model in self.ema_models.values():
                 model.eval()
-            restored_ema = self._restore_ema_state()
-        if self._portable_training is not None:
-            from deepmd.jax.utils.checkpoint import (
-                import_training_state,
-            )
-
-            portable = dict(self._portable_training)
-            if restored_optimizer:
-                portable.pop("optimizer", None)
-            if restored_ema:
-                portable.pop("ema", None)
-            ema_validation = import_training_state(
-                self.models,
-                self.optimizer,
-                portable,
-                ema_models=self.ema_models if self.enable_ema else None,
-            )
-            if not restored_ema:
-                self.ema_validation_state = ema_validation
+        if self.restart is not None:
+            self._restore_training_state(self.restart)
         self.distributed.place_state(
             self.models,
             self.optimizer,
             self.ema_models if self.enable_ema else None,
             active=self._active_parameters,
         )
-        self._restore_data_progress()
+        restore_training_data_progress(self.training_data_by_task, data_progress)
         self.model = self.models if self.multi_task else self.models[DEFAULT_TASK_KEY]
-        self.full_validator = self._create_full_validator(
-            validating_params=self.validating_param,
-            validation_data=valid_data_by_task[DEFAULT_TASK_KEY]
-            if not self.multi_task
-            else None,
-        )
-        self.ema_full_validator = self._create_ema_full_validator(
-            valid_data_by_task[DEFAULT_TASK_KEY] if not self.multi_task else None
-        )
+        self._create_full_validators(valid_data_by_task.get(DEFAULT_TASK_KEY))
 
-    def _restore_optimizer_state(self) -> bool:
-        """Restore optimizer moments and counts for native JAX restarts."""
-        if self.restart is None:
-            return False
-        training_path = resolve_checkpoint_path(self.restart) / "training_state"
-        if not training_path.is_dir():
-            if not self._portable_training:
-                log.warning(
-                    "Checkpoint %s has no optimizer state; optimizer moments start at zero.",
-                    self.restart,
-                )
-            return False
-        state = nnx.state(self.optimizer, OptState)
-        target = to_pure_dict(state)
-        with ocp.Checkpointer(ocp.StandardCheckpointHandler()) as checkpointer:
-            restored = checkpointer.restore(
-                training_path.absolute(),
-                args=ocp.args.StandardRestore(pack_checkpoint_state(target)),
+    def _restore_training_state(self, path: Path) -> None:
+        """Restore moments and EMA after parameter sharing fixes the state tree."""
+        if self._portable_training is not None:
+            from deepmd.jax.utils.checkpoint import (
+                import_training_state,
             )
-        replace_by_pure_dict(state, restore_checkpoint_state(restored, target))
-        nnx.update(self.optimizer, state)
-        return True
 
-    def _restore_data_progress(self) -> None:
-        """Continue the training data streams and task selection of a restart.
+            self.ema_validation_state = import_training_state(
+                self.models,
+                self.optimizer,
+                self._portable_training,
+                ema_models=self.ema_models if self.enable_ema else None,
+            )
+            self._portable_training = None
+            return
 
-        The checkpoint stores the next-batch cursor of every data source that
-        supports one and the DeePMD random state that selects tasks and
-        systems. ``training.reset_data_progress`` keeps the freshly initialized
-        streams instead.
-        """
-        if self.restart is None:
+        def restore(item: str, node: Any, state: nnx.State) -> None:
+            target = to_pure_dict(state)
+            with ocp.Checkpointer(ocp.StandardCheckpointHandler()) as checkpointer:
+                restored = checkpointer.restore(
+                    path / item,
+                    args=ocp.args.StandardRestore(pack_checkpoint_state(target)),
+                )
+            replace_by_pure_dict(state, restore_checkpoint_state(restored, target))
+            nnx.update(node, state)
+
+        restore("training_state", self.optimizer, nnx.state(self.optimizer, OptState))
+        if not self.enable_ema:
             return
-        metadata_path = resolve_checkpoint_path(self.restart) / "training_metadata"
-        if not metadata_path.is_dir():
+        if not (path / "ema_state").is_dir():
+            log.warning(
+                "Checkpoint %s has no EMA state. EMA starts from the restored model.",
+                path,
+            )
             return
-        with ocp.Checkpointer(ocp.JsonCheckpointHandler()) as checkpointer:
-            metadata = checkpointer.restore(metadata_path.absolute())
-        progress = metadata.get(DATA_PROGRESS_CHECKPOINT_KEY)
+        restore("ema_state", self.ema_models, nnx.state(self.ema_models))
+        self.ema_validation_state = self._training_metadata["ema_validation_state"]
+
+    def _prepare_data_progress(self) -> Mapping[str, Any] | None:
+        """Bind initial sampling rules and defer the saved cursors and RNG."""
+        progress = self._training_metadata.get(DATA_PROGRESS_CHECKPOINT_KEY)
         if progress is None:
-            return
+            return None
         if self.training_param.get("reset_data_progress", False):
             log.warning(
                 "training.reset_data_progress is true. Model, optimizer and step "
                 "are restored, but training data order and selection RNG restart "
                 "from their newly initialized state; batches may repeat."
             )
-            return
-        restore_training_data_progress(self.training_data_by_task, progress)
-
-    def _restore_ema_state(self) -> bool:
-        """Restore the EMA trajectory and its independent validation records."""
-        if self.restart is None:
-            return False
-        checkpoint_path = resolve_checkpoint_path(self.restart)
-        ema_path = checkpoint_path / "ema_state"
-        if not ema_path.is_dir():
-            if not (self._portable_training or {}).get("ema"):
-                log.warning(
-                    "Checkpoint %s has no EMA state; EMA starts from the restored model.",
-                    self.restart,
-                )
-            return False
-        state = nnx.state(self.ema_models)
-        target = to_pure_dict(state)
-        with ocp.Checkpointer(ocp.StandardCheckpointHandler()) as checkpointer:
-            restored = checkpointer.restore(
-                ema_path.absolute(),
-                args=ocp.args.StandardRestore(pack_checkpoint_state(target)),
-            )
-        replace_by_pure_dict(state, restore_checkpoint_state(restored, target))
-        nnx.update(self.ema_models, state)
-        with ocp.Checkpointer(ocp.JsonCheckpointHandler()) as checkpointer:
-            metadata = checkpointer.restore(
-                (checkpoint_path / "training_metadata").absolute(),
-                args=ocp.args.JsonRestore(),
-            )
-        self.ema_validation_state = metadata["ema_validation_state"]
-        return True
-
-    @staticmethod
-    def _make_sample_func(
-        train_data: DeepmdDataSystem,
-        data_stat_nbatch: int,
-        filter_enabled: bool = False,
-    ) -> Any:
-        @functools.lru_cache
-        def sample() -> list[dict[str, Any]]:
-            # Statistics must not advance the training cursors or the
-            # selection RNG.
-            with preserve_training_data_progress({"statistics": train_data}):
-                stat_data = make_stat_input(
-                    train_data, data_stat_nbatch, filter_enabled
-                )
-            return [
-                {
-                    key: jnp.asarray(value) if isinstance(value, np.ndarray) else value
-                    for key, value in single_data.items()
-                }
-                for single_data in stat_data
-            ]
-
-        return sample
+            return None
+        prepare_training_data_schedule(self.training_data_by_task, progress)
+        return progress
 
     def _apply_finetune(self) -> None:
         if self.finetune_model is None or self.finetune_links is None:
             return
-        pretrained_data = serialize_from_file(self.finetune_model, training=False)
+        pretrained_data = (
+            self.finetune_model
+            if isinstance(self.finetune_model, dict)
+            else serialize_from_file(self.finetune_model, training=False)
+        )
         pretrained_params = pretrained_data["model_def_script"]
         pretrained_models = self._deserialize_models(pretrained_data)
         for model_key in self.model_keys:
@@ -992,6 +825,8 @@ class DPTrainer(AbstractTrainer):
                 model_with_new_type_stat = (
                     self.models[model_key] if finetune_rule.get_has_new_type() else None
                 )
+                # Other tasks may consume the same source in another type order.
+                source_model = nnx.clone(source_model)
                 source_model.change_type_map(
                     finetune_rule.get_finetune_tmap(),
                     model_with_new_type_stat=model_with_new_type_stat,
@@ -1116,7 +951,7 @@ class DPTrainer(AbstractTrainer):
             model_prob = self.model_prob
         share_jax_model_params(
             self.models,
-            self.shared_links,
+            finetune_sharing(self.models, self.finetune_links, self.shared_links),
             model_key_prob_map=dict(zip(self.model_keys, model_prob, strict=True)),
             data_stat_protect=float(data_stat_protect[0]),
             resume=resume,
@@ -1220,37 +1055,51 @@ class DPTrainer(AbstractTrainer):
         gradient_max_norm = self.training_param.get("gradient_max_norm", 0.0)
         distributed = self.distributed
 
+        def evaluate(
+            model: BaseModel,
+            lr: float,
+            batch: PreparedBatch,
+            *,
+            training: bool,
+        ) -> tuple[jnp.ndarray, dict[str, jnp.ndarray], jnp.ndarray | None]:
+            with precision.applied(training=training):
+                model_dict = _evaluate_inputs(model, batch.inputs)
+            loss, metrics = distributed.evaluate_loss(
+                loss_obj,
+                learning_rate=lr,
+                natoms=_batch_atom_capacity(batch.inputs),
+                model_dict=model_dict,
+                label_dict=batch.labels,
+            )
+            mask = (
+                None
+                if training
+                else ValidationMetricAccumulator.magnetic_mask(metrics, model_dict)
+            )
+            return loss, metrics, mask
+
         def loss_fn(
             models: dict[str, BaseModel],
             lr: float,
             batch: PreparedBatch,
         ) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
-            with precision.applied(training=True):
-                model_dict = _evaluate_inputs(models[task_key], batch.inputs)
-            return distributed.evaluate_loss(
-                loss_obj,
-                learning_rate=lr,
-                natoms=_batch_atom_capacity(batch.inputs),
-                model_dict=model_dict,
-                label_dict=batch.labels,
-            )
+            loss, metrics, _ = evaluate(models[task_key], lr, batch, training=True)
+            return loss, metrics
 
-        @nnx.jit
-        def loss_fn_more_loss(
-            model: BaseModel,
+        graph, _ = nnx.split(self.models[task_key])
+
+        @jax.jit
+        def validation_step(
+            state: Any,
             lr: float,
             batch: PreparedBatch,
-        ) -> dict[str, jnp.ndarray]:
-            with precision.applied(training=False):
-                model_dict = _evaluate_inputs(model, batch.inputs)
-            _, more_loss = distributed.evaluate_loss(
-                loss_obj,
-                learning_rate=lr,
-                natoms=_batch_atom_capacity(batch.inputs),
-                model_dict=model_dict,
-                label_dict=batch.labels,
-            )
-            return more_loss
+        ) -> tuple[dict[str, jnp.ndarray], jnp.ndarray | None]:
+            # Reconstruct the evaluation graph from the current state without
+            # changing the mode of shared modules or returning state mutations.
+            model = nnx.merge(graph, state)
+            model.eval()
+            _, metrics, mask = evaluate(model, lr, batch, training=False)
+            return metrics, mask
 
         @distributed.jit_step
         def train_step(
@@ -1296,13 +1145,7 @@ class DPTrainer(AbstractTrainer):
                 nnx.update(ema_models, shadow)
             return metrics
 
-        return train_step, loss_fn_more_loss
-
-    def select_task(self, tasks: TrainingTaskCollection) -> TrainingTask:
-        """Select a task using DeePMD's seeded random helper."""
-        from deepmd.utils import random as dp_random
-
-        return tasks.select(dp_random.choice)
+        return train_step, validation_step
 
     def get_training_batch(self, task: TrainingTask) -> tuple[dict[str, Any], ...]:
         """Fetch the next globally valid group of per-device batches."""
@@ -1317,9 +1160,8 @@ class DPTrainer(AbstractTrainer):
         task_key = task.key
         if self.optimizer is None or task_key not in self._train_step_impls:
             raise RuntimeError("JAX trainer has not been initialized.")
-        prepared = self._prepare_batch(
-            self.get_training_batch(task), task_key, observe_contacts=True
-        )
+        batches = self.get_training_batch(task)
+        prepared = self._prepare_batch(batches, task_key, observe_contacts=True)
         self.models[task_key].train()
         metrics = self._train_step_impls[task_key](
             self.models,
@@ -1332,26 +1174,9 @@ class DPTrainer(AbstractTrainer):
         return TrainStepResult(
             task_key=task_key,
             step=step,
-            payload=prepared,
             train_results=metrics,
+            labels=batches[0] if self.metric_accumulator is not None else None,
         )
-
-    def evaluate_training(
-        self,
-        task: TrainingTask,
-        step: int,
-        step_result: TrainStepResult | None,
-    ) -> dict[str, float]:
-        """Evaluate training loss terms for display."""
-        prepared = (
-            step_result.payload
-            if step_result is not None and step_result.task_key == task.key
-            else self._prepare_batch(
-                self.get_training_batch(task),
-                task.key,
-            )
-        )
-        return self._evaluate_prepared_batch(task.key, step, prepared)
 
     def evaluate_validation(
         self,
@@ -1362,18 +1187,22 @@ class DPTrainer(AbstractTrainer):
         """Evaluate validation loss terms for display."""
         if task.validation_data is None:
             return None
-        metrics = ValidationMetricAccumulator()
+        metrics = ValidationMetricAccumulator(self.losses[task.key].metric_labels)
         for _ in range(task.valid_numb_batch):
             batches = self.distributed.get_batch_group(
                 task.validation_data, task_key=task.key
             )
-            values = self._evaluate_prepared_batch(
-                task.key,
-                step,
-                self._prepare_batch(batches, task.key, bucket_subdivisions=1),
-            )
-            # Distributed evaluation reports the first logical device's metrics.
-            metrics.add(values, batches[0], frame_mask=batches[0].get("frame_mask"))
+            prepared = self._prepare_batch(batches, task.key, bucket_subdivisions=1)
+            values, mask = self._evaluate_prepared_batch(task.key, step, prepared)
+            # The magnetic mask follows the compact graph. Select the frames
+            # of logical device zero, whose metrics the loss reports.
+            inputs = labels = batches[0]
+            if mask is not None and "n_node" in prepared.inputs:
+                inputs, labels = prepared.inputs, prepared.labels
+                if "data_group" in labels:
+                    chief = labels["data_group"] == 0
+                    labels = {**labels, "frame_mask": labels["frame_mask"] & chief}
+            metrics.add(values, inputs, labels=labels, atom_mask=mask)
         return metrics.average()
 
     def learning_rate(self, step: int) -> float:
@@ -1381,8 +1210,17 @@ class DPTrainer(AbstractTrainer):
         return float(self.lr.value(step))
 
     def save_checkpoint(self, step: int) -> None:
-        """Persist a JAX checkpoint for a one-based step."""
-        self._save_checkpoint(step)
+        """Stage the live and EMA checkpoints before replacing a numbered step."""
+        stores = [self.checkpoint_store]
+        if self.enable_ema:
+            stores.append(self.ema_checkpoint_store)
+        with checkpoint_files(stores, step) as paths:
+            self._write_checkpoint(paths[0], step=step)
+            if self.enable_ema:
+                self._write_checkpoint(paths[1], step=step, ema=True)
+        log.info(
+            "Trained model has been saved to: %s", self.checkpoint_store.path_for(step)
+        )
 
     def run(self, tasks: TrainingTaskCollection) -> None:
         """Run JAX training through the backend-independent trainer loop."""
@@ -1413,20 +1251,21 @@ class DPTrainer(AbstractTrainer):
         learning_rate: float,
     ) -> None:
         """Run optional full validation for one step."""
-        if self.ema_full_validator is not None and self.ema_full_validator.should_run(
-            display_step
+        # A restartable live checkpoint captures both rankings for this step.
+        for ema, validator in (
+            (True, self.ema_full_validator),
+            (False, self.full_validator),
         ):
-            self._synchronize_ema_buffers()
-        for validator, save_checkpoint in (
-            (self.full_validator, self._save_full_validation_checkpoint),
-            (self.ema_full_validator, self._save_ema_validation_checkpoint),
-        ):
-            if validator is not None:
+            if validator is not None and validator.should_run(display_step):
+                if ema:
+                    self._synchronize_ema_buffers()
                 validator.run(
                     step_id=display_step,
                     display_step=display_step,
                     lr=learning_rate,
-                    save_checkpoint=save_checkpoint,
+                    save_checkpoint=functools.partial(
+                        self._save_validation_checkpoint, ema=ema
+                    ),
                 )
 
     def _synchronize_ema_buffers(self) -> None:
@@ -1436,7 +1275,7 @@ class DPTrainer(AbstractTrainer):
 
     def _prepare_batch(
         self,
-        batch_data: dict[str, Any] | Sequence[dict[str, Any]],
+        batches: Sequence[dict[str, Any]],
         task_key: str,
         *,
         bucket_subdivisions: int = 8,
@@ -1446,8 +1285,8 @@ class DPTrainer(AbstractTrainer):
 
         Parameters
         ----------
-        batch_data : dict or sequence of dict
-            One NumPy batch, or one batch per logical device.
+        batches : sequence of dict
+            One normalized NumPy batch per logical device.
         task_key : str
             Task whose model and data requirements apply.
         bucket_subdivisions : int
@@ -1462,12 +1301,9 @@ class DPTrainer(AbstractTrainer):
             Labels and model inputs placed on the training devices.
         """
         model = self.models[task_key]
-        batches = (
-            (batch_data,) if isinstance(batch_data, Mapping) else tuple(batch_data)
-        )
         if model.uses_full_neighbor_list():
             labels, inputs = prepare_graph_batches(
-                tuple(normalize_batch(batch) for batch in batches),
+                batches,
                 rcut=model.get_rcut(),
                 ntypes=model.get_ntypes(),
                 data_requirements=self.data_requirements_by_task[task_key],
@@ -1497,13 +1333,22 @@ class DPTrainer(AbstractTrainer):
             raise NotImplementedError(
                 "Per-device JAX batches require a model with sparse graph training, such as DPA4."
             )
-        jax_data = convert_numpy_data_to_jax_data(normalize_batch(batches[0]))
+        model_inputs, labels = split_batch(batches[0])
+        if model_inputs.get("n_node") is not None:
+            raise NotImplementedError(
+                "JAX dense neighbor-list training requires rectangular batches."
+            )
+        nframes = model_inputs["atype"].shape[0]
+        for key, value in labels.items():
+            if key.startswith("find_"):
+                labels[key] = np.broadcast_to(value, (nframes,))
+        jax_data = jax.tree.map(jnp.asarray, model_inputs)
         extended_coord, extended_atype, nlist, mapping, fp, ap = prepare_input(
             rcut=model.get_rcut(),
             sel=model.get_sel(),
             coord=jax_data["coord"],
             atype=jax_data["atype"],
-            box=jax_data.get("box") if jax_data.get("find_box", True) else None,
+            box=jax_data.get("box") if batches[0].get("find_box", True) else None,
             fparam=jax_data.get("fparam"),
             aparam=jax_data.get("aparam"),
             pair_excl=model.atomic_model.pair_excl,
@@ -1518,62 +1363,37 @@ class DPTrainer(AbstractTrainer):
             "spin": jax_data.get("spin"),
             "charge_spin": jax_data.get("charge_spin"),
         }
-        return PreparedBatch(*self.distributed.prepare_batch(jax_data, inputs))
+        return PreparedBatch(*self.distributed.prepare_batch(labels, inputs))
 
     def _evaluate_prepared_batch(
         self,
         task_key: str,
         step: int,
         prepared: PreparedBatch,
-    ) -> dict[str, float]:
-        if task_key not in self._loss_fn_more_loss:
+    ) -> tuple[dict[str, jnp.ndarray], jnp.ndarray | None]:
+        if task_key not in self._validation_step_impls:
             raise RuntimeError("JAX trainer has not been initialized.")
-        self.models[task_key].eval()
-        more_loss = self._loss_fn_more_loss[task_key](
-            self.models[task_key], self.lr.value(step), prepared
+        return self._validation_step_impls[task_key](
+            nnx.state(self.models[task_key]), self.lr.value(step), prepared
         )
-        return {key: float(value) for key, value in more_loss.items()}
 
-    def _save_checkpoint(self, step: int) -> None:
-        """Save a JAX checkpoint and update the stable checkpoint pointer."""
-        ckpt_path = self.checkpoint_store.path_for(step)
-        self._write_checkpoint(ckpt_path, step=step)
-        log.info(f"Trained model has been saved to: {ckpt_path!s}")
-        _link_checkpoint(ckpt_path, Path(f"{self.save_ckpt}.jax"))
-        self.checkpoint_store.prune(ckpt_path)
-        # Write the pointer next to the checkpoint prefix, with a value relative
-        # to that directory (basename only). The freeze entrypoint looks for the
-        # pointer inside the folder it is given and resolves the value relative
-        # to it, so a directory-valued save_ckpt would otherwise be unresolvable.
-        ckpt_dir = Path(self.save_ckpt).parent
-        ckpt_dir.mkdir(parents=True, exist_ok=True)
-        with open(ckpt_dir / "checkpoint", "w") as fp:
-            fp.write(f"{Path(self.save_ckpt).name}.jax")
-        if self.enable_ema:
-            ema_path = self.ema_checkpoint_store.path_for(step)
-            self._write_checkpoint(ema_path, step=step, ema=True)
-            _link_checkpoint(ema_path, Path(f"{self.ema_checkpoint_store.prefix}.jax"))
-            self.ema_checkpoint_store.prune(ema_path)
-
-    def _save_full_validation_checkpoint(
+    def _save_validation_checkpoint(
         self,
         save_path: Path,
-        lr: float = 0.0,
-        step: int = 0,
+        *,
+        lr: float,
+        step: int,
+        ema: bool,
+        validation_state: dict[str, Any],
     ) -> None:
-        """Save a full-validation-selected JAX checkpoint."""
-        del lr
-        self._write_checkpoint(save_path, step=step, merge_adapters=True)
-
-    def _save_ema_validation_checkpoint(
-        self,
-        save_path: Path,
-        lr: float = 0.0,
-        step: int = 0,
-    ) -> None:
-        """Save an EMA model selected by its independent full validator."""
-        del lr
-        self._write_checkpoint(save_path, step=step, ema=True, merge_adapters=True)
+        """Save the selected trajectory with its candidate ranking."""
+        self._write_checkpoint(
+            save_path,
+            step=step,
+            ema=ema,
+            merge_adapters=True,
+            validation_state=validation_state,
+        )
 
     def _write_checkpoint(
         self,
@@ -1582,6 +1402,7 @@ class DPTrainer(AbstractTrainer):
         step: int,
         ema: bool = False,
         merge_adapters: bool = False,
+        validation_state: dict[str, Any] | None = None,
     ) -> None:
         """Write a JAX checkpoint directory to an explicit path."""
         if self.optimizer is not None and bool(
@@ -1622,9 +1443,9 @@ class DPTrainer(AbstractTrainer):
         else:
             _, single_state = nnx.split(models[DEFAULT_TASK_KEY])
             state = to_pure_dict(single_state)
-        if ckpt_path.is_dir():
-            shutil.rmtree(ckpt_path)
         model_def_script_cpy = deepcopy(self.model_def_script)
+        if validation_state is not None:
+            model_def_script_cpy.update(validation_state)
         model_def_script_cpy["current_step"] = step
         for key, model in self.models.items():
             minimum = model.get_min_nbor_dist()
@@ -1871,19 +1692,6 @@ def _same_state_leaf(target: Any, source: Any) -> bool:
     )
 
 
-def _link_checkpoint(source: Path, target: Path) -> None:
-    """Point the stable checkpoint path to the latest checkpoint directory."""
-    if target.exists() or target.is_symlink():
-        if target.is_dir() and not target.is_symlink():
-            shutil.rmtree(target)
-        else:
-            target.unlink()
-    if platform.system() != "Windows":
-        os.symlink(os.path.relpath(source, target.parent), target)
-    else:
-        shutil.copytree(source, target)
-
-
 def prepare_input(
     *,  # enforce keyword-only arguments
     rcut: float,
@@ -1931,27 +1739,3 @@ def prepare_input(
     )
     extended_coord = extended_coord.reshape(nframes, -1, 3)
     return extended_coord, extended_atype, nlist, mapping, fp, ap
-
-
-def convert_numpy_data_to_jax_data(
-    numpy_data: dict[str, np.ndarray | np.floating],
-) -> dict[str, jnp.ndarray | bool]:
-    """Convert NumPy data to JAX data.
-
-    Parameters
-    ----------
-    numpy_data : dict[str, np.ndarray | np.floating]
-        NumPy data
-
-    Returns
-    -------
-    jax_data
-        JAX data
-    """
-    # numpy to jax
-    jax_data = {
-        kk: (bool(vv) if kk.startswith("find_") else jnp.asarray(vv))
-        for kk, vv in numpy_data.items()
-        if vv is not None
-    }
-    return jax_data

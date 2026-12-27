@@ -10,10 +10,19 @@ import numpy as np
 import paddle
 from paddle import inference as paddle_inference
 
+from deepmd.config.branches import (
+    get_model_dict,
+)
 from deepmd.dpmodel.common import PRECISION_DICT as NP_PRECISION_DICT
+from deepmd.dpmodel.elements.configuration import (
+    sort_element_type,
+)
 from deepmd.dpmodel.output_def import (
     ModelOutputDef,
     OutputVariableDef,
+)
+from deepmd.infer.batch_size import (
+    RetrySignal,
 )
 from deepmd.infer.deep_dipole import (
     DeepDipole,
@@ -59,15 +68,6 @@ from deepmd.pd.utils.env import (
 from deepmd.pd.utils.utils import (
     to_numpy_array,
     to_paddle_tensor,
-)
-from deepmd.utils.batch_size import (
-    RetrySignal,
-)
-from deepmd.utils.econf_embd import (
-    sort_element_type,
-)
-from deepmd.utils.model_branch_dict import (
-    get_model_dict,
 )
 
 if TYPE_CHECKING:

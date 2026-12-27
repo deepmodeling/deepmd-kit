@@ -8,49 +8,38 @@ from typing import (
 
 import numpy as np
 
+from deepmd.config.charge_state import (
+    validate_charge_states,
+)
 from deepmd.dpmodel.array_api import (
     Array,
 )
+from deepmd.dpmodel.elements.configuration import (
+    sort_element_type,
+)
+from deepmd.dpmodel.infer.batch_size import (
+    AutoBatchSize,
+)
 from deepmd.dpmodel.model.base_model import (
     BaseModel,
+    model_output_kind,
+)
+from deepmd.dpmodel.model.make_model import (
+    Model,
 )
 from deepmd.dpmodel.output_def import (
     ModelOutputDef,
     OutputVariableDef,
 )
-from deepmd.dpmodel.utils.batch_size import (
-    AutoBatchSize,
-)
-from deepmd.dpmodel.utils.serialization import (
+from deepmd.dpmodel.serialization import (
     load_dp_model,
-)
-from deepmd.env import (
-    GLOBAL_NP_FLOAT_PRECISION,
-)
-from deepmd.infer.deep_dipole import (
-    DeepDipole,
-)
-from deepmd.infer.deep_dos import (
-    DeepDOS,
 )
 from deepmd.infer.deep_eval import DeepEval as DeepEvalWrapper
 from deepmd.infer.deep_eval import (
     DeepEvalBackend,
 )
-from deepmd.infer.deep_polar import (
-    DeepPolar,
-)
-from deepmd.infer.deep_pot import (
-    DeepPot,
-)
-from deepmd.infer.deep_property import (
-    DeepProperty,
-)
-from deepmd.infer.deep_wfc import (
-    DeepWFC,
-)
-from deepmd.utils.econf_embd import (
-    sort_element_type,
+from deepmd.infer.model_type import (
+    evaluator_type,
 )
 
 if TYPE_CHECKING:
@@ -72,11 +61,13 @@ class DeepEval(DeepEvalBackend):
         If True, automatic batch size will be used. If int, it will be used
         as the initial batch size.
     neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
-        The ASE neighbor list class to produce the neighbor list. If None, the
-        neighbor list will be built natively in the model.
+        Models requiring every neighbor within the cutoff construct their own
+        graph and reject an external neighbor list.
     **kwargs : dict
         Keyword arguments.
     """
+
+    _supports_late_output_def = True
 
     def __init__(
         self,
@@ -92,6 +83,22 @@ class DeepEval(DeepEvalBackend):
 
         model_data = load_dp_model(model_file)
         self.dp = BaseModel.deserialize(model_data["model"])
+        kind = model_data.get("lower_input_kind")
+        if kind in ("graph", "dpa_canonical"):
+            if neighbor_list is not None:
+                raise ValueError(
+                    "A model saved with a full cutoff graph cannot be combined "
+                    "with an external neighbor_list."
+                )
+            # A wrapper can delegate attributes to a graph-capable backbone
+            # while its own call still requires a bounded neighbor list.
+            if not isinstance(self.dp, Model):
+                raise ValueError(f"{type(self.dp).__name__} has no graph interface.")
+            self.dp.neighbor_graph_method = self.dp._resolve_graph_method("dense")
+        elif kind not in (None, "auto", "nlist"):
+            raise ValueError(f"Unsupported lower_input_kind {kind!r}.")
+        elif kind == "nlist" or neighbor_list is not None:
+            self.dp.atomic_model.check_nlist_lower()
         self.dp.model_def_script = json.dumps(model_data.get("model_def_script", {}))
         self.rcut = self.dp.get_rcut()
         self.type_map = self.dp.get_type_map()
@@ -131,25 +138,18 @@ class DeepEval(DeepEvalBackend):
         """Check if the model has default frame parameters."""
         return self.dp.has_default_fparam()
 
+    def has_chg_spin_ebd(self) -> bool:
+        """Whether the model uses charge and spin conditioning."""
+        return self.dp.has_chg_spin_ebd()
+
+    def has_default_chg_spin(self) -> bool:
+        """Whether the model supplies a default charge state."""
+        return self.dp.get_default_chg_spin() is not None
+
     @property
     def model_type(self) -> type["DeepEvalWrapper"]:
         """The evaluator of the model type."""
-        model = self.get_model()
-        model_output_type = model.model_output_type()
-        if "energy" in model_output_type:
-            return DeepPot
-        elif "dos" in model_output_type:
-            return DeepDOS
-        elif "dipole" in model_output_type:
-            return DeepDipole
-        elif "polar" in model_output_type or "polarizability" in model_output_type:
-            return DeepPolar
-        elif "wfc" in model_output_type:
-            return DeepWFC
-        elif self._get_property_var_name(model) in model_output_type:
-            return DeepProperty
-        else:
-            raise RuntimeError("Unknown model type")
+        return evaluator_type(model_output_kind(self.dp))
 
     def get_sel_type(self) -> list[int]:
         """Get the selected atom types of this model.
@@ -220,7 +220,8 @@ class DeepEval(DeepEvalBackend):
             - natoms x dim_aparam. Then all frames are assumed to be provided with the same aparam.
             - dim_aparam. Then all frames and atoms are provided with the same aparam.
         **kwargs
-            Other parameters
+            ``charge_spin`` supplies one charge and multiplicity pair per frame
+            or a single pair shared by all frames.
 
         Returns
         -------
@@ -240,7 +241,21 @@ class DeepEval(DeepEvalBackend):
         model_kwargs = {}
         charge_spin = kwargs.get("charge_spin")
         if charge_spin is not None:
-            model_kwargs["charge_spin"] = charge_spin
+            width = self.dp.get_dim_chg_spin()
+            if not width:
+                raise ValueError("This model does not accept a charge_spin input.")
+            states = np.asarray(charge_spin, dtype=np.float64)
+            validate_charge_states(states)
+            if states.size not in (width, numb_test * width):
+                raise ValueError(
+                    f"Expected one shared charge_spin pair or {numb_test} pairs, "
+                    f"got {states.size // width}."
+                )
+            model_kwargs["charge_spin"] = np.broadcast_to(
+                states.reshape(-1, width), (numb_test, width)
+            )
+        elif self.has_chg_spin_ebd() and not self.has_default_chg_spin():
+            raise ValueError("The model requires charge_spin conditioning.")
         if self.get_has_spin():
             spin = kwargs.get("spin")
             if spin is None:
@@ -316,22 +331,8 @@ class DeepEval(DeepEvalBackend):
         if isinstance(batch_output, tuple):
             batch_output = batch_output[0]
 
-        results = []
-        for odef in request_defs:
-            dp_name = self._OUTDEF_DP2BACKEND[odef.name]
-            if dp_name in batch_output:
-                shape = self._get_output_shape(odef, nframes, natoms)
-                if batch_output[dp_name] is not None:
-                    out = batch_output[dp_name].reshape(shape)
-                else:
-                    out = np.full(shape, np.nan, dtype=GLOBAL_NP_FLOAT_PRECISION)
-                results.append(out)
-            else:
-                shape = self._get_output_shape(odef, nframes, natoms)
-                results.append(
-                    np.full(np.abs(shape), np.nan, dtype=GLOBAL_NP_FLOAT_PRECISION)
-                )  # this is kinda hacky
-        return tuple(results)
+        keys = tuple(self._OUTDEF_DP2BACKEND[d.name] for d in request_defs)
+        return self._collect_outputs(batch_output, request_defs, keys, nframes, natoms)
 
     def get_model_def_script(self) -> dict:
         """Get model definition script."""

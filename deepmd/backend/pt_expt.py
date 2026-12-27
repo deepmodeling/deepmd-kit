@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import pickle
 from collections.abc import (
     Callable,
 )
@@ -13,23 +14,20 @@ from typing import (
 from deepmd.backend.backend import (
     Backend,
 )
-from deepmd.utils.pt_checkpoint import (
-    detect_pt_checkpoint_backend,
-)
 
 if TYPE_CHECKING:
     from argparse import (
         Namespace,
     )
 
+    from deepmd.dpmodel.neighbor.statistics import (
+        NeighborStat,
+    )
     from deepmd.infer.deep_eval import (
         DeepEvalBackend,
     )
     from deepmd.nvalchemi import (
         NValchemiAdapter,
-    )
-    from deepmd.utils.neighbor_stat import (
-        NeighborStat,
     )
 
 
@@ -48,39 +46,31 @@ class PyTorchExportableBackend(Backend):
         | Backend.Feature.NVALCHEMI
     )
     """The features of the backend."""
-    suffixes: ClassVar[list[str]] = [".pte", ".pt2"]
-    """The suffixes of the backend."""
+    output_suffixes: ClassVar[tuple[str, ...]] = (".pte", ".pt2")
+    suffixes: ClassVar[list[str]] = [*output_suffixes, ".pt"]
 
     @classmethod
     def match_filename(cls, filename: str) -> int:
-        """Recognise pt_expt-trained `.pt` checkpoints in addition to `.pt2`/`.pte`.
+        """Claim shared .pt inputs only when their weights identify PT-expt."""
+        if not str(filename).lower().endswith(".pt"):
+            return super().match_filename(filename)
+        from deepmd.pt_expt.checkpoint import (
+            CheckpointPath,
+        )
 
-        Returns
-        -------
-        - 1 for the regular `.pte` / `.pt2` suffixes (default behaviour).
-        - 2 for `.pt` files whose state dictionary uses the pt_expt parameter
-            dialect. This outranks the pt backend's default suffix score (1).
-        - 0 otherwise.
-        """
-        score = super().match_filename(filename)
-        if score:
-            return score
-        fname = str(filename).lower()
-        if not fname.endswith(".pt"):
-            return 0
         try:
-            import torch
-
-            # weights_only=True avoids unpickling arbitrary code from an
-            # untrusted .pt — sniffing only needs the dict keys.
-            checkpoint = torch.load(filename, map_location="cpu", weights_only=True)
-        except Exception:
-            # Not a valid torch archive (corrupt file, wrong format, or a
-            # weights_only=True restriction trip).  Surrender the claim so
-            # the dispatcher falls back to the default suffix match — pt's
-            # default score (1) will pick up the file under `dp --pt`.
+            dialect = CheckpointPath.probe(filename)
+        except (
+            ImportError,
+            OSError,
+            EOFError,
+            ValueError,
+            RuntimeError,
+            pickle.UnpicklingError,
+        ):
+            # Invalid or unavailable archives retain the suffix owner's diagnostic.
             return 0
-        return 2 if detect_pt_checkpoint_backend(checkpoint) == "pt-expt" else 0
+        return 2 if dialect == "pt-expt" else 0
 
     def is_available(self) -> bool:
         """Check if the backend is available.
@@ -138,7 +128,7 @@ class PyTorchExportableBackend(Backend):
         type[NeighborStat]
             The neighbor statistics of the backend.
         """
-        from deepmd.pt_expt.utils.neighbor_stat import (
+        from deepmd.pt_expt.neighbor.statistics import (
             NeighborStat,
         )
 
@@ -153,7 +143,7 @@ class PyTorchExportableBackend(Backend):
         Callable[[str], dict]
             The serialize hook of the backend.
         """
-        from deepmd.pt_expt.utils.serialization import (
+        from deepmd.pt_expt.export.serialization import (
             serialize_from_file,
         )
 
@@ -168,7 +158,7 @@ class PyTorchExportableBackend(Backend):
         Callable[[str, dict], list[str]]
             The hook returns the ordered method citation keys stored in the artifact.
         """
-        from deepmd.pt_expt.utils.serialization import (
+        from deepmd.pt_expt.export.serialization import (
             deserialize_to_file,
         )
 

@@ -6,7 +6,7 @@ from copy import (
 
 import pytest
 
-from deepmd.utils import (
+from deepmd.dpmodel.train import (
     finetune,
 )
 
@@ -571,7 +571,7 @@ def test_finetune_rule_leaves_moe_out_of_the_configuration_warnings(caplog):
     """Adding MoE is not a descriptor mismatch, since its terms start at zero."""
     plain = _model_config(["O", "H"])
     target = _moe_config({"n_experts": 3})
-    with caplog.at_level(logging.WARNING, logger="deepmd.utils.finetune"):
+    with caplog.at_level(logging.WARNING, logger="deepmd.dpmodel.train.finetune"):
         finetune.warn_configuration_mismatch_during_finetune(
             target["descriptor"], plain["descriptor"]
         )

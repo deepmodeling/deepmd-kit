@@ -34,11 +34,17 @@ TEST(GraphAssembly, compact_host_payload_on_model_device) {
     GTEST_SKIP();
   }
   deepmd::load_op_library(deepmd::DPBackend::PyTorchExportable);
-  const deepmd::SkinTopology topology{{0, 1, 2}, {1, 0}, {1, 0}, 2};
+  deepmd::SkinTopology topology{{0, 1, 2}, {1, 0}, {1, 0}, 2};
   const double coords[] = {0., 0., 0., 1., 0., 0.};
   const std::int64_t types[] = {0, 1};
+  const auto [index, source_ext] =
+      deepmd::uploadSkinTopology(topology, torch::kCUDA);
+  const auto coord =
+      torch::tensor({{0., 0., 0.}, {1., 0., 0.}}, torch::kFloat64)
+          .to(torch::kCUDA);
+  const auto nodes = torch::tensor({2}, torch::kInt64).to(torch::kCUDA);
   for (int count : {0, 1, 2}) {
-    const int keep[9] = {0, count >= 1, 0, count == 2};
+    int keep[9] = {0, count >= 1, 0, count == 2};
     auto build = [&](torch::Device device) {
       auto graph = deepmd::assembleGraph(topology, coords, types, keep, 2, 2.0,
                                          true, true, device);
@@ -46,7 +52,11 @@ TEST(GraphAssembly, compact_host_payload_on_model_device) {
       return deepmd::compactCanonicalGraph(graph);
     };
     const auto host = build(torch::kCPU);
-    const auto gpu = build(torch::kCUDA);
+    const auto table =
+        torch::from_blob(keep, {9}, torch::kInt32).to(torch::kCUDA);
+    const auto compact =
+        deepmd::assembleCanonicalGraph(index, source_ext, coord, host.atype,
+                                       nodes, nodes, table, 2, 1.0, true);
     if (count == 1) {
       EXPECT_TRUE(torch::equal(host.destination_row_ptr.cpu(),
                                torch::tensor({0, 1, 1}, torch::kInt64)));
@@ -60,12 +70,14 @@ TEST(GraphAssembly, compact_host_payload_on_model_device) {
           host.edge_vec.cpu(),
           torch::tensor({{1.f, 0.f, 0.f}, {0.f, 0.f, 0.f}}, torch::kFloat32)));
     }
-    EXPECT_TRUE(torch::equal(host.source, gpu.source));
-    EXPECT_TRUE(torch::equal(host.edge_vec, gpu.edge_vec));
-    EXPECT_TRUE(
-        torch::equal(host.destination_row_ptr, gpu.destination_row_ptr));
-    EXPECT_TRUE(torch::equal(host.source_row_ptr, gpu.source_row_ptr));
-    EXPECT_TRUE(torch::equal(host.source_order, gpu.source_order));
+    for (const auto& gpu : {build(torch::kCUDA), compact}) {
+      EXPECT_TRUE(torch::equal(host.source, gpu.source));
+      EXPECT_TRUE(torch::equal(host.edge_vec, gpu.edge_vec));
+      EXPECT_TRUE(
+          torch::equal(host.destination_row_ptr, gpu.destination_row_ptr));
+      EXPECT_TRUE(torch::equal(host.source_row_ptr, gpu.source_row_ptr));
+      EXPECT_TRUE(torch::equal(host.source_order, gpu.source_order));
+    }
   }
 }
 #endif

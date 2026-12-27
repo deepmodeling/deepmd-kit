@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Virtual padding must not contribute to dp test force/Hessian metrics."""
+"""Per-frame atom selection and normalization in dp test."""
 
+from pathlib import (
+    Path,
+)
 from types import (
     SimpleNamespace,
 )
@@ -8,19 +11,103 @@ from types import (
 import numpy as np
 import pytest
 
-from deepmd.infer.model_test.base import (
-    ChunkContext,
+from deepmd.data.reader import (
+    DeepmdData,
 )
-from deepmd.infer.model_test.ener import (
-    EnerTester,
+from deepmd.dpmodel.model.model import (
+    get_model,
 )
-from deepmd.utils.eval_metrics import (
+from deepmd.dpmodel.serialization import (
+    save_dp_model,
+)
+from deepmd.evaluation.metrics import (
     compute_full_validation_energy_metrics,
 )
-from deepmd.utils.weight_avg import (
+from deepmd.evaluation.reduction import (
     merge_weighted_errors,
     weighted_average,
 )
+from deepmd.infer import (
+    DeepEval,
+)
+from deepmd.infer.model_test import (
+    ChunkContext,
+    EnerTester,
+    build_tester,
+)
+
+
+def test_mixed_dipole_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A batched tensor test follows each frame's selected atoms in input order."""
+    params = {
+        "type_map": ["H", "O"],
+        "atom_exclude_types": [1],
+        "descriptor": {
+            "type": "se_e2_a",
+            "sel": [4, 4],
+            "rcut": 3.0,
+            "rcut_smth": 2.0,
+            "neuron": [2, 4],
+            "axis_neuron": 2,
+            "seed": 1,
+        },
+        "fitting_net": {
+            "type": "dipole",
+            "neuron": [4],
+            "numb_aparam": 1,
+            "seed": 12,
+        },
+    }
+    path = tmp_path / "dipole.dp"
+    save_dp_model(str(path), {"model": get_model(params).serialize()})
+    dp = DeepEval(str(path), auto_batch_size=False)
+    types = np.array([[1, 1, -1], [0, 0, 1], [0, 1, 0], [1, 0, -1]])
+    coord = np.tile([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.1, 0.3]], (4, 1, 1))
+    aparam = np.arange(types.size).reshape(types.shape) / 10
+    atoms = np.stack(
+        [
+            dp.eval(c, None, t, aparam=a)[0]
+            for c, t, a in zip(coord, types, aparam, strict=True)
+        ]
+    )
+    assert np.any(atoms)
+    selected = types == 0
+    frame = np.where(selected[..., None], atoms, 0).sum(axis=1)
+    delta = np.arange(1.0, 5.0)[:, None]
+    atomic_labels = np.where(selected[..., None], atoms + delta[..., None], np.nan)
+    system = tmp_path / "data"
+    folder = system / "set.000"
+    folder.mkdir(parents=True)
+    (system / "type.raw").write_text("0\n0\n0\n")
+    (system / "nopbc").touch()
+    np.save(folder / "coord.npy", coord)
+    np.save(folder / "real_atom_types.npy", types)
+    np.save(folder / "aparam.npy", aparam)
+    np.save(folder / "atom_dipole.npy", atomic_labels)
+    np.save(folder / "dipole.npy", frame + delta)
+
+    for atomic in (False, True):
+        counts = selected.sum(axis=1) if atomic else np.ones(len(types), dtype=int)
+        expected_rmse = np.sqrt(np.average(delta[:, 0] ** 2, weights=counts))
+        for budget in (3, 100):
+            monkeypatch.setenv("DP_TEST_CHUNK_ATOMS", str(budget))
+            data = DeepmdData(
+                str(system), type_map=dp.get_type_map(), shuffle_test=False
+            )
+            errors = build_tester(dp, atomic=atomic).run(
+                data, str(system), len(types), str(tmp_path / "detail")
+            )
+            np.testing.assert_allclose(
+                errors["rmse"], (expected_rmse, 3 * counts.sum())
+            )
+            rows = (tmp_path / "detail.out").read_text().splitlines()[1:]
+            for i, row in zip(np.flatnonzero(counts), rows, strict=True):
+                pred = atoms[i, selected[i]].ravel() if atomic else frame[i]
+                np.testing.assert_allclose(
+                    np.fromstring(row, sep=" "), np.r_[pred + delta[i], pred]
+                )
 
 
 class _Evaluator:
@@ -231,6 +318,9 @@ def test_resume_per_atom_ranking(tmp_path, metric):
         def _predict_outputs(self, **inputs):
             raise NotImplementedError
 
+        def evaluate_all_systems(self) -> dict[str, float]:
+            return {self.metric_key: score}
+
     state = {
         "full_validation_metric": f"{metric}:mae",
         "full_validation_topk_records": [{"step": 1, "metric": 0.5}],
@@ -243,6 +333,9 @@ def test_resume_per_atom_ranking(tmp_path, metric):
             validating_params={
                 "validation_metric": f"{metric}:mae",
                 "full_validation": True,
+                "validation_freq": 1,
+                "full_val_start": 0.0,
+                "full_val_file": tmp_path / "val.log",
             },
             state_store=state,
             num_steps=10,
@@ -267,8 +360,12 @@ def test_resume_per_atom_ranking(tmp_path, metric):
     )
     score = scores[f"mae_{metric}_per_atom"][0]
     assert score == pytest.approx(0.75)
-    path = validator._update_best_state(display_step=2, selected_metric_value=score)
-    assert path is not None
-    validator._best_checkpoint_path(2, 1).touch()
+    result = validator.run(
+        step_id=2,
+        display_step=2,
+        lr=1e-3,
+        save_checkpoint=lambda path, **kwargs: path.touch(),
+    )
+    assert result.saved_best_path == str(tmp_path / "best.ckpt.real_atoms-2.t-1.pt")
     assert resume().topk_records[0].step == 2
     assert old.read_bytes() == b"original"

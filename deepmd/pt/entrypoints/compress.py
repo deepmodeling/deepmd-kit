@@ -7,14 +7,14 @@ import torch
 from deepmd.common import (
     j_loader,
 )
-from deepmd.pt.cxx_op import (
-    ENABLE_CUSTOMIZED_OP,
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
+from deepmd.data.system import (
+    get_data,
 )
 from deepmd.pt.model.model import (
     get_model,
-)
-from deepmd.pt.utils import (
-    env,
 )
 from deepmd.pt.utils.serialization import (
     save_torchscript,
@@ -22,14 +22,14 @@ from deepmd.pt.utils.serialization import (
 from deepmd.pt.utils.update_sel import (
     UpdateSel,
 )
+from deepmd.pt_expt.runtime import (
+    env,
+)
+from deepmd.pt_expt.runtime.cxx_op import (
+    ENABLE_CUSTOMIZED_OP,
+)
 from deepmd.utils.bibliography import (
     log_citations,
-)
-from deepmd.utils.compat import (
-    update_deepmd_input,
-)
-from deepmd.utils.data_system import (
-    get_data,
 )
 
 log = logging.getLogger(__name__)

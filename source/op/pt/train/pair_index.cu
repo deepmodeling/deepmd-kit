@@ -14,10 +14,11 @@
 #include <cub/device/device_radix_sort.cuh>
 #include <cuda/atomic>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
-#include "../cuda_hw_dispatch.cuh"
-#include "../cuda_tensor_utils.cuh"
+#include "device/cuda_hw_dispatch.cuh"
+#include "device/cuda_tensor_utils.cuh"
 
 namespace deepmd::training {
 namespace {
@@ -28,7 +29,8 @@ constexpr int64_t kCsMask = (1LL << kCsShift) - 1;
 constexpr int kPairShift = 32;
 constexpr int64_t kPairMask = (1LL << kPairShift) - 1;
 
-constexpr int64_t kMaxDenseTable = 65536;
+constexpr int kDenseBits = 16;
+constexpr int64_t kMaxDenseTable = 1LL << kDenseBits;
 constexpr uint32_t kEmptyKey32 = 0xFFFFFFFFu;
 constexpr int kFrameHtCap = 2048;
 constexpr int kFrameMaxUniq = 1024;
@@ -38,11 +40,7 @@ constexpr int kEdgeSortItems = 8;
 constexpr int kEdgeMaxBlockUniq = kEdgeSortThreads * kEdgeSortItems;  // 4096
 constexpr int kEdgeMaxProbe = 256;
 
-// === Host alignment helper ===
-
 inline int64_t align16_i64(int64_t x) { return (x + 15) & ~int64_t(15); }
-
-// === Device hashing & small in-SMEM bitonic sort ===
 
 __device__ __forceinline__ uint32_t hash_u32(uint32_t x) {
   x ^= x >> 16;
@@ -89,10 +87,8 @@ __device__ __forceinline__ void smem_bitonic_sort_u32(uint32_t* keys,
   }
 }
 
-// ============================================================================
-// === Part 1: Dense Zero-Sort dedup_pairs (mark -> ballot scan -> remap) ===
-// ============================================================================
-
+// A bounded integer range admits a direct presence table. Its exclusive
+// prefix sums give the sorted ranks without sorting the edge list.
 template <typename IndexT>
 __global__ void mark_pairs_kernel(const IndexT* __restrict__ pair_index,
                                   int32_t* __restrict__ present,
@@ -239,32 +235,24 @@ std::tuple<at::Tensor, at::Tensor> dedup_pairs_cuda(
   std::vector<at::Tensor> holds;
   constexpr int BLK = 256;
   const int64_t e_tiles = (E + BLK - 1) / BLK;
+  const auto launch = [&](const auto* indices) {
+    using Index = std::decay_t<decltype(*indices)>;
+    const int marks =
+        adaptive_persistent_blocks(mark_pairs_kernel<Index>, BLK, 0, e_tiles);
+    mark_pairs_kernel<Index>
+        <<<marks, BLK, 0, stream>>>(indices, present, header, E, eff_table);
+    scan_compact_pairs_kernel<<<1, 512, 0, stream>>>(
+        present, u_pair_buf.data_ptr<int64_t>(), header,
+        static_cast<int32_t>(eff_table));
+    const int maps =
+        adaptive_persistent_blocks(remap_pairs_kernel<Index>, BLK, 0, e_tiles);
+    remap_pairs_kernel<Index><<<maps, BLK, 0, stream>>>(
+        indices, present, header, edge_uid.data_ptr<int64_t>(), E);
+  };
   if (pair_index.scalar_type() == at::kInt) {
-    const int32_t* p_ptr = contig_ptr<int32_t>(pair_index, holds);
-    const int g1 = adaptive_persistent_blocks(mark_pairs_kernel<int32_t>, BLK,
-                                              0, e_tiles, 2);
-    mark_pairs_kernel<int32_t>
-        <<<g1, BLK, 0, stream>>>(p_ptr, present, header, E, eff_table);
-    scan_compact_pairs_kernel<<<1, 512, 0, stream>>>(
-        present, u_pair_buf.data_ptr<int64_t>(), header,
-        static_cast<int32_t>(eff_table));
-    const int g3 = adaptive_persistent_blocks(remap_pairs_kernel<int32_t>, BLK,
-                                              0, e_tiles, 2);
-    remap_pairs_kernel<int32_t><<<g3, BLK, 0, stream>>>(
-        p_ptr, present, header, edge_uid.data_ptr<int64_t>(), E);
+    launch(contig_ptr<int32_t>(pair_index, holds));
   } else {
-    const int64_t* p_ptr = i64_contig_ptr(pair_index, holds);
-    const int g1 = adaptive_persistent_blocks(mark_pairs_kernel<int64_t>, BLK,
-                                              0, e_tiles, 2);
-    mark_pairs_kernel<int64_t>
-        <<<g1, BLK, 0, stream>>>(p_ptr, present, header, E, eff_table);
-    scan_compact_pairs_kernel<<<1, 512, 0, stream>>>(
-        present, u_pair_buf.data_ptr<int64_t>(), header,
-        static_cast<int32_t>(eff_table));
-    const int g3 = adaptive_persistent_blocks(remap_pairs_kernel<int64_t>, BLK,
-                                              0, e_tiles, 2);
-    remap_pairs_kernel<int64_t><<<g3, BLK, 0, stream>>>(
-        p_ptr, present, header, edge_uid.data_ptr<int64_t>(), E);
+    launch(i64_contig_ptr(pair_index, holds));
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
@@ -279,13 +267,10 @@ std::tuple<at::Tensor, at::Tensor> dedup_pairs_cuda(
   return std::make_tuple(u_pair_buf.narrow(0, 0, host_header[1]), edge_uid);
 }
 
-// ============================================================================
-// === Part 2: Single-Sync Hash dedup_keys (frames + edges) ===
-// ============================================================================
-
-template <typename CsScalarT>
-__device__ __forceinline__ bool encode_frame_cs_key(CsScalarT q_raw,
-                                                    CsScalarT m_raw,
+// Electronic states are compacted first. An edge key then combines the
+// destination's state rank with the directed pair in the low bits.
+__device__ __forceinline__ bool encode_frame_cs_key(float q_raw,
+                                                    float m_raw,
                                                     uint32_t& key_out) {
   const double q_d = static_cast<double>(q_raw);
   const double m_d = static_cast<double>(m_raw);
@@ -305,10 +290,9 @@ __device__ __forceinline__ bool encode_frame_cs_key(CsScalarT q_raw,
   return true;
 }
 
-template <typename CsScalarT>
-__global__ void dedup_frames_kernel(const CsScalarT* __restrict__ charge_spin,
+__global__ void dedup_frames_kernel(const float* __restrict__ charge_spin,
                                     int32_t* __restrict__ frame_cs_id,
-                                    CsScalarT* __restrict__ u_cs_vals_buf,
+                                    float* __restrict__ u_cs_vals_buf,
                                     int32_t* __restrict__ header,
                                     int64_t nf) {
   constexpr int BLK = 256;
@@ -353,16 +337,6 @@ __global__ void dedup_frames_kernel(const CsScalarT* __restrict__ charge_spin,
   }
   __syncthreads();
 
-  if (smem_overflow != 0) {
-    if (tid == 0) {
-      atomicExch(header, 1);
-      header[1] = 0;
-      header[2] = 0;
-      header[3] = 0;
-    }
-    return;
-  }
-
   for (int i = tid; i < kFrameHtCap; i += BLK) {
     const uint32_t val = smem_ht[i];
     const bool valid = (val != kEmptyKey32);
@@ -385,13 +359,12 @@ __global__ void dedup_frames_kernel(const CsScalarT* __restrict__ charge_spin,
   __syncthreads();
 
   const int k_cs = smem_count;
-  if (smem_overflow != 0 || k_cs > kFrameMaxUniq) {
-    if (tid == 0) {
-      atomicExch(header, 1);
-      header[1] = 0;
-      header[2] = 0;
-      header[3] = 0;
-    }
+  if (tid == 0) {
+    header[0] = smem_overflow;
+    header[1] = k_cs;
+    header[2] = 0;
+  }
+  if (smem_overflow) {
     return;
   }
 
@@ -400,9 +373,9 @@ __global__ void dedup_frames_kernel(const CsScalarT* __restrict__ charge_spin,
   for (int r = tid; r < k_cs; r += BLK) {
     const uint32_t key = smem_keys[r];
     const int64_t u_q = static_cast<int64_t>(key >> kCsShift) - kChargeOffset;
-    const int64_t u_m = static_cast<int64_t>(key & 0xFFFFu);
-    u_cs_vals_buf[2 * r + 0] = static_cast<CsScalarT>(u_q);
-    u_cs_vals_buf[2 * r + 1] = static_cast<CsScalarT>(u_m);
+    const int64_t u_m = static_cast<int64_t>(key & kCsMask);
+    u_cs_vals_buf[2 * r + 0] = static_cast<float>(u_q);
+    u_cs_vals_buf[2 * r + 1] = static_cast<float>(u_m);
     uint32_t h = hash_u32(key) & MASK;
     for (int step = 0; step < kFrameMaxProbe; ++step) {
       if (smem_ht[h] == key) {
@@ -425,13 +398,6 @@ __global__ void dedup_frames_kernel(const CsScalarT* __restrict__ charge_spin,
       }
       h = (h + 1u) & MASK;
     }
-  }
-
-  if (tid == 0) {
-    header[0] = 0;
-    header[1] = k_cs;
-    header[2] = 0;
-    header[3] = 0;
   }
 }
 
@@ -480,7 +446,7 @@ __global__ void node_cs_and_insert_edges_kernel(
       continue;
     }
     const uint32_t cs = static_cast<uint32_t>(frame_cs_id[f]);
-    const uint32_t key = (cs << 16) | static_cast<uint32_t>(p);
+    const uint32_t key = (cs << kDenseBits) | static_cast<uint32_t>(p);
     uint32_t h = hash_u32(key) & ht_mask;
     bool inserted = false;
     for (int step = 0; step < kEdgeMaxProbe; ++step) {
@@ -494,8 +460,7 @@ __global__ void node_cs_and_insert_edges_kernel(
       if (cur == kEmptyKey32) {
         const uint32_t old = atomicCAS(&ht_keys[h], kEmptyKey32, key);
         if (old == kEmptyKey32) {
-          // Record each unique key once on first insertion (eliminates HT
-          // scan).
+          // Only the first insertion emits a key for sorting.
           const int32_t pos = atomicAdd(&header[2], 1);
           if (pos < compact_cap) {
             compact_keys[pos] = key;
@@ -518,27 +483,47 @@ __global__ void node_cs_and_insert_edges_kernel(
   }
 }
 
+// Both block and device sorts assign the same row to a composite key.
+// The hash slot maps all repeated edges back to that row.
+struct EdgeRanks {
+  const uint32_t* keys;
+  uint32_t* ranks;
+  uint32_t mask;
+  int64_t *pairs, *states;
+
+  __device__ void assign(int row, uint32_t key) const {
+    states[row] = key >> kDenseBits;
+    pairs[row] = key & (kMaxDenseTable - 1);
+    uint32_t slot = hash_u32(key) & mask;
+    for (int step = 0; step < kEdgeMaxProbe; ++step) {
+      if (keys[slot] == key) {
+        ranks[slot] = row;
+        return;
+      }
+      slot = (slot + 1u) & mask;
+    }
+  }
+};
+
+// A block pads its final radix tile with all-one keys. Reserving a state
+// beyond the highest valid rank keeps those keys strictly last.
+__host__ __device__ int edge_sort_bits(int states, bool padded) {
+  int bits = 1;
+  while ((1 << bits) < states + int(padded)) {
+    ++bits;
+  }
+  return kDenseBits + bits;
+}
+
 __global__ void sort_and_rank_ht_kernel(
     const uint32_t* __restrict__ compact_keys,
-    const uint32_t* __restrict__ ht_keys,
-    uint32_t* __restrict__ ht_rank,
-    int64_t* __restrict__ u_pair_buf,
-    int64_t* __restrict__ u_cs_buf,
-    int32_t* __restrict__ header,
-    uint32_t ht_mask) {
-  if (header[0] != 0) {
-    return;
-  }
-
+    EdgeRanks ranks,
+    const int32_t* __restrict__ header) {
   const int32_t u_cnt = header[2];
-  const int tid = threadIdx.x;
-  if (u_cnt > kEdgeMaxBlockUniq) {
-    if (tid == 0) {
-      header[3] = 1;
-    }
+  if (header[0] != 0 || u_cnt > kEdgeMaxBlockUniq) {
     return;
   }
-
+  const int tid = threadIdx.x;
   using BlockSortT =
       cub::BlockRadixSort<uint32_t, kEdgeSortThreads, kEdgeSortItems>;
   __shared__ union {
@@ -553,32 +538,12 @@ __global__ void sort_and_rank_ht_kernel(
     __syncthreads();
     smem_bitonic_sort_u32<kEdgeSortThreads>(smem.small_keys, u_cnt);
     if (tid < u_cnt) {
-      const uint32_t key = smem.small_keys[tid];
-      u_cs_buf[tid] = static_cast<int64_t>(key >> 16);
-      u_pair_buf[tid] = static_cast<int64_t>(key & 0xFFFFu);
-      uint32_t h = hash_u32(key) & ht_mask;
-      for (int step = 0; step < kEdgeMaxProbe; ++step) {
-        if (ht_keys[h] == key) {
-          ht_rank[h] = static_cast<uint32_t>(tid);
-          break;
-        }
-        h = (h + 1u) & ht_mask;
-      }
-    }
-    if (tid == 0) {
-      header[3] = 0;
+      ranks.assign(tid, smem.small_keys[tid]);
     }
     return;
   }
 
-  // Strictly bound key bit-width so padding kEmptyKey32 sorts strictly last.
-  const int32_t k_cs = header[1];
-  int cs_bits = 1;
-  while ((1 << cs_bits) <= k_cs && cs_bits < 16) {
-    ++cs_bits;
-  }
-  const int end_bit = 16 + cs_bits;
-
+  const int end_bit = edge_sort_bits(header[1], true);
   uint32_t thread_keys[kEdgeSortItems];
   const int base = tid * kEdgeSortItems;
 #pragma unroll
@@ -593,22 +558,8 @@ __global__ void sort_and_rank_ht_kernel(
   for (int i = 0; i < kEdgeSortItems; ++i) {
     const int r = base + i;
     if (r < u_cnt) {
-      const uint32_t key = thread_keys[i];
-      u_cs_buf[r] = static_cast<int64_t>(key >> 16);
-      u_pair_buf[r] = static_cast<int64_t>(key & 0xFFFFu);
-      uint32_t h = hash_u32(key) & ht_mask;
-      for (int step = 0; step < kEdgeMaxProbe; ++step) {
-        if (ht_keys[h] == key) {
-          ht_rank[h] = static_cast<uint32_t>(r);
-          break;
-        }
-        h = (h + 1u) & ht_mask;
-      }
+      ranks.assign(r, thread_keys[i]);
     }
-  }
-
-  if (tid == 0) {
-    header[3] = 0;
   }
 }
 
@@ -621,7 +572,7 @@ __global__ void remap_edge_uid_kernel(const int64_t* __restrict__ dst,
                                       int64_t* __restrict__ edge_uid,
                                       int64_t E,
                                       uint32_t ht_mask) {
-  if (header != nullptr && (header[0] != 0 || header[3] != 0)) {
+  if (header != nullptr && (header[0] != 0 || header[2] > kEdgeMaxBlockUniq)) {
     return;
   }
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
@@ -629,7 +580,7 @@ __global__ void remap_edge_uid_kernel(const int64_t* __restrict__ dst,
        e < E; e += stride) {
     const uint32_t cs = static_cast<uint32_t>(node_cs_id[dst[e]]);
     const uint32_t p = static_cast<uint32_t>(pair_index[e]);
-    const uint32_t key = (cs << 16) | p;
+    const uint32_t key = (cs << kDenseBits) | p;
     uint32_t h = hash_u32(key) & ht_mask;
     for (int step = 0; step < kEdgeMaxProbe; ++step) {
       if (ht_keys[h] == key) {
@@ -642,26 +593,10 @@ __global__ void remap_edge_uid_kernel(const int64_t* __restrict__ dst,
 }
 
 __global__ void scatter_sorted_keys_ht_kernel(
-    const uint32_t* __restrict__ sorted_keys,
-    const uint32_t* __restrict__ ht_keys,
-    uint32_t* __restrict__ ht_rank,
-    int64_t* __restrict__ u_pair_idx,
-    int64_t* __restrict__ u_cs_idx,
-    int32_t u_cnt,
-    uint32_t ht_mask) {
+    const uint32_t* __restrict__ sorted_keys, EdgeRanks ranks, int32_t u_cnt) {
   const int stride = gridDim.x * blockDim.x;
   for (int r = blockIdx.x * blockDim.x + threadIdx.x; r < u_cnt; r += stride) {
-    const uint32_t key = sorted_keys[r];
-    u_cs_idx[r] = static_cast<int64_t>(key >> 16);
-    u_pair_idx[r] = static_cast<int64_t>(key & 0xFFFFu);
-    uint32_t h = hash_u32(key) & ht_mask;
-    for (int step = 0; step < kEdgeMaxProbe; ++step) {
-      if (ht_keys[h] == key) {
-        ht_rank[h] = static_cast<uint32_t>(r);
-        break;
-      }
-      h = (h + 1u) & ht_mask;
-    }
+    ranks.assign(r, sorted_keys[r]);
   }
 }
 
@@ -746,8 +681,8 @@ dedup_keys_cuda(const at::Tensor& node_frame,
         empty_cuda_t({0}, i64_opts));
   }
 
-  const auto cs_st = charge_spin.scalar_type();
-  TORCH_CHECK(cs_st == at::kFloat, "Expected FP32 electronic conditions");
+  TORCH_CHECK(charge_spin.scalar_type() == at::kFloat,
+              "Expected FP32 electronic conditions");
 
   int32_t ht_cap = 16384;
   if (E > 262144) {
@@ -766,13 +701,13 @@ dedup_keys_cuda(const at::Tensor& node_frame,
 
   // Single packed uint32 scratch buffer:
   //   [ht_keys (ht_cap)] [ht_rank (ht_cap)] [compact_keys (compact_cap)]
-  //   [frame_cs_id (nf)] [header (4)]
+  //   [frame_cs_id (nf)] [header (3)]
   const int64_t off_ht_rank = (E > 0) ? ht_cap : 0;
   const int64_t off_compact = (E > 0) ? (2 * ht_cap) : 0;
   const int64_t off_frame_cs =
       (E > 0) ? align16_i64(off_compact + compact_cap) : 0;
   const int64_t off_header = align16_i64(off_frame_cs + nf);
-  const int64_t total_u32 = off_header + 4;
+  const int64_t total_u32 = off_header + 3;
 
   auto i32_opts = pair_index.options().dtype(at::kInt);
   at::Tensor scratch = empty_cuda_t({total_u32}, i32_opts);
@@ -798,13 +733,10 @@ dedup_keys_cuda(const at::Tensor& node_frame,
   const int64_t* dst_ptr = i64_contig_ptr(dst, holds);
   const int64_t* pi_ptr = i64_contig_ptr(pair_index, holds);
 
-  // Kernel 1: Frame (Q, M) dedup in 1 CTA.
-  dedup_frames_kernel<float>
-      <<<1, 256, 0, stream>>>(charge_spin.const_data_ptr<float>(), frame_cs_id,
-                              u_cs_vals_buf.data_ptr<float>(), header, nf);
+  const float* conditions = contig_ptr<float>(charge_spin, holds);
+  dedup_frames_kernel<<<1, 256, 0, stream>>>(
+      conditions, frame_cs_id, u_cs_vals_buf.data_ptr<float>(), header, nf);
 
-  // Kernel 2: Gather node_cs_id, insert edge keys into HT, and compact unique
-  // keys.
   constexpr int BLK = 256;
   const int64_t work_ne = std::max(N, E);
   if (work_ne > 0) {
@@ -815,21 +747,26 @@ dedup_keys_cuda(const at::Tensor& node_frame,
         ht_keys, compact_keys, header, N, E, nf, ht_mask, compact_cap);
   }
 
-  // Kernels 3 & 4: BlockRadixSort (U <= 4096) + remap edge_uid.
+  const auto ranks = [&]() {
+    return EdgeRanks{ht_keys, ht_rank, ht_mask, u_pair_buf.data_ptr<int64_t>(),
+                     u_cs_buf.data_ptr<int64_t>()};
+  };
+  const auto remap = [&](const int32_t* counts) {
+    const int blocks = adaptive_persistent_blocks(remap_edge_uid_kernel, BLK, 0,
+                                                  (E + BLK - 1) / BLK);
+    remap_edge_uid_kernel<<<blocks, BLK, 0, stream>>>(
+        dst_ptr, pi_ptr, node_cs_id.data_ptr<int64_t>(), ht_keys, ht_rank,
+        counts, edge_uid.data_ptr<int64_t>(), E, ht_mask);
+  };
   if (E > 0) {
     sort_and_rank_ht_kernel<<<1, kEdgeSortThreads, 0, stream>>>(
-        compact_keys, ht_keys, ht_rank, u_pair_buf.data_ptr<int64_t>(),
-        u_cs_buf.data_ptr<int64_t>(), header, ht_mask);
-    const int g4 = adaptive_persistent_blocks(remap_edge_uid_kernel, BLK, 0,
-                                              (E + BLK - 1) / BLK, 2);
-    remap_edge_uid_kernel<<<g4, BLK, 0, stream>>>(
-        dst_ptr, pi_ptr, node_cs_id.data_ptr<int64_t>(), ht_keys, ht_rank,
-        header, edge_uid.data_ptr<int64_t>(), E, ht_mask);
+        compact_keys, ranks(), header);
+    remap(header);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
-  // Single 16-byte D2H sync for [overflow, K_cs, U, need_large_sort].
-  int32_t host_hdr[4] = {0, 0, 0, 0};
+  // One synchronization returns the overflow flag and both table sizes.
+  int32_t host_hdr[3];
   C10_CUDA_CHECK(cudaMemcpyAsync(host_hdr, header, sizeof(host_hdr),
                                  cudaMemcpyDeviceToHost, stream));
   C10_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -842,22 +779,10 @@ dedup_keys_cuda(const at::Tensor& node_frame,
   const int32_t u_cnt = host_hdr[2];
   at::Tensor u_cs_vals = u_cs_vals_buf.narrow(0, 0, k_cs);
 
-  if (E == 0) {
-    return std::make_tuple(u_pair_buf, u_cs_buf, edge_uid, u_cs_vals,
-                           node_cs_id);
-  }
-
-  // Large-U path (U > 4096): compact_keys[0..U) is already collected -> CUB
-  // sort.
-  if (host_hdr[3] != 0) {
+  // The compacted keys already occupy a contiguous prefix for device sort.
+  if (u_cnt > kEdgeMaxBlockUniq) {
     at::Tensor keys_out = empty_cuda_t({u_cnt}, i32_opts);
-
-    int cs_bits = 1;
-    while ((1 << cs_bits) < k_cs && cs_bits < 16) {
-      ++cs_bits;
-    }
-    const int end_bit = 16 + cs_bits;
-
+    const int end_bit = edge_sort_bits(k_cs, false);
     size_t temp_bytes = 0;
     C10_CUDA_CHECK(cub::DeviceRadixSort::SortKeys(
         nullptr, temp_bytes, compact_keys,
@@ -871,23 +796,15 @@ dedup_keys_cuda(const at::Tensor& node_frame,
         reinterpret_cast<uint32_t*>(keys_out.data_ptr<int32_t>()), u_cnt, 0,
         end_bit, stream));
 
-    at::Tensor u_pair_large = empty_cuda_t({u_cnt}, i64_opts);
-    at::Tensor u_cs_large = empty_cuda_t({u_cnt}, i64_opts);
-    const int gs = adaptive_persistent_blocks(
-        scatter_sorted_keys_ht_kernel, BLK, 0, (u_cnt + BLK - 1) / BLK, 2);
+    u_pair_buf = empty_cuda_t({u_cnt}, i64_opts);
+    u_cs_buf = empty_cuda_t({u_cnt}, i64_opts);
+    const int gs = adaptive_persistent_blocks(scatter_sorted_keys_ht_kernel,
+                                              BLK, 0, (u_cnt + BLK - 1) / BLK);
     scatter_sorted_keys_ht_kernel<<<gs, BLK, 0, stream>>>(
         reinterpret_cast<const uint32_t*>(keys_out.data_ptr<int32_t>()),
-        ht_keys, ht_rank, u_pair_large.data_ptr<int64_t>(),
-        u_cs_large.data_ptr<int64_t>(), u_cnt, ht_mask);
-
-    const int gr = adaptive_persistent_blocks(remap_edge_uid_kernel, BLK, 0,
-                                              (E + BLK - 1) / BLK, 2);
-    remap_edge_uid_kernel<<<gr, BLK, 0, stream>>>(
-        dst_ptr, pi_ptr, node_cs_id.data_ptr<int64_t>(), ht_keys, ht_rank,
-        /*header=*/nullptr, edge_uid.data_ptr<int64_t>(), E, ht_mask);
+        ranks(), u_cnt);
+    remap(nullptr);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return std::make_tuple(u_pair_large, u_cs_large, edge_uid, u_cs_vals,
-                           node_cs_id);
   }
 
   return std::make_tuple(u_pair_buf.narrow(0, 0, u_cnt),

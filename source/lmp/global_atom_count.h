@@ -30,6 +30,10 @@ class GlobalAtomCount {
     mapping_.clear();
   }
 
+  // A replica domain reads the full-frame size even when the current
+  // condition alone would permit normalization by the local rows.
+  void require() { active_ = true; }
+
   bool needs_membership() const { return active_ && filtered_; }
 
   std::size_t memory_usage() const {

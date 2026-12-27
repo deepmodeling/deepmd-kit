@@ -18,7 +18,7 @@ from deepmd.dpmodel.descriptor import (
     DescrptDPA1,
     DescrptSeA,
 )
-from deepmd.dpmodel.utils.env_mat_stat import (
+from deepmd.dpmodel.stats.env_mat import (
     EnvMatStatSe,
 )
 

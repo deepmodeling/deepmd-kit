@@ -20,7 +20,7 @@ band            packed index                dense entry ``(row, col)``
 ==============  ==========================  =============================
 
 with ``0 <= j < 2 l + 1``. The entries are exactly the set
-:func:`deepmd.pt_expt.kernels.cuda.dpa4.so2_conv._reduced_rows` enumerates and
+:func:`deepmd.pt_expt.kernels.cuda.dpa4.wigner_tables.reduced_rows` enumerates and
 ``deepmd::dpa4_wigner_runs`` evaluates from the edge quaternions, so the packed
 tensor replaces the dense ``(E, D, D)`` pair wherever the dense blocks are
 skipped, and the two are the same data with every off-structural entry zero.

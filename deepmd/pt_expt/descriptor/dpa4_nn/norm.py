@@ -16,7 +16,7 @@ from deepmd.pt_expt.common import (
 from deepmd.pt_expt.kernels.utils import (
     triton_train_level,
 )
-from deepmd.pt_expt.utils.amp import (
+from deepmd.pt_expt.runtime.precision import (
     supports_block_kernels,
 )
 

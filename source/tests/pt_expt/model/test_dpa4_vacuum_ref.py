@@ -9,6 +9,10 @@ contributes exactly its bias, and any cluster differs from the unreferenced
 model by the isolated-atom network output of its atoms.
 """
 
+from pathlib import (
+    Path,
+)
+
 import numpy as np
 import pytest
 import torch
@@ -16,7 +20,10 @@ import torch
 from deepmd.dpmodel.descriptor.make_base_descriptor import (
     GraphFeatures,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.elements.vacuum_reference import (
+    reference_spin,
+)
+from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     build_neighbor_graph,
 )
@@ -35,11 +42,8 @@ from deepmd.pt_expt.model.get_model import (
 from deepmd.pt_expt.model.make_model import (
     fused_atom_bias,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
-)
-from deepmd.utils.vacuum_reference import (
-    reference_spin,
 )
 
 from ...dpa4_fixtures import (
@@ -244,8 +248,8 @@ def test_reference_atom_takes_the_spin_moment_of_the_preset() -> None:
 
 def test_compiled_graphs_follow_the_reference_moment() -> None:
     """Branches sharing their networks share a compiled graph only at equal moments."""
-    from deepmd.pt_expt.train.training import (
-        _get_model_structure_key,
+    from deepmd.pt_expt.execution.tracing import (
+        model_structure_key,
     )
 
     def branch(moment: float) -> EnergyModel:
@@ -257,8 +261,8 @@ def test_compiled_graphs_follow_the_reference_moment() -> None:
     for model in (twin, other):
         model.atomic_model.descriptor = first.atomic_model.descriptor
         model.atomic_model.fitting_net = first.atomic_model.fitting_net
-    assert _get_model_structure_key(twin) == _get_model_structure_key(first)
-    assert _get_model_structure_key(other) != _get_model_structure_key(first)
+    assert model_structure_key(twin) == model_structure_key(first)
+    assert model_structure_key(other) != model_structure_key(first)
 
 
 def test_fold_reproduces_the_referenced_model() -> None:
@@ -374,8 +378,8 @@ def test_reference_condition_of_a_table_without_one_is_the_default() -> None:
 
 def test_compiled_graphs_follow_the_reference_condition() -> None:
     """Branches sharing their networks share a graph only at equal references."""
-    from deepmd.pt_expt.train.training import (
-        _get_model_structure_key,
+    from deepmd.pt_expt.execution.tracing import (
+        model_structure_key,
     )
 
     def branch(multiplicity: int) -> EnergyModel:
@@ -397,8 +401,8 @@ def test_compiled_graphs_follow_the_reference_condition() -> None:
     for model in (twin, other):
         model.atomic_model.descriptor = first.atomic_model.descriptor
         model.atomic_model.fitting_net = first.atomic_model.fitting_net
-    assert _get_model_structure_key(twin) == _get_model_structure_key(first)
-    assert _get_model_structure_key(other) != _get_model_structure_key(first)
+    assert model_structure_key(twin) == model_structure_key(first)
+    assert model_structure_key(other) != model_structure_key(first)
 
 
 def test_fold_vacuum_reference_keeps_cpu_residency(monkeypatch) -> None:
@@ -420,7 +424,7 @@ def test_fold_vacuum_reference_keeps_cpu_residency(monkeypatch) -> None:
         assert tensor.device.type == "cpu", name
 
 
-def test_dense_and_graph_routes_share_the_vacuum_descriptor() -> None:
+def test_appended_and_isolated_frames_share_the_vacuum_descriptor() -> None:
     """The reference rows appended to a graph equal the single-atom-frame descriptor."""
     model = make_model(vacuum_ref=True)
     am = model.atomic_model
@@ -454,17 +458,15 @@ def test_dense_and_graph_routes_share_the_vacuum_descriptor() -> None:
     )
 
 
-def freeze_model(
-    tmp_path, numb_fparam: int, suffix: str = ".pt2"
-) -> tuple[EnergyModel, DeepPot]:
+def freeze_model(tmp_path: Path, numb_fparam: int) -> tuple[EnergyModel, DeepPot]:
     """Freeze a vacuum-referenced model without charge/spin conditioning."""
     import copy
 
     from deepmd.pt_expt.entrypoints.main import (
         freeze,
     )
-    from deepmd.pt_expt.train.wrapper import (
-        ModelWrapper,
+    from deepmd.pt_expt.model.state import (
+        ModelState,
     )
 
     config = copy.deepcopy(CONFIG)
@@ -483,16 +485,19 @@ def freeze_model(
             torch.as_tensor(BIAS, dtype=fitting.bias_atom_e.dtype)
         )
     model = model.to(env.DEVICE).eval()
-    wrapper = ModelWrapper(model, model_params=copy.deepcopy(config))
+    wrapper = ModelState(model, model_params=copy.deepcopy(config))
     ckpt = tmp_path / "vacuum.pt"
     torch.save({"model": wrapper.state_dict()}, ckpt)
-    frozen = tmp_path / f"vacuum_frozen{suffix}"
+    frozen = tmp_path / "vacuum.pte"
     freeze(model=str(ckpt), output=str(frozen))
     return model, DeepPot(str(frozen))
 
 
 def eager_energies(
-    model: EnergyModel, coord: np.ndarray, atype: np.ndarray, fparam=None
+    model: EnergyModel,
+    coord: np.ndarray,
+    atype: np.ndarray,
+    fparam: np.ndarray | None = None,
 ) -> np.ndarray:
     kwargs = {}
     if fparam is not None:
@@ -508,63 +513,29 @@ def eager_energies(
     return ret["energy"][..., 0].detach().cpu().numpy().reshape(-1)
 
 
-@pytest.mark.parametrize("suffix", [".pt2", ".pte"])  # compiled vs exported artifact
-def test_freeze_folds_the_reference(tmp_path, suffix) -> None:
-    """A frozen model reproduces the referenced model without reference atoms."""
-    model, dp = freeze_model(tmp_path, numb_fparam=0, suffix=suffix)
-    assert dp.deep_eval.get_ntypes() == 2
-    rng = np.random.default_rng(2)
-    coord = rng.normal(size=(1, 6, 3)) * 1.2
-    atype = np.array([0, 1, 1, 0, 1, 0])
-    for itype in range(2):
-        _, _, _, atom_energy, _ = dp.eval(
-            np.zeros((1, 1, 3)), None, np.array([itype]), atomic=True
-        )
-        np.testing.assert_allclose(
-            atom_energy.reshape(-1), BIAS[itype], rtol=1e-8, atol=1e-8
-        )
-    _, _, _, atom_energy, _ = dp.eval(coord, None, atype, atomic=True)
-    np.testing.assert_allclose(
-        atom_energy.reshape(-1),
-        eager_energies(model, coord, atype),
-        rtol=1e-8,
-        atol=1e-8,
+@pytest.mark.parametrize("numb_fparam", [0, 1])
+def test_freeze_vacuum_reference(tmp_path: Path, numb_fparam: int) -> None:
+    """The graph uses a static bias or a frame-conditioned reference table."""
+    from deepmd.pt_expt.export.serialization import (
+        serialize_from_file,
+    )
+    from deepmd.pt_expt.model.model import (
+        BaseModel,
     )
 
-    if suffix == ".pt2":
-        from deepmd.pt_expt.model.model import (
-            BaseModel,
-        )
-        from deepmd.pt_expt.utils.serialization import (
-            deserialize_to_file,
-            serialize_from_file,
-        )
+    model, dp = freeze_model(tmp_path, numb_fparam)
+    assert dp.deep_eval.get_ntypes() == 2
+    # The portable record must retain the original bias for subsequent exports.
+    data = serialize_from_file(str(tmp_path / "vacuum.pte"))
+    restored = BaseModel.deserialize(data["model"])
+    fitting = restored.atomic_model.fitting_net
+    assert fitting.needs_vacuum_descriptor()
+    np.testing.assert_allclose(fitting.bias_atom_e.detach().cpu().numpy(), BIAS)
 
-        data = serialize_from_file(str(tmp_path / "vacuum_frozen.pt2"))
-        restored = BaseModel.deserialize(data["model"])
-        fitting = restored.atomic_model.fitting_net
-        assert fitting.needs_vacuum_descriptor()
-        np.testing.assert_allclose(fitting.bias_atom_e.detach().cpu().numpy(), BIAS)
-        again = tmp_path / "vacuum_again.pt2"
-        deserialize_to_file(str(again), data)
-        dp_again = DeepPot(str(again))
-        for itype in range(2):
-            for evaluator in (dp, dp_again):
-                _, _, _, atom_energy, _ = evaluator.eval(
-                    np.zeros((1, 1, 3)), None, np.array([itype]), atomic=True
-                )
-                np.testing.assert_allclose(
-                    atom_energy.reshape(-1), BIAS[itype], rtol=1e-8, atol=1e-8
-                )
-
-
-def test_freeze_keeps_the_reference_with_fparam(tmp_path) -> None:
-    """With frame parameters the frozen model references from the stored vacuum table."""
-    model, dp = freeze_model(tmp_path, numb_fparam=1)
-    rng = np.random.default_rng(2)
-    coord = rng.normal(size=(1, 6, 3)) * 1.2
+    coord = np.random.default_rng(2).normal(size=(1, 6, 3)) * 1.2
     atype = np.array([0, 1, 1, 0, 1, 0])
-    for fparam in (np.array([[0.3]]), np.array([[-1.1]])):
+    conditions = (np.array([[0.3]]), np.array([[-1.1]])) if numb_fparam else (None,)
+    for fparam in conditions:
         for itype in range(2):
             _, _, _, atom_energy, _ = dp.eval(
                 np.zeros((1, 1, 3)), None, np.array([itype]), atomic=True, fparam=fparam
@@ -585,7 +556,7 @@ def test_freeze_keeps_the_reference_with_fparam(tmp_path) -> None:
 
 def test_reference_rows_follow_a_padded_node_axis() -> None:
     """Padding nodes after the real frames leave the reference conditioning intact."""
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         build_neighbor_graph,
     )
 

@@ -8,7 +8,10 @@ from deepmd.dpmodel import (
     get_deriv_name,
     get_reduce_name,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.dpmodel.model.transform_output import (
+    reduce_dense_output,
+)
+from deepmd.pt_expt.runtime import (
     env,
 )
 
@@ -141,41 +144,33 @@ def fit_output_to_model_output(
     create_graph: bool = True,
     mask: torch.Tensor | None = None,
     extended_coord_corr: torch.Tensor | None = None,
+    *,
+    compute_force: bool = True,
+    compute_virial: bool = True,
 ) -> dict[str, torch.Tensor]:
-    """Transform the output of the fitting network to
-    the model output.
-
-    """
+    """Reduce site predictions and differentiate only the requested quantities."""
     redu_prec = env.GLOBAL_PT_ENER_FLOAT_PRECISION
     model_ret = dict(fit_ret.items())
     for kk, vv in fit_ret.items():
         vdef = fit_output_def[kk]
-        shap = vdef.shape
-        atom_axis = -(len(shap) + 1)
         if vdef.reducible:
             kk_redu = get_reduce_name(kk)
-            if vdef.intensive:
-                if mask is not None:
-                    model_ret[kk_redu] = torch.sum(
-                        vv.to(redu_prec), dim=atom_axis
-                    ) / torch.sum(mask, dim=-1, keepdim=True)
-                else:
-                    model_ret[kk_redu] = torch.mean(vv.to(redu_prec), dim=atom_axis)
-            else:
-                model_ret[kk_redu] = torch.sum(vv.to(redu_prec), dim=atom_axis)
-            if vdef.r_differentiable:
+            model_ret[kk_redu] = reduce_dense_output(vv.to(redu_prec), vdef, mask)
+            virial = vdef.c_differentiable and compute_virial
+            if vdef.r_differentiable and (compute_force or virial):
                 kk_derv_r, kk_derv_c = get_deriv_name(kk)
                 dr, dc = take_deriv(
                     vv,
                     model_ret[kk_redu],
                     vdef,
                     coord_ext,
-                    do_virial=vdef.c_differentiable,
+                    do_virial=virial,
                     do_atomic_virial=do_atomic_virial,
                     create_graph=create_graph,
                 )
-                model_ret[kk_derv_r] = dr
-                if vdef.c_differentiable:
+                if compute_force:
+                    model_ret[kk_derv_r] = dr
+                if virial:
                     assert dc is not None
                     if extended_coord_corr is not None:
                         dc_corr = (

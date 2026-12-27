@@ -7,7 +7,6 @@
 #include "AtomMap.h"
 #include "BackendPlugin.h"
 #include "common.h"
-#include "device.h"
 
 using namespace deepmd;
 
@@ -62,12 +61,11 @@ void DeepSpin::compute(ENERGYTYPE& dener,
                        const std::vector<VALUETYPE>& fparam_,
                        const std::vector<VALUETYPE>& aparam_,
                        const std::vector<double>& charge_spin) {
-  std::vector<ENERGYTYPE> dener_;
-  std::vector<VALUETYPE> datom_energy_, datom_virial_;
-  dp->computew(dener_, dforce_, dforce_mag_, dvirial, datom_energy_,
-               datom_virial_, dcoord_, dspin_, datype_, dbox, fparam_, aparam_,
-               charge_spin, false);
-  dener = dener_[0];
+  check_scalar_energy(dcoord_.size(), datype_.size(), dbox.size());
+  std::vector<ENERGYTYPE> energies;
+  compute(energies, dforce_, dforce_mag_, dvirial, dcoord_, dspin_, datype_,
+          dbox, fparam_, aparam_, charge_spin);
+  dener = energies.front();
 }
 
 template <typename VALUETYPE>
@@ -154,12 +152,11 @@ void DeepSpin::compute(ENERGYTYPE& dener,
                        const std::vector<VALUETYPE>& fparam_,
                        const std::vector<VALUETYPE>& aparam__,
                        const std::vector<double>& charge_spin) {
-  std::vector<ENERGYTYPE> dener_;
-  std::vector<VALUETYPE> datom_energy_, datom_virial_;
-  dp->computew(dener_, dforce_, dforce_mag_, dvirial, datom_energy_,
-               datom_virial_, dcoord_, dspin_, datype_, dbox, nghost, lmp_list,
-               ago, fparam_, aparam__, charge_spin, false);
-  dener = dener_[0];
+  check_scalar_energy(dcoord_.size(), datype_.size(), dbox.size());
+  std::vector<ENERGYTYPE> energies;
+  compute(energies, dforce_, dforce_mag_, dvirial, dcoord_, dspin_, datype_,
+          dbox, nghost, lmp_list, ago, fparam_, aparam__, charge_spin);
+  dener = energies.front();
 }
 
 template <typename VALUETYPE>
@@ -260,11 +257,11 @@ void DeepSpin::compute(ENERGYTYPE& dener,
                        const std::vector<VALUETYPE>& fparam_,
                        const std::vector<VALUETYPE>& aparam_,
                        const std::vector<double>& charge_spin) {
-  std::vector<ENERGYTYPE> dener_;
-  dp->computew(dener_, dforce_, dforce_mag_, dvirial, datom_energy_,
-               datom_virial_, dcoord_, dspin_, datype_, dbox, fparam_, aparam_,
-               charge_spin, true);
-  dener = dener_[0];
+  check_scalar_energy(dcoord_.size(), datype_.size(), dbox.size());
+  std::vector<ENERGYTYPE> energies;
+  compute(energies, dforce_, dforce_mag_, dvirial, datom_energy_, datom_virial_,
+          dcoord_, dspin_, datype_, dbox, fparam_, aparam_, charge_spin);
+  dener = energies.front();
 }
 template <typename VALUETYPE>
 void DeepSpin::compute(std::vector<ENERGYTYPE>& dener,
@@ -360,11 +357,12 @@ void DeepSpin::compute(ENERGYTYPE& dener,
                        const std::vector<VALUETYPE>& fparam_,
                        const std::vector<VALUETYPE>& aparam__,
                        const std::vector<double>& charge_spin) {
-  std::vector<ENERGYTYPE> dener_;
-  dp->computew(dener_, dforce_, dforce_mag_, dvirial, datom_energy_,
-               datom_virial_, dcoord_, dspin_, datype_, dbox, nghost, lmp_list,
-               ago, fparam_, aparam__, charge_spin, true);
-  dener = dener_[0];
+  check_scalar_energy(dcoord_.size(), datype_.size(), dbox.size());
+  std::vector<ENERGYTYPE> energies;
+  compute(energies, dforce_, dforce_mag_, dvirial, datom_energy_, datom_virial_,
+          dcoord_, dspin_, datype_, dbox, nghost, lmp_list, ago, fparam_,
+          aparam__, charge_spin);
+  dener = energies.front();
 }
 template <typename VALUETYPE>
 void DeepSpin::compute(std::vector<ENERGYTYPE>& dener,

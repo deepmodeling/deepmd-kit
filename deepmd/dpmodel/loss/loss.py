@@ -3,17 +3,20 @@ from abc import (
     ABC,
     abstractmethod,
 )
+from collections.abc import (
+    Mapping,
+)
 
 import array_api_compat
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
 from deepmd.dpmodel.array_api import (
     Array,
 )
 from deepmd.dpmodel.common import (
     NativeOP,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
 )
 from deepmd.utils.plugin import (
     make_plugin_registry,
@@ -58,6 +61,11 @@ class Loss(NativeOP, ABC, make_plugin_registry("loss")):
         )
 
     @property
+    def metric_labels(self) -> Mapping[str, tuple[str, ...]]:
+        """Optional labels that must coexist for a display metric to be valid."""
+        return {}
+
+    @property
     @abstractmethod
     def label_requirement(self) -> list[DataRequirementItem]:
         """Return data label requirements needed for this loss calculation."""
@@ -88,52 +96,18 @@ class Loss(NativeOP, ABC, make_plugin_registry("loss")):
         return False
 
     @staticmethod
-    def display_if_exist(loss: Array, find_property: float) -> Array:
-        """Display NaN if labeled property is not found.
-
-        Parameters
-        ----------
-        loss : Array
-            the loss scalar
-        find_property : float
-            whether the property is found
-
-        Returns
-        -------
-        np.ndarray
-            the loss scalar or NaN
-        """
+    def display_if_exist(loss: Array, find_property: Array | bool) -> Array:
+        """Return NaN if no frame carries the labels for this diagnostic."""
         xp = array_api_compat.array_namespace(loss)
-        dev = array_api_compat.device(loss)
-        # ``full_like`` passes NaN as a scalar kernel argument, where
-        # ``asarray(xp.nan, device=dev)`` would copy it from the host: a
-        # synchronizing transfer, once per reported quantity per step, on a
-        # value that never changes.
+        if isinstance(find_property, (int, float)):
+            return loss if find_property else xp.full_like(loss, xp.nan)
+        # The availability flag is already on the device. A host scalar
+        # transfer for each diagnostic would synchronize the training stream.
         return xp.where(
-            xp.asarray(find_property, dtype=xp.bool, device=dev),
+            xp.astype(find_property, xp.bool, copy=False),
             loss,
             xp.full_like(loss, xp.nan),
         )
-
-    @classmethod
-    def get_loss(cls, loss_params: dict) -> "Loss":
-        """Get the loss module by the parameters.
-
-        By default, all the parameters are directly passed to the constructor.
-        If not, override this method.
-
-        Parameters
-        ----------
-        loss_params : dict
-            The loss parameters
-
-        Returns
-        -------
-        Loss
-            The loss module
-        """
-        loss = cls(**loss_params)
-        return loss
 
     @abstractmethod
     def serialize(self) -> dict:

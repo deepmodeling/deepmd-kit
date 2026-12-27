@@ -7,7 +7,7 @@ from typing import (
 import numpy as np
 import torch
 
-from deepmd.pt.utils.utils import (
+from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
 )
 

@@ -25,16 +25,16 @@ from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
 from deepmd.dpmodel.descriptor.dpa4_nn.radial import (
     C3CutoffEnvelope,
 )
-from deepmd.dpmodel.utils.exclude_mask import (
+from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     apply_pair_exclusion,
     build_neighbor_graph,
 )
 from deepmd.pt_expt.descriptor.dpa4 import DescrptDPA4 as ExportDescriptor
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
 from deepmd.utils.path import (

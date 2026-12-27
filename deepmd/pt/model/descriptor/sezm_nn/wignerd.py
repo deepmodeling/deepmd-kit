@@ -26,13 +26,13 @@ from packaging.version import (
     Version,
 )
 
-from deepmd.pt.utils import (
-    env,
-)
 from deepmd.pt_expt.kernels.utils import (
     triton_infer_level,
     triton_train_level,
     use_cutile_infer,
+)
+from deepmd.pt_expt.runtime import (
+    env,
 )
 from deepmd.utils.version import (
     check_version_compatibility,

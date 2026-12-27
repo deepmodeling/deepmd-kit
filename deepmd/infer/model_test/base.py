@@ -24,12 +24,17 @@ from typing import (
 
 import numpy as np
 
-from deepmd.utils.data import (
+from deepmd.data.reader import (
     DeepmdData,
+)
+from deepmd.data.sampling import (
     test_chunk_atoms,
 )
-from deepmd.utils.weight_avg import (
+from deepmd.evaluation.reduction import (
     merge_weighted_errors,
+)
+from deepmd.infer.inputs import (
+    add_model_conditions,
 )
 
 log = logging.getLogger(__name__)
@@ -43,16 +48,19 @@ __all__ = [
 
 
 def save_txt_file(
-    fname: Path, data: np.ndarray, header: str = "", append: bool = False
+    fname: Path,
+    data: np.ndarray | Iterator[np.ndarray],
+    header: str = "",
+    append: bool = False,
 ) -> None:
-    """Save numpy array to test file.
+    """Save test details in frame order.
 
     Parameters
     ----------
     fname : Path
         File to write.
-    data : np.ndarray
-        data to save to disk
+    data : np.ndarray or iterator of np.ndarray
+        Detail rows, grouped into blocks if their widths vary by frame.
     header : str, optional
         header string to use in file, by default ""
     append : bool, optional
@@ -62,8 +70,11 @@ def save_txt_file(
         "" if append and fname.exists() and fname.stat().st_size > 0 else header
     )
     flags = "a" if append else "w"
+    blocks = (data,) if isinstance(data, np.ndarray) else data
     with fname.open(flags, encoding="utf-8") as fp:
-        np.savetxt(fp, data, header=write_header)
+        for block in blocks:
+            np.savetxt(fp, block, header=write_header)
+            write_header = ""
 
 
 @dataclass(frozen=True)
@@ -97,7 +108,9 @@ class ChunkContext:
     detail_group: int = 0
     written_paths: set[Path] | None = field(default=None, compare=False)
 
-    def write_detail(self, path: Path, data: np.ndarray, header: str) -> None:
+    def write_detail(
+        self, path: Path, data: np.ndarray | Iterator[np.ndarray], header: str
+    ) -> None:
         """Start each detail file at its first available frame."""
         append = (
             self.append_detail
@@ -147,15 +160,9 @@ class ModelTester(ABC):
         self.atomic = atomic
         self._written_paths: set[Path] | None = None
 
-    @abstractmethod
     def add_data_requirements(self, data: DeepmdData) -> None:
-        """Declare the labels every chunk of the system must carry.
-
-        Parameters
-        ----------
-        data : DeepmdData
-            The system about to be tested.
-        """
+        """Declare model conditions shared by all output heads."""
+        add_model_conditions(self.dp, data)
 
     @abstractmethod
     def evaluate_chunk(

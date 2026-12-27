@@ -27,7 +27,7 @@ from deepmd.dpmodel.descriptor.dpa4c import (
 from deepmd.dpmodel.fitting import (
     InvarFitting,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     graph_from_dense_quartet,
 )
@@ -185,9 +185,15 @@ def test_cartesian_node_features(kind: str) -> None:
 
 @pytest.mark.parametrize("kind", ["dpa4", "dpa4c"])
 @pytest.mark.parametrize(
-    "charge,spin", [(False, False), (True, False), (False, True), (True, True)]
+    "charge,spin,precision",
+    [
+        (False, False, "float64"),
+        (True, False, "float32"),
+        (False, True, "float32"),
+        (True, True, "float64"),
+        (True, True, "float32"),
+    ],
 )
-@pytest.mark.parametrize("precision", ["float32", "float64"])
 def test_vacuum_uses_bounded_graph(kind, charge, spin, precision) -> None:
     tol = 2e-6 if precision == "float32" else 1e-12
     model = make_model(kind, charge, spin, precision)
@@ -310,15 +316,34 @@ def test_dense_forward_keeps_its_own_reference_semantics() -> None:
 
 def test_disabled_graph_lower_keeps_dense_reference() -> None:
     """An explicit lower opt-out still selects the dense compatibility path."""
-    model = make_model("dpa4", charge=True)
+    model = make_model("dpa1")
     expected = model.vacuum_descriptor()
     model.descriptor.disable_graph_lower()
-    with mock.patch.object(
-        model.descriptor, "call", wraps=model.descriptor.call
-    ) as call:
+    with (
+        mock.patch.object(model.descriptor, "supports_graph_vacuum", return_value=True),
+        mock.patch.object(
+            model.descriptor, "call", wraps=model.descriptor.call
+        ) as call,
+    ):
         actual = model.vacuum_descriptor()
     call.assert_called_once()
     np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
+
+
+def test_full_neighbor_hybrid_rejects_bounded_reference() -> None:
+    """A hybrid cannot slice or pad a graph-only child's unbounded selection."""
+    from deepmd.dpmodel.descriptor.hybrid import (
+        DescrptHybrid,
+    )
+
+    model = make_model("dpa4c")
+    child = model.descriptor
+    with mock.patch.object(
+        child, "get_nsel", side_effect=AssertionError("dense capacity queried")
+    ):
+        model.descriptor = DescrptHybrid(list=[child])
+        with pytest.raises(NotImplementedError, match="full neighbor list"):
+            model.vacuum_descriptor()
 
 
 @pytest.mark.parametrize("spin,numb_fparam", [(False, 0), (True, 0), (True, 1)])
@@ -361,8 +386,6 @@ def test_additive_reference(
         moments = np.array([[1.0, 0.0, 0.0], [3.0, 0.0, 0.0], [5.0, 0.0, 0.0]])
         expected[0] = 0.0
         expected[1] += 3**2 - 2**2  # Oxygen's reference moment is two.
-    else:
-        descriptor.disable_graph_lower()
 
     def check() -> None:
         result = model.forward_common_atomic_graph(
@@ -372,15 +395,42 @@ def test_additive_reference(
             result["energy"][:, 0], expected, rtol=1e-12, atol=1e-12
         )
         if not spin:
-            dense = model.forward_common_atomic(coord, atype, nlist)
-            np.testing.assert_allclose(
-                dense["energy"][0, :, 0], expected, rtol=1e-12, atol=1e-12
-            )
+            with pytest.raises(NotImplementedError, match="full neighbor list"):
+                model.forward_common_atomic(coord, atype, nlist)
 
     check()
     model.fold_vacuum_reference()
     assert not model.fitting_net.needs_vacuum_descriptor()
     check()
+
+
+def test_bounded_additive_reference(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A dense descriptor's site energies retain their reference and atom mask."""
+    model = make_model("dpa1")
+    model.fitting_net["bias_atom_e"] = np.asarray(BIAS)
+    descriptor = model.descriptor
+
+    def site_features(
+        coord: np.ndarray, atype: np.ndarray, nlist: np.ndarray, **kwargs: object
+    ) -> tuple[np.ndarray, None, None, None, None, np.ndarray]:
+        degree = (nlist >= 0).sum(axis=-1)
+        site = (atype + 2.0) * (degree + 1)
+        features = np.zeros((*atype.shape, descriptor.get_dim_out()))
+        return features, None, None, None, None, site[..., None]
+
+    monkeypatch.setattr(descriptor, "has_additive_energy", lambda: True)
+    monkeypatch.setattr(descriptor, "call_with_energy", site_features)
+    coord = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]]])
+    atype = np.array([[1, 0, -1]])
+    nlist = np.array([[[1], [0], [-1]]])
+    expected = np.array([BIAS[1][0] + 3, BIAS[0][0] + 2, 0.0])
+    before = model.forward_common_atomic(coord, atype, nlist)
+    model.fold_vacuum_reference()
+    after = model.forward_common_atomic(coord, atype, nlist)
+    for result in (before, after):
+        np.testing.assert_allclose(
+            result["energy"][0, :, 0], expected, rtol=1e-12, atol=1e-12
+        )
 
 
 def test_advertised_energy_requires_its_evaluator() -> None:

@@ -30,7 +30,7 @@ from deepmd.dpmodel.descriptor.dpa4_nn.embedding import (
 from deepmd.dpmodel.descriptor.se_t_tebd import (
     DescrptSeTTebd,
 )
-from deepmd.dpmodel.utils.type_embed import (
+from deepmd.dpmodel.nn.type_embed import (
     take_type_embedding,
 )
 from source.tests.array_api_strict.common import (

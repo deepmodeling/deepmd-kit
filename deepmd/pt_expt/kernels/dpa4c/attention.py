@@ -40,6 +40,11 @@ from typing import (
 
 import torch
 
+from .profile import (
+    HEADS,
+    STATE_WIDTH,
+)
+
 if TYPE_CHECKING:
     from collections.abc import (
         Callable,
@@ -50,19 +55,12 @@ if TYPE_CHECKING:
     )
 
 __all__ = [
-    "HEADS",
-    "STATE_WIDTH",
     "BlockLayout",
     "block_layout",
     "build_block_artifacts",
     "further_block_moments",
 ]
 
-#: Heads of the attention, a width the compiled operator specializes on.
-HEADS = 2
-#: Hidden width of the state encoder, a width the compiled operator
-#: specializes on.
-STATE_WIDTH = 16
 #: Floats of the record header: the cutoff of the block, the knees of the
 #: three saturations, the logit cap and the null floor, and two padding words.
 HEADER_WIDTH = 8

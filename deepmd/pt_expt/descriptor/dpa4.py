@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from functools import (
+    partial,
+)
 from typing import (
     Any,
     ClassVar,
@@ -15,7 +18,7 @@ from deepmd.dpmodel.descriptor.dpa4_nn.grid_net import GridProduct as GridProduc
 from deepmd.dpmodel.descriptor.dpa4_nn.radial import (
     C3CutoffEnvelope as C3CutoffEnvelopeDP,
 )
-from deepmd.dpmodel.utils.expert_linear import (
+from deepmd.dpmodel.nn.expert_linear import (
     MAP_EXPERT_ATTRS,
 )
 from deepmd.pt_expt.common import (
@@ -26,23 +29,23 @@ from deepmd.pt_expt.common import (
 from deepmd.pt_expt.descriptor.base_descriptor import (
     BaseDescriptor,
 )
-from deepmd.pt_expt.kernels.utils import (
-    cuda_infer_level,
-    hvp_method,
-    use_amp_infer,
-)
-from deepmd.pt_expt.utils.amp import (
-    resolve_amp_mode,
-    supports_block_kernels,
-)
-from deepmd.pt_expt.utils.aoti import (
+from deepmd.pt_expt.export.aoti import (
     CUDAFreezeProfile,
 )
-from deepmd.pt_expt.utils.expert_route import (  # noqa: F401
+from deepmd.pt_expt.kernels.utils import (
+    cuda_infer_level,
+    use_amp_infer,
+)
+from deepmd.pt_expt.neighbor.selection import (
+    UpdateSel,
+)
+from deepmd.pt_expt.nn.expert_route import (  # noqa: F401
     ConditionRouter,
 )
-from deepmd.pt_expt.utils.update_sel import (
-    UpdateSel,
+from deepmd.pt_expt.runtime.precision import (
+    hvp_method,
+    resolve_amp_mode,
+    supports_block_kernels,
 )
 
 
@@ -165,6 +168,42 @@ class DescrptDPA4(DescrptDPA4DP):
             return edge_vec.is_cuda
         return self._force_fused_geometry
 
+    def _prepare_canonical_csr(self, device: torch.device) -> None:
+        """Reuse the compact graph's rows for the bound inference operators."""
+        from deepmd.pt_expt.descriptor.dpa4_nn.edge_cache import (
+            canonical_slot_csr,
+        )
+
+        self._canonical_slot_csr = None
+        if (
+            device.type != "cuda"
+            or not self.supports_canonical_graph()
+            or self._variable_cutoffs
+            or self.exclude_types
+        ):
+            return
+        # The fused convolution consumes both endpoints. Separate operators
+        # gather by source in the rotation adjoint and reduce by destination
+        # in the embedding and attention. Their bindings depend on the layout
+        # as well as the independently selected CUDA and Triton levels.
+        source = False
+        destination = self.gie is not None and self.gie._cuda_scatter
+        for block in self.blocks:
+            conv = block.so2_conv
+            if conv._cuda_conv_fn is not None:
+                source = destination = True
+                break
+            if conv.triton_infer_level >= 1:
+                source |= (
+                    conv._triton_value_path is not None
+                    or conv._triton_rotate_mix is not None
+                )
+                destination |= conv._flash_atten_fn is not None
+        if source or destination:
+            self._canonical_slot_csr = partial(
+                canonical_slot_csr, source=source, destination=destination
+            )
+
     @torch.autocast("cpu", enabled=False)
     def prepare_cuda_freeze(self) -> CUDAFreezeProfile:
         """Prepare immutable FFN, grid projection, element prior and SO(2) weights.
@@ -262,8 +301,7 @@ class DescrptDPA4(DescrptDPA4DP):
         )
         self._has_packed_training = bool(self.blocks) and all(
             getattr(block.so2_conv, "_cuda_value_train", None) is not None
-            and block.so2_conv._flash_atten_fn is not None
-            and block.so2_conv._flash_atten_trains
+            and block.so2_conv._flash_atten_train_fn is not None
             for block in self.blocks
         )
 
@@ -288,23 +326,8 @@ class DescrptDPA4(DescrptDPA4DP):
                 get_xp_precision(torch, self.compute_precision),
             )
 
-        # Persisted graph-routing knob (first-class training configuration):
-        # ``disable_graph_lower()`` used to flip only the plain dpmodel bool,
-        # which a Trainer checkpoint restart silently reset (the fresh model
-        # is rebuilt from config before ``load_state_dict``, and neither the
-        # state-dict keys nor ``_extra_state.model_params`` carried the
-        # choice) -- on a binding-sel system that switched the training
-        # equation and gradients without warning.  A persistent buffer rides
-        # every pt_expt state_dict, so save/restart round-trips it.
-        torch.nn.Module.register_buffer(
-            self,
-            "graph_lower_disabled",
-            torch.zeros((), dtype=torch.bool, device="cpu"),
-        )
-        # Persisted descriptor version, for the same reason: pt_expt rebuilds
-        # the module from config before loading, so without a buffer every
-        # checkpoint would come back claiming the semantics of the running
-        # code and silently skip ``_migrate_version``.
+        # The checkpoint version determines the descriptor semantics when
+        # loading weights into a module constructed from the configuration.
         torch.nn.Module.register_buffer(
             self,
             "version_tensor",
@@ -426,18 +449,6 @@ class DescrptDPA4(DescrptDPA4DP):
         """
         return bool(self.training)
 
-    def disable_graph_lower(self) -> None:
-        """Persisted variant of the dpmodel escape hatch (see base class).
-
-        The buffer (and the routing bool) are PER-TASK state: multi-task
-        ``share_params`` shares network submodules, not this buffer, so
-        disabling the graph lower on one task branch does not propagate to
-        branches sharing the same descriptor weights -- each branch owns
-        its routing decision.
-        """
-        super().disable_graph_lower()
-        self.graph_lower_disabled.fill_(True)
-
     def _load_from_state_dict(
         self,
         state_dict: dict[str, Any],
@@ -445,21 +456,8 @@ class DescrptDPA4(DescrptDPA4DP):
         *args: Any,
         **kwargs: Any,
     ) -> None:
-        # Checkpoints written before the knob was persisted lack the buffer;
-        # default to the fresh module's value (graph enabled) instead of failing
-        # strict loading.
-        key = prefix + "graph_lower_disabled"
-        if key not in state_dict:
-            state_dict[key] = self.graph_lower_disabled.detach().clone()
-        else:
-            # Re-sync the dpmodel-side routing bool from the RESTORED value
-            # here, at load time, where the incoming tensor is real.  The
-            # routing predicate itself must stay a plain python bool:
-            # ``uses_graph_lower()`` runs inside traced forwards (the dense
-            # adapter gate), and reading the buffer there would emit a
-            # data-dependent ``bool(FakeTensor)`` guard that breaks
-            # torch.export (GuardOnDataDependentSymNode Eq(u0, 1)).
-            self._graph_lower_disabled = bool(state_dict[key])
+        # A legacy checkpoint's routing flag cannot override the full neighborhood.
+        state_dict.pop(prefix + "graph_lower_disabled", None)
 
         # Back-compat: checkpoints predating the version buffer were written
         # under version 1.1, the last one released before it existed.

@@ -23,12 +23,28 @@ from deepmd.common import (
     expand_sys_str,
     j_loader,
 )
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
+from deepmd.config.presets import (
+    expand_model_preset,
+)
+from deepmd.data.group import (
+    GroupedDataset,
+)
+from deepmd.data.paths import (
+    process_systems,
+)
+from deepmd.data.system import (
+    get_data,
+)
 from deepmd.dpmodel.train.entrypoint import (
     validate_training_backend,
 )
 from deepmd.loggers.loggers import (
     set_log_handles,
 )
+from deepmd.loggers.summary import SummaryPrinter as BaseSummaryPrinter
 from deepmd.main import (
     parse_args,
 )
@@ -73,25 +89,9 @@ from deepmd.utils.bibliography import (
 from deepmd.utils.citation import (
     model_citation_keys,
 )
-from deepmd.utils.compat import (
-    update_deepmd_input,
-)
-from deepmd.utils.data_group import (
-    GroupedDataset,
-)
-from deepmd.utils.data_path import (
-    process_systems,
-)
-from deepmd.utils.data_system import (
-    get_data,
-)
-from deepmd.utils.model_preset import (
-    expand_model_preset,
-)
 from deepmd.utils.path import (
     DPPath,
 )
-from deepmd.utils.summary import SummaryPrinter as BaseSummaryPrinter
 
 log = logging.getLogger(__name__)
 

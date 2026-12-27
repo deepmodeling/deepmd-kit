@@ -20,11 +20,11 @@ from unittest.mock import (
 
 import pytest
 
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
 from deepmd.utils.argcheck import (
     normalize,
-)
-from deepmd.utils.compat import (
-    update_deepmd_input,
 )
 
 torch = pytest.importorskip("torch")

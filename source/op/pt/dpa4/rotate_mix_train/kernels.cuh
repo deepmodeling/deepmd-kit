@@ -16,8 +16,8 @@
 
 #include <type_traits>
 
-#include "../sezm_mixer_layout.cuh"
-#include "../sezm_train_rows.cuh"
+#include "dpa4/sezm_mixer_layout.cuh"
+#include "dpa4/sezm_train_rows.cuh"
 
 namespace dpa4_sezm_kernels {
 

@@ -1,56 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Generate the COMBINED native-spin + ZBL-bridging DPA4 .pt2 fixture.
+"""Generate the native-spin DPA4 archive with analytical ZBL bridging.
 
-One archive, ``deeppot_dpa4_spin_zbl_graph.pt2``: a native-spin
-(``scheme="native"``) DPA4 that is ALSO bridged (``bridging_method: "ZBL"``),
-i.e. a ``LinearEnergyModel`` over ``[learned DPA4, InnerPotentialAtomicModel]``
-with ``weights="sum"`` wrapped by the native-spin model class.
+The graph combines learned and analytical energies. Only the learned term
+uses the magnetic moments and exchanges features through the main graph's
+halo plan. The close Ni-Ni pair exercises both spin and short-range forces.
+Fixed seeds perturb the zero-initialized projections so the learned term
+contributes a measurable magnetic force.
 
-Why this fixture exists
------------------------
-Native spin and analytical bridging each had coverage down to C++/LAMMPS
-(``gen_dpa4_spin.py`` / ``gen_dpa4_zbl.py``), but their COMBINATION had none
-below the pt_expt Python layer: its only export-seam test
-(``source/tests/pt_expt/model/test_zbl_bridging.py::
-test_native_spin_with_bridging_graph_freeze_and_deep_eval``) is
-``pytest.skip``ped when ``CI=true``, so CI validated the combination through
-eager Python alone.  The combination is not the conjunction of the two
-covered paths: the spin route feeds ``spin`` into a COMPOSITION (the learned
-child consumes it, the analytical child accepts and ignores it), and the
-freeze must carry ``is_spin`` metadata for a model whose top-level class is
-the linear composition -- neither single-feature fixture exercises that.
-
-Multi-rank capable, and this fixture PINS that contract
--------------------------------------------------------
-The learned child exchanges its ghost features between blocks like any
-message-passing DPA4, and the analytical child and the contact clamp read only
-the types of the two ends of every edge, so a bridged model runs multi-rank
-through the halo exchange its graph lower carries in its main program.
-``_check_metadata`` asserts that the archive declares message passing and
-holds no with-comm artifact -- the same contract as the UNbridged native-spin
-fixture (``gen_dpa4_spin.py``).
-
-Generation mirrors ``gen_dpa4_spin_chgspin.py`` (the closest precedent): the
-dpmodel is built in-process from ``NATIVE_SPIN_CONFIG`` imported from
-``gen_dpa4_spin.py`` -- this fixture is THAT model plus the bridging key,
-and nothing else -- with a fixed weight-init seed, its zero-initialized
-residual projections are jittered away from exact zero with a fixed RNG seed
-(``jitter_zero_arrays``), and the result is frozen directly to the graph-kind
-``.pt2``.  Both ``get_model``/weight-init and ``np.random.default_rng(seed)``
-are deterministic, so this reproduces byte-identical weights on every
-machine/CI run without committing a serialized-weights file to git.
-
-Without the jitter a freshly built DPA4 collapses to a type-embedding-only
-descriptor (see ``jitter_zero_arrays``'s docstring): force and force_mag
-would be identically zero regardless of geometry/spin, so the LEARNED half of
-the composition would contribute nothing and the fixture would only ever test
-the analytical term.
-
-The sidecar ``deeppot_dpa4_spin_zbl_graph.expected`` carries the usual ``pbc``
-/ ``nopbc`` sections (per-atom energy, force, force_mag, total and atomic
-virial).  Consumed by
-``source/api_cc/tests/test_deepspin_dpa4_zbl_ptexpt.cc``.
+The six-atom C++ references cover the periodic cell and isolated cluster.
+A separate four-atom LAMMPS reference places the close pair inside the
+bridging transition region.
 """
 
 import copy
@@ -85,9 +45,10 @@ from gen_common import (
 # between the two fixtures visible in the lines below.
 from gen_dpa4_spin import (
     NATIVE_SPIN_CONFIG,
+    lammps_reference,
 )
 
-from deepmd.utils.element_radii import (
+from deepmd.dpmodel.elements.radii import (
     covalent_radii_from_type_map,
 )
 
@@ -457,7 +418,7 @@ def _eval_and_check(dp, cell, label: str) -> dict:
 
 
 def main():
-    from deepmd.pt_expt.utils.serialization import (
+    from deepmd.pt_expt.export.serialization import (
         deserialize_to_file as pt_expt_deserialize_to_file,
     )
 
@@ -531,7 +492,7 @@ def main():
     # ---- 6. Sidecar reference consumed by the C++ test ----
     write_expected_ref(
         ref_path,
-        sections={"pbc": pbc, "nopbc": nopbc},
+        sections={"pbc": pbc, "nopbc": nopbc, "lammps": lammps_reference(dp)},
         source_script="source/tests/infer/gen_dpa4_spin_zbl.py",
     )
     print(f"\nWrote {ref_path}")  # noqa: T201

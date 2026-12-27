@@ -37,12 +37,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - shard: pt_expt-model
-            pytest-args: source/tests/pt_expt/model
-          - shard: pt_expt-other
-            pytest-args: source/tests/pt_expt --ignore=source/tests/pt_expt/model
+          - shard: models
+            pytest-args: source/tests/pt_expt/model source/tests/pt/model source/tests/infer
+          - shard: pytorch
+            pytest-args: >-
+              source/tests/pt_expt source/tests/pt
+              --ignore=source/tests/pt_expt/model --ignore=source/tests/pt/model
           - shard: other
-            pytest-args: source/tests --ignore=source/tests/pt_expt
+            pytest-args: >-
+              source/tests --ignore=source/tests/pt_expt --ignore=source/tests/pt
+              --ignore=source/tests/infer
     # Each shard has its own CUDA build and can take several hours.
     timeout-minutes: 480
     # https://github.com/deepmodeling/deepmd-kit/pull/2884#issuecomment-1744216845
@@ -52,30 +56,7 @@ jobs:
     if: &cuda-test-event ${{ github.repository_owner == 'deepmodeling' && (github.event_name == 'pull_request' && github.event.label && github.event.label.name == 'Test CUDA' || github.event_name == 'workflow_dispatch' || (github.event_name == 'merge_group' && needs.changes.outputs.docs_only != 'true')) }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.11"
-          # cache: 'pip'
-      - name: Install wget and unzip
-        run: sudo apt-get update && sudo apt-get install -y wget unzip
-      - uses: lukka/get-cmake@latest
-        with:
-          useLocalCache: true
-          useCloudCache: false
-      - run: |
-          UBUNTU_VERSION=$(lsb_release -rs | tr -d '.')
-          OS_NAME="ubuntu${UBUNTU_VERSION}"
-          echo "Current OS: ${OS_NAME}"
-
-          wget https://developer.download.nvidia.com/compute/cuda/repos/${OS_NAME}/x86_64/cuda-keyring_1.1-1_all.deb \
-          && sudo dpkg -i cuda-keyring_1.1-1_all.deb \
-          && sudo apt-get update \
-          && sudo apt-get -y install cuda-toolkit-12-9 cudnn9-cuda-12
-          echo "CUDA_PATH=/usr/local/cuda-12.9" >> $GITHUB_ENV
-          echo "/usr/local/cuda-12.9/bin" >> $GITHUB_PATH
-        # if: false # skip as we use nvidia image
-      - run: python -m pip install -U uv
-      - run: source/install/uv_with_retry.sh pip install --system --group pin_tensorflow_gpu --group pin_pytorch_gpu --group pin_jax_gpu
+      - uses: ./.github/actions/setup-cuda
       - &check-cuda-device
         name: Verify the CUDA test device before building DeePMD
         env:
@@ -99,10 +80,11 @@ jobs:
               print(f"TORCH_CUDA_ARCH_LIST={major}.{minor}", file=env)
           PY
       - run: |
+          . source/install/build_parallel.sh
           export PYTORCH_ROOT=$(python -c 'import torch;print(torch.__path__[0])')
           export TENSORFLOW_ROOT=$(python -c 'import importlib.util,pathlib;print(pathlib.Path(importlib.util.find_spec("tensorflow").origin).parent)')
           extras=gpu,test,lmp,cu12,torch,jax
-          if [[ "${{ matrix.shard }}" == pt_expt-other ]]; then
+          if [[ "${{ matrix.shard }}" == pytorch ]]; then
             extras+=,nvalchemi
           fi
           source/install/uv_with_retry.sh pip install --system -v --group pin_pytorch_gpu -e ".[$extras]" mpi4py --reinstall-package deepmd-kit
@@ -116,12 +98,31 @@ jobs:
           # the full consistency and custom-shape test suites.
           CMAKE_ARGS: -DDEEPMD_ENABLE_DPA4_FP64=ON -DDEEPMD_ENABLE_DPA4_ALL_SHAPES=ON
       - run: dp --version
-      - name: Verify float64 and extended DPA4 CUDA kernels are enabled
-        run: |
-          python -c "import torch; import deepmd.pt.cxx_op; from deepmd.pt_expt.kernels.cuda.dpa4.so2_conv_train import op_available, float64_available; from deepmd.pt_expt.kernels.dpa4c.graph_compress import all_shapes_available; assert torch.cuda.is_available(); assert op_available(); assert float64_available() is True; assert all_shapes_available() is True"
+      - name: Verify the extended DPA4 and DPA4C CUDA build
+        env:
+          CUDA_VISIBLE_DEVICES: 0
+          EXPECT_EXTENDED: "1"
+        run: &verify-dpa4-build |
+          python - <<'PY'
+          import os
+
+          import deepmd.pt_expt.runtime.cxx_op
+          from deepmd.pt_expt.kernels.cuda.dpa4 import so2_conv_train
+          from deepmd.pt_expt.kernels.dpa4c import canonical, graph_compress
+          from deepmd.pt_expt.runtime.env import DEVICE
+
+          extended = os.environ["EXPECT_EXTENDED"] == "1"
+          assert DEVICE.type == "cuda", DEVICE
+          assert so2_conv_train.op_available(), "Missing DPA4 SO(2) training operator"
+          assert graph_compress.op_available(), "Missing DPA4C CUDA graph operators"
+          assert canonical.op_available(), "Missing DPA4C CUDA canonical operators"
+          assert so2_conv_train.float64_available() is extended
+          assert graph_compress.all_shapes_available() is extended
+          PY
       - name: Test Python
         run: >-
           python -m pytest ${{ matrix.pytest-args }} --ignore=source/tests/pd
+          -m 'not cpu_ci'
           --junitxml=test-reports/python-${{ matrix.shard }}.xml
           -o junit_duration_report=total
         env:
@@ -162,6 +163,7 @@ jobs:
           if (( ${capability%%.*} < 8 )); then wheel=cu126; fi
           source/install/uv_with_retry.sh pip install --system torch==2.11.0 --index-url "https://download.pytorch.org/whl/$wheel"
       - run: |
+          . source/install/build_parallel.sh
           torch_version=$(python -c 'from importlib.metadata import version; print(version("torch"))')
           source/install/uv_with_retry.sh pip install --system -e '.[torch,test]' "torch==$torch_version" 'warp-lang<1.18'
         env:
@@ -174,11 +176,11 @@ jobs:
           DEVICE: cuda
           NUM_WORKERS: 0
         run: |
-          python -c 'import torch; from deepmd.pt_expt.utils.env import DEVICE; assert torch.__version__.startswith("2.11."); assert DEVICE.type == "cuda"'
+          python -c 'import torch; from deepmd.pt_expt.runtime.env import DEVICE; assert torch.__version__.startswith("2.11."); assert DEVICE.type == "cuda"'
           suite=source/tests/pt_expt/test_training.py
           varying="$suite::TestCompiledVaryingNatoms::test_compiled_matches_uncompiled_varying_natoms"
-          python -m pytest -q "${varying}_se_e2_a" "${varying}_dpa1_no_attn" "$suite::test_finalize_compiled_lower_indexing_and_tiling" --junitxml=compile.xml
-          python -c 'import xml.etree.ElementTree as ET; suite = ET.parse("compile.xml").find(".//testsuite"); assert int(suite.attrib["tests"]) == 3 and int(suite.attrib["skipped"]) == 0'
+          python -m pytest -q "${varying}_se_e2_a" "${varying}_dpa1_no_attn" "$suite::test_compiled_varying_nframes_with_params" "$suite::test_finalize_compiled_lower_indexing_and_tiling" --junitxml=compile.xml
+          python -c 'import xml.etree.ElementTree as ET; suite = ET.parse("compile.xml").find(".//testsuite"); assert int(suite.attrib["tests"]) == 4 and int(suite.attrib["skipped"]) == 0'
 
   test_cc:
     needs: changes
@@ -197,32 +199,10 @@ jobs:
       # Jobs run on separate runners, so the C++ job needs its own complete
       # CUDA toolchain and Python dependency installation.
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.11"
-          # cache: 'pip'
-      - name: Install build prerequisites
-        run: sudo apt-get update && sudo apt-get install -y wget unzip
-      - uses: lukka/get-cmake@latest
-        with:
-          useLocalCache: true
-          useCloudCache: false
-      - run: |
-          UBUNTU_VERSION=$(lsb_release -rs | tr -d '.')
-          OS_NAME="ubuntu${UBUNTU_VERSION}"
-          echo "Current OS: ${OS_NAME}"
-
-          wget https://developer.download.nvidia.com/compute/cuda/repos/${OS_NAME}/x86_64/cuda-keyring_1.1-1_all.deb \
-          && sudo dpkg -i cuda-keyring_1.1-1_all.deb \
-          && sudo apt-get update \
-          && sudo apt-get -y install cuda-toolkit-12-9 cudnn9-cuda-12
-          echo "CUDA_PATH=/usr/local/cuda-12.9" >> $GITHUB_ENV
-          echo "/usr/local/cuda-12.9/bin" >> $GITHUB_PATH
-        # if: false # skip as we use nvidia image
-      - run: python -m pip install -U uv
-      - run: source/install/uv_with_retry.sh pip install --system --group pin_tensorflow_gpu --group pin_pytorch_gpu --group pin_jax_gpu
+      - uses: ./.github/actions/setup-cuda
       - *check-cuda-device
       - run: |
+          . source/install/build_parallel.sh
           export PYTORCH_ROOT=$(python -c 'import torch;print(torch.__path__[0])')
           export TENSORFLOW_ROOT=$(python -c 'import importlib.util,pathlib;print(pathlib.Path(importlib.util.find_spec("tensorflow").origin).parent)')
           # Use the LAMMPS wheel's MPI distribution for every build and launch.
@@ -233,7 +213,20 @@ jobs:
           export MPICC=$MPI_HOME/bin/mpicc
           export LD_LIBRARY_PATH=$MPI_HOME/lib:${LD_LIBRARY_PATH:-}
           echo "MPI_HOME=$MPI_HOME" >> "$GITHUB_ENV"
-          source/install/uv_with_retry.sh pip install --system -v --group pin_pytorch_gpu -e .[gpu,test,lmp,cu12,torch,jax] mpi4py --reinstall-package deepmd-kit --reinstall-package mpi4py --no-binary mpi4py
+          # Kokkos uses the same uninstrumented runtime as the editable
+          # package. The main C++ suite needs a separate coverage build.
+          settings=()
+          if [[ "${{ matrix.suite }}" == kokkos ]]; then
+            settings=(
+              --config-settings-package "deepmd-kit:build-dir=$PWD/source/build_tests"
+              --config-settings-package deepmd-kit:cmake.define.BUILD_CPP_IF=ON
+              --config-settings-package deepmd-kit:cmake.define.DEEPMD_INSTALL_SDK=ON
+              --config-settings-package deepmd-kit:install.components=python
+            )
+          fi
+          source/install/uv_with_retry.sh pip install --system -v --group pin_pytorch_gpu \
+            -e '.[gpu,test,lmp,cu12,torch,jax]' mpi4py --reinstall-package deepmd-kit \
+            --reinstall-package mpi4py --no-binary mpi4py "${settings[@]}"
           # See https://github.com/jax-ml/jax/issues/29042
           source/install/uv_with_retry.sh pip install --system -U 'nvidia-cublas-cu12>=12.9.0.13'
         env:
@@ -261,11 +254,48 @@ jobs:
           if comm.rank == 0:
               print(MPI.Get_library_version(), libraries)
           '
-      - name: Test the default CUDA dtype and selective-shape contracts
+      - name: Test canonical exchange across empty and ghost-only MPI ranks
+        if: matrix.suite == 'main'
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          OMP_NUM_THREADS: 1
         run: |
-          python -c "import torch; import deepmd.pt.cxx_op; from deepmd.pt_expt.kernels.cuda.dpa4.so2_conv_train import op_available, float64_available; from deepmd.pt_expt.kernels.dpa4c.graph_compress import all_shapes_available; assert torch.cuda.is_available(); assert op_available(); assert float64_available() is False; assert all_shapes_available() is False"
-          python -m pytest source/tests/pt_expt/kernels/test_so2_value_train.py -k unsupported_value_dtypes
-          python -m pytest source/tests/pt_expt/descriptor/test_dpa4c_cuda.py -k test_selective_compilation_preset_union_and_fallback
+          export LD_LIBRARY_PATH=$MPI_HOME/lib:${LD_LIBRARY_PATH:-}
+          suite=source/tests/pt_expt/neighbor/test_canonical_graph.py
+          timeout 180 "$MPI_HOME/bin/mpiexec" -n 4 source/install/pytest_with_junit.sh canonical-mpi \
+            python -m pytest -q -p no:cacheprovider \
+            "$suite::test_partition_border_on_empty_and_ghost_only_ranks[False]" \
+            "$suite::test_partition_rejects_one_invalid_border_mask"
+          python - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          reports = list(Path("source/build_tests/pytest-reports").glob("run.*/canonical-mpi.xml"))
+          assert len(reports) == 4, reports
+          for report in reports:
+              suite = ET.parse(report).find(".//testsuite")
+              assert suite.get("tests") == "2" and suite.get("skipped") == "0", suite.attrib
+          PY
+      - name: Verify the default DPA4 and DPA4C CUDA build
+        if: matrix.suite == 'main'
+        env:
+          CUDA_VISIBLE_DEVICES: 0
+          EXPECT_EXTENDED: "0"
+        run: *verify-dpa4-build
+      - name: Test the default CUDA dtype and selective-shape contracts
+        if: matrix.suite == 'main'
+        run: |
+          report=source/build_tests/pytest-reports/dpa4-default.xml
+          python -m pytest -q --junitxml="$report" \
+            source/tests/pt_expt/kernels/test_so2_value_train.py::test_unsupported_value_dtypes_are_rejected \
+            source/tests/pt_expt/descriptor/test_dpa4c_cuda.py::test_selective_compilation_preset_union_and_fallback
+          python - "$report" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          suite = ET.parse(sys.argv[1]).find(".//testsuite")
+          assert suite.get("tests") == "3" and suite.get("skipped") == "0", suite.attrib
+          PY
         env:
           CUDA_VISIBLE_DEVICES: 0
           OMP_NUM_THREADS: 1
@@ -284,15 +314,20 @@ jobs:
           CMAKE_GENERATOR: Ninja
           DP_VARIANT: cuda
           ENABLE_PADDLE: FALSE
-      - name: Prepare the Kokkos C API and long-range fixtures
+      - name: Check out the Kokkos host and plugin sources
+        if: matrix.suite == 'kokkos'
+        uses: actions/checkout@v7
+        with:
+          repository: lammps/lammps
+          ref: patch_4Jul2026
+          path: lammps-kokkos
+      - name: Install the Kokkos job's SDK and prepare graph fixtures
         if: matrix.suite == 'kokkos'
         run: |
           export LD_LIBRARY_PATH=$MPI_HOME/lib:$CUDA_PATH/lib64:/usr/lib/x86_64-linux-gnu/:${LD_LIBRARY_PATH:-}
-          source/install/test_cc_local.sh --build-only
+          cmake --install source/build_tests --component sdk --prefix "$PWD/dp_test"
           source/install/test_cc_local.sh --models-only=kokkos
         env:
-          LAMMPS_VERSION: patch_4Jul2026
-          CMAKE_GENERATOR: Ninja
           DP_VARIANT: cuda
           ENABLE_PADDLE: FALSE
           CUDA_VISIBLE_DEVICES: 0
@@ -307,6 +342,7 @@ jobs:
         env:
           CMAKE_GENERATOR: Ninja
           DP_VARIANT: cuda
+          LAMMPS_SOURCE_ROOT: ${{ github.workspace }}/lammps-kokkos
           DEEPMD_KOKKOS_TWO_GPUS_REQUIRED: ${{ inputs.require_two_kokkos_gpus && '1' || '0' }}
           OMP_NUM_THREADS: 1
           TF_INTRA_OP_PARALLELISM_THREADS: 1

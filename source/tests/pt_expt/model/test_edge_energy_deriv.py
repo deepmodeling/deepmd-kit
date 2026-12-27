@@ -8,12 +8,9 @@ from unittest import (
 
 import torch
 
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     build_mesh_grid,
     build_pair_graph,
-)
-from deepmd.pt.utils import (
-    env,
 )
 from deepmd.pt_expt.kernels.cutile import (
     CUTILE_AVAILABLE,
@@ -28,6 +25,9 @@ from deepmd.pt_expt.kernels.triton.sezm.force_assembly import (
 from deepmd.pt_expt.model.edge_transform_output import (
     edge_energy_deriv,
     releaf_topologies,
+)
+from deepmd.pt_expt.runtime import (
+    env,
 )
 
 

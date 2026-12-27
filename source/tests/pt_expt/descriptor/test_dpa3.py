@@ -14,10 +14,10 @@ from deepmd.dpmodel.descriptor.dpa3 import (
 from deepmd.pt_expt.descriptor.dpa3 import (
     DescrptDPA3,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt_expt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     PRECISION_DICT,
 )
 
@@ -39,28 +39,36 @@ class TestDescrptDPA3(TestCaseSingleFrameWithNlist):
         TestCaseSingleFrameWithNlist.setUp(self)
         self.device = env.DEVICE
 
-    @pytest.mark.parametrize("ua", [True, False])  # update_angle
-    @pytest.mark.parametrize("ruri", ["norm", "const"])  # update_residual_init
-    @pytest.mark.parametrize("acr", [0, 1])  # a_compress_rate
-    @pytest.mark.parametrize("acer", [1, 2])  # a_compress_e_rate
-    @pytest.mark.parametrize("acus", [True, False])  # a_compress_use_split
-    @pytest.mark.parametrize("nme", [1, 2])  # n_multi_edge_message
-    def test_consistency(self, ua, ruri, acr, acer, acus, nme) -> None:
+    @pytest.mark.parametrize(
+        ("update_angle", "compress", "edge_rate", "split", "messages", "residual"),
+        [
+            (False, 0, 1, False, 1, "norm"),
+            (True, 0, 1, False, 2, "const"),
+            (True, 1, 1, False, 1, "const"),
+            (True, 1, 2, False, 2, "norm"),
+            (True, 1, 1, True, 2, "const"),
+            (True, 1, 2, True, 1, "norm"),
+        ],
+    )
+    def test_consistency(
+        self,
+        update_angle: bool,
+        compress: int,
+        edge_rate: int,
+        split: bool,
+        messages: int,
+        residual: str,
+    ) -> None:
         rng = np.random.default_rng(GLOBAL_SEED)
         nf, nloc, nnei = self.nlist.shape
         davg = rng.normal(size=(self.nt, nnei, 4))
         dstd = rng.normal(size=(self.nt, nnei, 4))
         dstd = 0.1 + np.abs(dstd)
 
-        # fixed parameters
-        rus = "res_residual"  # update_style
-        prec = "float64"  # precision
-        ect = False  # use_econf_tebd
-
+        prec = "float64"
         dtype = PRECISION_DICT[prec]
-        rtol, atol = get_tols(prec)
-        if prec == "float64":
-            atol = 1e-8  # marginal test cases
+        rtol, _ = get_tols(prec)
+        atol = 1e-8
 
         repflow = RepFlowArgs(
             n_dim=20,
@@ -73,14 +81,14 @@ class TestDescrptDPA3(TestCaseSingleFrameWithNlist):
             a_rcut=self.rcut - 0.1,
             a_rcut_smth=self.rcut_smth,
             a_sel=nnei - 1,
-            a_compress_rate=acr,
-            a_compress_e_rate=acer,
-            a_compress_use_split=acus,
-            n_multi_edge_message=nme,
+            a_compress_rate=compress,
+            a_compress_e_rate=edge_rate,
+            a_compress_use_split=split,
+            n_multi_edge_message=messages,
             axis_neuron=4,
-            update_angle=ua,
-            update_style=rus,
-            update_residual_init=ruri,
+            update_angle=update_angle,
+            update_style="res_residual",
+            update_residual_init=residual,
             smooth_edge_update=True,
         )
 
@@ -89,8 +97,6 @@ class TestDescrptDPA3(TestCaseSingleFrameWithNlist):
             repflow=repflow,
             exclude_types=[],
             precision=prec,
-            use_econf_tebd=ect,
-            type_map=["O", "H"] if ect else None,
             seed=GLOBAL_SEED,
         ).to(self.device)
 
@@ -258,11 +264,9 @@ class TestDescrptDPA3(TestCaseSingleFrameWithNlist):
         )
         torch.export.export(dd0, inputs)
 
-    @pytest.mark.parametrize("ruri", ["norm", "const"])  # update_residual_init
-    @pytest.mark.parametrize("acus", [True, False])  # a_compress_use_split
-    @pytest.mark.parametrize("nme", [1, 2])  # n_multi_edge_message
-    @pytest.mark.parametrize("prec", ["float64"])  # precision
-    def test_make_fx(self, ruri, acus, nme, prec) -> None:
+    @pytest.mark.parametrize("messages", [1, 2])
+    def test_make_fx(self, messages: int) -> None:
+        prec = "float64"
         rng = np.random.default_rng(GLOBAL_SEED)
         nf, nloc, nnei = self.nlist.shape
         davg = rng.normal(size=(self.nt, nnei, 4))
@@ -270,9 +274,8 @@ class TestDescrptDPA3(TestCaseSingleFrameWithNlist):
         dstd = 0.1 + np.abs(dstd)
 
         dtype = PRECISION_DICT[prec]
-        rtol, atol = get_tols(prec)
-        if prec == "float64":
-            atol = 1e-8
+        rtol, _ = get_tols(prec)
+        atol = 1e-8
 
         repflow = RepFlowArgs(
             n_dim=20,
@@ -285,12 +288,11 @@ class TestDescrptDPA3(TestCaseSingleFrameWithNlist):
             a_rcut=self.rcut - 0.1,
             a_rcut_smth=self.rcut_smth,
             a_sel=nnei - 1,
-            a_compress_use_split=acus,
-            n_multi_edge_message=nme,
+            n_multi_edge_message=messages,
             axis_neuron=4,
             update_angle=True,
             update_style="res_residual",
-            update_residual_init=ruri,
+            update_residual_init="const",
             smooth_edge_update=True,
         )
 

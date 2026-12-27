@@ -11,14 +11,14 @@ from typing import (
 import numpy as np
 import torch
 
-from deepmd.pt.optimizer.hybrid_muon import (
-    HybridMuonOptimizer,
+from deepmd.dpmodel.descriptor.dpa4_serialization import (
+    canonical_shared_parameter_name,
 )
 from deepmd.pt.train.wrapper import (
     ModelWrapper,
 )
-from deepmd.utils.dpa4_serialization import (
-    canonical_shared_parameter_name,
+from deepmd.pt_expt.train.optimizer.hybrid_muon import (
+    HybridMuonOptimizer,
 )
 
 

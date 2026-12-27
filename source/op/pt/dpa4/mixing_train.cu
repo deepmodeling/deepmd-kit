@@ -42,8 +42,8 @@
 #include <tuple>
 #include <vector>
 
-#include "../cublaslt_train.h"
 #include "sezm_train_ops.cuh"
+#include "train/cublaslt_train.h"
 
 namespace {
 

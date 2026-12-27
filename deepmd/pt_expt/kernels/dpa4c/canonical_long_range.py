@@ -13,32 +13,9 @@ from typing import (
 import torch
 
 if TYPE_CHECKING:
-    from deepmd.pt_expt.utils.canonical_graph import (
+    from deepmd.pt_expt.neighbor.canonical_graph import (
         BorderPlan,
         CanonicalGraph,
-    )
-
-
-def fused_long_range_eligible(long_range: Any) -> bool:
-    """Whether the fused long-range operator evaluates a long-range module.
-
-    The operator evaluates a charge network of one channel that the fused
-    fitting kernels reproduce, beside the compressed descriptor and the energy
-    fitting that the compact canonical lower already requires; a module whose
-    charge network they do not reproduce, or a library without the operator,
-    takes :func:`dpa4c_canonical_long_range_energy_force`, which evaluates a
-    descriptor of one block, so that a descriptor of further message-passing
-    blocks with such a module is not deployed in compressed form on a GPU.
-    """
-    from deepmd.pt_expt.kernels.dpa4c.canonical import (
-        long_range_op_available,
-    )
-    from deepmd.pt_expt.kernels.graph_fitting import (
-        fitting_eligible,
-    )
-
-    return long_range_op_available() and fitting_eligible(
-        long_range.charge_net, gated=False
     )
 
 
@@ -89,7 +66,7 @@ def dpa4c_canonical_compress_long_range_energy_force(
     fitting
         Eligible pt_expt energy fitting network.
     long_range
-        Long-range module for which :func:`fused_long_range_eligible` holds.
+        Long-range module selected for the fused projection.
     graph
         Canonical graph as for
         :func:`~deepmd.pt_expt.kernels.dpa4c.canonical.dpa4c_canonical_compress_energy_force`;
@@ -144,9 +121,6 @@ def dpa4c_canonical_compress_long_range_energy_force(
     mask
         Ownership mask with shape ``(N,)``, int32.
     """
-    from deepmd.dpmodel.long_range.kernel import (
-        COULOMB_CONSTANT,
-    )
     from deepmd.pt_expt.kernels.dpa4c.canonical import (
         ensure_registered,
     )
@@ -161,7 +135,7 @@ def dpa4c_canonical_compress_long_range_energy_force(
         node_tile,
     )
     from deepmd.pt_expt.kernels.long_range import (
-        kernel_operator_arguments,
+        interaction_arguments,
     )
 
     ensure_registered()
@@ -172,10 +146,9 @@ def dpa4c_canonical_compress_long_range_energy_force(
             "descriptor has one block"
         )
     network = fitting_operator_arguments(fitting, gated=False)
-    charge_net = long_range.charge_net
-    charges = fitting_operator_arguments(charge_net, gated=False)
-    total_charge, channel = long_range.operator_constraint(graph.n_node.shape[0], coord)
-    kernel, coefficient = kernel_operator_arguments(long_range.kernel)
+    field = interaction_arguments(
+        long_range, coord, box, charge_spin, graph.n_node.shape[0]
+    )
     if communicator is None:
         communicator = torch.zeros(1, dtype=torch.int64, device="cpu")
     return torch.ops.deepmd.dpa4c_canonical_compress_long_range_energy_force(
@@ -198,25 +171,17 @@ def dpa4c_canonical_compress_long_range_energy_force(
         atom_bias.to(torch.float64).contiguous(),
         network.activation,
         node_tile(),
-        charges.canonical_weights(),
-        charges.biases,
-        charges.residuals,
-        charges.head_weight,
-        charges.head_bias,
-        charge_net.bias_atom_e[:, 0].to(torch.float64).contiguous(),
-        charges.activation,
-        coord.to(torch.float64).contiguous(),
-        total_charge,
-        # A module that does not serve periodic systems sums every frame
-        # directly.
-        box if long_range.periodic else None,
-        coefficient.to(coord.device),
+        *long_range.canonical_head(),
+        field.coord,
+        field.total_charge,
+        field.box,
+        field.coefficient,
         communicator,
-        kernel,
-        channel,
-        COULOMB_CONSTANT,
-        long_range.pme_order,
-        long_range.mesh_spacing() if long_range.periodic else 1.0,
+        field.kernel,
+        field.channel,
+        field.prefactor,
+        field.order,
+        field.spacing,
         # No table is passed as None rather than as an empty list: the
         # AOTInductor proxy executor of torch 2.13 and earlier hands a
         # serialized empty int list to the operator as None.
@@ -263,7 +228,7 @@ def dpa4c_canonical_long_range_energy_force(
     fitting
         Eligible pt_expt energy fitting network.
     long_range
-        Long-range module whose ``operator_eligible()`` holds and whose
+        Long-range module selected for the explicit projection whose
         charge state, if it reads one, is folded.
     graph
         Canonical graph whose ``source`` has shape ``(E,)`` in ``uint32`` or

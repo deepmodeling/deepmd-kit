@@ -12,8 +12,8 @@ from typing import (
 from scikit_build_core import build as _orig
 
 from .config import (
-    configure_scikit_build_env,
     resolve_build_config,
+    scikit_build_settings,
 )
 from .frameworks import (
     pt_build_requires,
@@ -68,8 +68,9 @@ def prepare_metadata_for_build_wheel(
     config_settings: dict[str, Any] | None = None,
 ) -> str:
     """Configure CMake arguments and generate wheel metadata."""
-    configure_scikit_build_env()
-    return _orig.prepare_metadata_for_build_wheel(metadata_directory, config_settings)
+    return _orig.prepare_metadata_for_build_wheel(
+        metadata_directory, scikit_build_settings(config_settings)
+    )
 
 
 def prepare_metadata_for_build_editable(
@@ -77,9 +78,8 @@ def prepare_metadata_for_build_editable(
     config_settings: dict[str, Any] | None = None,
 ) -> str:
     """Configure CMake arguments and generate editable-install metadata."""
-    configure_scikit_build_env()
     return _orig.prepare_metadata_for_build_editable(
-        metadata_directory, config_settings
+        metadata_directory, scikit_build_settings(config_settings)
     )
 
 
@@ -89,8 +89,9 @@ def build_wheel(
     metadata_directory: str | None = None,
 ) -> str:
     """Configure CMake arguments and build a wheel."""
-    configure_scikit_build_env()
-    return _orig.build_wheel(wheel_directory, config_settings, metadata_directory)
+    return _orig.build_wheel(
+        wheel_directory, scikit_build_settings(config_settings), metadata_directory
+    )
 
 
 def build_editable(
@@ -99,5 +100,6 @@ def build_editable(
     metadata_directory: str | None = None,
 ) -> str:
     """Configure CMake arguments and build an editable wheel."""
-    configure_scikit_build_env()
-    return _orig.build_editable(wheel_directory, config_settings, metadata_directory)
+    return _orig.build_editable(
+        wheel_directory, scikit_build_settings(config_settings), metadata_directory
+    )

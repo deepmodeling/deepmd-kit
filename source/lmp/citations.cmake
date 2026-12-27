@@ -19,3 +19,7 @@ function(deepmd_citation_header output)
     COMMAND "${Python3_EXECUTABLE}" -B -S -m source.lmp.generate_citations
             "${output}" WORKING_DIRECTORY "${root}" COMMAND_ERROR_IS_FATAL ANY)
 endfunction()
+
+if(CMAKE_SCRIPT_MODE_FILE AND DEFINED output)
+  deepmd_citation_header("${output}")
+endif()

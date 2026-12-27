@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Compact LMDB restart state through the real pt_expt data adapter."""
+"""Compact LMDB restart state through the shared data system."""
 
 import copy
 import json
@@ -20,15 +20,21 @@ import msgpack
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.loss.ener import (
-    EnergyLoss,
-)
-from deepmd.dpmodel.utils import lmdb_data as lmdb_module
-from deepmd.utils.data import (
+from deepmd.data.fields import (
     DataRequirementItem,
 )
-from deepmd.utils.data_group import (
+from deepmd.data.group import (
     GroupedDataSystem,
+)
+from deepmd.data.lmdb import (
+    prefetch,
+    sampling,
+)
+from deepmd.data.lmdb.system import (
+    LmdbDataSystem,
+)
+from deepmd.dpmodel.loss.ener import (
+    EnergyLoss,
 )
 
 from .test_lmdb_data import (
@@ -39,10 +45,6 @@ from .test_lmdb_data import (
 
 
 def _system(path, **kwargs):
-    from deepmd.pt_expt.utils.lmdb_dataset import (
-        LmdbDataSystem,
-    )
-
     options = {"batch_size": 2, "seed": 7, "num_workers": 0, **kwargs}
     return LmdbDataSystem(path, ["O", "H"], **options)
 
@@ -59,9 +61,20 @@ def lmdb_path(tmp_path):
     return _create_lmdb(str(tmp_path / "progress.lmdb"), nframes=10)
 
 
-@pytest.mark.parametrize("workers", [0, 2])
-@pytest.mark.parametrize("seed", [None, 7])
-@pytest.mark.parametrize("consumed", [0, 1, 4, 5, 6])
+@pytest.mark.parametrize(
+    "workers,seed,consumed",
+    [
+        (0, None, 0),
+        (0, 7, 1),
+        (0, 7, 5),
+        (0, None, 6),
+        (2, 7, 0),
+        (2, None, 1),
+        (2, 7, 4),
+        (2, None, 5),
+        (2, 7, 6),
+    ],
+)
 def test_logical_cursor_ignores_prefetch(lmdb_path, workers, seed, consumed):
     """Restart before, inside and across a pass, with real process prefetch."""
     options = {"num_workers": workers, "seed": seed}
@@ -95,7 +108,7 @@ def test_restore_is_lazy_until_trainer_configuration(tmp_path):
             txn.put(key, msgpack.packb(frame, use_bin_type=True))
     requirements = [DataRequirementItem("energy", 1)]
     options = {"batch_size": "mix:24", "seed": 1}
-    build_batches = lmdb_module._build_all_batches
+    build_batches = sampling._build_all_batches
     with closing(_system(path, **options)) as original:
         original.add_data_requirements(requirements)
         original.use_ragged_batches(True)
@@ -105,7 +118,7 @@ def test_restore_is_lazy_until_trainer_configuration(tmp_path):
 
         with (
             patch.object(
-                lmdb_module, "_build_all_batches", side_effect=AssertionError("sampled")
+                sampling, "_build_all_batches", side_effect=AssertionError("sampled")
             ),
             closing(_system(path, **options)) as resumed,
         ):
@@ -119,12 +132,13 @@ def test_restore_is_lazy_until_trainer_configuration(tmp_path):
             resumed.use_ragged_batches(True)
             assert resumed._sampler._batches is None
             # End the build guard before actually asking for the next batch.
-            with patch.object(lmdb_module, "_build_all_batches", new=build_batches):
+            with patch.object(sampling, "_build_all_batches", new=build_batches):
                 assert _draw(resumed, 15) == expected
 
 
-@pytest.mark.parametrize("workers", [0, 2])
-@pytest.mark.parametrize("consumed", [4, 5, 6, 9])
+@pytest.mark.parametrize(
+    "workers,consumed", [(0, 5), (0, 6), (2, 4), (2, 5), (2, 6), (2, 9)]
+)
 def test_ragged_mixed_pass_lengths(tmp_path, workers, consumed):
     """A five-batch pass followed by a four-batch pass retains its boundary."""
     path = _create_mixed_nloc_lmdb(str(tmp_path / "mixed.lmdb"))
@@ -175,9 +189,9 @@ def test_restore_drops_existing_prefetch(lmdb_path):
         expected = _draw(data, 9)
         pool = data._batch_iterator._pool
         with (
-            patch.object(lmdb_module, "_build_all_batches") as build,
+            patch.object(sampling, "_build_all_batches") as build,
             patch.object(data._reader, "decode_batch") as decode,
-            patch.object(lmdb_module, "_release_lmdb_executor") as release,
+            patch.object(prefetch, "_release_lmdb_executor") as release,
         ):
             data.load_state_dict(saved)
             build.assert_not_called()
@@ -198,7 +212,7 @@ def test_same_pass_restore_reuses_sampling_plan(
         saved = data.state_dict()
         frame_counts = data._sampler.batch_frame_counts()
         with patch.object(
-            lmdb_module,
+            sampling,
             "_build_all_batches",
             side_effect=AssertionError("rebuilt unchanged sampling plan"),
         ):

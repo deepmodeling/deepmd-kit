@@ -32,17 +32,17 @@ import pytest
 import torch
 
 # Trigger registration of the deepmd_export::border_op opaque wrapper.
-import deepmd.pt_expt.utils.comm  # noqa: F401  # lgtm[py/unused-import]
+import deepmd.pt_expt.execution.communication  # noqa: F401  # lgtm[py/unused-import]
 from deepmd.dpmodel.descriptor.dpa3 import (
     RepFlowArgs,
 )
 from deepmd.pt_expt.descriptor.dpa3 import (
     DescrptDPA3,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt_expt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     PRECISION_DICT,
 )
 
@@ -86,7 +86,7 @@ def _build_self_comm_dict(
         communicator / nlocal / nghost) are forced to CPU regardless of
         ``device`` because the C++ ``border_op`` host-side code derefer-
         ences ``data_ptr<int>()`` directly — production builds them on
-        CPU in ``commonPTExpt.h::build_comm_tensors_positional`` and a
+        CPU in ``haloPTExpt.h::build_comm_tensors_positional`` and a
         CUDA-built kernel will segfault if it tries to read CUDA memory
         from the host.
     keepalive

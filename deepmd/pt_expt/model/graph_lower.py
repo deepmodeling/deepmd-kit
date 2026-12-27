@@ -1,87 +1,30 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Shared graph-lower model capability checks."""
 
-import copy
-from collections.abc import (
-    Iterator,
-)
-from contextlib import (
-    contextmanager,
-)
-from contextvars import (
-    ContextVar,
-)
 from dataclasses import (
     dataclass,
+    replace,
 )
 from enum import (
     Enum,
     auto,
 )
 from types import (
-    EllipsisType,
     ModuleType,
 )
 from typing import (
-    TYPE_CHECKING,
     Any,
-    NamedTuple,
 )
 
 import torch
-from torch.fx.experimental.proxy_tensor import (
-    get_proxy_mode,
-)
 
-from deepmd.dpmodel.atomic_model import (
-    DPPropertyAtomicModel,
-)
 from deepmd.pt_expt.kernels.utils import (
-    cuda_train_level,
-    hvp_method,
+    backend_device,
+    kernel_target,
 )
-from deepmd.pt_expt.utils.canonical_graph import (
+from deepmd.pt_expt.neighbor.canonical_graph import (
     CANONICAL_LOWER_KIND,
 )
-
-if TYPE_CHECKING:
-    from deepmd.pt_expt.train.compiled import (
-        CompiledRegion,
-    )
-
-
-_outputs: ContextVar[frozenset[str] | None] = ContextVar(
-    "training_outputs", default=None
-)
-
-
-@contextmanager
-def training_outputs(request: frozenset[str] | None) -> Iterator[None]:
-    """Limit one labeled forward to the fields consumed by its objective."""
-    token = _outputs.set(request)
-    try:
-        yield
-    finally:
-        _outputs.reset(token)
-
-
-@torch.compiler.assume_constant_result
-def requested_outputs() -> frozenset[str] | None:
-    """Return the active training fields or the full public contract."""
-    return _outputs.get()
-
-
-def select_outputs(
-    prediction: dict[str, torch.Tensor], request: frozenset[str] | None
-) -> dict[str, torch.Tensor]:
-    """Limit both the traced return and the DDP roots to live objective outputs."""
-    if request is None:
-        return prediction
-    return {
-        key: value
-        for key, value in prediction.items()
-        if key in request or key in ("n_node", "mask", "_out_bias", "_out_std")
-    }
 
 
 def graph_edge_dtype(model: Any, lower_kind: str) -> str:
@@ -129,9 +72,9 @@ def model_uses_graph_lower(model: Any) -> bool:
         and a graph-enabled atomic model.
     """
     # A wrapper may delegate attribute reads to a backbone with a different
-    # input layout. The model itself must own the graph result translation.
+    # input layout. The model itself must own a flat node interface.
     return (
-        callable(getattr(type(model), "_translate_eager_call", None))
+        callable(getattr(type(model), "forward_ragged", None))
         and model.mixed_types()
         and model.atomic_model.uses_graph_lower()
     )
@@ -139,193 +82,9 @@ def model_uses_graph_lower(model: Any) -> bool:
 
 def model_exports_graph_lower(model: Any) -> bool:
     """Return whether the model exposes the graph deployment ABI."""
-    return model_uses_graph_lower(model) and callable(
-        getattr(type(model), "forward_lower_graph_exportable", None)
-    )
-
-
-class CompileScope(Enum):
-    """Part of a graph evaluation eligible for symbolic tracing."""
-
-    MODEL = auto()
-    LONG_RANGE = auto()
-    PROPERTY = auto()
-    NONE = auto()
-
-
-class TrainingEngine(NamedTuple):
-    """Live components, selected CUDA output and independently compiled region."""
-
-    parts: tuple[Any, Any]
-    engine: ModuleType
-    head: int
-    scope: CompileScope
-
-    def compile_region(
-        self, model: torch.nn.Module, options: dict[str, Any] | None
-    ) -> "CompiledRegion | None":
-        """Bind the task-local region evaluated alongside the CUDA training kernel."""
-        if self.scope is CompileScope.LONG_RANGE:
-            from deepmd.pt_expt.train.long_range import (
-                CompiledLongRange,
-            )
-
-            return CompiledLongRange(model, options)
-        if self.scope is CompileScope.PROPERTY:
-            from deepmd.pt_expt.train.property import (
-                CompiledProperty,
-            )
-
-            return CompiledProperty(model, options)
-        return None
-
-    def evaluate(
-        self,
-        model: torch.nn.Module,
-        graph: Any,
-        atype: torch.Tensor,
-        *,
-        charge_spin: torch.Tensor | None,
-        fparam: torch.Tensor | None,
-        aparam: torch.Tensor | None,
-        topologies: dict[str, Any] | None,
-        spin: torch.Tensor | None,
-        compute_virial: bool = True,
-    ) -> dict[str, torch.Tensor]:
-        """Run the resolved CUDA region with the current task's live inputs."""
-        from deepmd.pt_expt.kernels.train import (
-            evaluate,
-        )
-
-        return evaluate(
-            model,
-            self.parts,
-            self.engine,
-            graph,
-            atype,
-            charge_spin=charge_spin,
-            fparam=fparam,
-            aparam=aparam,
-            topologies=topologies,
-            spin=spin,
-            request=requested_outputs(),
-            head=self.head,
-            compute_virial=compute_virial,
-        )
-
-
-def resolve_training_engine(
-    model: Any,
-    *,
-    device: torch.device,
-    do_atomic_virial: bool = False,
-    spin: torch.Tensor | EllipsisType | None = ...,
-    comm_dict: dict | None = None,
-    second_derivatives: bool = False,
-    fparam: torch.Tensor | None = None,
-    aparam: torch.Tensor | None = None,
-    topologies: dict[str, Any] | None = None,
-) -> TrainingEngine | None:
-    """Resolve the whole-model CUDA route for a task or an individual request.
-
-    The training engine implements a parameter pullback of energy, forces,
-    magnetic fields and frame virial. Higher coordinate derivatives and
-    traced differentiable lowers use individual operators. Compilation
-    planning omits the spin argument until a concrete batch is available.
-    """
-    if (
-        not model.training
-        or device.type != "cuda"
-        or do_atomic_virial
-        or comm_dict is not None
-        or second_derivatives
-        or hvp_method() == "exact"
-        or cuda_train_level() != 2
-        or torch.compiler.is_compiling()
-        or get_proxy_mode() is not None
-    ):
-        return None
-    atomic = model.atomic_model
-    parts = atomic.fused_decomposition()
-    if parts is None or parts[0] is None:
-        return None
-    learned, pair = parts
-    desc, fitting = learned.descriptor, learned.fitting_net
-    select = getattr(desc, "training_engine", None)
-    is_property = isinstance(learned, DPPropertyAtomicModel)
-    if spin is not ...:
-        if (spin is not None) != learned.add_spin_ebd:
-            return None
-        if spin is not None and not spin.is_floating_point():
-            return None
-    if (
-        select is None
-        or not desc.training
-        or not desc.uses_graph_lower()
-        or (learned.add_spin_ebd and is_property)
-        or learned.has_experts()
-        or atomic.atom_exclude_types
-        or atomic.pair_exclude_types
-        or (not is_property and fitting.exclude_types)
-        or (pair is not None and pair.pair_table.dtype != torch.float32)
-        or (
-            not is_property
-            and not learned.has_long_range()
-            and (fparam is not None or aparam is not None)
-        )
-        or (
-            topologies is not None
-            and topologies.keys() != set(learned.required_topologies())
-        )
-        or getattr(model, "_hessian_enabled", False)
-    ):
-        return None
-    from deepmd.pt_expt.kernels.train import (
-        Head,
-        supports_invariant_head,
-    )
-
-    # Native storage precision follows the live module, including Module.to().
-    weight = next(desc.parameters(), None)
-    if weight is None or not weight.is_cuda or weight.dtype != torch.float32:
-        return None
-    engine = select()
-    if learned.requires_l1() and not (
-        getattr(engine, "SUPPORTS_L1", False) and desc.get_l1_channels() > 0
-    ):
-        return None
-    if not engine.supports_descriptor(desc):
-        return None
-    if is_property:
-        if pair is not None or learned.has_long_range():
-            return None
-        from deepmd.pt_expt.fitting.property_fitting import (
-            PropertyFittingNet,
-        )
-
-        if not (
-            isinstance(fitting, PropertyFittingNet)
-            and not fitting.vacuum_ref
-            and supports_invariant_head(fitting)
-        ):
-            return TrainingEngine(parts, engine, Head.DESCRIPTOR, CompileScope.PROPERTY)
-        head = Head.PROPERTY
-    else:
-        if not engine.supports_energy(fitting):
-            return None
-        head = Head.ENERGY
-    scope = CompileScope.LONG_RANGE if learned.has_long_range() else CompileScope.NONE
-    weight = next(fitting.parameters(), None)
-    if weight is None or not weight.is_cuda or weight.dtype != torch.float32:
-        return None
-    return TrainingEngine(parts, engine, head, scope)
-
-
-def graph_reads_n_global(model: Any) -> bool:
-    """Return whether a graph consumer normalizes by a global frame count."""
-    return any(
-        getattr(module, "requires_global_count", False) for module in model.modules()
-    )
+    return bool(
+        getattr(type(model), "graph_exportable", False)
+    ) and model_uses_graph_lower(model)
 
 
 def graph_neutral_requires_n_global(model: Any) -> bool:
@@ -354,15 +113,27 @@ class CanonicalStatus(Enum):
     REJECTED = auto()
 
 
-class CanonicalCheck(NamedTuple):
-    """An engine can require its selected route to preserve frozen model state."""
+class ReadoutMode(Enum):
+    """Long-range response coupled to the backbone or evaluated on its output."""
 
-    status: CanonicalStatus
-    reason: str | None = None
-    required: bool = False
+    FUSED = auto()
+    COMPOSED = auto()
 
 
 @dataclass(frozen=True)
+class SlabBudget:
+    """Short-range workspace bounds for a replicated neighborhood."""
+
+    hops: int
+    node_bytes: int
+    fixed_bytes: int
+
+    def __post_init__(self) -> None:
+        if self.hops <= 0 or self.node_bytes <= 0 or self.fixed_bytes < 0:
+            raise ValueError("Invalid replicated-domain workspace budget")
+
+
+@dataclass(frozen=True, kw_only=True)
 class CanonicalRoute:
     """Resolved compact canonical evaluator and its deployment contract."""
 
@@ -372,9 +143,50 @@ class CanonicalRoute:
     reason: str | None = None
     requires_source_csr: bool = True
     requires_reciprocal: bool = False
-    uses_fitting_routes: bool = False
     runtime_constant_folding: bool = False
     required: bool = False
+    parts: tuple[Any, Any] | None = None
+    device: torch.device | None = None
+    readout: ReadoutMode | None = None
+    fitting_networks: tuple[torch.nn.Module, ...] = ()
+    slab: SlabBudget | None = None
+    packed_weights: Any = None
+
+    def prepare_weights(self, *, snapshot: bool) -> "CanonicalRoute":
+        """Bind weights to this trace without modifying the live model."""
+        if snapshot and self.fitting_networks:
+            from deepmd.pt_expt.kernels.fitting_routes import (
+                prepare_fitting_weights,
+            )
+
+            prepare_fitting_weights(self.fitting_networks)
+        prepare = getattr(self.engine, "prepare_weights", None)
+        if prepare is None:
+            return self
+        return replace(self, packed_weights=prepare(self, snapshot=snapshot))
+
+
+def resolve_readout(
+    module: torch.nn.Module,
+    *,
+    as_compressed: bool,
+    fused: bool,
+    composed: bool,
+    vectors: bool,
+    charge_input: bool,
+) -> tuple[ReadoutMode, tuple[torch.nn.Module, ...]] | str:
+    """Match the input features and coupling options of a selected engine."""
+    if module.requires_l1() and not vectors:
+        return "the readout requires Cartesian vector features"
+    if module.uses_charge_spin() and not (as_compressed or charge_input):
+        return (
+            "the long-range module reads the charge state of each frame, "
+            "which the compression of the whole model folds"
+        )
+    select = getattr(module, "canonical_readout", None)
+    if select is None:
+        return "the long-range module has no compact canonical operator"
+    return select(fused=fused, composed=composed)
 
 
 def resolve_canonical_lower(
@@ -406,11 +218,11 @@ def resolve_canonical_lower(
         Selection status, evaluator name, optional engine module, rejection
         reason, and deployment flags.
     """
-    target = None if device is None else torch.device(device)
+    target = backend_device(device)
     exportable = model_exports_graph_lower(model)
     atomic = getattr(model, "atomic_model", None)
     if atomic is None:
-        return CanonicalRoute(CanonicalStatus.FALLBACK)
+        return CanonicalRoute(status=CanonicalStatus.FALLBACK)
 
     parts = atomic.fused_decomposition() if exportable else None
     if parts is not None and parts[0] is not None:
@@ -428,39 +240,37 @@ def resolve_canonical_lower(
         if not callable(select):
             continue
         engine = select()
-        check = engine.check_canonical(
-            model, descriptor=descriptor, device=target, as_compressed=as_compressed
-        )
+        with kernel_target(target):
+            check = engine.check_canonical(
+                model,
+                parts=parts,
+                descriptor=descriptor,
+                device=target,
+                as_compressed=as_compressed,
+            )
         if check.status is CanonicalStatus.REJECTED:
-            return CanonicalRoute(CanonicalStatus.REJECTED, reason=check.reason)
+            return check
         if check.status is not CanonicalStatus.SELECTED:
             continue
         if not exportable:
             if check.required:
                 return CanonicalRoute(
-                    CanonicalStatus.REJECTED,
+                    status=CanonicalStatus.REJECTED,
                     reason=f"Compressed {engine.NAME} requires a graph export interface.",
                 )
             continue
-        return CanonicalRoute(
-            status=CanonicalStatus.SELECTED,
+        return replace(
+            check,
             evaluator=engine.NAME,
             engine=engine,
-            required=check.required,
-            requires_source_csr=bool(engine.requires_source_csr(model)),
-            requires_reciprocal=bool(engine.requires_reciprocal(model)),
-            uses_fitting_routes=bool(engine.USES_FITTING_ROUTES),
+            parts=parts,
+            device=target,
             runtime_constant_folding=bool(engine.RUNTIME_CONSTANT_FOLDING),
         )
 
-    from deepmd.pt_expt.kernels.utils import (
-        backend_device_type,
-    )
-
-    target_type = backend_device_type() if target is None else target.type
     if (
         exportable
-        and target_type == "cuda"
+        and target.type == "cuda"
         and bool(atomic.supports_canonical_graph())
         and model.get_dim_fparam() == 0
         and model.get_dim_aparam() == 0
@@ -469,64 +279,6 @@ def resolve_canonical_lower(
         return CanonicalRoute(
             status=CanonicalStatus.SELECTED,
             evaluator="graph",
-            engine=None,
-            requires_source_csr=True,
-            requires_reciprocal=False,
-            uses_fitting_routes=False,
-            runtime_constant_folding=False,
+            device=target,
         )
-    return CanonicalRoute(CanonicalStatus.FALLBACK)
-
-
-def prepare_canonical_weights(
-    model: Any,
-    device: torch.device,
-    *,
-    route: CanonicalRoute | None = None,
-) -> None:
-    """Pack only the immutable weights consumed by the selected lower."""
-    resolved = route or resolve_canonical_lower(model, device=device)
-    if resolved.status is not CanonicalStatus.SELECTED:
-        return
-    if resolved.uses_fitting_routes:
-        from deepmd.pt_expt.kernels.fitting_routes import (
-            prepare_fitting_weights,
-        )
-
-        prepare_fitting_weights(model)
-    if resolved.engine is not None and hasattr(resolved.engine, "prepare_weights"):
-        resolved.engine.prepare_weights(model, device)
-
-
-@torch.no_grad()
-def canonical_trace_model(
-    model: Any,
-    *,
-    device: torch.device | None = None,
-) -> Any:
-    """Resolve static descriptor weights before FX starts tracing tensor operations.
-
-    An archive export owns an already prepared model. A direct trace of
-    a live model needs an independent snapshot for the reference fold
-    and the descriptor's evaluation-only projections.
-    """
-    route = resolve_canonical_lower(model, device=device)
-    if (
-        route.status is not CanonicalStatus.SELECTED
-        or route.engine is None
-        or not hasattr(route.engine, "prepare_weights")
-    ):
-        return model
-    if getattr(route.engine, "weights_prepared", lambda _m: False)(model):
-        return model
-    tensor = next(model.parameters(), None)
-    if tensor is None:
-        tensor = next(model.buffers(), None)
-    placement = tensor.device if tensor is not None else torch.device("cpu")
-    snapshot = copy.deepcopy(model).cpu()
-    snapshot.fold_vacuum_reference()
-    learned, _ = snapshot.atomic_model.fused_decomposition()
-    if hasattr(learned.descriptor, "prepare_cuda_freeze"):
-        learned.descriptor.prepare_cuda_freeze()
-    prepare_canonical_weights(snapshot, placement, route=route)
-    return snapshot.to(placement)
+    return CanonicalRoute(status=CanonicalStatus.FALLBACK)

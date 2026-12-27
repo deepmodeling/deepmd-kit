@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import types
 from typing import (
     Any,
 )
@@ -13,20 +12,78 @@ from deepmd.dpmodel.descriptor.dpa4 import (
     DescrptDPA4,
 )
 from deepmd.dpmodel.model.spin_model import SpinModel as SpinModelDP
+from deepmd.dpmodel.neighbor.nlist import (
+    build_neighbor_list,
+    extend_coord_with_ghosts,
+)
+from deepmd.dpmodel.neighbor.region import (
+    normalize_coord,
+    to_face_distance,
+)
+from deepmd.dpmodel.spin import (
+    Spin,
+)
 from deepmd.pt_expt.common import (
     torch_module,
 )
-from deepmd.utils.spin import (
-    Spin,
-)
 
-from .make_model import (
-    _pad_nlist_for_export,
-    make_model,
-)
 from .model import (
     BaseModel,
 )
+
+
+def build_spin_neighbors(
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    spin: torch.Tensor,
+    box: torch.Tensor | None,
+    rcut: float,
+    nnei: int,
+    virtual_scale: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Collect real images for the neighborhoods of both sites of each atom.
+
+    Search the displaced sites before imposing the backbone's neighbor limit.
+    The lower consumes real indices and recreates both sites for each index,
+    so its candidates are the union of the two centers' selected images.
+    Repeated images of an owner in different cells remain distinct.
+    """
+    nframes, nloc = atype.shape
+    offset = SpinModelDP.virtual_displacement(spin.detach(), atype, virtual_scale)
+    bounds = None
+    if box is not None:
+        box = box.reshape(nframes, 3, 3)
+        coord = normalize_coord(coord, box)
+        # Each virtual site shares its owner's cell shift. Both endpoints
+        # can move, so their owners can be farther apart than the cutoff.
+        radius = rcut + 2 * torch.linalg.vector_norm(offset, dim=-1).amax(1)
+        bounds = torch.ceil(radius[:, None] / to_face_distance(box).abs())
+        bounds = bounds.amax(0).to(torch.int64)
+
+    extended, types, mapping = extend_coord_with_ghosts(
+        coord, atype, box, rcut, nbuff=bounds
+    )
+    images = extended.reshape(nframes, -1, nloc, 3)
+    sites = torch.stack((images, images + offset[:, None]), dim=2)
+    site_types = types.reshape(nframes, -1, nloc).repeat_interleave(2, dim=1)
+    nearest = build_neighbor_list(
+        sites.flatten(1),
+        site_types.flatten(1),
+        2 * nloc,
+        rcut,
+        nnei,
+        distinguish_types=False,
+    )
+    # Each image stores its real block followed by its virtual block.
+    # Removing the virtual block also maps the padding index -1 to -1.
+    owners = nearest // (2 * nloc) * nloc + nearest % nloc
+    candidates = torch.cat(owners.chunk(2, dim=1), dim=-1).sort(dim=-1).values
+    centers = torch.arange(nloc, device=atype.device, dtype=owners.dtype)[None, :, None]
+    previous = torch.nn.functional.pad(candidates[..., :-1], (1, 0), value=-1)
+    neighbors = torch.where(
+        (candidates != previous) & (candidates != centers), candidates, -1
+    )
+    return extended.reshape(nframes, -1, 3), types, neighbors, mapping
 
 
 @torch_module
@@ -123,7 +180,6 @@ class SpinModel(SpinModelDP):
             charge_spin: torch.Tensor | None,
         ) -> dict[str, torch.Tensor]:
             extended_coord = extended_coord.detach().requires_grad_(True)
-            nlist = _pad_nlist_for_export(nlist)
             return model.forward_common_lower(
                 extended_coord,
                 extended_atype,
@@ -136,31 +192,16 @@ class SpinModel(SpinModelDP):
                 do_atomic_virial=do_atomic_virial,
             )
 
-        # Force the sort branch of `_format_nlist` into the compiled graph by
-        # overriding `need_sorted_nlist_for_lower` on the backbone (which is
-        # where `call_common_lower` reads it).  Short-circuit `or` in
-        # `_format_nlist` then skips the symbolic `n_nnei > nnei` comparison,
-        # so no spurious shape guard is emitted.  See make_model.py for the
-        # non-spin counterpart.
-        backbone = model.backbone_model
-        _orig_need_sort = backbone.need_sorted_nlist_for_lower
-        backbone.need_sorted_nlist_for_lower = types.MethodType(
-            lambda self: True, backbone
+        return make_fx(fn, **make_fx_kwargs)(
+            extended_coord,
+            extended_atype,
+            extended_spin,
+            nlist,
+            mapping,
+            fparam,
+            aparam,
+            charge_spin,
         )
-        try:
-            traced = make_fx(fn, **make_fx_kwargs)(
-                extended_coord,
-                extended_atype,
-                extended_spin,
-                nlist,
-                mapping,
-                fparam,
-                aparam,
-                charge_spin,
-            )
-        finally:
-            backbone.need_sorted_nlist_for_lower = _orig_need_sort
-        return traced
 
     def forward_common_lower_exportable_with_comm(
         self,
@@ -211,8 +252,6 @@ class SpinModel(SpinModelDP):
             nghost: torch.Tensor,
         ) -> dict[str, torch.Tensor]:
             extended_coord = extended_coord.detach().requires_grad_(True)
-            # Same nnei-dynamic-axis workaround as the regular variant.
-            nlist = _pad_nlist_for_export(nlist)
             comm_dict = {
                 "send_list": send_list,
                 "send_proc": send_proc,
@@ -243,36 +282,24 @@ class SpinModel(SpinModelDP):
                 charge_spin=charge_spin,
             )
 
-        # Force the sort branch in ``_format_nlist`` so the compiled
-        # graph's ``nnei`` axis stays dynamic (mirrors the regular
-        # spin variant; backbone-level override is required).
-        backbone = self.backbone_model
-        _orig_need_sort = backbone.need_sorted_nlist_for_lower
-        backbone.need_sorted_nlist_for_lower = types.MethodType(
-            lambda self: True, backbone
+        return make_fx(fn, **make_fx_kwargs)(
+            extended_coord,
+            extended_atype,
+            extended_spin,
+            nlist,
+            mapping,
+            fparam,
+            aparam,
+            charge_spin,
+            send_list,
+            send_proc,
+            recv_proc,
+            send_num,
+            recv_num,
+            communicator,
+            nlocal,
+            nghost,
         )
-        try:
-            traced = make_fx(fn, **make_fx_kwargs)(
-                extended_coord,
-                extended_atype,
-                extended_spin,
-                nlist,
-                mapping,
-                fparam,
-                aparam,
-                charge_spin,
-                send_list,
-                send_proc,
-                recv_proc,
-                send_num,
-                recv_num,
-                communicator,
-                nlocal,
-                nghost,
-            )
-        finally:
-            backbone.need_sorted_nlist_for_lower = _orig_need_sort
-        return traced
 
     def forward_common_lower(
         self, *args: Any, **kwargs: Any
@@ -282,15 +309,7 @@ class SpinModel(SpinModelDP):
 
     @classmethod
     def deserialize(cls, data: dict) -> "SpinModel":
-        from deepmd.dpmodel.atomic_model import (
-            DPEnergyAtomicModel,
-        )
-
-        data = data.copy()
-        data.pop("type", None)
-        backbone_model_obj = make_model(
-            DPEnergyAtomicModel, T_Bases=(BaseModel,)
-        ).deserialize(data["backbone_model"])
+        backbone_model_obj = BaseModel.deserialize(data["backbone_model"])
         spin = Spin.deserialize(data["spin"])
         return cls(
             backbone_model=backbone_model_obj,

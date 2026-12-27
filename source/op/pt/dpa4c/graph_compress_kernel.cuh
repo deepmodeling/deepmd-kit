@@ -13,13 +13,12 @@
 #include <c10/util/Exception.h>
 
 #include <climits>
-#include <map>
-#include <mutex>
 #include <type_traits>
 
 #include "block_launch.h"
 #include "graph_compress.cuh"
 #include "row_scan.cuh"
+#include "scan_schedule.cuh"
 
 namespace deepmd_dpa4c {
 
@@ -442,87 +441,6 @@ void launch_edge_scan(Kernel kernel,
                       cudaStream_t stream) {
   kernel<<<static_cast<int>((args.node_count + Warps - 1) / Warps),
            Warps * Split * kWarpSize, 0, stream>>>(args);
-}
-
-/// Throw the error of a failed CUDA query that a launch choice derives from,
-/// after clearing it, so that no later launch check reports it again.
-inline void check_query(cudaError_t status, const char* query) {
-  if (status != cudaSuccess) {
-    cudaGetLastError();
-    TORCH_CHECK(false, "dpa4c: ", query,
-                " failed: ", cudaGetErrorString(status));
-  }
-}
-
-/// Per-device memo of a quantity that follows from the current device and the
-/// compiled kernels alone. Each device answers once, and every function that
-/// keeps a memo of its own keeps its own answers, so a quantity that depends
-/// on a kernel is remembered per kernel and per device.
-class DeviceMemo {
- public:
-  template <typename Query>
-  long get(const Query& query) {
-    int device = 0;
-    check_query(cudaGetDevice(&device), "the device query");
-    const std::lock_guard<std::mutex> lock(mutex_);
-    const auto known = values_.find(device);
-    if (known != values_.end()) {
-      return known->second;
-    }
-    const long value = query(device);
-    values_.emplace(device, value);
-    return value;
-  }
-
- private:
-  std::mutex mutex_;
-  std::map<int, long> values_;
-};
-
-/// Multiprocessors of `device`.
-inline long multiprocessor_count(int device) {
-  int multiprocessors = 0;
-  check_query(cudaDeviceGetAttribute(&multiprocessors,
-                                     cudaDevAttrMultiProcessorCount, device),
-              "the multiprocessor count");
-  return multiprocessors;
-}
-
-/// Warps that share one destination row: the most among `1, 2, 4, 8` whose
-/// warps fit in one wave of the warps that `Kernel`, the scan of blocks of
-/// `Rows` independent rows that serves the system otherwise, keeps resident
-/// across the current device.
-template <auto Kernel, int Rows>
-int row_split(long node_count) {
-  static DeviceMemo capacities;
-  const long capacity = capacities.get([](int device) {
-    int resident = 0;
-    check_query(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                    &resident, Kernel, Rows * kWarpSize, 0),
-                "the occupancy query of an edge scan");
-    return multiprocessor_count(device) * resident * Rows;
-  });
-  int split = 1;
-  while (split < 8 && node_count * split * 2 <= capacity) {
-    split *= 2;
-  }
-  return split;
-}
-
-/// Whether a system fills the current device with co-scheduled blocks of
-/// `Warps` rows: one such block fills a multiprocessor, so a run with fewer
-/// than two blocks per multiprocessor would leave part of the device idle, and
-/// narrow blocks then serve it better.
-template <int Warps>
-bool fills_coscheduled(long node_count) {
-  if constexpr (Warps == 1) {
-    return false;
-  } else {
-    static DeviceMemo capacities;
-    const long capacity = capacities.get(
-        [](int device) { return 2L * multiprocessor_count(device) * Warps; });
-    return node_count >= capacity;
-  }
 }
 
 /// The type every node of the system carries, or -1 when the scan has to
@@ -1707,6 +1625,39 @@ __global__ __launch_bounds__(
   }
 }
 
+/// Project the Cartesian components of both angular degrees onto their
+/// alignment and probe channels. Lanes share the component-channel products
+/// of each degree. Each dot product traverses the inputs in channel order.
+template <int Channels, int Lmax, int Width>
+__device__ __forceinline__ void project_readout(int lane,
+                                                const float* matrices,
+                                                const float* moments,
+                                                float* aligned,
+                                                float* probes) {
+  using P = Profile<Channels, Lmax, 0>;
+  const auto project = [&](const float* input, float* output, int matrix,
+                           int components, int inputs, int outputs) {
+    for (int index = lane; index < components * outputs; index += Width) {
+      const int component = index / outputs;
+      const int channel = index % outputs;
+      float value = 0.0f;
+      for (int k = 0; k < inputs; ++k) {
+        value =
+            fmaf(input[component * inputs + k],
+                 readout_weight<Channels, Lmax>(matrices, matrix, k, channel),
+                 value);
+      }
+      output[index] = value;
+    }
+  };
+  project(moments + P::VectorOffset, aligned, 0, 3, P::C1, P::C1);
+  project(moments + P::TensorOffset, aligned + 3 * P::C1, 2, 5, P::C2, P::C2);
+  __syncthreads();
+  project(aligned, probes, 4, 3, P::C1, P::K1);
+  project(aligned + 3 * P::C1, probes + 3 * P::K1, 6, 5, P::C2, P::K2);
+  __syncthreads();
+}
+
 // === Forward readout ===
 
 // The invariant readout of the nodes whose moments the edge scan published:
@@ -1735,62 +1686,9 @@ __global__ __launch_bounds__(kWarpSize) void forward_readout_kernel(
 
   // === Step 1. Align and project the wide degrees ===
   __shared__ float aligned[P::AlignedWidth];
-  if (thread < P::C1) {
-#pragma unroll
-    for (int component = 0; component < 3; ++component) {
-      float value = 0.0f;
-      for (int input = 0; input < P::C1; ++input) {
-        value = fmaf(moments[P::VectorOffset + component * P::C1 + input],
-                     readout_weight<Channels, Lmax>(args.readout_matrices, 0,
-                                                    input, thread),
-                     value);
-      }
-      aligned[component * P::C1 + thread] = value;
-    }
-  }
-  if (thread < P::C2) {
-#pragma unroll
-    for (int component = 0; component < 5; ++component) {
-      float value = 0.0f;
-      for (int input = 0; input < P::C2; ++input) {
-        value = fmaf(moments[P::TensorOffset + component * P::C2 + input],
-                     readout_weight<Channels, Lmax>(args.readout_matrices, 2,
-                                                    input, thread),
-                     value);
-      }
-      aligned[3 * P::C1 + component * P::C2 + thread] = value;
-    }
-  }
-  __syncthreads();
-
   __shared__ float probes[P::ProbeWidth];
-  if (thread < P::K1) {
-#pragma unroll
-    for (int component = 0; component < 3; ++component) {
-      float value = 0.0f;
-      for (int input = 0; input < P::C1; ++input) {
-        value = fmaf(aligned[component * P::C1 + input],
-                     readout_weight<Channels, Lmax>(args.readout_matrices, 4,
-                                                    input, thread),
-                     value);
-      }
-      probes[component * P::K1 + thread] = value;
-    }
-  }
-  if (thread < P::K2) {
-#pragma unroll
-    for (int component = 0; component < 5; ++component) {
-      float value = 0.0f;
-      for (int input = 0; input < P::C2; ++input) {
-        value = fmaf(aligned[3 * P::C1 + component * P::C2 + input],
-                     readout_weight<Channels, Lmax>(args.readout_matrices, 6,
-                                                    input, thread),
-                     value);
-      }
-      probes[3 * P::K1 + component * P::K2 + thread] = value;
-    }
-  }
-  __syncthreads();
+  project_readout<Channels, Lmax, P::Threads>(thread, args.readout_matrices,
+                                              moments, aligned, probes);
 
   // === Step 2. Emit the invariant blocks ===
   if (args.divisors != nullptr && thread < 2) {
@@ -2246,82 +2144,27 @@ __global__ __launch_bounds__(
 
   __shared__ float aligned_storage[P::NodeGroups * P::AlignedWidth];
   float* aligned = aligned_storage + group * P::AlignedWidth;
-  for (int channel = lane; channel < P::C1; channel += P::NodeWidth) {
-#pragma unroll
-    for (int component = 0; component < 3; ++component) {
-      float value = 0.0f;
-      for (int input = 0; input < P::C1; ++input) {
-        value = fmaf(moments[P::VectorOffset + component * P::C1 + input],
-                     readout_weight<Channels, Lmax>(args.readout_matrices, 0,
-                                                    input, channel),
-                     value);
-      }
-      aligned[component * P::C1 + channel] = value;
-    }
-  }
-  if (lane < P::C2) {
-#pragma unroll
-    for (int component = 0; component < 5; ++component) {
-      float value = 0.0f;
-      for (int input = 0; input < P::C2; ++input) {
-        value = fmaf(moments[P::TensorOffset + component * P::C2 + input],
-                     readout_weight<Channels, Lmax>(args.readout_matrices, 2,
-                                                    input, lane),
-                     value);
-      }
-      aligned[3 * P::C1 + component * P::C2 + lane] = value;
-    }
-  }
-  __syncthreads();
-
   __shared__ float probes_storage[P::NodeGroups * P::ProbeWidth];
   float* probes = probes_storage + group * P::ProbeWidth;
-  if (lane < P::K1) {
-#pragma unroll
-    for (int component = 0; component < 3; ++component) {
-      float value = 0.0f;
-      for (int input = 0; input < P::C1; ++input) {
-        value = fmaf(aligned[component * P::C1 + input],
-                     readout_weight<Channels, Lmax>(args.readout_matrices, 4,
-                                                    input, lane),
-                     value);
-      }
-      probes[component * P::K1 + lane] = value;
-    }
-  }
-  if (lane < P::K2) {
-#pragma unroll
-    for (int component = 0; component < 5; ++component) {
-      float value = 0.0f;
-      for (int input = 0; input < P::C2; ++input) {
-        value = fmaf(aligned[3 * P::C1 + component * P::C2 + input],
-                     readout_weight<Channels, Lmax>(args.readout_matrices, 6,
-                                                    input, lane),
-                     value);
-      }
-      probes[3 * P::K1 + component * P::K2 + lane] = value;
-    }
-  }
-  __syncthreads();
+  project_readout<Channels, Lmax, P::NodeWidth>(lane, args.readout_matrices,
+                                                moments, aligned, probes);
 
   // Sparse-coupling VJP of the node, one private accumulation row per lane
   // and the folded total per node group.
   constexpr int CouplingTargets = P::ProbeWidth + P::HighCount;
-  constexpr bool ReuseCouplingRows = SpinMode && Lmax >= 3;
-  constexpr int PrivateCouplingWidth = P::NodeWidth * CouplingTargets;
-  constexpr int CouplingScratchWidth =
-      ReuseCouplingRows && P::MomentWidth > PrivateCouplingWidth
-          ? P::MomentWidth
-          : PrivateCouplingWidth;
-  __shared__ float
-      coupling_rows[Lmax >= 3 ? P::NodeGroups * CouplingScratchWidth : 1];
+  constexpr int PrivateCouplingWidth =
+      Lmax >= 3 ? P::NodeWidth * CouplingTargets : 0;
+  constexpr int ScratchWidth = PrivateCouplingWidth > P::MomentWidth
+                                   ? PrivateCouplingWidth
+                                   : P::MomentWidth;
+  __shared__ float scratch[P::NodeGroups * ScratchWidth];
+  float* node_scratch = scratch + group * ScratchWidth;
   __shared__ float
       coupling_storage[Lmax >= 3 ? P::NodeGroups * CouplingTargets : 1];
   const float* coupling = coupling_storage + group * CouplingTargets;
   if constexpr (Lmax >= 3) {
     coupling_gradient<Channels, Lmax, SpinMode, NodeLanes>(
-        lane, node, args, probes, moments,
-        coupling_rows + group * CouplingScratchWidth,
+        lane, node, args, probes, moments, node_scratch,
         coupling_storage + group * CouplingTargets);
   }
 
@@ -2540,14 +2383,9 @@ __global__ __launch_bounds__(
   }
   __syncthreads();
 
-  // The barrier in coupling_gradient ends the private rows' lifetime.
-  // Native moment cotangents reuse those rows; the folded coupling totals
-  // remain in coupling_storage through the high-degree moment VJP.
-  __shared__ float
-      d_moments_storage[ReuseCouplingRows ? 1 : P::NodeGroups * P::MomentWidth];
-  float* d_moments = ReuseCouplingRows
-                         ? coupling_rows + group * CouplingScratchWidth
-                         : d_moments_storage + group * P::MomentWidth;
+  // The barrier in coupling_gradient ends the lifetime of the private
+  // rows. Only the folded totals are needed by the moment VJP.
+  float* d_moments = node_scratch;
   for (int channel = lane; channel < Channels; channel += P::NodeWidth) {
     d_moments[P::ScalarOffset + channel] =
         load_output_gradient(args.descriptor_gradient, args.output_inv_std,
@@ -3233,11 +3071,16 @@ __global__ __launch_bounds__(
     sync_row<Split>();
   }
 
-  // Fused assembly state. Each lane of an edge group owns the force and
-  // virial components congruent to its channel modulo the group width, so the
-  // edge totals are distributed rather than serialized on the leading lane.
+  // A whole virial row on the force lane shares its gradient and three
+  // bond loads. Striping individual entries balances a two-lane group and
+  // limits register pressure for spin, more than eight channel tiles or
+  // eight type slots. Unslotted scans also stripe when they carry mode or
+  // high-degree gradients or merge the totals of several warps.
+  constexpr bool WholeRows =
+      EdgeWidth >= 3 && ChannelTiles <= 8 && !SpinMode &&
+      (SlotScan ? Slots == 4 : Split == 1 && !HasModes && HighTiles == 0);
   constexpr int ForceSlots = (3 + EdgeWidth - 1) / EdgeWidth;
-  constexpr int VirialSlots = (9 + EdgeWidth - 1) / EdgeWidth;
+  constexpr int VirialSlots = WholeRows ? 3 : (9 + EdgeWidth - 1) / EdgeWidth;
   const bool assemble = args.force != nullptr;
   float destination_force[ForceSlots] = {};
   float node_virial[VirialSlots] = {};
@@ -3855,7 +3698,7 @@ __global__ __launch_bounds__(
       // Lane c of a group adds component c, so the source atomics of an edge
       // share one instruction and one sector once the group spans the three
       // components.
-      const float* vector = args.edge_vec + edge * 3;
+      const float* bond = args.edge_vec + edge * 3;
 #pragma unroll
       for (int first = 0; first < 3; first += EdgeWidth) {
         const int component = first + base_channel;
@@ -3866,14 +3709,22 @@ __global__ __launch_bounds__(
           check_force_range(value, source_words);
           atomicAdd(source_words + component, fixed_point(-value));
           destination_force[first / EdgeWidth] += value;
+          if constexpr (WholeRows) {
+#pragma unroll
+            for (int k = 0; k < 3; ++k) {
+              node_virial[k] = fmaf(-value, __ldg(bond + k), node_virial[k]);
+            }
+          }
         }
       }
+      if constexpr (!WholeRows) {
 #pragma unroll
-      for (int component = 0; component < 9; ++component) {
-        if (component % EdgeWidth == base_channel) {
-          node_virial[component / EdgeWidth] =
-              fmaf(-output[component / 3], vector[component % 3],
-                   node_virial[component / EdgeWidth]);
+        for (int component = 0; component < 9; ++component) {
+          if (component % EdgeWidth == base_channel) {
+            node_virial[component / EdgeWidth] =
+                fmaf(-output[component / 3], bond[component % 3],
+                     node_virial[component / EdgeWidth]);
+          }
         }
       }
     }
@@ -3989,13 +3840,21 @@ __global__ __launch_bounds__(
           check_force_range(value, args.force + absolute * kForceWords);
           atomicAdd(args.force + absolute * kForceWords + component,
                     fixed_point(value));
+          if constexpr (WholeRows) {
+#pragma unroll
+            for (int k = 0; k < 3; ++k) {
+              args.node_virial[node * 9 + 3 * component + k] = node_virial[k];
+            }
+          }
         }
       }
+      if constexpr (!WholeRows) {
 #pragma unroll
-      for (int component = 0; component < 9; ++component) {
-        if (component % EdgeWidth == base_channel) {
-          args.node_virial[node * 9 + component] =
-              node_virial[component / EdgeWidth];
+        for (int component = 0; component < 9; ++component) {
+          if (component % EdgeWidth == base_channel) {
+            args.node_virial[node * 9 + component] =
+                node_virial[component / EdgeWidth];
+          }
         }
       }
     }

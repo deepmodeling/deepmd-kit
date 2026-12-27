@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Conditioned fitting outputs and their gradients under symbolic tracing."""
+
+import pytest
+import torch
+from torch.fx.experimental.proxy_tensor import (
+    make_fx,
+)
+
+from deepmd.pt_expt.fitting import (
+    DipoleFitting,
+    DOSFittingNet,
+    EnergyFittingNet,
+    PolarFitting,
+    PropertyFittingNet,
+)
+from deepmd.pt_expt.runtime.env import (
+    DEVICE,
+)
+
+from ...seed import (
+    GLOBAL_SEED,
+)
+
+
+@pytest.mark.parametrize(
+    ("fitting", "kind", "key", "options"),
+    [
+        (EnergyFittingNet, "ener", "energy", {}),
+        (DOSFittingNet, "dos", "dos", {"numb_dos": 10}),
+        (PropertyFittingNet, "property", "property", {"task_dim": 3}),
+        (DipoleFitting, "dipole", "dipole", {"embedding_width": 4}),
+        (PolarFitting, "polar", "polarizability", {"embedding_width": 4}),
+    ],
+)
+def test_fitting_roundtrip_and_gradient(
+    fitting: type[torch.nn.Module], kind: str, key: str, options: dict
+) -> None:
+    """Frame and atom features survive serialization and tracing together."""
+    model = (
+        fitting(
+            2,
+            12,
+            neuron=[8, 8],
+            numb_fparam=3,
+            numb_aparam=4,
+            precision="float64",
+            seed=GLOBAL_SEED,
+            **options,
+        )
+        .to(DEVICE)
+        .eval()
+    )
+    data = model.serialize()
+    assert data["type"] == kind
+    restored = fitting.deserialize(data).to(DEVICE).eval()
+    generator = torch.Generator(device=DEVICE).manual_seed(GLOBAL_SEED)
+
+    def sample(*shape: int) -> torch.Tensor:
+        return torch.randn(
+            *shape, generator=generator, dtype=torch.float64, device=DEVICE
+        )
+
+    inputs = (
+        sample(2, 3, 12),
+        torch.tensor([[0, 0, 1], [1, 0, 0]], device=DEVICE),
+        sample(2, 3, 4, 3) if "embedding_width" in options else None,
+        sample(2, 3),
+        sample(2, 3, 4),
+    )
+
+    def evaluate(
+        descriptor: torch.Tensor,
+        atype: torch.Tensor,
+        gr: torch.Tensor | None,
+        fparam: torch.Tensor,
+        aparam: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        descriptor = descriptor.detach().requires_grad_(True)
+        output = restored(descriptor, atype, gr=gr, fparam=fparam, aparam=aparam)[key]
+        return output, torch.autograd.grad(output.sum(), descriptor)[0]
+
+    descriptor, atype, gr, fparam, aparam = inputs
+    reference = model(descriptor, atype, gr=gr, fparam=fparam, aparam=aparam)[key]
+    eager = evaluate(*inputs)
+    torch.testing.assert_close(eager[0], reference, rtol=1e-7, atol=0)
+    traced = make_fx(evaluate, tracing_mode="symbolic", _allow_non_fake_inputs=True)(
+        *inputs
+    )
+    torch.testing.assert_close(traced(*inputs), eager, rtol=1e-10, atol=1e-10)

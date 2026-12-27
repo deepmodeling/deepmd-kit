@@ -34,15 +34,15 @@ from deepmd.dpmodel.common import (
     get_xp_precision,
     to_numpy_array,
 )
-from deepmd.dpmodel.utils.expert_linear import (
+from deepmd.dpmodel.nn.expert_linear import (
     ExpertContainer,
     linear_with_experts,
 )
-from deepmd.dpmodel.utils.network import (
+from deepmd.dpmodel.nn.network import (
     Identity,
     get_activation_fn,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.utils.version import (
@@ -57,9 +57,9 @@ from .indexing import (
 from .so3 import (
     FocusLinear,
 )
-from .utils import (
-    layer_variables,
-    load_layer_variables,
+from .variables import (
+    collect_module_variables,
+    restore_module_variables,
 )
 
 if TYPE_CHECKING:
@@ -111,7 +111,7 @@ class GatedActivation(ExpertContainer, NativeOP):
     experts
         Number of experts and of element increments ``(n_experts, n_elements)``
         of the gate projection (see
-        :class:`~deepmd.dpmodel.utils.expert_linear.ExpertWeights`); None
+        :class:`~deepmd.dpmodel.nn.expert_linear.ExpertWeights`); None
         keeps the plain projection.
     trainable
         Whether parameters are trainable.
@@ -207,7 +207,7 @@ class GatedActivation(ExpertContainer, NativeOP):
             When None (default), uses standard mode where gates are derived from x itself.
         route
             Route of the rows of ``x`` (see
-            :class:`~deepmd.dpmodel.utils.expert_route.UnitRoute`), with the
+            :class:`~deepmd.dpmodel.nn.expert_route.UnitRoute`), with the
             weights of :meth:`expert_maps`; required with ``experts``.
 
         Returns
@@ -285,7 +285,7 @@ class GatedActivation(ExpertContainer, NativeOP):
     def serialize(self) -> dict[str, Any]:
         variables = {"expand_index": to_numpy_array(self.expand_index)}
         if self.lmax > 0:
-            variables.update(layer_variables({"gate_linear": self.gate_linear}))
+            variables.update(collect_module_variables(self, ("gate_linear",)))
         return {
             "@class": "GatedActivation",
             "@version": 1,
@@ -321,7 +321,7 @@ class GatedActivation(ExpertContainer, NativeOP):
         ):
             raise ValueError("expand_index must match the configured degree layout")
         if obj.lmax > 0:
-            load_layer_variables(obj, {"gate_linear": obj.gate_linear}, variables)
+            restore_module_variables(obj, variables, ("gate_linear",))
         return obj
 
 

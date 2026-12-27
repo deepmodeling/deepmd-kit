@@ -19,26 +19,28 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
-from deepmd.dpmodel.utils import (
-    EnvMat,
-    PairExcludeMask,
-    aggregate,
-    get_graph_index,
-)
-from deepmd.dpmodel.utils.env_mat_stat import (
-    EnvMatStatSe,
-)
-from deepmd.dpmodel.utils.network import (
-    NativeLayer,
-    get_activation_fn,
-)
-from deepmd.dpmodel.utils.safe_gradient import (
+from deepmd.dpmodel.math.safe_gradient import (
     safe_for_vector_norm,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.neighbor.env_mat import (
+    EnvMat,
+)
+from deepmd.dpmodel.neighbor.exclusions import (
+    PairExcludeMask,
+)
+from deepmd.dpmodel.nn.network import (
+    NativeLayer,
+    aggregate,
+    get_activation_fn,
+    get_graph_index,
+)
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
-from deepmd.utils.env_mat_stat import (
+from deepmd.dpmodel.stats.env_mat import (
+    EnvMatStatSe,
+)
+from deepmd.dpmodel.stats.environment import (
     StatItem,
 )
 from deepmd.utils.path import (
@@ -728,10 +730,10 @@ class DescrptBlockRepflows(NativeOP, DescriptorBlock):
         # parallel-mode override consults comm_dict instead.
         mapping_tiled = (
             xp.tile(xp.expand_dims(mapping, axis=-1), (1, 1, self.n_dim))
-            if mapping is not None
+            if not self.use_loc_mapping and mapping is not None
             else None
         )
-        for idx, ll in enumerate(self.layers):
+        for layer in self.layers:
             # node_ebd:     nb x nloc x n_dim
             # node_ebd_ext: nb x nall x n_dim (or nb x nloc x n_dim when
             #               use_loc_mapping=True)
@@ -742,7 +744,15 @@ class DescrptBlockRepflows(NativeOP, DescriptorBlock):
                 nall,
                 nloc,
             )
-            node_ebd, edge_ebd, angle_ebd = ll.call(
+            # Local mapping already addresses the owner rows. Only an
+            # exchanged or tiled tensor needs its owner prefix selected.
+            centers = (
+                node_ebd
+                if self.use_loc_mapping
+                else xp_take_first_n(node_ebd_ext, 1, nloc)
+            )
+            node_ebd, edge_ebd, angle_ebd = layer.call(
+                centers,
                 node_ebd_ext,
                 edge_ebd,
                 h2,
@@ -1539,6 +1549,7 @@ class RepFlowLayer(NativeOP):
 
     def call(
         self,
+        node_ebd: Array,  # nf x nloc x n_dim
         node_ebd_ext: Array,  # nf x nall x n_dim
         edge_ebd: Array,  # nf x nloc x nnei x e_dim
         h2: Array,  # nf x nloc x nnei x 3
@@ -1555,8 +1566,10 @@ class RepFlowLayer(NativeOP):
         """
         Parameters
         ----------
+        node_ebd : nf x nloc x n_dim
+            Center embeddings in local atom order.
         node_ebd_ext : nf x nall x n_dim
-            Extended node embedding.
+            Embeddings addressed by neighbor indices.
         edge_ebd : nf x nloc x nnei x e_dim
             Edge embedding.
         h2 : nf x nloc x nnei x 3
@@ -1624,7 +1637,6 @@ class RepFlowLayer(NativeOP):
             if self.use_dynamic_sel
             else 0
         )
-        node_ebd = xp_take_first_n(node_ebd_ext, 1, nloc)
         assert _statically_compatible_shape(node_ebd.shape[:2], (nb, nloc))
         if not self.use_dynamic_sel:
             assert _statically_compatible_shape(h2.shape[:3], (nb, nloc, nnei))

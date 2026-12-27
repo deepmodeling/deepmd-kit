@@ -4,11 +4,11 @@ from collections.abc import (
     Callable,
 )
 
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.pt.model.descriptor.base_descriptor import (
     BaseDescriptor,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 
 

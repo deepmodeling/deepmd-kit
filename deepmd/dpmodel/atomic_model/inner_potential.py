@@ -18,6 +18,9 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.config.bridging import (
+    DEFAULT_TRUNCATION,
+)
 from deepmd.dpmodel.array_api import (
     Array,
     xp_asarray_nodetach,
@@ -29,15 +32,12 @@ from deepmd.dpmodel.common import (
 from deepmd.dpmodel.descriptor.dpa4_nn.utils import (
     get_promoted_dtype,
 )
+from deepmd.dpmodel.elements.radii import (
+    covalent_radii_from_type_map,
+)
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     OutputVariableDef,
-)
-from deepmd.utils.bridging import (
-    DEFAULT_TRUNCATION,
-)
-from deepmd.utils.element_radii import (
-    covalent_radii_from_type_map,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
@@ -174,7 +174,7 @@ def atomic_pair_energies(
     (n_node, 1) in eV. The fourth component of the regularized edge vector is
     the pair regularizer in Å, independent of descriptor geometry.
     """
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         segment_sum,
     )
 

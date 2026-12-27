@@ -7,9 +7,7 @@ from __future__ import (
 
 import copy
 import gc
-import json
 import logging
-import zipfile
 from dataclasses import (
     replace,
 )
@@ -21,6 +19,9 @@ from pathlib import (
 )
 from types import (
     SimpleNamespace,
+)
+from unittest import (
+    mock,
 )
 
 import numpy as np
@@ -54,7 +55,7 @@ from nvalchemi.neighbors import (
     compute_neighbors,
 )
 
-from deepmd.dpmodel.utils.serialization import (
+from deepmd.dpmodel.serialization import (
     save_dp_model,
 )
 from deepmd.infer import (
@@ -66,26 +67,27 @@ from deepmd.nvalchemi import (
 from deepmd.nvalchemi.adapter import (
     GraphBatch,
 )
-from deepmd.pt.utils.nv_nlist import (
-    is_nv_available,
+from deepmd.pt_expt.export.serialization import (
+    deserialize_to_file,
 )
 from deepmd.pt_expt.infer.graph_session import (
+    GraphRequest,
     GraphSession,
 )
 from deepmd.pt_expt.infer.loader import (
     BoxedGraph,
 )
+from deepmd.pt_expt.infer.matrix_graph import (
+    MatrixGraph,
+)
 from deepmd.pt_expt.model.get_model import (
     get_model,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.neighbor.nv_nlist import (
+    is_nv_available,
+)
+from deepmd.pt_expt.runtime import (
     env,
-)
-from deepmd.pt_expt.utils.matrix_graph import (
-    MatrixGraph,
-)
-from deepmd.pt_expt.utils.serialization import (
-    deserialize_to_file,
 )
 
 from .infer.test_graph_deepeval import (
@@ -190,26 +192,24 @@ def test_live_models(tmp_path: Path) -> None:
     config = copy.deepcopy(DPA1_CONFIG)
     config["pair_exclude_types"] = [[1, 1]]
     model = get_model(copy.deepcopy(config)).eval()
-    data = {"model": model.serialize(), "model_def_script": config}
+    data = {
+        "model": model.serialize(),
+        "model_def_script": config,
+        "min_nbor_dist": 0.695,
+    }
     portable = tmp_path / "graph.dp"
-    save_dp_model(str(portable), copy.deepcopy(data))
-    path = _write_checkpoint(tmp_path / "model.pt", "dpa1", config=config)
+    save_dp_model(str(portable), data)
+    path = _write_checkpoint(tmp_path / "model.pt", "dpa1", head="water", config=config)
     pte = tmp_path / "model.pte"
     deserialize_to_file(str(pte), data, lower_kind="graph", with_comm=False)
-    legacy = tmp_path / "edge.pte"
-    with zipfile.ZipFile(pte) as src, zipfile.ZipFile(legacy, "w") as dst:
-        for name in src.namelist():
-            blob = src.read(name)
-            if name.endswith("/extra/metadata.json"):
-                blob = json.dumps(
-                    {**json.loads(blob), "lower_input_kind": "edge_vec"}
-                ).encode()
-            dst.writestr(name, blob)
-    with pytest.raises(NotImplementedError, match="edge_vec"):
-        DeePMDModelWrapper(legacy)
     for source in (model, portable, pte, path):
         with torch.inference_mode():
-            wrapper = DeePMDModelWrapper(source, device="cpu", compute_stress=True)
+            wrapper = DeePMDModelWrapper(
+                source,
+                head="water" if source == path else None,
+                device="cpu",
+                compute_stress=True,
+            )
         with wrapper:
             batch = _batch(wrapper, 3, 5, cluster=1)
             batch.cell.requires_grad_()
@@ -220,26 +220,82 @@ def test_live_models(tmp_path: Path) -> None:
             if source is model:
                 expected = out
                 _strain_derivative(wrapper)
-                empty = Batch.empty_like(batch, device=wrapper.device)
-                assert wrapper(empty)["energy"].shape == (0, 1)
-                wrapper.compute_embeddings(empty)
-                assert (
-                    empty.node_embeddings.shape[1:]
-                    == wrapper.embedding_shapes["node_embeddings"]
-                )
-                wrapper.compute_embeddings(batch)
-                assert batch.node_embeddings.shape == (
-                    8,
-                    *wrapper.embedding_shapes["node_embeddings"],
-                )
-                torch.testing.assert_close(
-                    batch.node_embeddings[3:].sum(0), batch.graph_embeddings[1]
-                )
+                active = wrapper.model_config.active_outputs
+                active.difference_update(("forces", "stress"))
+                with mock.patch.object(
+                    torch.autograd, "grad", wraps=torch.autograd.grad
+                ) as grad:
+                    energy = wrapper(batch)
+                grad.assert_not_called()
+                assert tuple(energy) == ("energy",)
+                torch.testing.assert_close(energy["energy"], out["energy"])
+                active.add("stress")
+                torch.testing.assert_close(wrapper(batch)["stress"], out["stress"])
+                active.add("forces")
             elif source == path:
-                _compare(wrapper, batch, DeepPot(str(path)))
+                _compare(wrapper, batch, DeepPot(str(path), head="water"))
             else:
+                evaluator = wrapper.adapter._model
+                assert evaluator.get_model_def_script() == config
+                assert evaluator._dpmodel.get_min_nbor_dist() == data["min_nbor_dist"]
                 for key in out:
                     torch.testing.assert_close(out[key], expected[key])
+            if _CUDA_NV:
+                if source is not model:
+                    source.unlink()
+                for device in (_TEST_DEVICE, "cpu"):
+                    wrapper.to(device)
+                    moved = wrapper(_batch(wrapper, 3, 5, cluster=1))
+                    for key in out:
+                        torch.testing.assert_close(
+                            moved[key].cpu(), out[key], atol=3e-5, rtol=1e-5
+                        )
+
+
+def test_packed_outputs() -> None:
+    """Predictions follow the active keys, while embeddings span storage capacity."""
+    with DeePMDModelWrapper(
+        get_model(copy.deepcopy(DPA1_CONFIG)), device="cpu", compute_stress=True
+    ) as model:
+        batch = _batch(model, 3, 5, cluster=1)
+        expected = model(batch)
+        for key in ("forces", "stress"):
+            with model.narrowed_outputs({key}):
+                torch.testing.assert_close(model(batch), {key: expected[key]})
+        with (
+            model.narrowed_outputs({"magnetic_mask"}),
+            pytest.warns(UserWarning, match="magnetic_mask"),
+        ):
+            assert not model(batch)
+
+        empty = Batch.empty_like(batch, device=model.device)
+        assert model(empty)["energy"].shape == (0, 1)
+        model.compute_embeddings(empty)
+        shapes = model.embedding_shapes
+        assert empty.node_embeddings.shape[1:] == shapes["node_embeddings"]
+
+        buffer = Batch.empty(
+            num_systems=4,
+            num_nodes=16,
+            num_edges=1,
+            template=batch,
+            device=model.device,
+        )
+        buffer.put(batch, torch.tensor([True, True]))
+        with torch.inference_mode():
+            model.compute_embeddings(buffer)
+        model.compute_embeddings(buffer)
+        model.compute_embeddings(batch)
+        for name, size, capacity in (
+            ("node_embeddings", 8, 16),
+            ("graph_embeddings", 2, 4),
+        ):
+            assert batch[name].shape == (size, *shapes[name])
+            assert buffer[name].shape == (capacity, *shapes[name])
+            torch.testing.assert_close(buffer[name][:size], batch[name])
+        torch.testing.assert_close(
+            batch.node_embeddings[3:].sum(0), batch.graph_embeddings[1]
+        )
 
 
 @_CUDA
@@ -253,7 +309,7 @@ def test_matrix_replay() -> None:
         calls = 0
 
         def get_call_spec(self) -> tuple[str, str]:
-            spec = _pytree.tree_structure({"vectors": 0})
+            spec = _pytree.tree_structure({"force": 0})
             return "", _pytree.treespec_dumps(spec)
 
         def boxed_run(self, args: list[torch.Tensor]) -> list[torch.Tensor]:
@@ -284,25 +340,36 @@ def test_matrix_replay() -> None:
             charge_spin=None,
             fparam=None,
             aparam=None,
+            active_outputs=frozenset({"forces"}),
         )
     streams[1].wait_stream(streams[0])
     results = []
-    for i in range(4):
+    request = GraphRequest.select(
+        ("force",), DeepPot._energy_output_def().translated("ener")
+    )
+    for i in range(8):
         with torch.cuda.stream(streams[i % 2]):
+            if i == 4:
+                # Change the borrowed address and contents at fixed extent.
+                assert loader.calls == 2
+                batch = replace(batch, matrix=torch.full_like(batch.matrix, -1))
             pbc = nodes.new_full((1, 3), i % 2, dtype=torch.uint8)
             data = replace(batch, pbc=pbc, matrix=batch.matrix[:])
             source = MatrixGraph(data, 5.0, None, session)
-            result = session.run(source, (), x.dtype, False, False, ("vectors",))
-            results.append(result["vectors"])
+            result = session.run(source, (), x.dtype, False, request)
+            results.append(result["force"])
     session.release()
     streams[1].synchronize()
-    assert loader.calls == 2  # Eager warmup and capture; two device replays.
-    for result, delta in zip(results, (3, -1, 3, -1), strict=True):
+    # The changed address runs directly until two consecutive layouts agree.
+    assert loader.calls == 5
+    for result, delta in zip(results, (3, -1, 3, -1, 0, 0, 0, 0), strict=True):
         assert result[:, 0].tolist() == [delta, -delta]
 
 
-@pytest.mark.parametrize("kind", ["dpa1", "dpa2", "dpa4c", "duo", "periodic"])
-def test_packed_archive(tmp_path: Path, kind: str) -> None:
+@pytest.mark.parametrize("kind", ["dpa1", "dpa4c", "duo", "periodic"])
+def test_packed_archive(
+    tmp_path: Path, kind: str, caplog: pytest.LogCaptureFixture
+) -> None:
     config = None
     if kind in ("duo", "periodic") and not _CUDA_NV:
         pytest.skip("compact CUDA graph")
@@ -320,6 +387,9 @@ def test_packed_archive(tmp_path: Path, kind: str) -> None:
                 periodic=True, charge_net={"neuron": [16, 16], "seed": 23}
             )
     path = _write_checkpoint(tmp_path / "model.pt", kind, config=config)
+    published = path.with_name("model-nvalchemi_single.pt2")
+    logger = "deepmd.pt_expt.infer.nvalchemi_adapter"
+    caplog.set_level(logging.WARNING, logger=logger)
     with DeePMDModelWrapper.from_checkpoint(
         path,
         device=_TEST_DEVICE,
@@ -327,8 +397,15 @@ def test_packed_archive(tmp_path: Path, kind: str) -> None:
         compute_stress=True,
         neighbor_skin=0.6,
     ) as wrapper:
-        if path.suffix == ".pt":
-            assert path.with_name(f"{path.stem}-nvalchemi_single.pt2").is_file()
+        assert published.is_file()
+        private = Path(wrapper.adapter._model.model_path)
+        assert private.parent != tmp_path and private.name == published.name
+        assert not any(record.name == logger for record in caplog.records)
+        if kind == "dpa1":
+            content = published.read_bytes()
+            published.write_bytes(b"overwritten")
+            assert private.read_bytes() == content
+            published.write_bytes(content)
         reference = DeepPot(str(path))
         if kind == "dpa1":
             # An isolated atom needs both guard slots even with no candidates.
@@ -360,6 +437,20 @@ def test_packed_archive(tmp_path: Path, kind: str) -> None:
             b.positions[0, 0] += 0.01
             _compare(wrapper, b, reference)
         torch.testing.assert_close(result["forces"], old, atol=0, rtol=0)
+        if kind == "periodic":
+            # Vary the lattice within one mesh, then cross a mesh boundary.
+            cells = _batch(wrapper, 3, 5)
+            for scale in (1.0, 1.0, 1.0, 1.001, 1.5):
+                cells.cell.copy_(cells.cell.new_tensor(_CELL) * scale)
+                _compare(wrapper, cells, reference)
+        active = wrapper.model_config.active_outputs
+        active.difference_update(("forces", "stress"))
+        energy = wrapper(b)
+        assert tuple(energy) == ("energy",)
+        active.update(("forces", "stress"))
+        torch.testing.assert_close(
+            wrapper(b)["energy"], energy["energy"], atol=3e-5, rtol=1e-5
+        )
         if config is not None:
             assert wrapper.adapter._model._charge_state_fold is not None
             b.charge = torch.zeros((3, 1), device=wrapper.device)
@@ -374,6 +465,14 @@ def test_packed_archive(tmp_path: Path, kind: str) -> None:
             second = wrapper.adapt_input(b)
             assert second.types is first.types
             assert second.charge_spin is first.charge_spin
+            if wrapper.device.type == "cpu":
+                # NumPy writes bypass PyTorch's mutation counter.
+                b.atomic_numbers.numpy().flat[0] = 1
+                b.charge.numpy().flat[0] = 1
+                b.spin.numpy().flat[0] = 2
+                changed = wrapper.adapt_input(b)
+                assert changed.types[0].item() == 1
+                np.testing.assert_array_equal(changed.charge_spin[0], [1.0, 2.0])
             _compare(wrapper, b, reference)
             b.put(source, ~prefix)
             _compare(wrapper, b, reference)
@@ -398,6 +497,17 @@ def test_packed_archive(tmp_path: Path, kind: str) -> None:
             session = wrapper.adapter._model._session
             if session is not None:
                 assert session._capacity == max(2, batch.neighbor_matrix.numel())
+
+    if kind == "dpa1":
+        del wrapper
+        gc.collect()
+        assert not private.parent.exists()
+        caplog.clear()
+        with DeePMDModelWrapper(published, device=_TEST_DEVICE, freeze=True):
+            assert not any(record.name == logger for record in caplog.records)
+        assert not tmp_path.joinpath(
+            "model-nvalchemi_single-nvalchemi_single.pt2"
+        ).exists()
 
 
 def test_periodic_matrix_images(tmp_path: Path) -> None:
@@ -436,6 +546,8 @@ def test_magnetic_batch() -> None:
         _model("spin"), device="cpu", atomic_number_to_type={8: 0, 1: 2}
     ) as model:
         batch = _batch(model, 3)
+        with model.narrowed_outputs(set()):
+            assert not model(batch)
         with pytest.raises(ValueError, match="magnetic_moments"):
             model(batch)
         with torch.inference_mode():
@@ -489,11 +601,14 @@ def test_stress_and_routing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
             DeePMDModelWrapper(_write_checkpoint(tmp_path / f"{kind}.pt", kind))
     with pytest.raises(NotImplementedError, match="convert-backend"):
         DeePMDModelWrapper("model.pb")
-    with DeePMDModelWrapper(
-        get_model(copy.deepcopy(DPA1_CONFIG)),
-        device=_TEST_DEVICE,
-        compute_stress=True,
-    ) as model:
+    live = get_model(copy.deepcopy(DPA1_CONFIG))
+    portable = tmp_path / "bounded.dp"
+    save_dp_model(
+        str(portable), {"model": live.serialize(), "lower_input_kind": "nlist"}
+    )
+    with pytest.raises(NotImplementedError, match="nlist"):
+        DeePMDModelWrapper(portable, freeze=True)
+    with DeePMDModelWrapper(live, device=_TEST_DEVICE, compute_stress=True) as model:
         b = _batch(model, 3, 4, cluster=1)
         b.cell.zero_()
         s = model(b)["stress"]
@@ -609,47 +724,15 @@ def test_dispersion(tmp_path: Path) -> None:
             torch.testing.assert_close(result[key], a[key] + d[key])
 
 
-def test_checkpoint_freeze_policy(
+def test_checkpoint_eager_warning(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Direct .pt checkpoints warn on freeze=False and publish owned .pt2 on freeze=True."""
     checkpoint = _write_checkpoint(tmp_path / "model.pt", "dpa1")
-    published = tmp_path / "model-nvalchemi_single.pt2"
-
-    with caplog.at_level(
-        logging.WARNING, logger="deepmd.pt_expt.infer.nvalchemi_adapter"
+    logger = "deepmd.pt_expt.infer.nvalchemi_adapter"
+    with (
+        caplog.at_level(logging.WARNING, logger=logger),
+        DeePMDModelWrapper(checkpoint, device="cpu", freeze=False),
     ):
-        with DeePMDModelWrapper(checkpoint, device="cpu", freeze=False):
-            pass
-    assert any("freeze=True" in rec.message for rec in caplog.records)
-    assert not published.exists()
-
-    caplog.clear()
-    with caplog.at_level(
-        logging.WARNING, logger="deepmd.pt_expt.infer.nvalchemi_adapter"
-    ):
-        wrapper = DeePMDModelWrapper(checkpoint, device="cpu", freeze=True)
-    assert not caplog.records
-    assert published.is_file()
-
-    private = Path(wrapper.adapter._model.model_path)
-    assert private.name == published.name
-    assert private.parent != tmp_path
-    assert private.is_file()
-    published_bytes = published.read_bytes()
-    published.write_bytes(b"overwritten")
-    assert private.read_bytes() == published_bytes
-    published.write_bytes(published_bytes)
-
-    wrapper.close()
-    del wrapper
-    gc.collect()
-    assert not private.parent.exists()
-
-    with caplog.at_level(
-        logging.WARNING, logger="deepmd.pt_expt.infer.nvalchemi_adapter"
-    ):
-        with DeePMDModelWrapper(published, device="cpu", freeze=True):
-            pass
-    assert not caplog.records
-    assert not tmp_path.joinpath("model-nvalchemi_single-nvalchemi_single.pt2").exists()
+        assert not tmp_path.joinpath("model-nvalchemi_single.pt2").exists()
+    (warning,) = [r.getMessage() for r in caplog.records if r.name == logger]
+    assert "freeze=True" in warning

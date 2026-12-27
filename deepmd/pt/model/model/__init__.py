@@ -19,6 +19,19 @@ from typing import (
 
 import numpy as np
 
+from deepmd.config.bridging import (
+    concise_bridging_options,
+    expand_bridging_method,
+    resolve_bridging_options,
+    resolve_sezm_pair_exclude_types,
+    route_canonical_learned_options,
+)
+from deepmd.dpmodel.spin import (
+    Spin,
+    env_protection_descriptors,
+    is_native_spin_scheme,
+    parse_spin_scheme,
+)
 from deepmd.pt.model.atomic_model import (
     DPAtomicModel,
     PairTabAtomicModel,
@@ -35,19 +48,6 @@ from deepmd.pt.model.task.sezm_ener import (
 )
 from deepmd.pt.utils.multi_task import (
     preprocess_shared_params,
-)
-from deepmd.utils.bridging import (
-    concise_bridging_options,
-    expand_bridging_method,
-    resolve_bridging_options,
-    resolve_sezm_pair_exclude_types,
-    route_canonical_learned_options,
-)
-from deepmd.utils.spin import (
-    Spin,
-    env_protection_descriptors,
-    is_native_spin_scheme,
-    parse_spin_scheme,
 )
 
 from .density_model import (

@@ -8,12 +8,21 @@
 namespace deepmd::training {
 
 // A paired row represents up to two entries whose two scalar inputs match
-// bit for bit. The number of pairs remains device-resident.
+// bit for bit. Each packed tile has a device-resident row count.
 struct ScalarPairs {
   const int2* rows = nullptr;
   const int* count = nullptr;
 
-  static constexpr int64_t workspace(int64_t count) { return 6 * count + 1; }
+  // Two packed input planes, the hash table, partners, owners, the total
+  // number of packed rows and one count per tile, in 32-bit words.
+  static constexpr int64_t workspace(int64_t count, int64_t tile) {
+    return 6 * count + 1 + (count + tile - 1) / tile;
+  }
+
+  ScalarPairs slice(int64_t first, int64_t tile) const {
+    return rows ? ScalarPairs{rows + first, count + first / tile}
+                : ScalarPairs{};
+  }
 };
 
 bool use_scalar_pairs(int64_t count);
@@ -21,7 +30,7 @@ bool use_scalar_pairs(int64_t count);
 ScalarPairs group_scalar_pairs(const float* first,
                                const float* second,
                                int64_t count,
-                               int* workspace,
+                               int64_t tile,
                                float* packed,
                                cudaStream_t stream);
 

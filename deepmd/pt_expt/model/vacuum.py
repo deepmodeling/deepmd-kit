@@ -21,7 +21,7 @@ from deepmd.dpmodel.common import (
     PRECISION_DICT,
 )
 from deepmd.pt_expt.common import (
-    module_tensor_versions,
+    cached_inference_weights,
 )
 
 
@@ -89,12 +89,10 @@ def static_vacuum_bias(atomic: Any) -> torch.Tensor:
 
 def cached_vacuum_bias(atomic: Any) -> torch.Tensor:
     """Reuse a static bias while the model tensors and graph route are unchanged."""
-    versions = module_tensor_versions(atomic)
-    if versions is None:
-        return static_vacuum_bias(atomic)
-    key = (atomic.fitting_net.bias_atom_e.device, atomic.uses_graph_lower(), versions)
-    cached = getattr(atomic, "_vacuum_bias_cache", None)
-    if cached is None or cached[0] != key:
-        cached = (key, static_vacuum_bias(atomic))
-        atomic._vacuum_bias_cache = cached
-    return cached[1]
+    bias = atomic.fitting_net.bias_atom_e
+    return cached_inference_weights(
+        atomic,
+        lambda: static_vacuum_bias(atomic),
+        device=bias.device,
+        layout=(bias.dtype, atomic.uses_graph_lower()),
+    )

@@ -1,11 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Shared test mixins and utilities used by both pt and pt_expt tests.
-
-These are kept in ``tests.common`` so that importing them does NOT trigger
-``tests.pt.__init__`` (which sets ``torch.set_default_device("cuda:9999999")``
-and pushes a ``DeviceContext`` onto the mode stack, breaking pt_expt tests
-on CPU-only machines).
-"""
+"""Shared test mixins and utilities for pt and pt_expt."""
 
 import numpy as np
 

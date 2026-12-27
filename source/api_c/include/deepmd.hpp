@@ -13,6 +13,8 @@ This header-only library provides a C++ 11 interface to the DeePMD-kit C API.
 #include <cstring>
 #include <exception>
 #include <iostream>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -920,16 +922,86 @@ inline void _DP_DipoleChargeModifierComputeNList<float>(
 inline double* _DP_Get_Energy_Pointer(std::vector<double>& vec,
                                       const int nframes) {
   vec.resize(nframes);
-  return &vec[0];
+  return vec.data();
 }
 
 inline double* _DP_Get_Energy_Pointer(double& vec, const int nframes) {
-  assert(nframes == 1);
+  if (nframes != 1) {
+    throw deepmd::hpp::deepmd_exception(
+        "Scalar energy requires one frame. Use std::vector<double> for "
+        "multiple frames.");
+  }
   return &vec;
 }
 
 namespace deepmd {
 namespace hpp {
+namespace detail {
+
+inline int checked_count(size_t count, const char* field) {
+  if (count > std::numeric_limits<int>::max()) {
+    throw deepmd_exception(std::string(field) + " exceeds the C API range.");
+  }
+  return static_cast<int>(count);
+}
+
+// An empty domain represents one frame even when a rank owns no atoms.
+inline int frame_count(size_t coord_size,
+                       size_t natoms,
+                       size_t box_size,
+                       int nghost = 0) {
+  const size_t nframes = natoms == 0 ? 1 : coord_size / 3 / natoms;
+  if (nframes == 0 || nframes * natoms * 3 != coord_size) {
+    throw deepmd_exception(
+        "coord must contain three components per atom in each complete frame.");
+  }
+  checked_count(natoms, "Atom count");
+  if (box_size != 0 && (box_size % 9 != 0 || box_size / 9 != nframes)) {
+    throw deepmd_exception(
+        "box must be empty or contain nine values per frame.");
+  }
+  if (nghost < 0 || static_cast<size_t>(nghost) > natoms) {
+    throw deepmd_exception("nghost must be between zero and natoms.");
+  }
+  return checked_count(nframes, "Frame count");
+}
+
+inline size_t single_frame_atoms(size_t coord_size,
+                                 size_t natoms,
+                                 size_t box_size,
+                                 int nghost = 0) {
+  if (frame_count(coord_size, natoms, box_size, nghost) != 1) {
+    throw deepmd_exception("This operation requires exactly one frame.");
+  }
+  return natoms;
+}
+
+inline size_t mixed_type_atoms(int nframes,
+                               size_t coord_size,
+                               size_t type_size,
+                               size_t box_size) {
+  if (nframes <= 0 || type_size % nframes != 0) {
+    throw deepmd_exception(
+        "Mixed types require a positive frame count and an equal number of "
+        "atom types per frame.");
+  }
+  const size_t natoms = type_size / nframes;
+  if (frame_count(coord_size, natoms, box_size) != nframes) {
+    throw deepmd_exception("coord and atype must describe the same frames.");
+  }
+  return natoms;
+}
+
+template <typename T>
+inline const T* checked_spin(const std::vector<T>& spin, size_t coord_size) {
+  if (spin.size() != coord_size) {
+    throw deepmd_exception("spin must contain one vector per atom per frame.");
+  }
+  return spin.data();
+}
+
+}  // namespace detail
+
 /**
  * @brief Validate a runtime charge_spin vector and return a raw pointer to it
  * (or nullptr when empty, which falls back to the model's default_chg_spin).
@@ -1084,17 +1156,18 @@ void inline convert_pbtxt_to_pb(std::string fn_pb_txt, std::string fn_pb) {
 };
 /**
  * @brief Convert int vector to InputNlist.
- * @param[out] to_nlist InputNlist.
- * @param[in] from_nlist 2D int vector. The first axis represents the centeral
- * atoms and the second axis represents the neighbor atoms.
+ * @param[out] to_nlist Neighbor list with storage for each central atom.
+ * @param[in] from_nlist Neighbor indices grouped by central atom.
  */
 void inline convert_nlist(InputNlist& to_nlist,
                           std::vector<std::vector<int>>& from_nlist) {
-  to_nlist.inum = from_nlist.size();
+  to_nlist.inum =
+      detail::checked_count(from_nlist.size(), "Central atom count");
   for (int ii = 0; ii < to_nlist.inum; ++ii) {
     to_nlist.ilist[ii] = ii;
-    to_nlist.numneigh[ii] = from_nlist[ii].size();
-    to_nlist.firstneigh[ii] = &from_nlist[ii][0];
+    to_nlist.numneigh[ii] =
+        detail::checked_count(from_nlist[ii].size(), "Neighbor count");
+    to_nlist.firstneigh[ii] = from_nlist[ii].data();
   }
   // delete the original nl
   DP_DeleteNlist(to_nlist.nl);
@@ -1230,7 +1303,7 @@ class DeepBaseModel {
   template <typename VALUETYPE>
   void tile_fparam_aparam(std::vector<VALUETYPE>& out_param,
                           const int& nframes,
-                          const int& dparam,
+                          const size_t dparam,
                           const std::vector<VALUETYPE>& param) const {
     if (param.size() == dparam) {
       out_param.resize(static_cast<size_t>(nframes) * dparam);
@@ -1246,6 +1319,8 @@ class DeepBaseModel {
 
 /**
  * @brief Deep Potential.
+ *
+ * Energy is a scalar for a single frame or a vector with one value per frame.
  **/
 class DeepPot : public DeepBaseModel {
  public:
@@ -1517,26 +1592,23 @@ class DeepPot : public DeepBaseModel {
       const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    unsigned int natoms = atype.size();
-    unsigned int nframes = natoms > 0 ? coord.size() / natoms / 3 : 1;
-    assert(nframes * natoms * 3 == coord.size());
-    if (!box.empty()) {
-      assert(box.size() == nframes * 9);
-    }
-    const VALUETYPE* coord_ = &coord[0];
-    const VALUETYPE* box_ = !box.empty() ? &box[0] : nullptr;
-    const int* atype_ = &atype[0];
+    const int nframes =
+        detail::frame_count(coord.size(), atype.size(), box.size());
+    const size_t natoms = atype.size();
+    const VALUETYPE* coord_ = coord.data();
+    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
+    const int* atype_ = atype.data();
     double* ener_ = _DP_Get_Energy_Pointer(ener, nframes);
-    force.resize(static_cast<size_t>(nframes) * natoms * 3);
+    force.resize(coord.size());
     virial.resize(static_cast<size_t>(nframes) * 9);
-    VALUETYPE* force_ = &force[0];
-    VALUETYPE* virial_ = &virial[0];
+    VALUETYPE* force_ = force.data();
+    VALUETYPE* virial_ = virial.data();
     std::vector<VALUETYPE> fparam_, aparam_;
     validate_fparam_aparam(nframes, natoms, fparam, aparam);
     tile_fparam_aparam(fparam_, nframes, dfparam, fparam);
     tile_fparam_aparam(aparam_, nframes, natoms * daparam, aparam);
-    const VALUETYPE* fparam__ = !fparam_.empty() ? &fparam_[0] : nullptr;
-    const VALUETYPE* aparam__ = !aparam_.empty() ? &aparam_[0] : nullptr;
+    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
+    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
     // charge_spin routes to the version-3 C API; nullptr keeps version-2 so
     // non-charge_spin models still work against an older libdeepmd_c.
     std::vector<VALUETYPE> charge_spin_tiled_;
@@ -1589,31 +1661,28 @@ class DeepPot : public DeepBaseModel {
       const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    unsigned int natoms = atype.size();
-    unsigned int nframes = natoms > 0 ? coord.size() / natoms / 3 : 1;
-    assert(nframes * natoms * 3 == coord.size());
-    if (!box.empty()) {
-      assert(box.size() == nframes * 9);
-    }
-    const VALUETYPE* coord_ = &coord[0];
-    const VALUETYPE* box_ = !box.empty() ? &box[0] : nullptr;
-    const int* atype_ = &atype[0];
+    const int nframes =
+        detail::frame_count(coord.size(), atype.size(), box.size());
+    const size_t natoms = atype.size();
+    const VALUETYPE* coord_ = coord.data();
+    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
+    const int* atype_ = atype.data();
 
     double* ener_ = _DP_Get_Energy_Pointer(ener, nframes);
-    force.resize(static_cast<size_t>(nframes) * natoms * 3);
+    force.resize(coord.size());
     virial.resize(static_cast<size_t>(nframes) * 9);
     atom_energy.resize(static_cast<size_t>(nframes) * natoms);
     atom_virial.resize(static_cast<size_t>(nframes) * natoms * 9);
-    VALUETYPE* force_ = &force[0];
-    VALUETYPE* virial_ = &virial[0];
-    VALUETYPE* atomic_ener_ = &atom_energy[0];
-    VALUETYPE* atomic_virial_ = &atom_virial[0];
+    VALUETYPE* force_ = force.data();
+    VALUETYPE* virial_ = virial.data();
+    VALUETYPE* atomic_ener_ = atom_energy.data();
+    VALUETYPE* atomic_virial_ = atom_virial.data();
     std::vector<VALUETYPE> fparam_, aparam_;
     validate_fparam_aparam(nframes, natoms, fparam, aparam);
     tile_fparam_aparam(fparam_, nframes, dfparam, fparam);
     tile_fparam_aparam(aparam_, nframes, natoms * daparam, aparam);
-    const VALUETYPE* fparam__ = !fparam_.empty() ? &fparam_[0] : nullptr;
-    const VALUETYPE* aparam__ = !aparam_.empty() ? &aparam_[0] : nullptr;
+    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
+    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
     std::vector<VALUETYPE> charge_spin_tiled_;
     const VALUETYPE* charge_spin__ = validate_charge_spin(
         charge_spin, dchgspin, nframes, charge_spin_tiled_);
@@ -1667,20 +1736,17 @@ class DeepPot : public DeepBaseModel {
       const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    unsigned int natoms = atype.size();
-    unsigned int nframes = natoms > 0 ? coord.size() / natoms / 3 : 1;
-    assert(nframes * natoms * 3 == coord.size());
-    if (!box.empty()) {
-      assert(box.size() == nframes * 9);
-    }
-    const VALUETYPE* coord_ = &coord[0];
-    const VALUETYPE* box_ = !box.empty() ? &box[0] : nullptr;
-    const int* atype_ = &atype[0];
+    const int nframes =
+        detail::frame_count(coord.size(), atype.size(), box.size(), nghost);
+    const size_t natoms = atype.size();
+    const VALUETYPE* coord_ = coord.data();
+    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
+    const int* atype_ = atype.data();
     double* ener_ = _DP_Get_Energy_Pointer(ener, nframes);
-    force.resize(static_cast<size_t>(nframes) * natoms * 3);
+    force.resize(coord.size());
     virial.resize(static_cast<size_t>(nframes) * 9);
-    VALUETYPE* force_ = &force[0];
-    VALUETYPE* virial_ = &virial[0];
+    VALUETYPE* force_ = force.data();
+    VALUETYPE* virial_ = virial.data();
     std::vector<VALUETYPE> fparam_, aparam_;
     validate_fparam_aparam(nframes, (aparam_nall ? natoms : (natoms - nghost)),
                            fparam, aparam);
@@ -1688,8 +1754,8 @@ class DeepPot : public DeepBaseModel {
     tile_fparam_aparam(aparam_, nframes,
                        (aparam_nall ? natoms : (natoms - nghost)) * daparam,
                        aparam);
-    const VALUETYPE* fparam__ = !fparam_.empty() ? &fparam_[0] : nullptr;
-    const VALUETYPE* aparam__ = !aparam_.empty() ? &aparam_[0] : nullptr;
+    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
+    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
     std::vector<VALUETYPE> charge_spin_tiled_;
     const VALUETYPE* charge_spin__ = validate_charge_spin(
         charge_spin, dchgspin, nframes, charge_spin_tiled_);
@@ -1747,25 +1813,22 @@ class DeepPot : public DeepBaseModel {
       const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    unsigned int natoms = atype.size();
-    unsigned int nframes = natoms > 0 ? coord.size() / natoms / 3 : 1;
-    assert(nframes * natoms * 3 == coord.size());
-    if (!box.empty()) {
-      assert(box.size() == nframes * 9);
-    }
-    const VALUETYPE* coord_ = &coord[0];
-    const VALUETYPE* box_ = !box.empty() ? &box[0] : nullptr;
-    const int* atype_ = &atype[0];
+    const int nframes =
+        detail::frame_count(coord.size(), atype.size(), box.size(), nghost);
+    const size_t natoms = atype.size();
+    const VALUETYPE* coord_ = coord.data();
+    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
+    const int* atype_ = atype.data();
 
     double* ener_ = _DP_Get_Energy_Pointer(ener, nframes);
-    force.resize(static_cast<size_t>(nframes) * natoms * 3);
+    force.resize(coord.size());
     virial.resize(static_cast<size_t>(nframes) * 9);
     atom_energy.resize(static_cast<size_t>(nframes) * natoms);
     atom_virial.resize(static_cast<size_t>(nframes) * natoms * 9);
-    VALUETYPE* force_ = &force[0];
-    VALUETYPE* virial_ = &virial[0];
-    VALUETYPE* atomic_ener_ = &atom_energy[0];
-    VALUETYPE* atomic_virial_ = &atom_virial[0];
+    VALUETYPE* force_ = force.data();
+    VALUETYPE* virial_ = virial.data();
+    VALUETYPE* atomic_ener_ = atom_energy.data();
+    VALUETYPE* atomic_virial_ = atom_virial.data();
     std::vector<VALUETYPE> fparam_, aparam_;
     validate_fparam_aparam(nframes, (aparam_nall ? natoms : (natoms - nghost)),
                            fparam, aparam);
@@ -1773,8 +1836,8 @@ class DeepPot : public DeepBaseModel {
     tile_fparam_aparam(aparam_, nframes,
                        (aparam_nall ? natoms : (natoms - nghost)) * daparam,
                        aparam);
-    const VALUETYPE* fparam__ = !fparam_.empty() ? &fparam_[0] : nullptr;
-    const VALUETYPE* aparam__ = !aparam_.empty() ? &aparam_[0] : nullptr;
+    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
+    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
     std::vector<VALUETYPE> charge_spin_tiled_;
     const VALUETYPE* charge_spin__ = validate_charge_spin(
         charge_spin, dchgspin, nframes, charge_spin_tiled_);
@@ -1792,9 +1855,8 @@ class DeepPot : public DeepBaseModel {
    * @param[out] force The force on each atom.
    * @param[out] virial The virial.
    * @param[in] nframes The number of frames.
-   * @param[in] coord The coordinates of atoms. The array should be of size
-   *nframes x natoms x 3.
-   * @param[in] atype The atom types. The list should contain natoms ints.
+   * @param[in] coord The coordinates of atoms, with size nframes x natoms x 3.
+   * @param[in] atype The atom types, with size nframes x natoms.
    * @param[in] box The cell of the region. The array should be of size nframes
    *x 9 (PBC) or empty (no PBC).
    * @param[in] fparam The frame parameter. The array can be of size :
@@ -1817,25 +1879,22 @@ class DeepPot : public DeepBaseModel {
       const std::vector<VALUETYPE>& box,
       const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>()) {
-    unsigned int natoms = atype.size() / nframes;
-    assert(nframes * natoms * 3 == coord.size());
-    if (!box.empty()) {
-      assert(box.size() == nframes * 9);
-    }
-    const VALUETYPE* coord_ = &coord[0];
-    const VALUETYPE* box_ = !box.empty() ? &box[0] : nullptr;
-    const int* atype_ = &atype[0];
+    const size_t natoms = detail::mixed_type_atoms(nframes, coord.size(),
+                                                   atype.size(), box.size());
+    const VALUETYPE* coord_ = coord.data();
+    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
+    const int* atype_ = atype.data();
     double* ener_ = _DP_Get_Energy_Pointer(ener, nframes);
-    force.resize(static_cast<size_t>(nframes) * natoms * 3);
+    force.resize(coord.size());
     virial.resize(static_cast<size_t>(nframes) * 9);
-    VALUETYPE* force_ = &force[0];
-    VALUETYPE* virial_ = &virial[0];
+    VALUETYPE* force_ = force.data();
+    VALUETYPE* virial_ = virial.data();
     std::vector<VALUETYPE> fparam_, aparam_;
     validate_fparam_aparam(nframes, natoms, fparam, aparam);
     tile_fparam_aparam(fparam_, nframes, dfparam, fparam);
     tile_fparam_aparam(aparam_, nframes, natoms * daparam, aparam);
-    const VALUETYPE* fparam__ = !fparam_.empty() ? &fparam_[0] : nullptr;
-    const VALUETYPE* aparam__ = !aparam_.empty() ? &aparam_[0] : nullptr;
+    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
+    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
 
     _DP_DeepPotComputeMixedType<VALUETYPE>(dp, nframes, natoms, coord_, atype_,
                                            box_, fparam__, aparam__, ener_,
@@ -1851,9 +1910,8 @@ class DeepPot : public DeepBaseModel {
    * @param[out] atom_energy The atomic energy.
    * @param[out] atom_virial The atomic virial.
    * @param[in] nframes The number of frames.
-   * @param[in] coord The coordinates of atoms. The array should be of size
-   *nframes x natoms x 3.
-   * @param[in] atype The atom types. The list should contain natoms ints.
+   * @param[in] coord The coordinates of atoms, with size nframes x natoms x 3.
+   * @param[in] atype The atom types, with size nframes x natoms.
    * @param[in] box The cell of the region. The array should be of size nframes
    *x 9 (PBC) or empty (no PBC).
    * @param[in] fparam The frame parameter. The array can be of size :
@@ -1878,30 +1936,27 @@ class DeepPot : public DeepBaseModel {
       const std::vector<VALUETYPE>& box,
       const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>()) {
-    unsigned int natoms = atype.size() / nframes;
-    assert(nframes * natoms * 3 == coord.size());
-    if (!box.empty()) {
-      assert(box.size() == nframes * 9);
-    }
-    const VALUETYPE* coord_ = &coord[0];
-    const VALUETYPE* box_ = !box.empty() ? &box[0] : nullptr;
-    const int* atype_ = &atype[0];
+    const size_t natoms = detail::mixed_type_atoms(nframes, coord.size(),
+                                                   atype.size(), box.size());
+    const VALUETYPE* coord_ = coord.data();
+    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
+    const int* atype_ = atype.data();
 
     double* ener_ = _DP_Get_Energy_Pointer(ener, nframes);
-    force.resize(static_cast<size_t>(nframes) * natoms * 3);
+    force.resize(coord.size());
     virial.resize(static_cast<size_t>(nframes) * 9);
     atom_energy.resize(static_cast<size_t>(nframes) * natoms);
     atom_virial.resize(static_cast<size_t>(nframes) * natoms * 9);
-    VALUETYPE* force_ = &force[0];
-    VALUETYPE* virial_ = &virial[0];
-    VALUETYPE* atomic_ener_ = &atom_energy[0];
-    VALUETYPE* atomic_virial_ = &atom_virial[0];
+    VALUETYPE* force_ = force.data();
+    VALUETYPE* virial_ = virial.data();
+    VALUETYPE* atomic_ener_ = atom_energy.data();
+    VALUETYPE* atomic_virial_ = atom_virial.data();
     std::vector<VALUETYPE> fparam_, aparam_;
     validate_fparam_aparam(nframes, natoms, fparam, aparam);
     tile_fparam_aparam(fparam_, nframes, dfparam, fparam);
     tile_fparam_aparam(aparam_, nframes, natoms * daparam, aparam);
-    const VALUETYPE* fparam__ = !fparam_.empty() ? &fparam_[0] : nullptr;
-    const VALUETYPE* aparam__ = !aparam_.empty() ? &aparam_[0] : nullptr;
+    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
+    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
 
     _DP_DeepPotComputeMixedType<VALUETYPE>(
         dp, nframes, natoms, coord_, atype_, box_, fparam__, aparam__, ener_,
@@ -1914,6 +1969,11 @@ class DeepPot : public DeepBaseModel {
   int dchgspin;
 };
 
+/**
+ * @brief Deep Spin.
+ *
+ * Energy is a scalar for a single frame or a vector with one value per frame.
+ **/
 class DeepSpin : public DeepBaseModel {
  public:
   /**
@@ -2123,29 +2183,26 @@ class DeepSpin : public DeepBaseModel {
       const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    unsigned int natoms = atype.size();
-    unsigned int nframes = natoms > 0 ? coord.size() / natoms / 3 : 1;
-    assert(nframes * natoms * 3 == coord.size());
-    if (!box.empty()) {
-      assert(box.size() == nframes * 9);
-    }
-    const VALUETYPE* coord_ = &coord[0];
-    const VALUETYPE* spin_ = &spin[0];
-    const VALUETYPE* box_ = !box.empty() ? &box[0] : nullptr;
-    const int* atype_ = &atype[0];
+    const int nframes =
+        detail::frame_count(coord.size(), atype.size(), box.size());
+    const size_t natoms = atype.size();
+    const VALUETYPE* coord_ = coord.data();
+    const VALUETYPE* spin_ = detail::checked_spin(spin, coord.size());
+    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
+    const int* atype_ = atype.data();
     double* ener_ = _DP_Get_Energy_Pointer(ener, nframes);
-    force.resize(static_cast<size_t>(nframes) * natoms * 3);
-    force_mag.resize(static_cast<size_t>(nframes) * natoms * 3);
+    force.resize(coord.size());
+    force_mag.resize(coord.size());
     virial.resize(static_cast<size_t>(nframes) * 9);
-    VALUETYPE* force_ = &force[0];
-    VALUETYPE* force_mag_ = &force_mag[0];
-    VALUETYPE* virial_ = &virial[0];
+    VALUETYPE* force_ = force.data();
+    VALUETYPE* force_mag_ = force_mag.data();
+    VALUETYPE* virial_ = virial.data();
     std::vector<VALUETYPE> fparam_, aparam_;
     validate_fparam_aparam(nframes, natoms, fparam, aparam);
     tile_fparam_aparam(fparam_, nframes, dfparam, fparam);
     tile_fparam_aparam(aparam_, nframes, natoms * daparam, aparam);
-    const VALUETYPE* fparam__ = !fparam_.empty() ? &fparam_[0] : nullptr;
-    const VALUETYPE* aparam__ = !aparam_.empty() ? &aparam_[0] : nullptr;
+    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
+    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
     // charge_spin routes to the version-3 C API; nullptr keeps version-2 so
     // non-charge_spin models still work against an older libdeepmd_c.
     std::vector<VALUETYPE> charge_spin_tiled_;
@@ -2203,34 +2260,31 @@ class DeepSpin : public DeepBaseModel {
       const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    unsigned int natoms = atype.size();
-    unsigned int nframes = natoms > 0 ? coord.size() / natoms / 3 : 1;
-    assert(nframes * natoms * 3 == coord.size());
-    if (!box.empty()) {
-      assert(box.size() == nframes * 9);
-    }
-    const VALUETYPE* coord_ = &coord[0];
-    const VALUETYPE* spin_ = &spin[0];
-    const VALUETYPE* box_ = !box.empty() ? &box[0] : nullptr;
-    const int* atype_ = &atype[0];
+    const int nframes =
+        detail::frame_count(coord.size(), atype.size(), box.size());
+    const size_t natoms = atype.size();
+    const VALUETYPE* coord_ = coord.data();
+    const VALUETYPE* spin_ = detail::checked_spin(spin, coord.size());
+    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
+    const int* atype_ = atype.data();
 
     double* ener_ = _DP_Get_Energy_Pointer(ener, nframes);
-    force.resize(static_cast<size_t>(nframes) * natoms * 3);
-    force_mag.resize(static_cast<size_t>(nframes) * natoms * 3);
+    force.resize(coord.size());
+    force_mag.resize(coord.size());
     virial.resize(static_cast<size_t>(nframes) * 9);
     atom_energy.resize(static_cast<size_t>(nframes) * natoms);
     atom_virial.resize(static_cast<size_t>(nframes) * natoms * 9);
-    VALUETYPE* force_ = &force[0];
-    VALUETYPE* force_mag_ = &force_mag[0];
-    VALUETYPE* virial_ = &virial[0];
-    VALUETYPE* atomic_ener_ = &atom_energy[0];
-    VALUETYPE* atomic_virial_ = &atom_virial[0];
+    VALUETYPE* force_ = force.data();
+    VALUETYPE* force_mag_ = force_mag.data();
+    VALUETYPE* virial_ = virial.data();
+    VALUETYPE* atomic_ener_ = atom_energy.data();
+    VALUETYPE* atomic_virial_ = atom_virial.data();
     std::vector<VALUETYPE> fparam_, aparam_;
     validate_fparam_aparam(nframes, natoms, fparam, aparam);
     tile_fparam_aparam(fparam_, nframes, dfparam, fparam);
     tile_fparam_aparam(aparam_, nframes, natoms * daparam, aparam);
-    const VALUETYPE* fparam__ = !fparam_.empty() ? &fparam_[0] : nullptr;
-    const VALUETYPE* aparam__ = !aparam_.empty() ? &aparam_[0] : nullptr;
+    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
+    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
     // charge_spin routes to the version-3 C API; nullptr keeps version-2 so
     // non-charge_spin models still work against an older libdeepmd_c.
     std::vector<VALUETYPE> charge_spin_tiled_;
@@ -2291,23 +2345,20 @@ class DeepSpin : public DeepBaseModel {
       const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    unsigned int natoms = atype.size();
-    unsigned int nframes = natoms > 0 ? coord.size() / natoms / 3 : 1;
-    assert(nframes * natoms * 3 == coord.size());
-    if (!box.empty()) {
-      assert(box.size() == nframes * 9);
-    }
-    const VALUETYPE* coord_ = &coord[0];
-    const VALUETYPE* spin_ = &spin[0];
-    const VALUETYPE* box_ = !box.empty() ? &box[0] : nullptr;
-    const int* atype_ = &atype[0];
+    const int nframes =
+        detail::frame_count(coord.size(), atype.size(), box.size(), nghost);
+    const size_t natoms = atype.size();
+    const VALUETYPE* coord_ = coord.data();
+    const VALUETYPE* spin_ = detail::checked_spin(spin, coord.size());
+    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
+    const int* atype_ = atype.data();
     double* ener_ = _DP_Get_Energy_Pointer(ener, nframes);
-    force.resize(static_cast<size_t>(nframes) * natoms * 3);
-    force_mag.resize(static_cast<size_t>(nframes) * natoms * 3);
+    force.resize(coord.size());
+    force_mag.resize(coord.size());
     virial.resize(static_cast<size_t>(nframes) * 9);
-    VALUETYPE* force_ = &force[0];
-    VALUETYPE* force_mag_ = &force_mag[0];
-    VALUETYPE* virial_ = &virial[0];
+    VALUETYPE* force_ = force.data();
+    VALUETYPE* force_mag_ = force_mag.data();
+    VALUETYPE* virial_ = virial.data();
     std::vector<VALUETYPE> fparam_, aparam_;
     validate_fparam_aparam(nframes, (aparam_nall ? natoms : (natoms - nghost)),
                            fparam, aparam);
@@ -2315,8 +2366,8 @@ class DeepSpin : public DeepBaseModel {
     tile_fparam_aparam(aparam_, nframes,
                        (aparam_nall ? natoms : (natoms - nghost)) * daparam,
                        aparam);
-    const VALUETYPE* fparam__ = !fparam_.empty() ? &fparam_[0] : nullptr;
-    const VALUETYPE* aparam__ = !aparam_.empty() ? &aparam_[0] : nullptr;
+    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
+    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
     // charge_spin routes to the version-3 C API; nullptr keeps version-2 so
     // non-charge_spin models still work against an older libdeepmd_c.
     std::vector<VALUETYPE> charge_spin_tiled_;
@@ -2380,27 +2431,24 @@ class DeepSpin : public DeepBaseModel {
       const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    unsigned int natoms = atype.size();
-    unsigned int nframes = natoms > 0 ? coord.size() / natoms / 3 : 1;
-    assert(nframes * natoms * 3 == coord.size());
-    if (!box.empty()) {
-      assert(box.size() == nframes * 9);
-    }
-    const VALUETYPE* coord_ = &coord[0];
-    const VALUETYPE* spin_ = &spin[0];
-    const VALUETYPE* box_ = !box.empty() ? &box[0] : nullptr;
-    const int* atype_ = &atype[0];
+    const int nframes =
+        detail::frame_count(coord.size(), atype.size(), box.size(), nghost);
+    const size_t natoms = atype.size();
+    const VALUETYPE* coord_ = coord.data();
+    const VALUETYPE* spin_ = detail::checked_spin(spin, coord.size());
+    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
+    const int* atype_ = atype.data();
     double* ener_ = _DP_Get_Energy_Pointer(ener, nframes);
-    force.resize(static_cast<size_t>(nframes) * natoms * 3);
-    force_mag.resize(static_cast<size_t>(nframes) * natoms * 3);
+    force.resize(coord.size());
+    force_mag.resize(coord.size());
     virial.resize(static_cast<size_t>(nframes) * 9);
     atom_energy.resize(static_cast<size_t>(nframes) * natoms);
     atom_virial.resize(static_cast<size_t>(nframes) * natoms * 9);
-    VALUETYPE* force_ = &force[0];
-    VALUETYPE* force_mag_ = &force_mag[0];
-    VALUETYPE* virial_ = &virial[0];
-    VALUETYPE* atomic_ener_ = &atom_energy[0];
-    VALUETYPE* atomic_virial_ = &atom_virial[0];
+    VALUETYPE* force_ = force.data();
+    VALUETYPE* force_mag_ = force_mag.data();
+    VALUETYPE* virial_ = virial.data();
+    VALUETYPE* atomic_ener_ = atom_energy.data();
+    VALUETYPE* atomic_virial_ = atom_virial.data();
     std::vector<VALUETYPE> fparam_, aparam_;
     validate_fparam_aparam(nframes, (aparam_nall ? natoms : (natoms - nghost)),
                            fparam, aparam);
@@ -2408,8 +2456,8 @@ class DeepSpin : public DeepBaseModel {
     tile_fparam_aparam(aparam_, nframes,
                        (aparam_nall ? natoms : (natoms - nghost)) * daparam,
                        aparam);
-    const VALUETYPE* fparam__ = !fparam_.empty() ? &fparam_[0] : nullptr;
-    const VALUETYPE* aparam__ = !aparam_.empty() ? &aparam_[0] : nullptr;
+    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
+    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
     // charge_spin routes to the version-3 C API; nullptr keeps version-2 so
     // non-charge_spin models still work against an older libdeepmd_c.
     std::vector<VALUETYPE> charge_spin_tiled_;
@@ -2636,7 +2684,7 @@ class DeepBaseModelDevi {
   template <typename VALUETYPE>
   void tile_fparam_aparam(std::vector<VALUETYPE>& out_param,
                           const int& nframes,
-                          const int& dparam,
+                          const size_t dparam,
                           const std::vector<VALUETYPE>& param) const {
     if (param.size() == dparam) {
       out_param.resize(static_cast<size_t>(nframes) * dparam);
@@ -2651,7 +2699,7 @@ class DeepBaseModelDevi {
 };
 
 /**
- * @brief Deep Potential model deviation.
+ * @brief Deep Potential model deviation for a single frame.
  **/
 class DeepPotModelDevi : public DeepBaseModelDevi {
  public:
@@ -2790,31 +2838,28 @@ class DeepPotModelDevi : public DeepBaseModelDevi {
       const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    unsigned int natoms = atype.size();
-    unsigned int nframes = 1;
-    assert(natoms * 3 == coord.size());
-    if (!box.empty()) {
-      assert(box.size() == 9);
-    }
-    const VALUETYPE* coord_ = &coord[0];
-    const VALUETYPE* box_ = !box.empty() ? &box[0] : nullptr;
-    const int* atype_ = &atype[0];
+    constexpr int nframes = 1;
+    const size_t natoms =
+        detail::single_frame_atoms(coord.size(), atype.size(), box.size());
+    const VALUETYPE* coord_ = coord.data();
+    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
+    const int* atype_ = atype.data();
 
     // memory will be continuous for std::vector but not
     // std::vector<std::vector>
     std::vector<double> energy_flat(numb_models);
     std::vector<VALUETYPE> force_flat(static_cast<size_t>(numb_models) *
                                       natoms * 3);
-    std::vector<VALUETYPE> virial_flat(numb_models * 9);
-    double* ener_ = &energy_flat[0];
-    VALUETYPE* force_ = &force_flat[0];
-    VALUETYPE* virial_ = &virial_flat[0];
+    std::vector<VALUETYPE> virial_flat(static_cast<size_t>(numb_models) * 9);
+    double* ener_ = energy_flat.data();
+    VALUETYPE* force_ = force_flat.data();
+    VALUETYPE* virial_ = virial_flat.data();
     std::vector<VALUETYPE> fparam_, aparam_;
     validate_fparam_aparam(nframes, natoms, fparam, aparam);
     tile_fparam_aparam(fparam_, nframes, dfparam, fparam);
     tile_fparam_aparam(aparam_, nframes, natoms * daparam, aparam);
-    const VALUETYPE* fparam__ = !fparam_.empty() ? &fparam_[0] : nullptr;
-    const VALUETYPE* aparam__ = !aparam_.empty() ? &aparam_[0] : nullptr;
+    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
+    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
     std::vector<VALUETYPE> charge_spin_tiled_;
     const VALUETYPE* charge_spin__ = validate_charge_spin(
         charge_spin, dchgspin, nframes, charge_spin_tiled_);
@@ -2830,13 +2875,13 @@ class DeepPotModelDevi : public DeepBaseModelDevi {
     virial.resize(numb_models);
     for (int i = 0; i < numb_models; i++) {
       ener[i] = energy_flat[i];
-      force[i].resize(static_cast<size_t>(natoms) * 3);
+      force[i].resize(natoms * 3);
       virial[i].resize(9);
-      for (int j = 0; j < natoms * 3; j++) {
+      for (size_t j = 0; j < natoms * 3; j++) {
         force[i][j] = force_flat[i * natoms * 3 + j];
       }
       for (int j = 0; j < 9; j++) {
-        virial[i][j] = virial_flat[i * 9 + j];
+        virial[i][j] = virial_flat[static_cast<size_t>(i) * 9 + j];
       }
     }
   };
@@ -2880,35 +2925,32 @@ class DeepPotModelDevi : public DeepBaseModelDevi {
       const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    unsigned int natoms = atype.size();
-    unsigned int nframes = 1;
-    assert(natoms * 3 == coord.size());
-    if (!box.empty()) {
-      assert(box.size() == 9);
-    }
-    const VALUETYPE* coord_ = &coord[0];
-    const VALUETYPE* box_ = !box.empty() ? &box[0] : nullptr;
-    const int* atype_ = &atype[0];
+    constexpr int nframes = 1;
+    const size_t natoms =
+        detail::single_frame_atoms(coord.size(), atype.size(), box.size());
+    const VALUETYPE* coord_ = coord.data();
+    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
+    const int* atype_ = atype.data();
 
     std::vector<double> energy_flat(numb_models);
     std::vector<VALUETYPE> force_flat(static_cast<size_t>(numb_models) *
                                       natoms * 3);
-    std::vector<VALUETYPE> virial_flat(numb_models * 9);
+    std::vector<VALUETYPE> virial_flat(static_cast<size_t>(numb_models) * 9);
     std::vector<VALUETYPE> atom_energy_flat(static_cast<size_t>(numb_models) *
                                             natoms);
     std::vector<VALUETYPE> atom_virial_flat(static_cast<size_t>(numb_models) *
                                             natoms * 9);
-    double* ener_ = &energy_flat[0];
-    VALUETYPE* force_ = &force_flat[0];
-    VALUETYPE* virial_ = &virial_flat[0];
-    VALUETYPE* atomic_ener_ = &atom_energy_flat[0];
-    VALUETYPE* atomic_virial_ = &atom_virial_flat[0];
+    double* ener_ = energy_flat.data();
+    VALUETYPE* force_ = force_flat.data();
+    VALUETYPE* virial_ = virial_flat.data();
+    VALUETYPE* atomic_ener_ = atom_energy_flat.data();
+    VALUETYPE* atomic_virial_ = atom_virial_flat.data();
     std::vector<VALUETYPE> fparam_, aparam_;
     validate_fparam_aparam(nframes, natoms, fparam, aparam);
     tile_fparam_aparam(fparam_, nframes, dfparam, fparam);
     tile_fparam_aparam(aparam_, nframes, natoms * daparam, aparam);
-    const VALUETYPE* fparam__ = !fparam_.empty() ? &fparam_[0] : nullptr;
-    const VALUETYPE* aparam__ = !aparam_.empty() ? &aparam_[0] : nullptr;
+    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
+    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
     std::vector<VALUETYPE> charge_spin_tiled_;
     const VALUETYPE* charge_spin__ = validate_charge_spin(
         charge_spin, dchgspin, nframes, charge_spin_tiled_);
@@ -2926,20 +2968,20 @@ class DeepPotModelDevi : public DeepBaseModelDevi {
     atom_virial.resize(numb_models);
     for (int i = 0; i < numb_models; i++) {
       ener[i] = energy_flat[i];
-      force[i].resize(static_cast<size_t>(natoms) * 3);
+      force[i].resize(natoms * 3);
       virial[i].resize(9);
       atom_energy[i].resize(natoms);
-      atom_virial[i].resize(static_cast<size_t>(natoms) * 9);
-      for (int j = 0; j < natoms * 3; j++) {
+      atom_virial[i].resize(natoms * 9);
+      for (size_t j = 0; j < natoms * 3; j++) {
         force[i][j] = force_flat[i * natoms * 3 + j];
       }
       for (int j = 0; j < 9; j++) {
-        virial[i][j] = virial_flat[i * 9 + j];
+        virial[i][j] = virial_flat[static_cast<size_t>(i) * 9 + j];
       }
-      for (int j = 0; j < natoms; j++) {
+      for (size_t j = 0; j < natoms; j++) {
         atom_energy[i][j] = atom_energy_flat[i * natoms + j];
       }
-      for (int j = 0; j < natoms * 9; j++) {
+      for (size_t j = 0; j < natoms * 9; j++) {
         atom_virial[i][j] = atom_virial_flat[i * natoms * 9 + j];
       }
     }
@@ -2987,25 +3029,22 @@ class DeepPotModelDevi : public DeepBaseModelDevi {
       const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    unsigned int natoms = atype.size();
-    unsigned int nframes = 1;
-    assert(natoms * 3 == coord.size());
-    if (!box.empty()) {
-      assert(box.size() == 9);
-    }
-    const VALUETYPE* coord_ = &coord[0];
-    const VALUETYPE* box_ = !box.empty() ? &box[0] : nullptr;
-    const int* atype_ = &atype[0];
+    constexpr int nframes = 1;
+    const size_t natoms = detail::single_frame_atoms(coord.size(), atype.size(),
+                                                     box.size(), nghost);
+    const VALUETYPE* coord_ = coord.data();
+    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
+    const int* atype_ = atype.data();
 
     // memory will be continuous for std::vector but not
     // std::vector<std::vector>
     std::vector<double> energy_flat(numb_models);
     std::vector<VALUETYPE> force_flat(static_cast<size_t>(numb_models) *
                                       natoms * 3);
-    std::vector<VALUETYPE> virial_flat(numb_models * 9);
-    double* ener_ = &energy_flat[0];
-    VALUETYPE* force_ = &force_flat[0];
-    VALUETYPE* virial_ = &virial_flat[0];
+    std::vector<VALUETYPE> virial_flat(static_cast<size_t>(numb_models) * 9);
+    double* ener_ = energy_flat.data();
+    VALUETYPE* force_ = force_flat.data();
+    VALUETYPE* virial_ = virial_flat.data();
     std::vector<VALUETYPE> fparam_, aparam_;
     validate_fparam_aparam(nframes, (aparam_nall ? natoms : (natoms - nghost)),
                            fparam, aparam);
@@ -3013,8 +3052,8 @@ class DeepPotModelDevi : public DeepBaseModelDevi {
     tile_fparam_aparam(aparam_, nframes,
                        (aparam_nall ? natoms : (natoms - nghost)) * daparam,
                        aparam);
-    const VALUETYPE* fparam__ = !fparam_.empty() ? &fparam_[0] : nullptr;
-    const VALUETYPE* aparam__ = !aparam_.empty() ? &aparam_[0] : nullptr;
+    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
+    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
     std::vector<VALUETYPE> charge_spin_tiled_;
     const VALUETYPE* charge_spin__ = validate_charge_spin(
         charge_spin, dchgspin, nframes, charge_spin_tiled_);
@@ -3030,13 +3069,13 @@ class DeepPotModelDevi : public DeepBaseModelDevi {
     virial.resize(numb_models);
     for (int i = 0; i < numb_models; i++) {
       ener[i] = energy_flat[i];
-      force[i].resize(static_cast<size_t>(natoms) * 3);
+      force[i].resize(natoms * 3);
       virial[i].resize(9);
-      for (int j = 0; j < natoms * 3; j++) {
+      for (size_t j = 0; j < natoms * 3; j++) {
         force[i][j] = force_flat[i * natoms * 3 + j];
       }
       for (int j = 0; j < 9; j++) {
-        virial[i][j] = virial_flat[i * 9 + j];
+        virial[i][j] = virial_flat[static_cast<size_t>(i) * 9 + j];
       }
     }
   };
@@ -3086,29 +3125,26 @@ class DeepPotModelDevi : public DeepBaseModelDevi {
       const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    unsigned int natoms = atype.size();
-    unsigned int nframes = 1;
-    assert(natoms * 3 == coord.size());
-    if (!box.empty()) {
-      assert(box.size() == 9);
-    }
-    const VALUETYPE* coord_ = &coord[0];
-    const VALUETYPE* box_ = !box.empty() ? &box[0] : nullptr;
-    const int* atype_ = &atype[0];
+    constexpr int nframes = 1;
+    const size_t natoms = detail::single_frame_atoms(coord.size(), atype.size(),
+                                                     box.size(), nghost);
+    const VALUETYPE* coord_ = coord.data();
+    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
+    const int* atype_ = atype.data();
 
     std::vector<double> energy_flat(numb_models);
     std::vector<VALUETYPE> force_flat(static_cast<size_t>(numb_models) *
                                       natoms * 3);
-    std::vector<VALUETYPE> virial_flat(numb_models * 9);
+    std::vector<VALUETYPE> virial_flat(static_cast<size_t>(numb_models) * 9);
     std::vector<VALUETYPE> atom_energy_flat(static_cast<size_t>(numb_models) *
                                             natoms);
     std::vector<VALUETYPE> atom_virial_flat(static_cast<size_t>(numb_models) *
                                             natoms * 9);
-    double* ener_ = &energy_flat[0];
-    VALUETYPE* force_ = &force_flat[0];
-    VALUETYPE* virial_ = &virial_flat[0];
-    VALUETYPE* atomic_ener_ = &atom_energy_flat[0];
-    VALUETYPE* atomic_virial_ = &atom_virial_flat[0];
+    double* ener_ = energy_flat.data();
+    VALUETYPE* force_ = force_flat.data();
+    VALUETYPE* virial_ = virial_flat.data();
+    VALUETYPE* atomic_ener_ = atom_energy_flat.data();
+    VALUETYPE* atomic_virial_ = atom_virial_flat.data();
     std::vector<VALUETYPE> fparam_, aparam_;
     validate_fparam_aparam(nframes, (aparam_nall ? natoms : (natoms - nghost)),
                            fparam, aparam);
@@ -3116,8 +3152,8 @@ class DeepPotModelDevi : public DeepBaseModelDevi {
     tile_fparam_aparam(aparam_, nframes,
                        (aparam_nall ? natoms : (natoms - nghost)) * daparam,
                        aparam);
-    const VALUETYPE* fparam__ = !fparam_.empty() ? &fparam_[0] : nullptr;
-    const VALUETYPE* aparam__ = !aparam_.empty() ? &aparam_[0] : nullptr;
+    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
+    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
     std::vector<VALUETYPE> charge_spin_tiled_;
     const VALUETYPE* charge_spin__ = validate_charge_spin(
         charge_spin, dchgspin, nframes, charge_spin_tiled_);
@@ -3136,20 +3172,20 @@ class DeepPotModelDevi : public DeepBaseModelDevi {
     atom_virial.resize(numb_models);
     for (int i = 0; i < numb_models; i++) {
       ener[i] = energy_flat[i];
-      force[i].resize(static_cast<size_t>(natoms) * 3);
+      force[i].resize(natoms * 3);
       virial[i].resize(9);
       atom_energy[i].resize(natoms);
-      atom_virial[i].resize(static_cast<size_t>(natoms) * 9);
-      for (int j = 0; j < natoms * 3; j++) {
+      atom_virial[i].resize(natoms * 9);
+      for (size_t j = 0; j < natoms * 3; j++) {
         force[i][j] = force_flat[i * natoms * 3 + j];
       }
       for (int j = 0; j < 9; j++) {
-        virial[i][j] = virial_flat[i * 9 + j];
+        virial[i][j] = virial_flat[static_cast<size_t>(i) * 9 + j];
       }
-      for (int j = 0; j < natoms; j++) {
+      for (size_t j = 0; j < natoms; j++) {
         atom_energy[i][j] = atom_energy_flat[i * natoms + j];
       }
-      for (int j = 0; j < natoms * 9; j++) {
+      for (size_t j = 0; j < natoms * 9; j++) {
         atom_virial[i][j] = atom_virial_flat[i * natoms * 9 + j];
       }
     }
@@ -3160,6 +3196,9 @@ class DeepPotModelDevi : public DeepBaseModelDevi {
   int dchgspin;
 };
 
+/**
+ * @brief Deep Spin model deviation for a single frame.
+ **/
 class DeepSpinModelDevi : public DeepBaseModelDevi {
  public:
   /**
@@ -3291,16 +3330,13 @@ class DeepSpinModelDevi : public DeepBaseModelDevi {
       const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    unsigned int natoms = atype.size();
-    unsigned int nframes = 1;
-    assert(natoms * 3 == coord.size());
-    if (!box.empty()) {
-      assert(box.size() == 9);
-    }
-    const VALUETYPE* coord_ = &coord[0];
-    const VALUETYPE* spin_ = &spin[0];
-    const VALUETYPE* box_ = !box.empty() ? &box[0] : nullptr;
-    const int* atype_ = &atype[0];
+    constexpr int nframes = 1;
+    const size_t natoms =
+        detail::single_frame_atoms(coord.size(), atype.size(), box.size());
+    const VALUETYPE* coord_ = coord.data();
+    const VALUETYPE* spin_ = detail::checked_spin(spin, coord.size());
+    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
+    const int* atype_ = atype.data();
 
     // memory will be continuous for std::vector but not
     // std::vector<std::vector>
@@ -3309,17 +3345,17 @@ class DeepSpinModelDevi : public DeepBaseModelDevi {
                                       natoms * 3);
     std::vector<VALUETYPE> force_mag_flat(static_cast<size_t>(numb_models) *
                                           natoms * 3);
-    std::vector<VALUETYPE> virial_flat(numb_models * 9);
-    double* ener_ = &energy_flat[0];
-    VALUETYPE* force_ = &force_flat[0];
-    VALUETYPE* force_mag_ = &force_mag_flat[0];
-    VALUETYPE* virial_ = &virial_flat[0];
+    std::vector<VALUETYPE> virial_flat(static_cast<size_t>(numb_models) * 9);
+    double* ener_ = energy_flat.data();
+    VALUETYPE* force_ = force_flat.data();
+    VALUETYPE* force_mag_ = force_mag_flat.data();
+    VALUETYPE* virial_ = virial_flat.data();
     std::vector<VALUETYPE> fparam_, aparam_;
     validate_fparam_aparam(nframes, natoms, fparam, aparam);
     tile_fparam_aparam(fparam_, nframes, dfparam, fparam);
     tile_fparam_aparam(aparam_, nframes, natoms * daparam, aparam);
-    const VALUETYPE* fparam__ = !fparam_.empty() ? &fparam_[0] : nullptr;
-    const VALUETYPE* aparam__ = !aparam_.empty() ? &aparam_[0] : nullptr;
+    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
+    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
 
     // charge_spin routes to the version-3 C API; nullptr keeps version-2 so
     // non-charge_spin models still work against an older libdeepmd_c.
@@ -3338,17 +3374,17 @@ class DeepSpinModelDevi : public DeepBaseModelDevi {
     virial.resize(numb_models);
     for (int i = 0; i < numb_models; i++) {
       ener[i] = energy_flat[i];
-      force[i].resize(static_cast<size_t>(natoms) * 3);
-      force_mag[i].resize(static_cast<size_t>(natoms) * 3);
+      force[i].resize(natoms * 3);
+      force_mag[i].resize(natoms * 3);
       virial[i].resize(9);
-      for (int j = 0; j < natoms * 3; j++) {
+      for (size_t j = 0; j < natoms * 3; j++) {
         force[i][j] = force_flat[i * natoms * 3 + j];
       }
-      for (int j = 0; j < natoms * 3; j++) {
+      for (size_t j = 0; j < natoms * 3; j++) {
         force_mag[i][j] = force_mag_flat[i * natoms * 3 + j];
       }
       for (int j = 0; j < 9; j++) {
-        virial[i][j] = virial_flat[i * 9 + j];
+        virial[i][j] = virial_flat[static_cast<size_t>(i) * 9 + j];
       }
     }
   };
@@ -3397,39 +3433,36 @@ class DeepSpinModelDevi : public DeepBaseModelDevi {
       const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    unsigned int natoms = atype.size();
-    unsigned int nframes = 1;
-    assert(natoms * 3 == coord.size());
-    if (!box.empty()) {
-      assert(box.size() == 9);
-    }
-    const VALUETYPE* coord_ = &coord[0];
-    const VALUETYPE* spin_ = &spin[0];
-    const VALUETYPE* box_ = !box.empty() ? &box[0] : nullptr;
-    const int* atype_ = &atype[0];
+    constexpr int nframes = 1;
+    const size_t natoms =
+        detail::single_frame_atoms(coord.size(), atype.size(), box.size());
+    const VALUETYPE* coord_ = coord.data();
+    const VALUETYPE* spin_ = detail::checked_spin(spin, coord.size());
+    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
+    const int* atype_ = atype.data();
 
     std::vector<double> energy_flat(numb_models);
     std::vector<VALUETYPE> force_flat(static_cast<size_t>(numb_models) *
                                       natoms * 3);
     std::vector<VALUETYPE> force_mag_flat(static_cast<size_t>(numb_models) *
                                           natoms * 3);
-    std::vector<VALUETYPE> virial_flat(numb_models * 9);
+    std::vector<VALUETYPE> virial_flat(static_cast<size_t>(numb_models) * 9);
     std::vector<VALUETYPE> atom_energy_flat(static_cast<size_t>(numb_models) *
                                             natoms);
     std::vector<VALUETYPE> atom_virial_flat(static_cast<size_t>(numb_models) *
                                             natoms * 9);
-    double* ener_ = &energy_flat[0];
-    VALUETYPE* force_ = &force_flat[0];
-    VALUETYPE* force_mag_ = &force_mag_flat[0];
-    VALUETYPE* virial_ = &virial_flat[0];
-    VALUETYPE* atomic_ener_ = &atom_energy_flat[0];
-    VALUETYPE* atomic_virial_ = &atom_virial_flat[0];
+    double* ener_ = energy_flat.data();
+    VALUETYPE* force_ = force_flat.data();
+    VALUETYPE* force_mag_ = force_mag_flat.data();
+    VALUETYPE* virial_ = virial_flat.data();
+    VALUETYPE* atomic_ener_ = atom_energy_flat.data();
+    VALUETYPE* atomic_virial_ = atom_virial_flat.data();
     std::vector<VALUETYPE> fparam_, aparam_;
     validate_fparam_aparam(nframes, natoms, fparam, aparam);
     tile_fparam_aparam(fparam_, nframes, dfparam, fparam);
     tile_fparam_aparam(aparam_, nframes, natoms * daparam, aparam);
-    const VALUETYPE* fparam__ = !fparam_.empty() ? &fparam_[0] : nullptr;
-    const VALUETYPE* aparam__ = !aparam_.empty() ? &aparam_[0] : nullptr;
+    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
+    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
 
     // charge_spin routes to the version-3 C API; nullptr keeps version-2 so
     // non-charge_spin models still work against an older libdeepmd_c.
@@ -3451,24 +3484,24 @@ class DeepSpinModelDevi : public DeepBaseModelDevi {
     atom_virial.resize(numb_models);
     for (int i = 0; i < numb_models; i++) {
       ener[i] = energy_flat[i];
-      force[i].resize(static_cast<size_t>(natoms) * 3);
-      force_mag[i].resize(static_cast<size_t>(natoms) * 3);
+      force[i].resize(natoms * 3);
+      force_mag[i].resize(natoms * 3);
       virial[i].resize(9);
       atom_energy[i].resize(natoms);
-      atom_virial[i].resize(static_cast<size_t>(natoms) * 9);
-      for (int j = 0; j < natoms * 3; j++) {
+      atom_virial[i].resize(natoms * 9);
+      for (size_t j = 0; j < natoms * 3; j++) {
         force[i][j] = force_flat[i * natoms * 3 + j];
       }
-      for (int j = 0; j < natoms * 3; j++) {
+      for (size_t j = 0; j < natoms * 3; j++) {
         force_mag[i][j] = force_mag_flat[i * natoms * 3 + j];
       }
       for (int j = 0; j < 9; j++) {
-        virial[i][j] = virial_flat[i * 9 + j];
+        virial[i][j] = virial_flat[static_cast<size_t>(i) * 9 + j];
       }
-      for (int j = 0; j < natoms; j++) {
+      for (size_t j = 0; j < natoms; j++) {
         atom_energy[i][j] = atom_energy_flat[i * natoms + j];
       }
-      for (int j = 0; j < natoms * 9; j++) {
+      for (size_t j = 0; j < natoms * 9; j++) {
         atom_virial[i][j] = atom_virial_flat[i * natoms * 9 + j];
       }
     }
@@ -3521,27 +3554,24 @@ class DeepSpinModelDevi : public DeepBaseModelDevi {
       const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    unsigned int natoms = atype.size();
-    unsigned int nframes = 1;
-    assert(natoms * 3 == coord.size());
-    if (!box.empty()) {
-      assert(box.size() == 9);
-    }
-    const VALUETYPE* coord_ = &coord[0];
-    const VALUETYPE* spin_ = &spin[0];
-    const VALUETYPE* box_ = !box.empty() ? &box[0] : nullptr;
-    const int* atype_ = &atype[0];
+    constexpr int nframes = 1;
+    const size_t natoms = detail::single_frame_atoms(coord.size(), atype.size(),
+                                                     box.size(), nghost);
+    const VALUETYPE* coord_ = coord.data();
+    const VALUETYPE* spin_ = detail::checked_spin(spin, coord.size());
+    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
+    const int* atype_ = atype.data();
     // memory will be continous for std::vector but not std::vector<std::vector>
     std::vector<double> energy_flat(numb_models);
     std::vector<VALUETYPE> force_flat(static_cast<size_t>(numb_models) *
                                       natoms * 3);
     std::vector<VALUETYPE> force_mag_flat(static_cast<size_t>(numb_models) *
                                           natoms * 3);
-    std::vector<VALUETYPE> virial_flat(numb_models * 9);
-    double* ener_ = &energy_flat[0];
-    VALUETYPE* force_ = &force_flat[0];
-    VALUETYPE* force_mag_ = &force_mag_flat[0];
-    VALUETYPE* virial_ = &virial_flat[0];
+    std::vector<VALUETYPE> virial_flat(static_cast<size_t>(numb_models) * 9);
+    double* ener_ = energy_flat.data();
+    VALUETYPE* force_ = force_flat.data();
+    VALUETYPE* force_mag_ = force_mag_flat.data();
+    VALUETYPE* virial_ = virial_flat.data();
     std::vector<VALUETYPE> fparam_, aparam_;
     validate_fparam_aparam(nframes, (aparam_nall ? natoms : (natoms - nghost)),
                            fparam, aparam);
@@ -3549,8 +3579,8 @@ class DeepSpinModelDevi : public DeepBaseModelDevi {
     tile_fparam_aparam(aparam_, nframes,
                        (aparam_nall ? natoms : (natoms - nghost)) * daparam,
                        aparam);
-    const VALUETYPE* fparam__ = !fparam_.empty() ? &fparam_[0] : nullptr;
-    const VALUETYPE* aparam__ = !aparam_.empty() ? &aparam_[0] : nullptr;
+    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
+    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
     // charge_spin routes to the version-3 C API; nullptr keeps version-2 so
     // non-charge_spin models still work against an older libdeepmd_c.
     std::vector<VALUETYPE> charge_spin_tiled_;
@@ -3568,17 +3598,17 @@ class DeepSpinModelDevi : public DeepBaseModelDevi {
     virial.resize(numb_models);
     for (int i = 0; i < numb_models; i++) {
       ener[i] = energy_flat[i];
-      force[i].resize(static_cast<size_t>(natoms) * 3);
-      force_mag[i].resize(static_cast<size_t>(natoms) * 3);
+      force[i].resize(natoms * 3);
+      force_mag[i].resize(natoms * 3);
       virial[i].resize(9);
-      for (int j = 0; j < natoms * 3; j++) {
+      for (size_t j = 0; j < natoms * 3; j++) {
         force[i][j] = force_flat[i * natoms * 3 + j];
       }
-      for (int j = 0; j < natoms * 3; j++) {
+      for (size_t j = 0; j < natoms * 3; j++) {
         force_mag[i][j] = force_mag_flat[i * natoms * 3 + j];
       }
       for (int j = 0; j < 9; j++) {
-        virial[i][j] = virial_flat[i * 9 + j];
+        virial[i][j] = virial_flat[static_cast<size_t>(i) * 9 + j];
       }
     }
   };
@@ -3634,32 +3664,29 @@ class DeepSpinModelDevi : public DeepBaseModelDevi {
       const std::vector<VALUETYPE>& fparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& aparam = std::vector<VALUETYPE>(),
       const std::vector<VALUETYPE>& charge_spin = std::vector<VALUETYPE>()) {
-    unsigned int natoms = atype.size();
-    unsigned int nframes = 1;
-    assert(natoms * 3 == coord.size());
-    if (!box.empty()) {
-      assert(box.size() == 9);
-    }
-    const VALUETYPE* coord_ = &coord[0];
-    const VALUETYPE* spin_ = &spin[0];
-    const VALUETYPE* box_ = !box.empty() ? &box[0] : nullptr;
-    const int* atype_ = &atype[0];
+    constexpr int nframes = 1;
+    const size_t natoms = detail::single_frame_atoms(coord.size(), atype.size(),
+                                                     box.size(), nghost);
+    const VALUETYPE* coord_ = coord.data();
+    const VALUETYPE* spin_ = detail::checked_spin(spin, coord.size());
+    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
+    const int* atype_ = atype.data();
     std::vector<double> energy_flat(numb_models);
     std::vector<VALUETYPE> force_flat(static_cast<size_t>(numb_models) *
                                       natoms * 3);
     std::vector<VALUETYPE> force_mag_flat(static_cast<size_t>(numb_models) *
                                           natoms * 3);
-    std::vector<VALUETYPE> virial_flat(numb_models * 9);
+    std::vector<VALUETYPE> virial_flat(static_cast<size_t>(numb_models) * 9);
     std::vector<VALUETYPE> atom_energy_flat(static_cast<size_t>(numb_models) *
                                             natoms);
     std::vector<VALUETYPE> atom_virial_flat(static_cast<size_t>(numb_models) *
                                             natoms * 9);
-    double* ener_ = &energy_flat[0];
-    VALUETYPE* force_ = &force_flat[0];
-    VALUETYPE* force_mag_ = &force_mag_flat[0];
-    VALUETYPE* virial_ = &virial_flat[0];
-    VALUETYPE* atomic_ener_ = &atom_energy_flat[0];
-    VALUETYPE* atomic_virial_ = &atom_virial_flat[0];
+    double* ener_ = energy_flat.data();
+    VALUETYPE* force_ = force_flat.data();
+    VALUETYPE* force_mag_ = force_mag_flat.data();
+    VALUETYPE* virial_ = virial_flat.data();
+    VALUETYPE* atomic_ener_ = atom_energy_flat.data();
+    VALUETYPE* atomic_virial_ = atom_virial_flat.data();
     std::vector<VALUETYPE> fparam_, aparam_;
     validate_fparam_aparam(nframes, (aparam_nall ? natoms : (natoms - nghost)),
                            fparam, aparam);
@@ -3667,8 +3694,8 @@ class DeepSpinModelDevi : public DeepBaseModelDevi {
     tile_fparam_aparam(aparam_, nframes,
                        (aparam_nall ? natoms : (natoms - nghost)) * daparam,
                        aparam);
-    const VALUETYPE* fparam__ = !fparam_.empty() ? &fparam_[0] : nullptr;
-    const VALUETYPE* aparam__ = !aparam_.empty() ? &aparam_[0] : nullptr;
+    const VALUETYPE* fparam__ = fparam_.empty() ? nullptr : fparam_.data();
+    const VALUETYPE* aparam__ = aparam_.empty() ? nullptr : aparam_.data();
     // charge_spin routes to the version-3 C API; nullptr keeps version-2 so
     // non-charge_spin models still work against an older libdeepmd_c.
     std::vector<VALUETYPE> charge_spin_tiled_;
@@ -3688,24 +3715,24 @@ class DeepSpinModelDevi : public DeepBaseModelDevi {
     atom_virial.resize(numb_models);
     for (int i = 0; i < numb_models; i++) {
       ener[i] = energy_flat[i];
-      force[i].resize(static_cast<size_t>(natoms) * 3);
-      force_mag[i].resize(static_cast<size_t>(natoms) * 3);
+      force[i].resize(natoms * 3);
+      force_mag[i].resize(natoms * 3);
       virial[i].resize(9);
       atom_energy[i].resize(natoms);
-      atom_virial[i].resize(static_cast<size_t>(natoms) * 9);
-      for (int j = 0; j < natoms * 3; j++) {
+      atom_virial[i].resize(natoms * 9);
+      for (size_t j = 0; j < natoms * 3; j++) {
         force[i][j] = force_flat[i * natoms * 3 + j];
       }
-      for (int j = 0; j < natoms * 3; j++) {
+      for (size_t j = 0; j < natoms * 3; j++) {
         force_mag[i][j] = force_mag_flat[i * natoms * 3 + j];
       }
       for (int j = 0; j < 9; j++) {
-        virial[i][j] = virial_flat[i * 9 + j];
+        virial[i][j] = virial_flat[static_cast<size_t>(i) * 9 + j];
       }
-      for (int j = 0; j < natoms; j++) {
+      for (size_t j = 0; j < natoms; j++) {
         atom_energy[i][j] = atom_energy_flat[i * natoms + j];
       }
-      for (int j = 0; j < natoms * 9; j++) {
+      for (size_t j = 0; j < natoms * 9; j++) {
         atom_virial[i][j] = atom_virial_flat[i * natoms * 9 + j];
       }
     }
@@ -3717,7 +3744,7 @@ class DeepSpinModelDevi : public DeepBaseModelDevi {
 };
 
 /**
- * @brief Deep Tensor.
+ * @brief Deep Tensor for a single frame.
  **/
 class DeepTensor {
  public:
@@ -3777,14 +3804,11 @@ class DeepTensor {
                const std::vector<VALUETYPE>& coord,
                const std::vector<int>& atype,
                const std::vector<VALUETYPE>& box) {
-    unsigned int natoms = atype.size();
-    assert(natoms * 3 == coord.size());
-    if (!box.empty()) {
-      assert(box.size() == 9);
-    }
-    const VALUETYPE* coord_ = &coord[0];
-    const VALUETYPE* box_ = !box.empty() ? &box[0] : nullptr;
-    const int* atype_ = &atype[0];
+    const size_t natoms =
+        detail::single_frame_atoms(coord.size(), atype.size(), box.size());
+    const VALUETYPE* coord_ = coord.data();
+    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
+    const int* atype_ = atype.data();
 
     VALUETYPE* tensor_;
     VALUETYPE** p_tensor = &tensor_;
@@ -3819,14 +3843,11 @@ class DeepTensor {
                const std::vector<VALUETYPE>& box,
                const int nghost,
                const InputNlist& lmp_list) {
-    unsigned int natoms = atype.size();
-    assert(natoms * 3 == coord.size());
-    if (!box.empty()) {
-      assert(box.size() == 9);
-    }
-    const VALUETYPE* coord_ = &coord[0];
-    const VALUETYPE* box_ = !box.empty() ? &box[0] : nullptr;
-    const int* atype_ = &atype[0];
+    const size_t natoms = detail::single_frame_atoms(coord.size(), atype.size(),
+                                                     box.size(), nghost);
+    const VALUETYPE* coord_ = coord.data();
+    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
+    const int* atype_ = atype.data();
 
     VALUETYPE* tensor_;
     VALUETYPE** p_tensor = &tensor_;
@@ -3862,20 +3883,17 @@ class DeepTensor {
                const std::vector<VALUETYPE>& coord,
                const std::vector<int>& atype,
                const std::vector<VALUETYPE>& box) {
-    unsigned int natoms = atype.size();
-    assert(natoms * 3 == coord.size());
-    if (!box.empty()) {
-      assert(box.size() == 9);
-    }
-    const VALUETYPE* coord_ = &coord[0];
-    const VALUETYPE* box_ = !box.empty() ? &box[0] : nullptr;
-    const int* atype_ = &atype[0];
+    const size_t natoms =
+        detail::single_frame_atoms(coord.size(), atype.size(), box.size());
+    const VALUETYPE* coord_ = coord.data();
+    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
+    const int* atype_ = atype.data();
     global_tensor.resize(odim);
     force.resize(static_cast<size_t>(odim) * natoms * 3);
     virial.resize(static_cast<size_t>(odim) * 9);
-    VALUETYPE* global_tensor_ = &global_tensor[0];
-    VALUETYPE* force_ = &force[0];
-    VALUETYPE* virial_ = &virial[0];
+    VALUETYPE* global_tensor_ = global_tensor.data();
+    VALUETYPE* force_ = force.data();
+    VALUETYPE* virial_ = virial.data();
 
     _DP_DeepTensorCompute<VALUETYPE>(dt, natoms, coord_, atype_, box_,
                                      global_tensor_, force_, virial_, nullptr,
@@ -3905,23 +3923,20 @@ class DeepTensor {
                const std::vector<VALUETYPE>& coord,
                const std::vector<int>& atype,
                const std::vector<VALUETYPE>& box) {
-    unsigned int natoms = atype.size();
-    assert(natoms * 3 == coord.size());
-    if (!box.empty()) {
-      assert(box.size() == 9);
-    }
-    const VALUETYPE* coord_ = &coord[0];
-    const VALUETYPE* box_ = !box.empty() ? &box[0] : nullptr;
-    const int* atype_ = &atype[0];
+    const size_t natoms =
+        detail::single_frame_atoms(coord.size(), atype.size(), box.size());
+    const VALUETYPE* coord_ = coord.data();
+    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
+    const int* atype_ = atype.data();
 
     global_tensor.resize(odim);
     force.resize(static_cast<size_t>(odim) * natoms * 3);
     virial.resize(static_cast<size_t>(odim) * 9);
     atom_virial.resize(static_cast<size_t>(odim) * natoms * 9);
-    VALUETYPE* global_tensor_ = &global_tensor[0];
-    VALUETYPE* force_ = &force[0];
-    VALUETYPE* virial_ = &virial[0];
-    VALUETYPE* atomic_virial_ = &atom_virial[0];
+    VALUETYPE* global_tensor_ = global_tensor.data();
+    VALUETYPE* force_ = force.data();
+    VALUETYPE* virial_ = virial.data();
+    VALUETYPE* atomic_virial_ = atom_virial.data();
 
     VALUETYPE* atomic_tensor_;
     VALUETYPE** p_atomic_tensor = &atomic_tensor_;
@@ -3961,20 +3976,17 @@ class DeepTensor {
                const std::vector<VALUETYPE>& box,
                const int nghost,
                const InputNlist& lmp_list) {
-    unsigned int natoms = atype.size();
-    assert(natoms * 3 == coord.size());
-    if (!box.empty()) {
-      assert(box.size() == 9);
-    }
-    const VALUETYPE* coord_ = &coord[0];
-    const VALUETYPE* box_ = !box.empty() ? &box[0] : nullptr;
-    const int* atype_ = &atype[0];
+    const size_t natoms = detail::single_frame_atoms(coord.size(), atype.size(),
+                                                     box.size(), nghost);
+    const VALUETYPE* coord_ = coord.data();
+    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
+    const int* atype_ = atype.data();
     global_tensor.resize(odim);
     force.resize(static_cast<size_t>(odim) * natoms * 3);
     virial.resize(static_cast<size_t>(odim) * 9);
-    VALUETYPE* global_tensor_ = &global_tensor[0];
-    VALUETYPE* force_ = &force[0];
-    VALUETYPE* virial_ = &virial[0];
+    VALUETYPE* global_tensor_ = global_tensor.data();
+    VALUETYPE* force_ = force.data();
+    VALUETYPE* virial_ = virial.data();
 
     _DP_DeepTensorComputeNList<VALUETYPE>(
         dt, natoms, coord_, atype_, box_, nghost, lmp_list.nl, global_tensor_,
@@ -4008,23 +4020,20 @@ class DeepTensor {
                const std::vector<VALUETYPE>& box,
                const int nghost,
                const InputNlist& lmp_list) {
-    unsigned int natoms = atype.size();
-    assert(natoms * 3 == coord.size());
-    if (!box.empty()) {
-      assert(box.size() == 9);
-    }
-    const VALUETYPE* coord_ = &coord[0];
-    const VALUETYPE* box_ = !box.empty() ? &box[0] : nullptr;
-    const int* atype_ = &atype[0];
+    const size_t natoms = detail::single_frame_atoms(coord.size(), atype.size(),
+                                                     box.size(), nghost);
+    const VALUETYPE* coord_ = coord.data();
+    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
+    const int* atype_ = atype.data();
 
     global_tensor.resize(odim);
     force.resize(static_cast<size_t>(odim) * natoms * 3);
     virial.resize(static_cast<size_t>(odim) * 9);
     atom_virial.resize(static_cast<size_t>(odim) * natoms * 9);
-    VALUETYPE* global_tensor_ = &global_tensor[0];
-    VALUETYPE* force_ = &force[0];
-    VALUETYPE* virial_ = &virial[0];
-    VALUETYPE* atomic_virial_ = &atom_virial[0];
+    VALUETYPE* global_tensor_ = global_tensor.data();
+    VALUETYPE* force_ = force.data();
+    VALUETYPE* virial_ = virial.data();
+    VALUETYPE* atomic_virial_ = atom_virial.data();
 
     VALUETYPE* atomic_tensor_;
     VALUETYPE** p_atomic_tensor = &atomic_tensor_;
@@ -4153,8 +4162,8 @@ class DipoleChargeModifier {
    * @param[in] dbox The cell of the region. The array should be of size 9.
    * @param[in] pairs The pairs of atoms. The list should contain npairs pairs
    *of ints.
-   * @param[in] delef_ The electric field on each atom. The array should be of
-   *size nghost x 3.
+   * @param[in] delef_ The electric field on each local atom, with size
+   * (nall - nghost) x 3.
    * @param[in] nghost The number of ghost atoms.
    * @param[in] lmp_list The neighbor list.
    **/
@@ -4168,22 +4177,23 @@ class DipoleChargeModifier {
                const std::vector<VALUETYPE>& delef_,
                const int nghost,
                const InputNlist& lmp_list) {
-    unsigned int natoms = datype_.size();
-    assert(natoms * 3 == dcoord_.size());
-    if (!dbox.empty()) {
-      assert(dbox.size() == 9);
+    const size_t natoms = detail::single_frame_atoms(
+        dcoord_.size(), datype_.size(), dbox.size(), nghost);
+    if (delef_.size() != (natoms - nghost) * 3) {
+      throw deepmd_exception(
+          "The electric field must contain three values per local atom.");
     }
-    const VALUETYPE* dcoord = &dcoord_[0];
-    const VALUETYPE* dbox_ = !dbox.empty() ? &dbox[0] : nullptr;
-    const int* datype = &datype_[0];
-    const int npairs = pairs.size();
-    const int* dpairs = reinterpret_cast<const int*>(&pairs[0]);
-    const VALUETYPE* delef = &delef_[0];
+    const VALUETYPE* dcoord = dcoord_.data();
+    const VALUETYPE* dbox_ = dbox.empty() ? nullptr : dbox.data();
+    const int* datype = datype_.data();
+    const int npairs = detail::checked_count(pairs.size(), "Pair count");
+    const int* dpairs = reinterpret_cast<const int*>(pairs.data());
+    const VALUETYPE* delef = delef_.data();
 
-    dfcorr_.resize(static_cast<size_t>(natoms) * 3);
+    dfcorr_.resize(natoms * 3);
     dvcorr_.resize(9);
-    VALUETYPE* dfcorr = &dfcorr_[0];
-    VALUETYPE* dvcorr = &dvcorr_[0];
+    VALUETYPE* dfcorr = dfcorr_.data();
+    VALUETYPE* dvcorr = dvcorr_.data();
 
     _DP_DipoleChargeModifierComputeNList<VALUETYPE>(
         dcm, natoms, dcoord, datype, dbox_, dpairs, npairs, delef, nghost,
@@ -4265,14 +4275,14 @@ void select_by_type(std::vector<int>& fwd_map,
                     const std::vector<int>& datype_,
                     const int& nghost,
                     const std::vector<int>& sel_type_) {
-  const int natoms = datype_.size();
-  const int nsel_type = sel_type_.size();
+  const int natoms = detail::checked_count(datype_.size(), "Atom count");
+  const int nsel_type = detail::checked_count(sel_type_.size(), "Type count");
   fwd_map.resize(natoms);
   // do not know nghost_real at this time
   bkw_map.resize(natoms);
   int nreal;
-  DP_SelectByType(natoms, &datype_[0], nghost, nsel_type, &sel_type_[0],
-                  &fwd_map[0], &nreal, &bkw_map[0], &nghost_real);
+  DP_SelectByType(natoms, datype_.data(), nghost, nsel_type, sel_type_.data(),
+                  fwd_map.data(), &nreal, bkw_map.data(), &nghost_real);
   bkw_map.resize(nreal);
 };
 
@@ -4290,15 +4300,28 @@ void select_map(std::vector<VT>& out,
                 const std::vector<int>& fwd_map,
                 const int& stride) {
   static_assert(std::is_same<int, VT>(), "only support int");
-  const int nall1 = in.size() / stride;
+  if (stride <= 0 || in.size() % stride != 0) {
+    throw deepmd_exception(
+        "Input size must be a multiple of a positive stride.");
+  }
+  const int nall1 = detail::checked_count(in.size(), "Input size") / stride;
+  if (fwd_map.size() < static_cast<size_t>(nall1)) {
+    throw deepmd_exception("Forward map is shorter than the atom count.");
+  }
+  // A local input can use the prefix of a map that also includes ghost atoms.
   int nall2 = 0;
+  int max_index = -1;
   for (int ii = 0; ii < nall1; ++ii) {
     if (fwd_map[ii] >= 0) {
-      nall2++;
+      ++nall2;
+      max_index = std::max(max_index, fwd_map[ii]);
     }
   }
+  if (max_index >= nall2) {
+    throw deepmd_exception("Forward map index is outside the selected atoms.");
+  }
   out.resize(static_cast<size_t>(nall2) * stride);
-  DP_SelectMapInt(&in[0], &fwd_map[0], stride, nall1, nall2, &out[0]);
+  DP_SelectMapInt(in.data(), fwd_map.data(), stride, nall1, nall2, out.data());
 };
 
 }  // namespace hpp

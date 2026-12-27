@@ -43,7 +43,7 @@ from deepmd.dpmodel.fitting.unimol_pretrain import (
 from deepmd.dpmodel.loss.unimol import (
     UniMolLoss,
 )
-from deepmd.dpmodel.utils.unimol_transform import (
+from deepmd.dpmodel.loss.unimol_transform import (
     mask_points,
     unimol_frame_transform,
 )
@@ -587,6 +587,9 @@ class TestUniMolLoss(UniMolGoldenMixin, unittest.TestCase):
             "mask": mask,
         }
         explicit, _ = UniMolLoss().call(1.0, 0, pred, labels)
+        self.assertTrue(np.isfinite(explicit))
+        labels["unimol_coord_target"][mask == 0] = np.nan
+        pred["x_norm"][mask == 0] = np.nan
         derived, _ = UniMolLoss().call(
             1.0,
             0,

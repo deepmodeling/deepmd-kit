@@ -131,7 +131,6 @@ class TestDeepPotFrozen(TestDeepPot):
     # only can be used to test whether devices are mismatched
     @unittest.skipIf(not torch.cuda.is_available(), "CUDA not available")
     @unittest.mock.patch("deepmd.pt.utils.env.DEVICE", torch.device("cpu"))
-    @unittest.mock.patch("deepmd.pt.infer.deep_eval.DEVICE", torch.device("cpu"))
     def test_dp_test_cpu(self) -> None:
         self.test_dp_test()
 

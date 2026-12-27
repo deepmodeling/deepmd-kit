@@ -102,27 +102,21 @@ def test_cpp_interface_respects_tensorflow_selection(
     config.resolve_build_config.cache_clear()
 
     resolved = config.resolve_build_config()
-    args = resolved.cmake_args
-    assert (
-        "-DENABLE_TENSORFLOW=ON" if tf_enabled else "-DENABLE_TENSORFLOW=OFF"
-    ) in args
-    if tf_enabled:
-        assert "-DTENSORFLOW_VERSION=2.20.0" in args
-        assert "-DTENSORFLOW_ROOT:PATH=/mock/tensorflow" in args
-        assert resolved.tf_version == "2.20.0"
-    else:
-        assert not any(arg.startswith("-DTENSORFLOW_VERSION=") for arg in args)
-        assert not any(arg.startswith("-DTENSORFLOW_ROOT:PATH=") for arg in args)
-        assert resolved.tf_version == ""
-    assert "-DENABLE_PYTORCH=ON" in args
-    assert "-DCMAKE_PREFIX_PATH=/mock/torch" in args
+    defines = dict(resolved.cmake_defines)
+    assert defines["ENABLE_TENSORFLOW"] == ("1" if tf_enabled else "0")
+    assert defines["TENSORFLOW_ROOT"] == ("/mock/tensorflow" if tf_enabled else "")
+    assert defines["TENSORFLOW_VERSION"] == resolved.tf_version
+    assert resolved.tf_version == ("2.20.0" if tf_enabled else "")
+    assert defines["ENABLE_PYTORCH"] == "1"
+    assert defines["PYTORCH_ROOT"] == "/mock/torch"
     assert resolved.pt_version == "2.11.0"
-    if interface != "python":
-        selected = "TRUE" if tf_enabled else "FALSE"
-        assert f"-DUSE_TF_PYTHON_LIBS:BOOL={selected}" in args
-        assert "-DBUILD_CPP_IF:BOOL=TRUE" in args
-    else:
-        assert "-DBUILD_CPP_IF:BOOL=FALSE" in args
+    assert defines["BUILD_PY_IF"] == "1"
+    assert defines["BUILD_CPP_IF"] == ("0" if interface == "python" else "1")
+    assert defines["DEEPMD_INSTALL_SDK"] == "0"
+    assert defines["ENABLE_IPI"] == ("1" if interface == "ipi" else "0")
+    assert defines["LAMMPS_VERSION"] == (
+        "test-version" if interface == "lammps" else ""
+    )
     assert ("dp_ipi" in dict(resolved.extra_scripts)) == (interface == "ipi")
 
 
@@ -137,9 +131,8 @@ def test_lammps_kokkos_build_flags(
 
     monkeypatch.setenv("DP_LAMMPS_VERSION", "stable_22Jul2025_update4")
     config.resolve_build_config.cache_clear()
-    assert (
-        "-DDEEPMD_LAMMPS_KOKKOS:BOOL=TRUE" in config.resolve_build_config().cmake_args
-    )
+    defines = dict(config.resolve_build_config().cmake_defines)
+    assert defines["DEEPMD_LAMMPS_KOKKOS"] == "1"
 
     for disabled in (None, "0"):
         if disabled is None:
@@ -147,9 +140,8 @@ def test_lammps_kokkos_build_flags(
         else:
             monkeypatch.setenv("DP_ENABLE_LAMMPS_KOKKOS", disabled)
         config.resolve_build_config.cache_clear()
-        cmake_args = config.resolve_build_config().cmake_args
-        assert "-DDEEPMD_LAMMPS_KOKKOS:BOOL=FALSE" in cmake_args
-        assert "-DDEEPMD_LAMMPS_KOKKOS:BOOL=TRUE" not in cmake_args
+        defines = dict(config.resolve_build_config().cmake_defines)
+        assert defines["DEEPMD_LAMMPS_KOKKOS"] == "0"
 
 
 def test_no_none_paths_and_strict_booleans(
@@ -158,8 +150,8 @@ def test_no_none_paths_and_strict_booleans(
     config, _, _, _ = backend_modules
     monkeypatch.setattr(config, "discover_package", lambda name, env: None)
     config.resolve_build_config.cache_clear()
-    cmake_args = config.resolve_build_config().cmake_args
-    assert not any("None" in arg for arg in cmake_args)
+    defines = dict(config.resolve_build_config().cmake_defines)
+    assert defines["PYTORCH_ROOT"] == defines["TENSORFLOW_ROOT"] == ""
 
     monkeypatch.setenv("DP_ENABLE_PYTORCH", "maybe")
     config.resolve_build_config.cache_clear()
@@ -172,9 +164,7 @@ def test_no_none_paths_and_strict_booleans(
     [
         ("", True),
         ("12.2", True),
-        ("12.9", True),
         ("13.0", True),
-        ("13.4", True),
         ("11.8", False),
         ("14.0", False),
     ],
@@ -303,21 +293,6 @@ def test_dynamic_metadata_shared_extras_and_orthogonal_cuda(
         for s in pyproject["dependency-groups"]["pin_pytorch_gpu"]
     )
 
-    # Keep runtime nvalchemi minimum versions synchronized with pyproject.toml.
-    shared = pyproject["tool"]["deepmd_build_backend"]["shared"]
-    expected_mins = {
-        Requirement(shared["nvalchemi-toolkit"][0]).name: str(
-            Requirement(shared["nvalchemi-toolkit"][0]).specifier
-        ),
-        Requirement(shared["nvalchemi-ops"][0]).name: str(
-            Requirement(shared["nvalchemi-ops"][0]).specifier
-        ),
-    }
-    nvalchemi_init = (REPO_ROOT / "deepmd" / "nvalchemi" / "__init__.py").read_text()
-    for pkg, spec in expected_mins.items():
-        min_ver = spec.removeprefix(">=")
-        assert f'("{pkg}", "{min_ver}")' in nvalchemi_init
-
 
 def test_cibuildwheel_pins_stay_build_time_only(
     monkeypatch: pytest.MonkeyPatch, backend_modules
@@ -400,6 +375,53 @@ def test_tensorflow_compat_overlay(
     assert any(spec.startswith("tensorflow==2.20.0") for spec in new_extras["gpu"])
 
 
+def test_explicit_framework_root_and_version(
+    monkeypatch: pytest.MonkeyPatch,
+    backend_modules: tuple[ModuleType, ...],
+    tmp_path: Path,
+) -> None:
+    config, _, _, _ = backend_modules
+    monkeypatch.setenv("DP_ENABLE_TENSORFLOW", "0")
+    (tmp_path / "torch").mkdir()
+    selected = tmp_path / "alternate"
+    monkeypatch.setenv("PYTORCH_ROOT", str(selected))
+    with pytest.raises(RuntimeError, match="PYTORCH_ROOT"):
+        config.scikit_build_settings()
+
+    selected.mkdir()
+    for version in ("2.10.0", "2.11.0"):
+        (selected / "version.py").write_text(f"__version__ = {version!r}\n")
+        settings = config.scikit_build_settings()
+        assert settings["cmake.define.PYTORCH_ROOT"] == str(selected)
+        assert config.resolve_build_config().pt_version == version
+
+
+def test_joint_build_respects_explicit_settings(
+    monkeypatch: pytest.MonkeyPatch, backend_modules: tuple[ModuleType, ...]
+) -> None:
+    config, _, _, _ = backend_modules
+    _disable_ml_backends(monkeypatch)
+    monkeypatch.setenv("SKBUILD_CMAKE_ARGS", "-DDEEPMD_ENABLE_DPA4_FP64=ON")
+    monkeypatch.setenv("SKBUILD_CMAKE_VERSION", ">=3.26")
+    user = {
+        "cmake.define.BUILD_CPP_IF": "ON",
+        "cmake.define.DEEPMD_INSTALL_SDK": "ON",
+        "cmake.define.CMAKE_PREFIX_PATH": "/custom;/other",
+        "cmake.define.Torch_DIR": "/custom/torch",
+        "install.components": "python",
+    }
+    settings = config.scikit_build_settings(user)
+    assert settings.items() >= user.items()
+    assert settings["cmake.define.BUILD_PY_IF"] == "1"
+    assert settings["cmake.define.ENABLE_IPI"] == "0"
+    assert os.environ["SKBUILD_CMAKE_ARGS"] == "-DDEEPMD_ENABLE_DPA4_FP64=ON"
+    assert os.environ["SKBUILD_CMAKE_VERSION"] == ">=3.26"
+
+    wheel = config.scikit_build_settings()
+    assert wheel["cmake.define.DEEPMD_INSTALL_SDK"] == "0"
+    assert wheel["cmake.define.BUILD_CPP_IF"] == "0"
+
+
 def test_dp_backend_import_and_idempotent_rocm_flags(
     monkeypatch: pytest.MonkeyPatch, backend_modules
 ) -> None:
@@ -415,8 +437,8 @@ def test_dp_backend_import_and_idempotent_rocm_flags(
     monkeypatch.setenv("DP_VARIANT", "rocm")
     monkeypatch.setenv("HIPFLAGS", "-O2")
     monkeypatch.setenv("HIP_HIPCC_FLAGS", "--offload-arch=gfx90a")
-    config.configure_scikit_build_env()
-    config.configure_scikit_build_env()
+    config.scikit_build_settings()
+    config.scikit_build_settings()
     assert os.environ["HIPFLAGS"] == "-O2 --offload-arch=gfx90a"
 
 

@@ -2,11 +2,10 @@
 """Test LAMMPS model deviation with .pt2 (AOTInductor) models.
 
 Uses model_devi_md0.pt2 and model_devi_md1.pt2 (two SE(A) models with different
-seeds, fparam+aparam+default_fparam).  Expected values are computed dynamically
-from Python DeepPot inference so they track model regeneration automatically.
+seeds, fparam+aparam+default_fparam).  The generator records individual
+predictions along with the C++ deviation statistics.
 """
 
-import os
 from pathlib import (
     Path,
 )
@@ -14,25 +13,20 @@ from pathlib import (
 import constants
 import numpy as np
 import pytest
-from lammps import (
-    PyLammps,
+from expected_ref import (
+    read_expected_ref,
 )
+from lammps import lammps as Lammps
 from lammps_test_utils import (
-    make_atomic_lammps,
+    atomic_lammps_commands,
+    require_backend,
 )
 from write_lmp_data import (
     write_lmp_data,
 )
 
-pt2_file0 = (
-    Path(__file__).parent.parent.parent / "tests" / "infer" / "model_devi_md0.pt2"
-)
-pt2_file1 = (
-    Path(__file__).parent.parent.parent / "tests" / "infer" / "model_devi_md1.pt2"
-)
-data_file = Path(__file__).parent / "data_model_devi_pt2.lmp"
-md_file = Path(__file__).parent / "md_pt2.out"
-
+infer = Path(__file__).parents[2] / "tests" / "infer"
+models = [infer / f"model_devi_md{i}.pt2" for i in range(2)]
 # Coordinates and types — same coords as gen_model_devi.py
 # type_map=["O"], so all atoms are type 1 in LAMMPS (1-indexed)
 box = np.array([0, 13, 0, 13, 0, 13, 0, 0, 0])
@@ -52,400 +46,90 @@ type_all = np.array([1, 1, 1, 1, 1, 1])
 fparam_val = 0.25852028
 aparam_val = 0.25852028
 
-# Expected values are computed at module load from Python DeepPot inference.
-expected_e = None
-expected_f = None
-expected_v = None
-expected_f2 = None
-expected_v2 = None
+
+@pytest.fixture(scope="module")
+def reference() -> dict[str, np.ndarray]:
+    require_backend("ENABLE_PYTORCH", "PyTorch")
+    if not all(model.is_file() for model in models):
+        pytest.skip("The model deviation archives were not generated")
+    return read_expected_ref(infer / "model_devi.expected")["lammps"]
 
 
-def _compute_expected():
-    """Load both .pt2 models via DeepPot and compute reference values.
+@pytest.mark.parametrize(
+    ("units", "mode"),
+    [
+        ("metal", "default"),
+        ("metal", "absolute"),
+        ("real", "absolute"),
+        ("metal", "relative"),
+        ("real", "relative"),
+        ("si", "relative"),
+        ("metal", "relative_v"),
+        ("real", "relative_v"),
+        ("si", "relative_v"),
+    ],
+)
+def test_pair_deepmd_model_devi(
+    tmp_path: Path, reference: dict[str, np.ndarray], units: str, mode: str
+) -> None:
+    """Compare the driving model and deviation statistics on one frame."""
+    data = tmp_path / "water.lmp"
+    output = tmp_path / "deviation.out"
+    distance_scale, energy_scale, pressure_scale = {
+        "metal": (1.0, 1.0, constants.nktv2p),
+        "real": (1.0, constants.ener_metal2real, constants.nktv2p_real),
+        "si": (constants.dist_metal2si, constants.ener_metal2si, 1.0),
+    }[units]
+    force_scale = energy_scale / distance_scale
+    write_lmp_data(box * distance_scale, coord * distance_scale, type_all, data)
 
-    Runs in a subprocess to avoid importing ``deepmd`` in the LAMMPS test
-    process — the LAMMPS plugin already loads ``libdeepmd_op_pt.so`` at the
-    C++ level, and importing the Python package on top of that can segfault
-    (e.g. ``hashlib`` native extension crashes due to library state conflicts).
-    """
-    global expected_e, expected_f, expected_v, expected_f2, expected_v2
+    forces = np.stack((reference["f"], reference["f2"])).reshape(2, -1, 3)
+    atomic = np.stack((reference["av"], reference["av2"])).reshape(2, -1, 9)
+    virials = atomic.sum(axis=1) / len(coord)
+    std_f = np.linalg.norm(forces.std(axis=0), axis=1)
+    std_v = virials.std(axis=0)
+    options = ""
+    if mode == "relative":
+        options = f"relative {force_scale}"
+        std_f /= np.linalg.norm(forces.mean(axis=0), axis=1) + 1.0
+    elif mode == "relative_v":
+        options = f"relative_v {energy_scale}"
+        std_v /= np.abs(virials.mean(axis=0)) + 1.0
+    if mode != "default":
+        options += f" fparam {fparam_val}"
 
-    import textwrap
-
-    from python_reference import (
-        run_python_reference,
-    )
-
-    script = textwrap.dedent(f"""\
-        import numpy as np
-        from deepmd.infer import DeepPot
-
-        coord = {coord.tolist()!r}
-        box_9 = [13.0, 0.0, 0.0, 0.0, 13.0, 0.0, 0.0, 0.0, 13.0]
-        atype = [0, 0, 0, 0, 0, 0]
-        fp = [{fparam_val}]
-        ap = [{aparam_val}] * 6
-
-        results = []
-        for pt2_path in [{str(pt2_file0)!r}, {str(pt2_file1)!r}]:
-            dp = DeepPot(pt2_path)
-            e, f, v, ae, av = dp.eval(
-                np.array(coord).reshape(1, -1), np.array(box_9),
-                atype, fparam=np.array(fp), aparam=np.array(ap), atomic=True,
+    with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as lmp:
+        lmp.commands_list(atomic_lammps_commands(data, units, masses=(16,)))
+        lmp.command(
+            f"pair_style deepmd {models[0]} {models[1]} "
+            f"out_file {output} out_freq 1 atomic {options} aparam {aparam_val}"
+        )
+        lmp.command("pair_coeff * *")
+        if mode == "absolute":
+            lmp.command("compute v all centroid/stress/atom NULL pair")
+            lmp.command("compute total all reduce sum c_v[1]")
+            lmp.command("thermo_style custom step pe c_total")
+        lmp.command("run 0")
+        energy = lmp.get_thermo("pe") / energy_scale
+        assert energy == pytest.approx(reference["e"].item())
+        force = np.array(lmp.gather_atoms("f", 1, 3)).reshape(-1, 3)
+        assert force / force_scale == pytest.approx(forces[0])
+        if mode == "absolute":
+            stress = np.array(lmp.gather("c_v", 1, 9)).reshape(-1, 9)
+            order = [0, 4, 8, 3, 6, 7, 1, 2, 5]
+            assert stress / (pressure_scale * energy_scale) == pytest.approx(
+                -atomic[0][:, order]
             )
-            results.append({{"e": e[0, 0], "f": f[0].tolist(), "av": av[0].tolist()}})
-        result = results
-    """)
-    results = run_python_reference(script)
-    expected_e = results[0]["e"]
-    expected_f = np.array(results[0]["f"])
-    # DeepPot returns virial; LAMMPS centroid/stress/atom returns stress = -virial
-    expected_v = -np.array(results[0]["av"])
-    expected_f2 = np.array(results[1]["f"])
-    expected_v2 = -np.array(results[1]["av"])
 
-
-def setup_module() -> None:
-    if not pt2_file0.exists() or not pt2_file1.exists():
-        pytest.skip("model_devi_md0.pt2 / model_devi_md1.pt2 not found")
-    _compute_expected()
-    write_lmp_data(box, coord, type_all, data_file)
-
-
-def teardown_module() -> None:
-    if data_file.exists():
-        os.remove(data_file)
-
-
-def _lammps(data_file_path=data_file, units="metal") -> PyLammps:
-    return make_atomic_lammps(data_file_path, units, masses=(16,))
-
-
-@pytest.fixture()
-def lammps():
-    lmp = _lammps()
-    yield lmp
-    lmp.close()
-
-
-@pytest.fixture()
-def lammps_real():
-    lmp = _lammps(units="real")
-    yield lmp
-    lmp.close()
-
-
-def test_pair_deepmd_model_devi(lammps) -> None:
-    lammps.pair_style(
-        f"deepmd {pt2_file0.resolve()} {pt2_file1.resolve()} "
-        f"out_file {md_file.resolve()} out_freq 1 atomic "
-        f"fparam {fparam_val} aparam {aparam_val}"
-    )
-    lammps.pair_coeff("* *")
-    lammps.run(0)
-    assert lammps.eval("pe") == pytest.approx(expected_e)
-    for ii in range(6):
-        assert lammps.atoms[ii].force == pytest.approx(
-            expected_f[lammps.atoms[ii].id - 1]
-        )
-    # load model devi
-    md = np.loadtxt(md_file.resolve())
-    expected_md_f = np.linalg.norm(np.std([expected_f, expected_f2], axis=0), axis=1)
-    assert md[7:] == pytest.approx(expected_md_f)
-    assert md[4] == pytest.approx(np.max(expected_md_f))
-    assert md[5] == pytest.approx(np.min(expected_md_f))
-    assert md[6] == pytest.approx(np.mean(expected_md_f))
-    expected_md_v = (
-        np.std([np.sum(expected_v, axis=0), np.sum(expected_v2, axis=0)], axis=0) / 6
-    )
-    assert md[1] == pytest.approx(np.max(expected_md_v))
-    assert md[2] == pytest.approx(np.min(expected_md_v))
-    assert md[3] == pytest.approx(np.sqrt(np.mean(np.square(expected_md_v))))
-
-
-def test_pair_deepmd_model_devi_default_fparam(lammps) -> None:
-    """Model devi with default_fparam — fparam omitted, aparam explicit."""
-    lammps.pair_style(
-        f"deepmd {pt2_file0.resolve()} {pt2_file1.resolve()} "
-        f"out_file {md_file.resolve()} out_freq 1 atomic "
-        f"aparam {aparam_val}"
-    )
-    lammps.pair_coeff("* *")
-    lammps.run(0)
-    # default_fparam == fparam_val, so results should match explicit fparam
-    assert lammps.eval("pe") == pytest.approx(expected_e)
-    for ii in range(6):
-        assert lammps.atoms[ii].force == pytest.approx(
-            expected_f[lammps.atoms[ii].id - 1]
-        )
-    # model devi should also match
-    md = np.loadtxt(md_file.resolve())
-    expected_md_f = np.linalg.norm(np.std([expected_f, expected_f2], axis=0), axis=1)
-    assert md[7:] == pytest.approx(expected_md_f)
-    assert md[4] == pytest.approx(np.max(expected_md_f))
-    assert md[5] == pytest.approx(np.min(expected_md_f))
-    assert md[6] == pytest.approx(np.mean(expected_md_f))
-    expected_md_v = (
-        np.std([np.sum(expected_v, axis=0), np.sum(expected_v2, axis=0)], axis=0) / 6
-    )
-    assert md[1] == pytest.approx(np.max(expected_md_v))
-    assert md[2] == pytest.approx(np.min(expected_md_v))
-    assert md[3] == pytest.approx(np.sqrt(np.mean(np.square(expected_md_v))))
-
-
-def test_pair_deepmd_model_devi_virial(lammps) -> None:
-    lammps.pair_style(
-        f"deepmd {pt2_file0.resolve()} {pt2_file1.resolve()} "
-        f"out_file {md_file.resolve()} out_freq 1 atomic "
-        f"fparam {fparam_val} aparam {aparam_val}"
-    )
-    lammps.pair_coeff("* *")
-    lammps.compute("virial all centroid/stress/atom NULL pair")
-    for ii in range(9):
-        jj = [0, 4, 8, 3, 6, 7, 1, 2, 5][ii]
-        lammps.variable(f"virial{jj} atom c_virial[{ii + 1}]")
-    lammps.dump(
-        "1 all custom 1 dump id " + " ".join([f"v_virial{ii}" for ii in range(9)])
-    )
-    lammps.run(0)
-    assert lammps.eval("pe") == pytest.approx(expected_e)
-    for ii in range(6):
-        assert lammps.atoms[ii].force == pytest.approx(
-            expected_f[lammps.atoms[ii].id - 1]
-        )
-    idx_map = lammps.lmp.numpy.extract_atom("id")[: coord.shape[0]] - 1
-    for ii in range(9):
-        assert np.array(
-            lammps.variables[f"virial{ii}"].value
-        ) / constants.nktv2p == pytest.approx(expected_v[idx_map, ii])
-    # load model devi
-    md = np.loadtxt(md_file.resolve())
-    expected_md_f = np.linalg.norm(np.std([expected_f, expected_f2], axis=0), axis=1)
-    assert md[7:] == pytest.approx(expected_md_f)
-    assert md[4] == pytest.approx(np.max(expected_md_f))
-    assert md[5] == pytest.approx(np.min(expected_md_f))
-    assert md[6] == pytest.approx(np.mean(expected_md_f))
-    expected_md_v = (
-        np.std([np.sum(expected_v, axis=0), np.sum(expected_v2, axis=0)], axis=0) / 6
-    )
-    assert md[1] == pytest.approx(np.max(expected_md_v))
-    assert md[2] == pytest.approx(np.min(expected_md_v))
-    assert md[3] == pytest.approx(np.sqrt(np.mean(np.square(expected_md_v))))
-
-
-def test_pair_deepmd_model_devi_atomic_relative(lammps) -> None:
-    relative = 1.0
-    lammps.pair_style(
-        f"deepmd {pt2_file0.resolve()} {pt2_file1.resolve()} "
-        f"out_file {md_file.resolve()} out_freq 1 atomic relative {relative} "
-        f"fparam {fparam_val} aparam {aparam_val}"
-    )
-    lammps.pair_coeff("* *")
-    lammps.run(0)
-    assert lammps.eval("pe") == pytest.approx(expected_e)
-    for ii in range(6):
-        assert lammps.atoms[ii].force == pytest.approx(
-            expected_f[lammps.atoms[ii].id - 1]
-        )
-    # load model devi
-    md = np.loadtxt(md_file.resolve())
-    norm = np.linalg.norm(np.mean([expected_f, expected_f2], axis=0), axis=1)
-    expected_md_f = np.linalg.norm(np.std([expected_f, expected_f2], axis=0), axis=1)
-    expected_md_f /= norm + relative
-    assert md[7:] == pytest.approx(expected_md_f)
-    assert md[4] == pytest.approx(np.max(expected_md_f))
-    assert md[5] == pytest.approx(np.min(expected_md_f))
-    assert md[6] == pytest.approx(np.mean(expected_md_f))
-    expected_md_v = (
-        np.std([np.sum(expected_v, axis=0), np.sum(expected_v2, axis=0)], axis=0) / 6
-    )
-    assert md[1] == pytest.approx(np.max(expected_md_v))
-    assert md[2] == pytest.approx(np.min(expected_md_v))
-    assert md[3] == pytest.approx(np.sqrt(np.mean(np.square(expected_md_v))))
-
-
-def test_pair_deepmd_model_devi_atomic_relative_v(lammps) -> None:
-    relative = 1.0
-    lammps.pair_style(
-        f"deepmd {pt2_file0.resolve()} {pt2_file1.resolve()} "
-        f"out_file {md_file.resolve()} out_freq 1 atomic relative_v {relative} "
-        f"fparam {fparam_val} aparam {aparam_val}"
-    )
-    lammps.pair_coeff("* *")
-    lammps.run(0)
-    assert lammps.eval("pe") == pytest.approx(expected_e)
-    for ii in range(6):
-        assert lammps.atoms[ii].force == pytest.approx(
-            expected_f[lammps.atoms[ii].id - 1]
-        )
-    md = np.loadtxt(md_file.resolve())
-    expected_md_f = np.linalg.norm(np.std([expected_f, expected_f2], axis=0), axis=1)
-    assert md[7:] == pytest.approx(expected_md_f)
-    assert md[4] == pytest.approx(np.max(expected_md_f))
-    assert md[5] == pytest.approx(np.min(expected_md_f))
-    assert md[6] == pytest.approx(np.mean(expected_md_f))
-    expected_md_v = (
-        np.std([np.sum(expected_v, axis=0), np.sum(expected_v2, axis=0)], axis=0) / 6
-    )
-    norm = (
-        np.abs(
-            np.mean([np.sum(expected_v, axis=0), np.sum(expected_v2, axis=0)], axis=0)
-        )
-        / 6
-    )
-    expected_md_v /= norm + relative
-    assert md[1] == pytest.approx(np.max(expected_md_v))
-    assert md[2] == pytest.approx(np.min(expected_md_v))
-    assert md[3] == pytest.approx(np.sqrt(np.mean(np.square(expected_md_v))))
-
-
-def test_pair_deepmd_model_devi_real(lammps_real) -> None:
-    lammps_real.pair_style(
-        f"deepmd {pt2_file0.resolve()} {pt2_file1.resolve()} "
-        f"out_file {md_file.resolve()} out_freq 1 atomic "
-        f"fparam {fparam_val} aparam {aparam_val}"
-    )
-    lammps_real.pair_coeff("* *")
-    lammps_real.run(0)
-    assert lammps_real.eval("pe") == pytest.approx(
-        expected_e * constants.ener_metal2real
-    )
-    for ii in range(6):
-        assert lammps_real.atoms[ii].force == pytest.approx(
-            expected_f[lammps_real.atoms[ii].id - 1] * constants.force_metal2real
-        )
-    # load model devi
-    md = np.loadtxt(md_file.resolve())
-    expected_md_f = np.linalg.norm(np.std([expected_f, expected_f2], axis=0), axis=1)
-    assert md[7:] == pytest.approx(expected_md_f * constants.force_metal2real)
-    assert md[4] == pytest.approx(np.max(expected_md_f) * constants.force_metal2real)
-    assert md[5] == pytest.approx(np.min(expected_md_f) * constants.force_metal2real)
-    assert md[6] == pytest.approx(np.mean(expected_md_f) * constants.force_metal2real)
-    expected_md_v = (
-        np.std([np.sum(expected_v, axis=0), np.sum(expected_v2, axis=0)], axis=0) / 6
-    )
-    assert md[1] == pytest.approx(np.max(expected_md_v) * constants.ener_metal2real)
-    assert md[2] == pytest.approx(np.min(expected_md_v) * constants.ener_metal2real)
-    assert md[3] == pytest.approx(
-        np.sqrt(np.mean(np.square(expected_md_v))) * constants.ener_metal2real
-    )
-
-
-def test_pair_deepmd_model_devi_virial_real(lammps_real) -> None:
-    lammps_real.pair_style(
-        f"deepmd {pt2_file0.resolve()} {pt2_file1.resolve()} "
-        f"out_file {md_file.resolve()} out_freq 1 atomic "
-        f"fparam {fparam_val} aparam {aparam_val}"
-    )
-    lammps_real.pair_coeff("* *")
-    lammps_real.compute("virial all centroid/stress/atom NULL pair")
-    for ii in range(9):
-        jj = [0, 4, 8, 3, 6, 7, 1, 2, 5][ii]
-        lammps_real.variable(f"virial{jj} atom c_virial[{ii + 1}]")
-    lammps_real.dump(
-        "1 all custom 1 dump id " + " ".join([f"v_virial{ii}" for ii in range(9)])
-    )
-    lammps_real.run(0)
-    assert lammps_real.eval("pe") == pytest.approx(
-        expected_e * constants.ener_metal2real
-    )
-    for ii in range(6):
-        assert lammps_real.atoms[ii].force == pytest.approx(
-            expected_f[lammps_real.atoms[ii].id - 1] * constants.force_metal2real
-        )
-    idx_map = lammps_real.lmp.numpy.extract_atom("id")[: coord.shape[0]] - 1
-    for ii in range(9):
-        assert np.array(
-            lammps_real.variables[f"virial{ii}"].value
-        ) / constants.nktv2p_real == pytest.approx(
-            expected_v[idx_map, ii] * constants.ener_metal2real
-        )
-    # load model devi
-    md = np.loadtxt(md_file.resolve())
-    expected_md_f = np.linalg.norm(np.std([expected_f, expected_f2], axis=0), axis=1)
-    assert md[7:] == pytest.approx(expected_md_f * constants.force_metal2real)
-    assert md[4] == pytest.approx(np.max(expected_md_f) * constants.force_metal2real)
-    assert md[5] == pytest.approx(np.min(expected_md_f) * constants.force_metal2real)
-    assert md[6] == pytest.approx(np.mean(expected_md_f) * constants.force_metal2real)
-    expected_md_v = (
-        np.std([np.sum(expected_v, axis=0), np.sum(expected_v2, axis=0)], axis=0) / 6
-    )
-    assert md[1] == pytest.approx(np.max(expected_md_v) * constants.ener_metal2real)
-    assert md[2] == pytest.approx(np.min(expected_md_v) * constants.ener_metal2real)
-    assert md[3] == pytest.approx(
-        np.sqrt(np.mean(np.square(expected_md_v))) * constants.ener_metal2real
-    )
-
-
-def test_pair_deepmd_model_devi_atomic_relative_real(lammps_real) -> None:
-    relative = 1.0
-    lammps_real.pair_style(
-        f"deepmd {pt2_file0.resolve()} {pt2_file1.resolve()} "
-        f"out_file {md_file.resolve()} out_freq 1 atomic relative {relative * constants.force_metal2real} "
-        f"fparam {fparam_val} aparam {aparam_val}"
-    )
-    lammps_real.pair_coeff("* *")
-    lammps_real.run(0)
-    assert lammps_real.eval("pe") == pytest.approx(
-        expected_e * constants.ener_metal2real
-    )
-    for ii in range(6):
-        assert lammps_real.atoms[ii].force == pytest.approx(
-            expected_f[lammps_real.atoms[ii].id - 1] * constants.force_metal2real
-        )
-    # load model devi
-    md = np.loadtxt(md_file.resolve())
-    norm = np.linalg.norm(np.mean([expected_f, expected_f2], axis=0), axis=1)
-    expected_md_f = np.linalg.norm(np.std([expected_f, expected_f2], axis=0), axis=1)
-    expected_md_f /= norm + relative
-    assert md[7:] == pytest.approx(expected_md_f * constants.force_metal2real)
-    assert md[4] == pytest.approx(np.max(expected_md_f) * constants.force_metal2real)
-    assert md[5] == pytest.approx(np.min(expected_md_f) * constants.force_metal2real)
-    assert md[6] == pytest.approx(np.mean(expected_md_f) * constants.force_metal2real)
-    expected_md_v = (
-        np.std([np.sum(expected_v, axis=0), np.sum(expected_v2, axis=0)], axis=0) / 6
-    )
-    assert md[1] == pytest.approx(np.max(expected_md_v) * constants.ener_metal2real)
-    assert md[2] == pytest.approx(np.min(expected_md_v) * constants.ener_metal2real)
-    assert md[3] == pytest.approx(
-        np.sqrt(np.mean(np.square(expected_md_v))) * constants.ener_metal2real
-    )
-
-
-def test_pair_deepmd_model_devi_atomic_relative_v_real(lammps_real) -> None:
-    relative = 1.0
-    lammps_real.pair_style(
-        f"deepmd {pt2_file0.resolve()} {pt2_file1.resolve()} "
-        f"out_file {md_file.resolve()} out_freq 1 atomic relative_v {relative * constants.ener_metal2real} "
-        f"fparam {fparam_val} aparam {aparam_val}"
-    )
-    lammps_real.pair_coeff("* *")
-    lammps_real.run(0)
-    assert lammps_real.eval("pe") == pytest.approx(
-        expected_e * constants.ener_metal2real
-    )
-    for ii in range(6):
-        assert lammps_real.atoms[ii].force == pytest.approx(
-            expected_f[lammps_real.atoms[ii].id - 1] * constants.force_metal2real
-        )
-    md = np.loadtxt(md_file.resolve())
-    expected_md_f = np.linalg.norm(np.std([expected_f, expected_f2], axis=0), axis=1)
-    assert md[7:] == pytest.approx(expected_md_f * constants.force_metal2real)
-    assert md[4] == pytest.approx(np.max(expected_md_f) * constants.force_metal2real)
-    assert md[5] == pytest.approx(np.min(expected_md_f) * constants.force_metal2real)
-    assert md[6] == pytest.approx(np.mean(expected_md_f) * constants.force_metal2real)
-    expected_md_v = (
-        np.std([np.sum(expected_v, axis=0), np.sum(expected_v2, axis=0)], axis=0) / 6
-    )
-    norm = (
-        np.abs(
-            np.mean([np.sum(expected_v, axis=0), np.sum(expected_v2, axis=0)], axis=0)
-        )
-        / 6
-    )
-    expected_md_v /= norm + relative
-    assert md[1] == pytest.approx(np.max(expected_md_v) * constants.ener_metal2real)
-    assert md[2] == pytest.approx(np.min(expected_md_v) * constants.ener_metal2real)
-    assert md[3] == pytest.approx(
-        np.sqrt(np.mean(np.square(expected_md_v))) * constants.ener_metal2real
-    )
+    # LAMMPS scales the deviation columns even for relative output. Compare
+    # in model units so the absolute tolerance also resolves SI energies.
+    md = np.loadtxt(output)
+    md[1:4] /= energy_scale
+    md[4:] /= force_scale
+    assert md[7:] == pytest.approx(std_f)
+    assert md[4] == pytest.approx(std_f.max())
+    assert md[5] == pytest.approx(std_f.min())
+    assert md[6] == pytest.approx(std_f.mean())
+    assert md[1] == pytest.approx(std_v.max())
+    assert md[2] == pytest.approx(std_v.min())
+    assert md[3] == pytest.approx(np.sqrt(np.mean(std_v**2)))

@@ -20,10 +20,10 @@ from deepmd.pt_expt.descriptor.dpa1 import (
     _env_mat,
     _strip_pair_index,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt_expt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     PRECISION_DICT,
 )
 
@@ -179,14 +179,6 @@ class TestDescrptDPA1(TestCaseSingleFrameWithNlist):
         TestCaseSingleFrameWithNlist.setUp(self)
         self.device = env.DEVICE
 
-    @pytest.mark.parametrize("attn", [0, 2])  # attn_layer (zero / non-zero paths)
-    def test_get_numb_attn_layer(self, attn) -> None:
-        """Cover both code paths: attn_layer == 0 and attn_layer > 0."""
-        dd = DescrptDPA1(
-            self.rcut, self.rcut_smth, self.sel_mix, self.nt, attn_layer=attn
-        )
-        assert dd.get_numb_attn_layer() == attn
-
     @pytest.mark.parametrize("trainable", [True, False])
     def test_degree_gain_preserves_trainable_after_deserialization(
         self, trainable: bool
@@ -216,13 +208,28 @@ class TestDescrptDPA1(TestCaseSingleFrameWithNlist):
             dict(descriptor.named_parameters())[key],
         )
 
-    @pytest.mark.parametrize("idt", [False, True])  # resnet_dt
-    @pytest.mark.parametrize("sm", [False, True])  # smooth_type_embedding
-    @pytest.mark.parametrize("to", [False, True])  # type_one_side
-    @pytest.mark.parametrize("tm", ["concat", "strip"])  # tebd_input_mode
-    @pytest.mark.parametrize("prec", ["float64"])  # precision
-    @pytest.mark.parametrize("ect", [False, True])  # use_econf_tebd
-    def test_consistency(self, idt, sm, to, tm, prec, ect) -> None:
+    @pytest.mark.parametrize(
+        ("resnet_dt", "smooth", "one_side", "mode", "econf"),
+        [
+            (False, True, False, "concat", False),
+            (True, False, True, "concat", True),
+            (True, True, False, "concat", True),
+            (False, False, True, "concat", False),
+            (True, True, True, "strip", False),
+            (False, True, False, "strip", True),
+            (True, False, False, "strip", False),
+            (False, False, True, "strip", True),
+        ],
+    )
+    def test_consistency(
+        self,
+        resnet_dt: bool,
+        smooth: bool,
+        one_side: bool,
+        mode: str,
+        econf: bool,
+    ) -> None:
+        prec = "float64"
         rng = np.random.default_rng(GLOBAL_SEED)
         _, _, nnei = self.nlist.shape
         davg = rng.normal(size=(self.nt, nnei, 4))
@@ -231,7 +238,7 @@ class TestDescrptDPA1(TestCaseSingleFrameWithNlist):
 
         dtype = PRECISION_DICT[prec]
         rtol, atol = get_tols(prec)
-        err_msg = f"idt={idt} sm={sm} to={to} tm={tm} prec={prec} ect={ect}"
+        err_msg = f"{resnet_dt=} {smooth=} {one_side=} {mode=} {econf=}"
 
         dd0 = DescrptDPA1(
             self.rcut,
@@ -240,12 +247,12 @@ class TestDescrptDPA1(TestCaseSingleFrameWithNlist):
             self.nt,
             attn_layer=2,
             precision=prec,
-            resnet_dt=idt,
-            smooth_type_embedding=sm,
-            type_one_side=to,
-            tebd_input_mode=tm,
-            use_econf_tebd=ect,
-            type_map=["O", "H"] if ect else None,
+            resnet_dt=resnet_dt,
+            smooth_type_embedding=smooth,
+            type_one_side=one_side,
+            tebd_input_mode=mode,
+            use_econf_tebd=econf,
+            type_map=["O", "H"] if econf else None,
             seed=GLOBAL_SEED,
         ).to(self.device)
         dd0.se_atten.mean = torch.tensor(davg, dtype=dtype, device=self.device)
@@ -284,12 +291,18 @@ class TestDescrptDPA1(TestCaseSingleFrameWithNlist):
             err_msg=err_msg,
         )
 
-    @pytest.mark.parametrize("idt", [False, True])  # resnet_dt
-    @pytest.mark.parametrize("prec", ["float64", "float32"])  # precision
     @pytest.mark.parametrize(
-        "excl_types", [[], [(0, 1)]]
-    )  # no exclusion / type-0-1 pair exclusion
-    def test_exportable(self, idt, prec, excl_types) -> None:
+        ("resnet_dt", "prec", "excl_types"),
+        [
+            (False, "float64", []),
+            (True, "float64", [(0, 1)]),
+            (False, "float32", [(0, 1)]),
+            (True, "float32", []),
+        ],
+    )
+    def test_exportable(
+        self, resnet_dt: bool, prec: str, excl_types: list[tuple[int, int]]
+    ) -> None:
         rng = np.random.default_rng(GLOBAL_SEED)
         _, _, nnei = self.nlist.shape
         davg = rng.normal(size=(self.nt, nnei, 4))
@@ -304,7 +317,7 @@ class TestDescrptDPA1(TestCaseSingleFrameWithNlist):
             self.nt,
             attn_layer=2,
             precision=prec,
-            resnet_dt=idt,
+            resnet_dt=resnet_dt,
             exclude_types=excl_types,
             seed=GLOBAL_SEED,
         ).to(self.device)
@@ -326,7 +339,7 @@ class TestDescrptDPA1(TestCaseSingleFrameWithNlist):
 
     @pytest.mark.parametrize("prec", ["float64", "float32"])  # precision
     def test_compressed_forward(self, prec) -> None:
-        from deepmd.pt.cxx_op import (
+        from deepmd.pt_expt.runtime.cxx_op import (
             ENABLE_CUSTOMIZED_OP,
         )
 
@@ -444,90 +457,25 @@ class TestDescrptDPA1(TestCaseSingleFrameWithNlist):
         )
 
     @pytest.mark.parametrize(
-        "excl_types", [[], [(0, 1)]]
-    )  # no exclusion / type-0-1 pair exclusion
-    @pytest.mark.parametrize("tm", ["concat", "strip"])  # tebd_input_mode
-    @pytest.mark.parametrize("prec", ["float64"])  # precision
-    def test_make_fx_graph(self, prec, tm, excl_types) -> None:
-        """make_fx (export-readiness) of the attn_layer=0 GRAPH forward.
-
-        For ``attn_layer == 0`` the dense ``forward`` routes through the
-        graph-native path (``from_dense_quartet -> call_graph``). This proves
-        that graph forward + ``autograd.grad`` is fx-traceable (full .pt2
-        export is PR-B).  Parametrized over ``excl_types``: with non-empty
-        exclusion the ``build_edge_exclude_mask`` (mask-only, shape-static)
-        path is exercised — a tracing failure here would be a bug.
-        """
-        rng = np.random.default_rng(GLOBAL_SEED)
-        _, _, nnei = self.nlist.shape
-        davg = rng.normal(size=(self.nt, nnei, 4))
-        dstd = rng.normal(size=(self.nt, nnei, 4))
-        dstd = 0.1 + np.abs(dstd)
-
-        dtype = PRECISION_DICT[prec]
-        rtol, atol = get_tols(prec)
-        dd0 = DescrptDPA1(
-            self.rcut,
-            self.rcut_smth,
-            self.sel_mix,
-            self.nt,
-            attn_layer=0,
-            tebd_input_mode=tm,
-            precision=prec,
-            exclude_types=excl_types,
-            seed=GLOBAL_SEED,
-        ).to(self.device)
-        dd0.se_atten.mean = torch.tensor(davg, dtype=dtype, device=self.device)
-        dd0.se_atten.stddev = torch.tensor(dstd, dtype=dtype, device=self.device)
-        dd0 = dd0.eval()
-        coord_ext = torch.tensor(self.coord_ext, dtype=dtype, device=self.device)
-        atype_ext = torch.tensor(self.atype_ext, dtype=int, device=self.device)
-        nlist = torch.tensor(self.nlist, dtype=int, device=self.device)
-        # the attn_layer=0 graph adapter (from_dense_quartet) maps every ghost
-        # neighbor to its LOCAL owner via ``mapping``; the mixin's nall(4) > nloc(3)
-        # so a real mapping is required (identity mapping would index out of range).
-        mapping = torch.tensor(self.mapping, dtype=int, device=self.device)
-
-        def fn(coord_ext, atype_ext, nlist, mapping):
-            coord_ext = coord_ext.detach().requires_grad_(True)
-            rd = dd0(coord_ext, atype_ext, nlist, mapping)[0]
-            grad = torch.autograd.grad(rd.sum(), coord_ext, create_graph=False)[0]
-            return rd, grad
-
-        rd_eager, grad_eager = fn(coord_ext, atype_ext, nlist, mapping)
-        traced = make_fx(fn)(coord_ext, atype_ext, nlist, mapping)
-        rd_traced, grad_traced = traced(coord_ext, atype_ext, nlist, mapping)
-        np.testing.assert_allclose(
-            rd_eager.detach().cpu().numpy(),
-            rd_traced.detach().cpu().numpy(),
-            rtol=rtol,
-            atol=atol,
-        )
-        np.testing.assert_allclose(
-            grad_eager.detach().cpu().numpy(),
-            grad_traced.detach().cpu().numpy(),
-            rtol=rtol,
-            atol=atol,
-        )
-
-    @pytest.mark.parametrize(
-        "excl_types", [[], [(0, 1)]]
-    )  # no exclusion / type-0-1 pair exclusion
-    @pytest.mark.parametrize("tm", ["concat", "strip"])  # tebd_input_mode
-    @pytest.mark.parametrize("smooth", [False, True])  # smooth attention branch
-    @pytest.mark.parametrize("prec", ["float64"])  # precision
-    def test_make_fx_graph_attn(self, prec, smooth, tm, excl_types) -> None:
-        """make_fx (export-readiness) of the GRAPH forward with attention.
-
-        MERGE BLOCKER (NeighborGraph PR-D): pt_expt compiled training routes
-        eligible models through the graph lower by default, so graph attention
-        (``attn_layer > 0``) must be fx-traceable — the shape-static
-        ``center_edge_pairs`` form keeps the pair enumeration ``nonzero``-free.
-        Covers both the smooth and non-smooth attention branches.
-        Parametrized over ``excl_types``: with non-empty exclusion the
-        ``build_edge_exclude_mask`` (mask-only, shape-static) path is exercised
-        concurrently with attention — a tracing failure here would be a bug.
-        """
+        ("attn_layer", "mode", "smooth", "excl_types"),
+        [
+            (0, "concat", True, []),
+            (0, "strip", True, [(0, 1)]),
+            (2, "concat", False, [(0, 1)]),
+            (2, "concat", True, []),
+            (2, "strip", True, [(0, 1)]),
+            (2, "strip", False, []),
+        ],
+    )
+    def test_make_fx_graph(
+        self,
+        attn_layer: int,
+        mode: str,
+        smooth: bool,
+        excl_types: list[tuple[int, int]],
+    ) -> None:
+        """Trace the graph descriptor and its coordinate gradient with pair masks."""
+        prec = "float64"
         rng = np.random.default_rng(GLOBAL_SEED)
         _, _, nnei = self.nlist.shape
         davg = rng.normal(size=(self.nt, nnei, 4))
@@ -540,14 +488,15 @@ class TestDescrptDPA1(TestCaseSingleFrameWithNlist):
             self.rcut_smth,
             self.sel_mix,
             self.nt,
-            attn_layer=2,
-            tebd_input_mode=tm,
+            attn_layer=attn_layer,
+            tebd_input_mode=mode,
             attn_dotr=True,
             smooth_type_embedding=smooth,
             precision=prec,
             exclude_types=excl_types,
             seed=GLOBAL_SEED,
         ).to(self.device)
+        assert dd0.get_numb_attn_layer() == attn_layer
         dd0.se_atten.mean = torch.tensor(davg, dtype=dtype, device=self.device)
         dd0.se_atten.stddev = torch.tensor(dstd, dtype=dtype, device=self.device)
         dd0 = dd0.eval()
@@ -556,7 +505,12 @@ class TestDescrptDPA1(TestCaseSingleFrameWithNlist):
         nlist = torch.tensor(self.nlist, dtype=int, device=self.device)
         mapping = torch.tensor(self.mapping, dtype=int, device=self.device)
 
-        def fn(coord_ext, atype_ext, nlist, mapping):
+        def fn(
+            coord_ext: torch.Tensor,
+            atype_ext: torch.Tensor,
+            nlist: torch.Tensor,
+            mapping: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
             coord_ext = coord_ext.detach().requires_grad_(True)
             rd = dd0(coord_ext, atype_ext, nlist, mapping)[0]
             grad = torch.autograd.grad(rd.sum(), coord_ext, create_graph=False)[0]

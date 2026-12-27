@@ -1,22 +1,34 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Testing of atomic tensor models, such as dipole and polarizability."""
 
+from collections.abc import (
+    Iterator,
+)
+from itertools import (
+    groupby,
+)
 from typing import (
     ClassVar,
 )
 
 import numpy as np
 
+from deepmd.data.reader import (
+    DeepmdData,
+)
+from deepmd.evaluation.metrics import (
+    rmse,
+)
+from deepmd.infer.deep_tensor import (
+    DeepTensor,
+)
+from deepmd.infer.inputs import (
+    evaluate_batch,
+)
 from deepmd.infer.model_test.base import (
     ChunkContext,
     ModelTester,
     _detail_output_path,
-)
-from deepmd.utils.data import (
-    DeepmdData,
-)
-from deepmd.utils.eval_metrics import (
-    rmse,
 )
 
 __all__ = ["DipoleTester", "PolarTester", "TensorTester"]
@@ -27,7 +39,7 @@ class TensorTester(ModelTester):
 
     A tensor model is evaluated over the atoms its selected types cover, so
     both the reported error and the detail layout follow from the number of
-    such atoms. If a chunk contains none, a global tensor still has a defined
+    such atoms. If a frame contains none, a global tensor still has a defined
     RMSE, but its atom-normalized errors and all atomic metrics are omitted.
     """
 
@@ -39,15 +51,21 @@ class TensorTester(ModelTester):
     #: Per-component names used in the detail header.
     components: ClassVar[tuple[str, ...]]
 
+    def __init__(self, dp: DeepTensor, *, atomic: bool) -> None:
+        super().__init__(dp, atomic=atomic)
+        # An empty selection in the evaluator metadata denotes all types.
+        self.selected_types = list(dp.get_sel_type()) or None
+
     def add_data_requirements(self, data: DeepmdData) -> None:
         """Declare the label a tensor test consumes."""
+        super().add_data_requirements(data)
         data.add(
             self.atomic_label if self.atomic else self.label,
             self.ndof,
             atomic=self.atomic,
             must=True,
             high_prec=False,
-            type_sel=self.dp.get_sel_type(),
+            type_sel=self.selected_types if self.atomic else None,
             output_natoms_for_type_sel=True,
         )
 
@@ -58,54 +76,63 @@ class TensorTester(ModelTester):
         context: ChunkContext,
     ) -> dict[str, tuple[float, float]]:
         """Evaluate one chunk of a tensor test."""
-        nframes = test_data["box"].shape[0]
-        coord = test_data["coord"].reshape([nframes, -1])
-        box = test_data["box"] if data.pbc else None
-        atype = test_data["type"][0]
-        prediction = self.dp.eval(coord, box, atype).reshape([nframes, -1])
-
-        sel_mask = np.isin(atype, self.dp.get_sel_type())
-        sel_natoms = int(np.count_nonzero(sel_mask))
-
-        if self.atomic:
-            prediction = prediction.reshape((nframes, -1, self.ndof))[
-                :, sel_mask, :
-            ].reshape((nframes, -1))
-            reference = (
-                test_data[self.atomic_label]
-                .reshape((nframes, -1, self.ndof))[:, sel_mask, :]
-                .reshape((nframes, -1))
-            )
-        else:
-            prediction = np.sum(prediction.reshape((nframes, -1, self.ndof)), axis=1)
-            reference = test_data[self.label]
-
-        if self.atomic and sel_natoms == 0:
+        types = test_data["type"]
+        mask = types >= 0
+        if self.selected_types is not None:
+            mask &= np.isin(types, self.selected_types)
+        counts = mask.sum(axis=1)
+        populated = counts > 0
+        if self.atomic and not populated.any():
             return {}
 
-        rmse_tensor = rmse(prediction - reference)
-        errors: dict[str, tuple[float, float]] = {
-            "rmse": (rmse_tensor, prediction.size)
-        }
-        if not self.atomic and sel_natoms:
-            errors["rmse_sqrtn"] = (rmse_tensor / np.sqrt(sel_natoms), prediction.size)
-            errors["rmse_n"] = (rmse_tensor / sel_natoms, prediction.size)
+        prediction = evaluate_batch(self.dp, data, test_data)
+        if self.atomic:
+            shape = (*types.shape, self.ndof)
+            prediction = prediction.reshape(shape)[mask]
+            reference = test_data[self.atomic_label].reshape(shape)[mask]
+        else:
+            # Global-only models already return one tensor per frame.
+            if prediction.ndim == 3:
+                prediction = prediction.sum(axis=1, where=mask[:, :, None])
+            reference = test_data[self.label].reshape(len(types), self.ndof)
+
+        diff = prediction - reference
+        errors: dict[str, tuple[float, float]] = {"rmse": (rmse(diff), diff.size)}
+        if not self.atomic and populated.any():
+            frame_diff = diff[populated]
+            n = counts[populated, None]
+            errors["rmse_sqrtn"] = (rmse(frame_diff / np.sqrt(n)), frame_diff.size)
+            errors["rmse_n"] = (rmse(frame_diff / n), frame_diff.size)
 
         if context.detail_path is not None:
-            width = self.ndof * (sel_natoms if self.atomic else 1)
+            if self.atomic:
+                counts = counts[populated]
             context.write_detail(
                 _detail_output_path(context, ".out"),
-                np.concatenate(
-                    (
-                        np.reshape(reference, [-1, width]),
-                        np.reshape(prediction, [-1, width]),
-                    ),
-                    axis=1,
-                ),
-                header=self._detail_header(sel_natoms),
+                self._detail_blocks(reference, prediction, counts),
+                header=self._detail_header(int(counts[0])),
             )
 
         return errors
+
+    def _detail_blocks(
+        self, reference: np.ndarray, prediction: np.ndarray, counts: np.ndarray
+    ) -> Iterator[np.ndarray]:
+        """Keep one row per frame, grouping only consecutive equal widths."""
+        if not self.atomic:
+            yield np.hstack((reference, prediction))
+            return
+        start = 0
+        for count, run in groupby(counts):
+            stop = start + sum(run)
+            width = count * self.ndof
+            yield np.hstack(
+                (
+                    reference[start:stop].reshape(-1, width),
+                    prediction[start:stop].reshape(-1, width),
+                )
+            )
+            start = stop
 
     def _detail_header(self, sel_natoms: int) -> str:
         """Return the detail-file header for the layout in use."""

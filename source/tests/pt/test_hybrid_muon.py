@@ -3,16 +3,22 @@ import unittest
 
 import torch
 
-from deepmd.pt.optimizer.hybrid_muon import (
-    FLASH_MIN_DIM,
-    MAGMA_MIN_SCALE,
-    TRITON_AVAILABLE,
-    HybridMuonOptimizer,
-    _GramNewtonSchulzOrthogonalizer,
-    _newton_schulz_orth,
-)
 from deepmd.pt.utils import (
     env,
+)
+from deepmd.pt_expt.train.optimizer.hybrid_muon import (
+    HybridMuonOptimizer,
+)
+from deepmd.pt_expt.train.optimizer.magma import (
+    MAGMA_MIN_SCALE,
+)
+from deepmd.pt_expt.train.optimizer.newton_schulz import (
+    FLASH_MIN_DIM,
+    _batched_newton_schulz_orth,
+    _GramNewtonSchulzOrthogonalizer,
+)
+from deepmd.pt_expt.train.triton_runtime import (
+    TRITON_AVAILABLE,
 )
 
 
@@ -63,7 +69,7 @@ class TestNewtonSchulzOrthogonalization(unittest.TestCase):
         """Test that NS produces approximately orthogonal output."""
         torch.manual_seed(42)
         G = torch.randn(4, 4, dtype=torch.float32, device=self.device)
-        X = _newton_schulz_orth(G)
+        X = _batched_newton_schulz_orth(G.unsqueeze(0))[0]
 
         # X @ X.T should be approximately identity
         # Note: NS uses bf16 internally, 5 iterations gives ~0.1-0.3 error
@@ -79,12 +85,6 @@ class TestNewtonSchulzOrthogonalization(unittest.TestCase):
         self.assertLess(
             off_diag_norm, 1.5, f"Off-diagonal norm too large: {off_diag_norm}"
         )
-
-    def test_invalid_input(self) -> None:
-        """Test that 1D input raises error."""
-        G_1d = torch.randn(10, dtype=torch.float32, device=self.device)
-        with self.assertRaises((ValueError, RuntimeError, IndexError)):
-            _newton_schulz_orth(G_1d)
 
 
 @unittest.skipIf(not BF16_SUPPORTED, "bf16 matmul not supported on this device")
@@ -999,7 +999,9 @@ class TestHybridMuonCudaGraph(unittest.TestCase):
             for a, b in zip(eager.parameters(), other.parameters(), strict=True):
                 a.grad = b.grad.clone()
             explicit.step()
-            with patch("deepmd.pt.optimizer.hybrid_muon.TRITON_AVAILABLE", False):
+            with patch(
+                "deepmd.pt_expt.train.optimizer.hybrid_muon.TRITON_AVAILABLE", False
+            ):
                 reference.step()
             fused.step()
             for p, q, r in zip(

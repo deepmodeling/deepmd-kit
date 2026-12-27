@@ -28,6 +28,11 @@ from typing import (
 
 import torch
 
+from deepmd.pt_expt.kernels.so2 import (
+    mixing_stack_supported,
+    uniform_mixer,
+)
+
 from .forward import (
     SEZM_CUTE_AVAILABLE,
 )
@@ -280,32 +285,18 @@ def _is_supported(conv: SO2Convolution) -> bool:
         or conv.mmax != _SUPPORTED_MMAX
         or conv.mixing_layers != _SUPPORTED_LAYERS
         or conv.node_wise_grid_product is not None
-        or conv.use_so2_attn_res
-        or conv.layer_scale
         # The fused operator gathers only the source rows.
         or getattr(conv, "two_source_message", False)
-        or conv.radial_degree_mixer is None
-        or conv.radial_degree_mixer.mode != "degree_channel"
-        or conv.radial_degree_mixer.rank != 1
-        or conv.radial_hidden_proj is None
     ):
         return False
-    if any(type(norm).__name__ != "Identity" for norm in conv.so2_inter_norms):
-        return False
-    if any(linear.bias0 is not None for linear in conv.so2_linears):
-        return False
-    non_linears = conv.non_linearities
-    if any(
-        type(non_linears[layer]).__name__ != "GatedActivation"
-        or (
-            getattr(non_linears[layer].scalar_act, "activation", None)
-            or getattr(non_linears[layer], "activation_function", None)
-        )
-        != "silu"
-        for layer in range(_SUPPORTED_LAYERS - 1)
-    ):
-        return False
-    return type(non_linears[-1]).__name__ == "Identity"
+    mixer = conv.radial_degree_mixer
+    return (
+        mixer is not None
+        and uniform_mixer(mixer)
+        and mixer.rank == 1
+        and conv.radial_hidden_proj is not None
+        and mixing_stack_supported(conv)
+    )
 
 
 def make_cute_value_path(conv: SO2Convolution) -> _CuteSO2ValuePath | None:

@@ -12,7 +12,7 @@ pip install 'deepmd-kit[torch,nvalchemi]' ase
 
 The default installation targets CUDA 13 (NVIDIA driver R580+). On CUDA 12 drivers (R525–R575), install with `uv pip install --torch-backend=cu126 'deepmd-kit[torch,nvalchemi]' 'warp-lang<1.18' ase`, or use a `+cu12` wheel from NVIDIA Warp GitHub Releases.
 
-Use a graph-native PyTorch Exportable (PT-expt) energy model. For models that require dense neighbor lists or legacy edge vectors, use [ASE](ase.md) or [LAMMPS](lammps-command.md).
+Use a PyTorch Exportable (PT-expt) energy model with graph input. For a supported PyTorch DPA4/SeZM checkpoint, [freeze it to `.pt2`](../model/dpa4.md#freeze-to-pt2) first. For models that require fixed-size neighbor lists, use [ASE](ase.md) or [LAMMPS](lammps-command.md).
 
 | Model source            | How to load it                                                                        |
 | ----------------------- | ------------------------------------------------------------------------------------- |
@@ -24,7 +24,9 @@ Use a graph-native PyTorch Exportable (PT-expt) energy model. For models that re
 
 Use `freeze=True` to compile a checkpoint for repeated evaluations. Replace `water` with the branch name in your checkpoint. Select a CPU with `device="cpu"` or a specific GPU with `device="cuda:1"`. A `.pt2` file requires the device type used at freeze time.
 
-Each call with `freeze=True` recompiles an on-disk checkpoint and writes `<checkpoint-stem>-nvalchemi_single.pt2` beside it; pass that `.pt2` file directly to reuse the export. Supported DPA4C models are compressed automatically. The default `freeze=False` loads checkpoints directly and warns for `.pt` checkpoints, which avoids compilation overhead but can make repeated evaluations substantially slower. Frozen `.pt2` and `.pte` files ignore `freeze`.
+For a `.pt` or `.dp` file, `freeze=True` writes `<model-stem>-nvalchemi_single.pt2` next to the source file after resolving symbolic links. The log shows the output path. Pass that file directly to reuse the export. Freezing an in-memory model keeps the export private to the wrapper.
+
+Supported DPA4C models are compressed automatically. The default `freeze=False` loads checkpoints directly and warns for `.pt` checkpoints, which avoids compilation overhead but can make repeated evaluations substantially slower. Frozen `.pt2` and `.pte` files ignore `freeze`.
 
 The wrapper matches element symbols automatically. For custom type names, map atomic numbers to zero-based model type indices. For example, `atomic_number_to_type={8: 0, 1: 1}` assigns oxygen to type 0 and hydrogen to type 1.
 

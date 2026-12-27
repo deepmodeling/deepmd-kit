@@ -27,15 +27,15 @@ from deepmd.pt.model.model.transform_output import (
     communicate_extended_output,
     fit_output_to_model_output,
 )
-from deepmd.pt.utils.env import (
+from deepmd.pt.utils.nlist import (
+    extend_input_and_build_neighbor_list,
+    nlist_distinguish_types,
+)
+from deepmd.pt_expt.runtime.env import (
     GLOBAL_PT_ENER_FLOAT_PRECISION,
     GLOBAL_PT_FLOAT_PRECISION,
     PRECISION_DICT,
     RESERVED_PRECISION_DICT,
-)
-from deepmd.pt.utils.nlist import (
-    extend_input_and_build_neighbor_list,
-    nlist_distinguish_types,
 )
 from deepmd.utils.path import (
     DPPath,

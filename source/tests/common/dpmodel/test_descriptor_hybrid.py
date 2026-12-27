@@ -26,87 +26,38 @@ from .case_single_frame_with_nlist import (
 
 class TestDescrptHybrid(unittest.TestCase, TestCaseSingleFrameWithNlist):
     def setUp(self) -> None:
-        unittest.TestCase.setUp(self)
         TestCaseSingleFrameWithNlist.setUp(self)
 
-    def test_get_parameters(
-        self,
-    ) -> None:
+    def test_hybrid_statistics_and_cutoffs(self) -> None:
+        sea = DescrptSeA(self.rcut, self.rcut_smth, self.sel, seed=GLOBAL_SEED)
+        attention = DescrptDPA1(
+            self.rcut,
+            self.rcut_smth,
+            sum(self.sel) - 1,
+            ntypes=self.nt,
+            seed=GLOBAL_SEED,
+        )
+        radial = DescrptSeR(self.rcut / 2, self.rcut_smth / 2, [3, 1], seed=GLOBAL_SEED)
+        hybrid = DescrptHybrid(list=[sea, attention, radial])
+        self.assertAlmostEqual(hybrid.get_env_protection(), 0.0)
+        self.assertAlmostEqual(hybrid.get_rcut_smth(), self.rcut_smth / 2)
+
         rng = np.random.default_rng(GLOBAL_SEED)
-        nf, nloc, nnei = self.nlist.shape
-        davg = rng.normal(size=(self.nt, nnei, 4))
-        dstd = rng.normal(size=(self.nt, nnei, 4))
-        dstd = 0.1 + np.abs(dstd)
-        ddsub0 = DescrptSeA(
-            rcut=self.rcut,
-            rcut_smth=self.rcut_smth,
-            sel=self.sel,
+        mean, std = hybrid.get_stat_mean_and_stddev()
+        hybrid.set_stat_mean_and_stddev(
+            [rng.normal(size=value.shape) for value in mean],
+            [0.1 + np.abs(rng.normal(size=value.shape)) for value in std],
         )
-        ddsub0.davg = davg
-        ddsub0.dstd = dstd
-        ddsub1 = DescrptDPA1(
-            rcut=self.rcut,
-            rcut_smth=self.rcut_smth,
-            sel=np.sum(self.sel).item() - 1,
-            ntypes=len(self.sel),
-        )
-        ddsub1.davg = davg[:, :6]
-        ddsub1.dstd = dstd[:, :6]
-        ddsub2 = DescrptSeR(
-            rcut=self.rcut / 2,
-            rcut_smth=self.rcut_smth - 0.1,
-            sel=[3, 1],
-        )
-        ddsub2.davg = davg[:, :4, :1]
-        ddsub2.dstd = dstd[:, :4, :1]
-        em0 = DescrptHybrid(list=[ddsub0, ddsub1, ddsub2])
-        self.assertAlmostEqual(em0.get_env_protection(), 0.0)
-        self.assertAlmostEqual(em0.get_rcut_smth(), self.rcut_smth - 0.1)
-        ddsub3 = DescrptSeR(
-            rcut=self.rcut / 2,
-            rcut_smth=self.rcut_smth - 0.1,
-            sel=[3, 1],
-            env_protection=0.1,
-        )
-        em0 = DescrptHybrid(list=[ddsub0, ddsub1, ddsub3])
-        with self.assertRaises(ValueError):
-            self.assertAlmostEqual(em0.get_env_protection(), 0.0)
+        restored = DescrptHybrid.deserialize(hybrid.serialize())
+        expected = hybrid.call(self.coord_ext, self.atype_ext, self.nlist)
+        actual = restored.call(self.coord_ext, self.atype_ext, self.nlist)
+        for index in (0, 1):
+            np.testing.assert_allclose(actual[index], expected[index])
 
-    def test_self_consistency(
-        self,
-    ) -> None:
-        rng = np.random.default_rng(GLOBAL_SEED)
-        nf, nloc, nnei = self.nlist.shape
-        davg = rng.normal(size=(self.nt, nnei, 4))
-        dstd = rng.normal(size=(self.nt, nnei, 4))
-        dstd = 0.1 + np.abs(dstd)
-
-        ddsub0 = DescrptSeA(
-            rcut=self.rcut,
-            rcut_smth=self.rcut_smth,
-            sel=self.sel,
+    def test_inconsistent_protection(self) -> None:
+        sea = DescrptSeA(self.rcut, self.rcut_smth, self.sel)
+        radial = DescrptSeR(
+            self.rcut / 2, self.rcut_smth / 2, [3, 1], env_protection=0.1
         )
-        ddsub0.davg = davg
-        ddsub0.dstd = dstd
-        ddsub1 = DescrptDPA1(
-            rcut=self.rcut,
-            rcut_smth=self.rcut_smth,
-            sel=np.sum(self.sel).item() - 1,
-            ntypes=len(self.sel),
-        )
-        ddsub1.davg = davg[:, :6]
-        ddsub1.dstd = dstd[:, :6]
-        ddsub2 = DescrptSeR(
-            rcut=self.rcut / 2,
-            rcut_smth=self.rcut_smth / 2,
-            sel=[3, 1],
-        )
-        ddsub2.davg = davg[:, :4, :1]
-        ddsub2.dstd = dstd[:, :4, :1]
-        em0 = DescrptHybrid(list=[ddsub0, ddsub1, ddsub2])
-
-        em1 = DescrptHybrid.deserialize(em0.serialize())
-        mm0 = em0.call(self.coord_ext, self.atype_ext, self.nlist)
-        mm1 = em1.call(self.coord_ext, self.atype_ext, self.nlist)
-        for ii in [0, 1]:
-            np.testing.assert_allclose(mm0[ii], mm1[ii])
+        with self.assertRaisesRegex(ValueError, "protection"):
+            DescrptHybrid(list=[sea, radial]).get_env_protection()

@@ -8,13 +8,13 @@ from pathlib import (
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.utils.contact_clamp import (
+from deepmd.dpmodel.elements.radii import (
+    covalent_radii_from_type_map,
+)
+from deepmd.dpmodel.neighbor.contact_clamp import (
     CONTACT_RESOLUTION,
     PADDING_EDGE,
     ContactClamp,
-)
-from deepmd.utils.element_radii import (
-    covalent_radii_from_type_map,
 )
 
 TYPE_MAP = ["O", "H", "Si"]
@@ -316,8 +316,8 @@ def _check_synchronized_contacts(rank: int, store: str, legacy_api: bool) -> Non
     import torch
     import torch.distributed as dist
 
-    from deepmd.pt_expt.utils.contact_clamp import ContactClamp as TorchClamp
-    from deepmd.pt_expt.utils.contact_clamp import (
+    from deepmd.pt_expt.neighbor.contact_clamp import ContactClamp as TorchClamp
+    from deepmd.pt_expt.neighbor.contact_clamp import (
         synchronize_contact_edges,
     )
 
@@ -359,7 +359,7 @@ class TestTorchClamp:
 
     @staticmethod
     def _clamp(support: int = 3):
-        from deepmd.pt_expt.utils.contact_clamp import ContactClamp as ContactClampPT
+        from deepmd.pt_expt.neighbor.contact_clamp import ContactClamp as ContactClampPT
 
         return ContactClampPT(TYPE_MAP, inner=0.75, support=support).to("cpu")
 
@@ -511,7 +511,7 @@ class TestTorchClamp:
     def test_synchronization_without_a_process_group_is_a_no_op(self) -> None:
         import torch
 
-        from deepmd.pt_expt.utils.contact_clamp import (
+        from deepmd.pt_expt.neighbor.contact_clamp import (
             synchronize_contact_edges,
         )
 

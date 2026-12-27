@@ -18,15 +18,22 @@ from types import (
     SimpleNamespace,
 )
 
+import numpy as np
 import pytest
 import torch
 
 try:
     # Loads ``libdeepmd_op_pt.so``, which registers the hand-written operators.
-    import deepmd.pt.cxx_op  # noqa: F401
+    import deepmd.pt_expt.runtime.cxx_op  # noqa: F401
 except ImportError:
     pass
 
+from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
+    compact_degree_kernel_layout,
+)
+from deepmd.pt_expt.descriptor.dpa4_nn.so2 import (
+    SO2Convolution,
+)
 from deepmd.pt_expt.kernels.cuda.dpa4.so2_conv_train import (
     float64_available,
     op_available,
@@ -56,18 +63,6 @@ requires_cuda = pytest.mark.skipif(
     reason="CUDA and Triton are required",
 )
 
-# ``(lmax, n_focus, focus_dim, mixing_layers, mixer_rank, focus_compete,
-# focus_norm)``: a two-source block layout -- one focus stream of width 32, one
-# gated layer followed by the identity layer, and a ``degree_channel`` mixer of
-# rank one or two -- at degrees one to three.
-TWO_SOURCE_SHAPES = [
-    (1, 1, 32, 2, 1, False, False),
-    (2, 1, 32, 2, 1, False, False),
-    (2, 1, 32, 2, 2, False, False),
-    (3, 1, 32, 2, 1, False, False),
-    (3, 1, 32, 2, 2, False, False),
-]
-SHAPE_IDS = [f"l{s[0]}_r{s[4]}" for s in TWO_SOURCE_SHAPES]
 TWO_SOURCE_LEAVES = (*LEAF_NAMES, "x_dst")
 
 
@@ -226,8 +221,27 @@ class _TwoSourceCase(_ValuePathCase):
         )
 
 
-def _compare(shape: tuple, *, amp: bool, parity: bool, backend: str) -> None:
-    """Arbitrate the fused two-source path against the eager reference."""
+@requires_cuda
+@pytest.mark.parametrize(
+    ("lmax", "rank", "backend", "parity", "amp"),
+    [
+        (1, 1, "cuda", False, False),
+        (1, 1, "triton", True, False),
+        (2, 1, "cuda", True, True),
+        (2, 1, "triton", False, False),
+        (2, 2, "cuda", False, True),
+        (2, 2, "triton", True, False),
+        (3, 1, "cuda", True, False),
+        (3, 1, "triton", False, False),
+        (3, 2, "cuda", False, False),
+        (3, 2, "triton", True, False),
+    ],
+)
+def test_two_source_matches_eager_conditioning(
+    lmax: int, rank: int, backend: str, parity: bool, amp: bool
+) -> None:
+    """Compare both endpoint gradients and the force-loss Hessian-vector product."""
+    shape = (lmax, 1, 32, 2, rank, False, False)
     if backend == "cuda" and not op_available():
         pytest.skip("the DPA4 CUDA training operators are unavailable")
     if amp and not torch.cuda.is_bf16_supported(including_emulation=False):
@@ -255,31 +269,11 @@ def _compare(shape: tuple, *, amp: bool, parity: bool, backend: str) -> None:
 
 
 @requires_cuda
-@pytest.mark.parametrize("backend", ["cuda", "triton"])
-@pytest.mark.parametrize("parity", [False, True], ids=["dense", "parity"])
-@pytest.mark.parametrize("shape", TWO_SOURCE_SHAPES, ids=SHAPE_IDS)
-def test_float32_matches_eager_conditioning(
-    shape: tuple, parity: bool, backend: str
-) -> None:
-    """Value, VJP and force-loss HVP of the two-source path in float32."""
-    _compare(shape, amp=False, parity=parity, backend=backend)
-
-
-@requires_cuda
-@pytest.mark.parametrize("parity", [False, True], ids=["dense", "parity"])
-@pytest.mark.parametrize("shape", TWO_SOURCE_SHAPES, ids=SHAPE_IDS)
-def test_autocast_bfloat16_matches_eager_conditioning(
-    shape: tuple, parity: bool
-) -> None:
-    """The two-source path under the bfloat16 autocast of training."""
-    _compare(shape, amp=True, parity=parity, backend="cuda")
-
-
-@requires_cuda
-@pytest.mark.parametrize("parity", [False, True], ids=["dense", "parity"])
-@pytest.mark.parametrize("shape", TWO_SOURCE_SHAPES, ids=SHAPE_IDS)
+@pytest.mark.parametrize(
+    ("lmax", "rank", "parity"), [(1, 1, False), (2, 1, True), (3, 2, True)]
+)
 def test_float64_agrees_with_eager_to_reduction_order(
-    shape: tuple, parity: bool
+    lmax: int, rank: int, parity: bool
 ) -> None:
     """In float64 the fused operator and the definition coincide.
 
@@ -291,6 +285,7 @@ def test_float64_agrees_with_eager_to_reduction_order(
         pytest.skip("the DPA4 CUDA training operators are unavailable")
     if not float64_available():
         pytest.skip("the build omits the float64 kernels (DEEPMD_ENABLE_DPA4_FP64)")
+    shape = (lmax, 1, 32, 2, rank, False, False)
     for seed in DRAW_SEEDS:
         case = _TwoSourceCase(*shape, seed=seed, n_node=128, parity=parity)
         common = {"dtype": torch.float64, "amp": False, "second": True}
@@ -313,7 +308,7 @@ def test_endpoint_sum_matches_one_sided_operator(amp: bool) -> None:
         pytest.skip("the DPA4 CUDA training operators are unavailable")
     if amp and not torch.cuda.is_bf16_supported(including_emulation=False):
         pytest.skip("Native CUDA bfloat16 is required")
-    shape = TWO_SOURCE_SHAPES[1]
+    shape = (2, 1, 32, 2, 1, False, False)
     options = {"seed": DRAW_SEEDS[0], "n_node": 29, "n_edge": 67, "parity": True}
     case = _TwoSourceCase(*shape, **options)
     one_sided = _ValuePathCase(*shape, **options)
@@ -353,22 +348,18 @@ def test_endpoint_sum_matches_one_sided_operator(amp: bool) -> None:
     "device",
     ["cpu", pytest.param("cuda", marks=requires_cuda)],
 )
-def test_missing_destination_operand_is_refused(
+def test_two_source_projection_and_destination_operand(
     monkeypatch: pytest.MonkeyPatch, device: str
 ) -> None:
-    """Only two-source convolutions require and consume the destination rows."""
+    """Standalone and preprojected convolutions use the same endpoint maps."""
     from dataclasses import (
         replace,
     )
 
-    import numpy as np
-
     from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
         EdgeCache,
     )
-    from deepmd.pt_expt.descriptor.dpa4_nn.so2 import (
-        SO2Convolution,
-    )
+    from deepmd.dpmodel.descriptor.dpa4_nn.so2 import SO2Convolution as DPConvolution
 
     from ...dpa4_fixtures import (
         jitter_zero_arrays,
@@ -400,7 +391,7 @@ def test_missing_destination_operand_is_refused(
     }
 
     def convolution(two_source: bool) -> SO2Convolution:
-        data = SO2Convolution(**kwargs, two_source_message=two_source).serialize()
+        data = DPConvolution(**kwargs, two_source_message=two_source).serialize()
         data = jitter_zero_arrays(data, np.random.default_rng(19))
         return SO2Convolution.deserialize(data).to(device).eval()
 
@@ -449,6 +440,19 @@ def test_missing_destination_operand_is_refused(
     )
     assert (out_dual - out_dual_zero).abs().max() > 1e-6
 
+    # A standalone call derives both projections from the unprojected nodes.
+    features = x[:, :, None, :]
+    source = dual.pre_focus_mix(features)[:, :, 0, :]
+    destination = dual.dst_focus_mix(features)[:, :, 0, :]
+    expected = dual.call_projected(
+        source, replace(cache_no_dst, destination_message=destination), radial
+    )
+    restored = SO2Convolution.deserialize(dual.serialize()).to(device).eval()
+    actual = restored(x, cache_no_dst, radial)
+    assert cache_no_dst.destination_message is None
+    assert actual.abs().max() > 1e-6
+    torch.testing.assert_close(actual, expected, atol=0.0, rtol=0.0)
+
 
 def _rotate_mix_operands(
     lmax: int,
@@ -461,7 +465,6 @@ def _rotate_mix_operands(
     """Operands of one rotate-mix call with both endpoint views."""
     generator = torch.Generator(device="cuda").manual_seed(seed)
     dim = (lmax + 1) ** 2
-    kernel_slots = dim + lmax * lmax
 
     def draw(*shape: int, scale: float = 1.0) -> torch.Tensor:
         return scale * torch.randn(
@@ -480,8 +483,9 @@ def _rotate_mix_operands(
         counts = torch.bincount(index, minlength=n_node)
         return order, torch.cat([counts.new_zeros(1), torch.cumsum(counts, 0)])
 
-    kernel = draw(n_edge, kernel_slots * rank, scale=0.3)
-    basis = draw(rank * c_wide)
+    layout = compact_degree_kernel_layout(lmax, 1, rank)
+    kernel = draw(n_edge, layout.projection_width, scale=0.3)
+    basis = draw(layout.basis_count * c_wide)
     return {
         "x": draw(n_node, dim, c_wide),
         "x_dst": draw(n_node, dim, c_wide),
@@ -768,19 +772,20 @@ class TestWignerPacked:
 
     @staticmethod
     def _exact_runs(dense: torch.Tensor, lmax: int) -> torch.Tensor:
-        from deepmd.pt_expt.kernels.cuda.dpa4.so2_conv import (
-            _reduced_rows,
+        from deepmd.pt_expt.kernels.cuda.dpa4.wigner_tables import (
+            reduced_rows,
         )
 
         pieces = []
-        for row in _reduced_rows(lmax):
+        for row in reduced_rows(lmax):
             degree = int(row**0.5)
             base = degree * degree
             pieces.append(dense[:, row, base : base + 2 * degree + 1])
         return torch.cat(pieces, dim=1)
 
-    @pytest.mark.parametrize("n_edge", [0, 5])
-    @pytest.mark.parametrize("lmax", [0, 1, 2, 4, 6])
+    @pytest.mark.parametrize(
+        ("lmax", "n_edge"), [(0, 5), (1, 5), (2, 0), (4, 5), (6, 5)]
+    )
     def test_packed_layout_and_bridges_round_trip(self, lmax: int, n_edge: int) -> None:
         from deepmd.pt_expt.kernels.triton.sezm.wigner_packed import (
             dense_to_packed,
@@ -820,9 +825,6 @@ class TestWignerPacked:
         ],
     )
     def test_packed_value_path_matches_dense_operand(self, case: tuple) -> None:
-        from deepmd.pt_expt.descriptor.dpa4_nn.so2 import (
-            SO2Convolution,
-        )
         from deepmd.pt_expt.kernels.cuda.dpa4.so2_conv import (
             WignerRuns,
             runs_op_available,

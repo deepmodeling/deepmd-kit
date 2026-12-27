@@ -24,13 +24,7 @@ from deepmd.dpmodel import (
     get_hessian_name,
     get_reduce_name,
 )
-from deepmd.dpmodel.model.edge_transform_output import (
-    node_ownership_mask,
-)
-from deepmd.dpmodel.output_def import (
-    get_deriv_name_mag,
-)
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     KGrid,
     MeshGrid,
     NeighborGraph,
@@ -38,12 +32,13 @@ from deepmd.dpmodel.utils.neighbor_graph import (
     edge_force_virial,
     expand_node_values,
     frame_id_from_n_node,
+    node_ownership_mask,
     node_validity_mask,
     pair_force_virial,
     segment_sum,
 )
-from deepmd.pt.utils import (
-    env,
+from deepmd.dpmodel.output_def import (
+    get_deriv_name_mag,
 )
 from deepmd.pt_expt.kernels.edge_force_virial import (
     edge_force_virial as fused_edge_force_virial,
@@ -59,6 +54,9 @@ from deepmd.pt_expt.kernels.utils import (
     fused_operators_enabled,
     triton_infer_level,
     use_cutile_infer,
+)
+from deepmd.pt_expt.runtime import (
+    env,
 )
 
 
@@ -89,17 +87,16 @@ def _cell_force_virial(
     coord: torch.Tensor,
     n_node: torch.Tensor,
     n_local: torch.Tensor | None,
+    node_mask: torch.Tensor | None,
     do_atomic_virial: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Force and virial of a reciprocal-space energy from its geometry leaves.
 
     The gradient with respect to the node positions is the negative force,
     and that with respect to the zero strain of every frame the negative
-    virial. The atomic virial takes ``F_i (x) r_i`` at every node, the force
-    index first as for the edge virial, and shares the rest of the virial of
-    the frame, the part of the cell, evenly over its owned nodes, so that the
-    nodes of a frame sum to its virial; the halo nodes, images that carry no
-    charge, take no share.
+    virial. Each valid owned node takes ``F_i (x) r_i``, the force index
+    first as for the edge virial. These nodes share the remaining cell
+    contribution evenly so that their atomic virials sum to the frame virial.
 
     Parameters
     ----------
@@ -115,6 +112,9 @@ def _cell_force_virial(
     n_local
         (nf,) per-frame owned node counts, or ``None`` when every node is
         owned.
+    node_mask
+        (N,) mask of nodes included in the reciprocal sum, or ``None``
+        when all owned nodes participate.
     do_atomic_virial
         Whether to return the per-node virial.
 
@@ -135,17 +135,20 @@ def _cell_force_virial(
         return force, None, virial
     n_total = force.shape[0]
     frame_id = frame_id_from_n_node(n_node, n_total)
-    atom_virial = force[:, :, None] * coord.to(force.dtype)[:, None, :]
-    remainder = virial - segment_sum(atom_virial, frame_id, n_node.shape[0])
     if n_local is None:
         owned = node_validity_mask(n_node, n_total)
         count = n_node
     else:
-        owned = node_ownership_mask(n_node, n_local, n_total)
+        owned = node_ownership_mask(n_node, n_local, n_total, frame_id=frame_id)
         count = n_local
-    share = owned.to(force.dtype) / torch.clamp(
-        count.to(force.dtype)[frame_id], min=1.0
-    )
+    if node_mask is not None:
+        owned = owned & node_mask.bool()
+        count = segment_sum(owned.to(n_node.dtype), frame_id, n_node.shape[0])
+    # A zero force cannot suppress a nonfinite position in the outer product.
+    coord = torch.where(owned[:, None], coord, 0.0)
+    atom_virial = force[:, :, None] * coord.to(force.dtype)[:, None, :]
+    remainder = virial - segment_sum(atom_virial, frame_id, n_node.shape[0])
+    share = owned.to(force.dtype) / count.to(force.dtype).clamp_min(1)[frame_id]
     atom_virial = atom_virial + remainder[frame_id] * share[:, None, None]
     return force, atom_virial, virial
 
@@ -157,6 +160,7 @@ def topology_force_virial(
     node_capacity: int,
     *,
     n_local: torch.Tensor | None = None,
+    node_mask: torch.Tensor | None = None,
     compute_virial: bool = True,
     do_atomic_virial: bool = False,
     force: torch.Tensor | None = None,
@@ -183,6 +187,7 @@ def topology_force_virial(
                 topology.coord,
                 n_node,
                 n_local,
+                node_mask,
                 do_atomic_virial,
             )
         if force is None:
@@ -435,6 +440,7 @@ def edge_energy_deriv(
     force_precision: torch.dtype | None = None,
     topologies: Sequence[PairGraph | KGrid | MeshGrid] = (),
     n_local: torch.Tensor | None = None,
+    node_mask: torch.Tensor | None = None,
     spin_leaf: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Return force, optional atomic and frame virials, and the optional spin gradient.
@@ -502,7 +508,9 @@ def edge_energy_deriv(
         autograd leaves of ``energy``.
     n_local
         (nf,) per-frame owned node counts, or ``None`` when every node is
-        owned; the owned nodes share the virial of a cell.
+        owned.
+    node_mask
+        (N,) mask selecting the owned nodes that share the cell virial.
     spin_leaf
         (N, 3) per-node native-spin autograd leaf of ``energy``, or ``None``.
 
@@ -614,6 +622,7 @@ def edge_energy_deriv(
             n_node,
             force.shape[0],
             n_local=n_local,
+            node_mask=node_mask,
             compute_virial=compute_virial,
             do_atomic_virial=do_atomic_virial,
             force=force,
@@ -661,39 +670,38 @@ def reduce_atomic_outputs(
             frame_id = frame_id_from_n_node(n_node, n_total=N)
         return segment_sum(data, frame_id, nf)
 
-    # owned-node (multi-rank ghost) mask: (N,) bool, True for owned rows.
-    # Computed once (array-API pure, works directly on torch tensors) and
-    # applied to every reducible per-node value BEFORE its segment_sum, so
-    # the downstream force/virial autograd (which differentiates the
-    # ALREADY-masked ``<var>_redu``) only carries owned-energy terms.
-    owned = node_ownership_mask(n_node, n_local, N) if n_local is not None else None
-    owned_e = owned.to(redu_prec) if owned is not None else None
-    model_ret: dict[str, torch.Tensor] = dict(fit_ret.items())
+    # Each rank differentiates only its owned terms. Intensive outputs
+    # additionally exclude virtual, padded and type-excluded nodes from both
+    # the numerator and the count, independent of the readout precision.
+    owned = None
+    if n_local is not None:
+        frame_id = frame_id_from_n_node(n_node, n_total=N)
+        owned = node_ownership_mask(n_node, n_local, N, frame_id=frame_id)
+    valid = None
+    count = None
+    model_ret = dict(fit_ret)
     for kk, vv in fit_ret.items():
         vdef = fit_output_def[kk]
         if not vdef.reducible:
             continue
-        kk_redu = get_reduce_name(kk)
-        # Reduce axis 0 (the flat atom axis) per frame.
-        vv_e = vv.to(redu_prec)  # (N, *shape)
-        if owned_e is not None:
-            vv_e = vv_e * owned_e.reshape(N, *([1] * (vv_e.ndim - 1)))
-        redu = reduce_by_frame(vv_e)  # (nf, *shape)
-        if vdef.intensive:
-            if mask is not None:
-                # Real-atom count per frame.
-                cnt_mask = mask.to(redu_prec)
-                if owned_e is not None:
-                    cnt_mask = cnt_mask * owned_e
-                cnt = reduce_by_frame(cnt_mask)  # (nf,)
-                # broadcast cnt to (nf, 1, ..., 1) to match redu shape
-                cnt = cnt.reshape(nf, *([1] * (redu.ndim - 1)))
-            elif owned_e is not None:
-                cnt = reduce_by_frame(owned_e).reshape(nf, *([1] * (redu.ndim - 1)))
+        if vdef.intensive and count is None:
+            valid = node_validity_mask(n_node, N) if owned is None else owned
+            if mask is None:
+                count = (n_node if n_local is None else n_local).to(redu_prec)
             else:
-                cnt = n_node.to(redu_prec).reshape(nf, *([1] * (redu.ndim - 1)))
-            redu = redu / cnt.clamp_min(1)
-        model_ret[kk_redu] = redu
+                valid = valid & mask.bool()
+                count = reduce_by_frame(valid.to(redu_prec))
+            count = count.clamp_min(1)
+        values = vv.to(redu_prec)
+        keep = valid if vdef.intensive else owned
+        trailing = (1,) * (values.ndim - 1)
+        if keep is not None:
+            values = torch.where(keep.reshape((N, *trailing)), values, 0.0)
+        total = reduce_by_frame(values)
+        if vdef.intensive:
+            assert count is not None
+            total = total / count.reshape((nf, *trailing))
+        model_ret[get_reduce_name(kk)] = total
     return model_ret
 
 
@@ -737,7 +745,7 @@ def fit_output_to_model_output_graph(
     fit_output_def
         The fitting output definition.
     graph
-        the :class:`~deepmd.dpmodel.utils.neighbor_graph.NeighborGraph`. Its
+        the :class:`~deepmd.dpmodel.neighbor.graph.NeighborGraph`. Its
         ``edge_vec`` MUST be the autograd leaf for ``fit_ret`` (the force backward
         differentiates the reduced energy w.r.t. it); ``edge_index``/``edge_mask``
         define the scatter, ``n_node`` the node->frame map.
@@ -746,7 +754,7 @@ def fit_output_to_model_output_graph(
     create_graph
         Whether the backward retains a graph (training).
     mask
-        (N,) flat realness mask; used only for intensive-output reduction.
+        (N,) flat node mask for intensive reductions and atomic cell virials.
     node_capacity
         Authoritative node-axis size ``N`` = the scatter bound for the
         per-node force/atom-virial assembly. Pass the INPUT ``atype.shape[0]``
@@ -755,10 +763,11 @@ def fit_output_to_model_output_graph(
         ``fit_ret.shape[0]`` (value-equal). This makes the scatter bound the
         input node axis rather than a re-derived shape -- hardening; the actual
         CUDA out-of-bounds device-assert is prevented by the index clamp in
-        :func:`~deepmd.dpmodel.utils.neighbor_graph.derivatives.edge_force_virial`.
+        :func:`~deepmd.dpmodel.neighbor.graph.derivatives.edge_force_virial`.
     n_local
         ``(nf,)`` per-frame OWNED node counts for multi-rank ghost exclusion
-        (owned-prefix layout, :func:`~deepmd.dpmodel.model.edge_transform_output.node_ownership_mask`).
+        (owned-prefix layout, see
+        :func:`~deepmd.dpmodel.neighbor.graph.node_ownership_mask`).
         When given, every reducible per-node value is masked to zero on ghost
         rows (index ``>= n_local[frame]``) BEFORE the per-frame
         ``segment_sum`` -- each ghost atom is owned (and counted) on another
@@ -880,6 +889,7 @@ def fit_output_to_model_output_graph(
                 force_precision=force_precision if not force_graph else None,
                 topologies=geometry,
                 n_local=n_local,
+                node_mask=mask,
                 spin_leaf=spin_leaf,
             )
             # force (N, 3) -> (N, 1, 3)  [flat; caller unravels at I/O boundary]

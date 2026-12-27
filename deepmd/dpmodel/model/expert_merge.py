@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Model-level operations on a mixture of experts (MoE).
 
-An MoE descriptor or fitting (:mod:`deepmd.dpmodel.utils.expert_route`)
+An MoE descriptor or fitting (:mod:`deepmd.dpmodel.nn.expert_route`)
 declares how it merges its experts for one scenario (``merge_experts``) and
 which options of its input configure its MoE (``expert_options``). The
 functions here apply these declarations to the learned atomic models of a
@@ -27,10 +27,10 @@ from deepmd.dpmodel.atomic_model.dp_atomic_model import (
 from deepmd.dpmodel.atomic_model.linear_atomic_model import (
     LinearEnergyAtomicModel,
 )
-from deepmd.dpmodel.utils.expert_linear import (
+from deepmd.dpmodel.nn.expert_linear import (
     is_expert_parameter,
 )
-from deepmd.dpmodel.utils.expert_route import (
+from deepmd.dpmodel.nn.expert_route import (
     element_names,
 )
 
@@ -39,7 +39,7 @@ if TYPE_CHECKING:
         Sequence,
     )
 
-    from deepmd.dpmodel.utils.expert_route import (
+    from deepmd.dpmodel.nn.expert_route import (
         ExpertScenario,
     )
 

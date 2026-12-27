@@ -16,6 +16,7 @@
 #define gpuMemcpyHostToDevice cudaMemcpyHostToDevice
 #define gpuMemcpyDeviceToDevice cudaMemcpyDeviceToDevice
 #define gpuMemset cudaMemset
+#define gpuMemsetAsync cudaMemsetAsync
 
 #define GPU_MAX_NBOR_SIZE 4096
 #define DPErrcheck(res)                  \
@@ -102,6 +103,8 @@ static __inline__ __device__ double atomicAdd(double* address, double val) {
 #endif
 
 namespace deepmd {
+
+using GpuStream = cudaStream_t;
 
 inline void DPGetDeviceCount(int& gpu_num) { cudaGetDeviceCount(&gpu_num); }
 

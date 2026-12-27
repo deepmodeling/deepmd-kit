@@ -9,6 +9,9 @@ import warnings
 import dpdata
 import numpy as np
 
+from deepmd.dpmodel.stats.output import (
+    compute_stats_from_redu,
+)
 from deepmd.tf.common import j_loader as dp_j_loader
 from deepmd.tf.entrypoints.main import (
     main,
@@ -18,9 +21,6 @@ from deepmd.tf.env import (
     tf,
 )
 from deepmd.tf.utils import random as dp_random
-from deepmd.utils.out_stat import (
-    compute_stats_from_redu,
-)
 
 if GLOBAL_NP_FLOAT_PRECISION == np.float32:
     global_default_fv_hh = 1e-2

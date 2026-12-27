@@ -86,26 +86,18 @@ to `"bf16"` (compute capability 8.0 or higher) or `"fp16"` (7.0 or higher).
 
 **Default**: `1024` on CPUs; automatically sized on GPUs
 
-Inference batch size, calculated by multiplying the number of frames with the number of atoms.
-Setting this variable disables automatic growth; out-of-memory errors can still
-reduce the batch size.
+The inference batch size is the number of frames times the number of atoms per
+frame. A positive value sets the initial atom budget and disables automatic
+growth. An out-of-memory error can still reduce the batch to as few as one frame.
 
-On GPUs, automatic sizing grows successful full batches exponentially and reuses
-that atom budget across systems. An out-of-memory error halves the actual
-attempted batch size and retries the same input. Growth beyond the failed size
-is retried after two successful full batches; repeated recovery probes
-increase the interval to four, then eight batches. This short, bounded delay
-favors recovering larger batches when subsequent input needs less memory, at
-the cost of occasional OOM retries even on a steady workload. Short final
-batches neither shrink the learned budget nor trigger growth.
+On GPUs, automatic sizing grows successful full batches when memory permits.
+After an out-of-memory error, inference retries the same input at a smaller
+batch size, preferring a size that has already succeeded. Repeated failures
+increase the interval between attempts to grow again. Short final batches
+do not trigger growth.
 
-This policy applies to both `dp test` and full validation, without profiling CUDA
-allocator state on successful inference. It does not search for an exact maximum
-or guarantee the throughput-optimal batch size. Explicitly setting a positive
-`DP_INFER_BATCH_SIZE` disables growth, including these recovery probes.
-Hook-based feature extraction that retries the whole input defers recovery
-probes until a complete evaluation succeeds, so a known OOM cannot cause an
-endless restart of that input.
+This setting applies to `dp test` and full validation. Feature extraction that
+retries an entire input defers recovery probes until the evaluation succeeds.
 :::
 
 :::{envvar} DP_TEST_CHUNK_ATOMS

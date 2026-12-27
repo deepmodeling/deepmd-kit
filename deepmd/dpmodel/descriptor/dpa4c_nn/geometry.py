@@ -23,15 +23,13 @@ if TYPE_CHECKING:
         Array,
     )
 
-from deepmd.dpmodel.utils.cartesian_harmonics import (
+from deepmd.dpmodel.math.cartesian_harmonics import (
     MAX_ANGULAR_DEGREE as MAX_ANGULAR_DEGREE,
 )
-from deepmd.dpmodel.utils.cartesian_harmonics import (
+from deepmd.dpmodel.math.cartesian_harmonics import (
     build_angular_basis as build_angular_basis,
 )
-from deepmd.dpmodel.utils.cartesian_harmonics import (
-    packed_l2_to_stf as packed_l2_to_stf,
-)
+from deepmd.dpmodel.math.cartesian_harmonics import packed_l2_to_stf as packed_l2_to_stf
 
 SUPPORTED_CHANNELS = (8, 16, 32, 64, 128)
 SUPPORTED_LMAX = (2, 3, 4)
@@ -44,7 +42,7 @@ def padded_covalent_radii(type_map: Sequence[str], precision: str) -> np.ndarray
     from deepmd.dpmodel import (
         PRECISION_DICT,
     )
-    from deepmd.utils.element_radii import (
+    from deepmd.dpmodel.elements.radii import (
         covalent_radii_from_type_map,
     )
 

@@ -25,7 +25,7 @@ if INSTALLED_ARRAY_API_STRICT:
 if INSTALLED_PT_EXPT:
     import torch
 
-    from deepmd.pt_expt.utils.env import DEVICE as PT_EXPT_DEVICE
+    from deepmd.pt_expt.runtime.env import DEVICE as PT_EXPT_DEVICE
 
 if INSTALLED_PT_EXPT:
     from deepmd.pt_expt.model.model import BaseModel as PTExptBaseModel
@@ -129,11 +129,12 @@ class TestDipoleChargeModifierConsistency(unittest.TestCase):
             results["tf2"] = {key: np.asarray(value) for key, value in result.items()}
         return results
 
-    def test_energy_force_and_virial(self) -> None:
+    def test_pt_expt_jax_tf2_energy_force_and_virial(self) -> None:
         results = self._evaluate_backends()
         if len(results) < 2:
             self.skipTest("At least two dpmodel-driven backends are required")
-        reference_name, reference = next(iter(results.items()))
+        reference_name = next(iter(results))
+        reference = results.pop(reference_name)
         for backend_name, result in results.items():
             for key in ("energy", "force", "virial"):
                 np.testing.assert_allclose(

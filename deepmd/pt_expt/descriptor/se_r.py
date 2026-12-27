@@ -9,7 +9,7 @@ from deepmd.dpmodel.common import (
     cast_precision,
 )
 from deepmd.dpmodel.descriptor.se_r import DescrptSeR as DescrptSeRDP
-from deepmd.dpmodel.utils.env_mat_stat import (
+from deepmd.dpmodel.stats.env_mat import (
     merge_env_stat,
 )
 from deepmd.pt_expt.common import (
@@ -18,7 +18,7 @@ from deepmd.pt_expt.common import (
 from deepmd.pt_expt.descriptor.base_descriptor import (
     BaseDescriptor,
 )
-from deepmd.pt_expt.utils.update_sel import (
+from deepmd.pt_expt.neighbor.selection import (
     UpdateSel,
 )
 
@@ -61,7 +61,7 @@ class DescrptSeR(DescrptSeRDP):
         table_stride_2: float = 0.1,
         check_frequency: int = -1,
     ) -> None:
-        from deepmd.pt_expt.utils.tabulate import (
+        from deepmd.pt_expt.export.tabulate import (
             DPTabulate,
         )
 

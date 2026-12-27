@@ -69,7 +69,7 @@ def separable_grid(
     An inversion-projected source omits odd-parity triples by construction.
     A direct product must match the full coefficient map, including zeros.
     """
-    from deepmd.dpmodel.utils.spherical_harmonics import (
+    from deepmd.dpmodel.math.spherical_harmonics import (
         real_spherical_harmonics,
     )
 

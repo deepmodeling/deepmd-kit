@@ -158,6 +158,12 @@ if TYPE_CHECKING:
         Literal,
     )
 
+from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
+    compact_degree_kernel_layout,
+)
+from deepmd.pt_expt.kernels.so2 import (
+    value_path_supported,
+)
 from deepmd.pt_expt.kernels.triton.sezm.flash_atten import (
     _flash_bwd_block_kernel,
     _flash_bwd_kernel,
@@ -893,17 +899,17 @@ def sweep_rotate_fwd(
     if n_edge is None:
         n_edge = _saturating_edges(c_wide)
     row = (3 * lmax + 1) * cf
-    kernel_size = (lmax + 1) ** 2 + lmax**2
     n_nodes = max(n_edge // 128, 1)
 
     x = torch.randn(n_nodes, (lmax + 1) ** 2, c_wide, device=device)
     src = torch.randint(0, n_nodes, (n_edge,), device=device)
     wigner = _block_diag_wigner(n_edge, lmax, device)
-    kc = torch.randn(n_edge, kernel_size, device=device)
-    cb = torch.randn(1, c_wide, device=device)
+    layout = compact_degree_kernel_layout(lmax, 1, 1)
+    kc = torch.randn(n_edge, layout.projection_width, device=device)
+    cb = torch.randn(layout.basis_count, c_wide, device=device)
     u = torch.empty(n_focus, n_edge, row, device=device, dtype=torch.float32)
 
-    kcw, nbas, fold, kcol, knb, kbas = _kernel_layout_args(lmax, 1)
+    kcw, nbas, fold, kcol, knb, kbas = _kernel_layout_args(cb, lmax, 1, c_wide)
 
     def launch(warps: int, stages: int) -> None:
         _rotate_mix_fwd_kernel[(n_edge,)](
@@ -996,7 +1002,6 @@ def sweep_rotate_bwd(
         n_edge = _saturating_edges(c_wide)
     dim = (lmax + 1) ** 2
     row = (3 * lmax + 1) * cf
-    kernel_size = (lmax + 1) ** 2 + lmax**2
     n_nodes = max(n_edge // 128, 1)
 
     grad_u = torch.randn(n_focus, n_edge, row, device=device)
@@ -1007,8 +1012,9 @@ def sweep_rotate_bwd(
         kc = torch.randn(n_edge, lmax + 1, c_wide, device=device)
         cb = torch.randn(1, c_wide, device=device)
     else:
-        kc = torch.randn(n_edge, kernel_size * rank, device=device)
-        cb = torch.randn(rank, c_wide, device=device)
+        layout = compact_degree_kernel_layout(lmax, 1, rank)
+        kc = torch.randn(n_edge, layout.projection_width, device=device)
+        cb = torch.randn(layout.basis_count, c_wide, device=device)
 
     # The per-edge launch is reached through the same routing rule as
     # production, so a win-list entry that already covers this key would make
@@ -1036,7 +1042,7 @@ def sweep_rotate_bwd(
             else:
                 runtime[key] = value
 
-    kcw, nbas, fold, kcol, knb, kbas = _kernel_layout_args(lmax, rank)
+    kcw, nbas, fold, kcol, knb, kbas = _kernel_layout_args(cb, lmax, rank, c_wide)
 
     def launch(block_e: int, warps: int, stages: int) -> tuple[torch.Tensor, ...]:
         gxe = torch.empty(n_edge, dim, c_wide, device=device, dtype=torch.float32)
@@ -2304,16 +2310,12 @@ def collect_model_sweep_specs(
     true, skip convolutions whose bound inference route does not invoke the
     Triton value path.
     """
-    from .so2_value_path import (
-        _is_supported,
-    )
-
     specs: list[tuple[int, int, int, int, bool, int, int]] = []
     for module in model.modules():
         if not _has_so2_value_path_interface(module):
             continue
         conv: Any = module
-        if not _is_supported(conv):
+        if not value_path_supported(conv):
             continue
         if active_only:
             if getattr(conv, "_triton_value_path", None) is None:

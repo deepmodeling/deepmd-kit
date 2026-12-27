@@ -16,10 +16,14 @@ from typing_extensions import (
     Self,
 )
 
-from deepmd.dpmodel.utils.expert_route import (
+from deepmd.config.type_map import (
+    get_index_between_two_maps,
+    map_atom_exclude_types,
+)
+from deepmd.dpmodel.nn.expert_route import (
     reject_moe,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.pd.model.network.mlp import (
@@ -42,10 +46,6 @@ from deepmd.pd.utils.exclude_mask import (
 from deepmd.pd.utils.utils import (
     to_numpy_array,
     to_paddle_tensor,
-)
-from deepmd.utils.finetune import (
-    get_index_between_two_maps,
-    map_atom_exclude_types,
 )
 from deepmd.utils.path import (
     DPPath,

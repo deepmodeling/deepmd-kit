@@ -85,7 +85,7 @@ def main():
     from deepmd.pt.utils.serialization import (
         deserialize_to_file as pt_deserialize_to_file,
     )
-    from deepmd.pt_expt.utils.serialization import (
+    from deepmd.pt_expt.export.serialization import (
         deserialize_to_file as pt_expt_deserialize_to_file,
     )
 
@@ -187,9 +187,9 @@ def main():
     # ============================================================
     # attn_layer=0 disables the attention layers, making the descriptor
     # a plain two-body embedding (se_e2_a-like) that is eligible for the
-    # NeighborGraph forward path (forward_lower_graph_exportable).
+    # ordinary graph export.
     # Config mirrors DPA1_CONFIG in
-    # source/tests/pt_expt/utils/test_graph_pt2_metadata.py
+    # source/tests/pt_expt/export/test_graph_pt2_metadata.py
     graph_config = {
         "type_map": ["O", "H"],
         "descriptor": {
@@ -304,7 +304,7 @@ def main():
 
     # ---- B.5  Sanity-check: graph .pt2 vs nlist reference ----
     # Both use the SAME weights; at non-binding sel the math is equivalent.
-    # Verifies that forward_lower_graph_exportable + edge_energy_deriv match
+    # Verifies that the traced graph and its edge derivatives match
     # the nlist forward for this concrete system.
     dp_graph = DeepPot(graph_pt2_path)
 

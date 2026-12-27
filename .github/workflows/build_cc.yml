@@ -41,7 +41,7 @@ jobs:
           echo 'configure_file(source/lmp/deepmd_version.h.in "$ENV{RUNNER_TEMP}/deepmd_version.h" @ONLY)' > "$RUNNER_TEMP/version.cmake"
           cmake -P "$RUNNER_TEMP/version.cmake"
           c++ -std=c++17 -fsyntax-only -DLMPPLUGIN -DLAMMPS_VERSION_NUMBER=${{ matrix.version }} \
-            -I"$RUNNER_TEMP" -Isource/api_c/include -Isource/api_cc/include \
+            -I"$RUNNER_TEMP" -Isource/api_c/include \
             -Ilammps-headers/src -Ilammps-headers/src/STUBS -Ilammps-headers/src/EXTRA-FIX \
             source/lmp/{pair_base,pair_deepmd,pair_deepspin}.cpp
   buildcc:
@@ -126,7 +126,11 @@ jobs:
         run: |
           ccache --version
           ccache --zero-stats
-      - run: |
+      - name: Build and install the native SDK
+        run: |
+          if [[ "$DP_VARIANT" == clang ]]; then
+            export DP_VARIANT=cpu CC=clang CXX=clang++
+          fi
           source/install/build_cc.sh
         env:
           DP_VARIANT: ${{ matrix.dp_variant }}
@@ -138,20 +142,6 @@ jobs:
           CMAKE_CXX_COMPILER_LAUNCHER: ccache
           CMAKE_CUDA_COMPILER_LAUNCHER: ccache
           CMAKE_HIP_COMPILER_LAUNCHER: ccache
-        if: matrix.variant != 'clang'
-      - run: |
-          source/install/build_cc.sh
-        env:
-          DP_VARIANT: cpu
-          DOWNLOAD_TENSORFLOW: "FALSE"
-          CC: clang
-          CXX: clang++
-          CMAKE_GENERATOR: Ninja
-          CMAKE_ARGS: "-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON"
-          LAMMPS_SOURCE_ROOT: ${{ env.LAMMPS_SOURCE_DIR }}
-          CMAKE_C_COMPILER_LAUNCHER: ccache
-          CMAKE_CXX_COMPILER_LAUNCHER: ccache
-        if: matrix.variant == 'clang'
       - name: Show ccache statistics
         if: always()
         run: ccache --show-stats

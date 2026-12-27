@@ -13,19 +13,19 @@ import numpy as np
 from deepmd.dpmodel.array_api import (
     Array,
 )
-from deepmd.dpmodel.utils.exclude_mask import (
+from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
-from deepmd.dpmodel.utils.neighbor_list import (
+from deepmd.dpmodel.neighbor.neighbor_list import (
     NeighborList,
 )
-from deepmd.dpmodel.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     apply_pair_exclusion_nlist,
     build_neighbor_list,
     extend_coord_with_ghosts,
     nlist_distinguish_types,
 )
-from deepmd.dpmodel.utils.region import (
+from deepmd.dpmodel.neighbor.region import (
     normalize_coord,
 )
 
@@ -84,13 +84,21 @@ class DenseNeighborList:
         coords: np.ndarray,
         cells: np.ndarray | None,
         atom_types: np.ndarray,
+        *,
+        candidate_radius: float | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Pad the ghost atoms of the individual ASE frames to a common extent."""
-        nl.bothways = True
-        nl.self_interaction = False
+        """Pad ASE images and neighbor rows to a common extent.
+
+        A candidate radius requests every real neighbor within that radius.
+        Virtual-site expansion then performs selection and pair exclusion.
+        """
         frames = [
             self._ase_frame(
-                nl, coord, None if cells is None else cells[i], atom_types[i]
+                nl,
+                coord,
+                None if cells is None else cells[i],
+                atom_types[i],
+                candidate_radius,
             )
             for i, coord in enumerate(coords)
         ]
@@ -98,13 +106,16 @@ class DenseNeighborList:
         positions = np.zeros((*shape, 3), dtype=frames[0][0].dtype)
         types = np.full(shape, -1, dtype=atom_types.dtype)
         mappings = np.zeros(shape, dtype=np.int32)
-        for i, (pos, species, _, mapping) in enumerate(frames):
+        width = max(sum(self.sel), max(frame[2].shape[1] for frame in frames))
+        nlist = np.full((*atom_types.shape, width), -1, dtype=np.int64)
+        for i, (pos, species, neighbors, mapping) in enumerate(frames):
             n = len(pos)
             positions[i, :n] = pos
             types[i, :n] = species
             mappings[i, :n] = mapping
-        nlist = np.stack([frame[2] for frame in frames])
-        nlist = apply_pair_exclusion_nlist(nlist, types, self.pair_excl)
+            nlist[i, :, : neighbors.shape[1]] = neighbors
+        if candidate_radius is None:
+            nlist = apply_pair_exclusion_nlist(nlist, types, self.pair_excl)
         return positions, types, nlist, mappings
 
     def _ase_frame(
@@ -113,6 +124,7 @@ class DenseNeighborList:
         positions: np.ndarray,
         cell: np.ndarray | None,
         atype: np.ndarray,
+        candidate_radius: float | None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Map out-of-cell neighbors to explicit periodic images."""
         sel = self.sel
@@ -122,7 +134,35 @@ class DenseNeighborList:
         cell_3x3 = (
             np.zeros((3, 3), dtype=np.float64) if cell is None else cell.reshape(3, 3)
         )
-        nl.update(np.repeat(cell is not None, 3), cell_3x3, positions)
+        pbc = np.repeat(cell is not None, 3)
+        # ASE permits each endpoint to move by one skin before rebuilding.
+        # A scalar cutoff bounds the pair distance directly, whereas ASE
+        # adds the two radii for per-atom cutoffs. Its search uses strict <.
+        rcut = self.rcut if candidate_radius is None else candidate_radius
+        radius = np.nextafter(rcut + 2 * nl.skin, np.inf)
+        if np.isscalar(nl.cutoffs):
+            covers_model = nl.cutoffs >= radius
+        else:
+            covers_model = len(nl.cutoffs) == natoms and np.all(
+                nl.cutoffs >= radius / 2
+            )
+        # ASE update checks cell and displacement only, and assumes a
+        # nonempty set of atoms with the same shape as the cached positions.
+        if (
+            not nl.bothways
+            or nl.self_interaction
+            or not nl.nupdates
+            or not natoms
+            or nl.positions.shape != positions.shape
+            or not covers_model
+        ):
+            nl.bothways = True
+            nl.self_interaction = False
+            if not covers_model:
+                nl.cutoffs = radius
+            nl.build(pbc, cell_3x3, positions)
+        else:
+            nl.update(pbc, cell_3x3, positions)
         first_neigh = nl.first_neigh
         pair_second = nl.pair_second
         offset_vec = nl.offset_vec
@@ -149,7 +189,6 @@ class DenseNeighborList:
         ghost_remap[out_mask] = np.arange(nloc, nloc + nghost, dtype=np.int64)
 
         # Build nlist: vectorized CSR-to-dense conversion
-        rcut = self.rcut
         counts = np.diff(first_neigh)
         max_nn = int(counts.max()) if counts.size > 0 else 0
 
@@ -169,8 +208,13 @@ class DenseNeighborList:
             neigh_coords - positions[:, None, :], axis=-1
         )  # (nloc, max_nn)
 
-        # Mask invalid and out-of-range, sort by distance
+        # Virtual atoms cannot occupy a slot before distance truncation.
+        valid &= atype[:, None] >= 0
+        valid &= extended_atype[lookup] >= 0
         valid &= dists <= rcut
+        if candidate_radius is not None:
+            dense_idx[~valid] = -1
+            return extended_coord, extended_atype, dense_idx, mapping
         dists = np.where(valid, dists, np.inf)
         order = np.argsort(dists, axis=-1)
         sorted_idx = np.take_along_axis(dense_idx, order, axis=-1)

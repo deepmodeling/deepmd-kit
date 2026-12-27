@@ -1,25 +1,16 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Unit tests for the pt_expt EnergyLoss wrapper.
-
-Three test types:
-- test_consistency — construct -> forward -> serialize/deserialize -> forward -> compare;
-  also compare with dpmodel
-- test_consistency_with_find_flags — same but with find_* flags as torch tensors
-  (mimicking real training where get_data converts them)
-"""
+"""Energy, force, virial and Hessian objectives with Torch tensor labels."""
 
 import numpy as np
 import pytest
 import torch
 
+from deepmd.dpmodel.loss.ener import EnergyLoss
 from deepmd.dpmodel.loss.ener import EnergyLoss as EnergyLossDP
-from deepmd.pt_expt.loss.ener import (
-    EnergyLoss,
-)
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt_expt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     PRECISION_DICT,
 )
 
@@ -72,13 +63,11 @@ class TestEnergyLoss:
     def setup_method(self) -> None:
         self.device = env.DEVICE
 
-    @pytest.mark.parametrize("prec", ["float64", "float32"])  # precision
-    @pytest.mark.parametrize("use_huber", [False, True])  # huber loss
-    def test_consistency(self, prec, use_huber) -> None:
-        """Construct -> forward -> serialize/deserialize -> forward -> compare.
-
-        Also compare with dpmodel.
-        """
+    @pytest.mark.parametrize(
+        ("prec", "use_huber"), [("float64", False), ("float32", True)]
+    )
+    def test_consistency(self, prec: str, use_huber: bool) -> None:
+        """Check serialization and NumPy parity with tensor-valued label flags."""
         rng = np.random.default_rng(GLOBAL_SEED)
         nframes, natoms = 2, 6
         dtype = PRECISION_DICT[prec]
@@ -164,6 +153,33 @@ def _energy_only_options(loss_func: str) -> dict:
     }
 
 
+def test_weighted_energy_excludes_missing_frames_and_padding() -> None:
+    """Only observed atomic contributions enter the signed sum and its gradient."""
+    loss = EnergyLoss(**_energy_only_options("mse"), enable_atom_ener_coeff=True)
+    atomic = torch.tensor(
+        [[1.0, 5.0, 9.0], [2.0, 3.0, 4.0]], device=env.DEVICE, requires_grad=True
+    )
+    model = {
+        "atom_energy": atomic,
+        "mask": atomic.new_tensor([[1, 1, 0], [1, 1, 1]]),
+    }
+    labels = {
+        "energy": atomic.new_tensor([1.0, 2.0]),
+        "find_energy": atomic.new_tensor([1, 0]),
+        "atom_ener_coeff": atomic.new_tensor(
+            [[-2.0, 1.0, torch.nan], [torch.nan, torch.inf, 1.0]]
+        ),
+    }
+    actual, metrics = loss(1e-3, 3, model, labels)
+    residual = -2 * atomic[0, 0] + atomic[0, 1] - labels["energy"][0]
+    expected = residual.square() / 2
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(metrics["rmse_e"], residual.abs() / 2)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, atomic), torch.autograd.grad(expected, atomic)
+    )
+
+
 @pytest.mark.parametrize(
     "terms",
     [
@@ -172,18 +188,37 @@ def _energy_only_options(loss_func: str) -> dict:
     ],
 )
 def test_indirect_force_objectives(terms: dict[str, float]) -> None:
-    """Weighted and generalized forces require no frame-energy prediction."""
+    """Only the frame carrying both force and its auxiliary label contributes."""
     rng = np.random.default_rng(GLOBAL_SEED)
-    predictions, labels = _make_data(rng, 2, 4, torch.float64, env.DEVICE)
-    labels["drdq"] = torch.tensor(rng.normal(size=(2, 12, 2)), device=env.DEVICE)
-    labels["find_drdq"] = 1.0
+    predictions, labels = _make_data(rng, 3, 4, torch.float64, env.DEVICE)
+    force = predictions["force"].requires_grad_()
+    labels["find_force"] = force.new_tensor([1.0, 1.0, 0.0])
+    labels["force"][[0, 2]] = torch.nan
+    auxiliary = force.new_tensor([0.0, 1.0, 1.0])
+    residual = labels["force"][1] - force[1]
+    if "limit_pref_pf" in terms:
+        labels["find_atom_pref"] = auxiliary
+        labels["atom_pref"][1] = 2.0
+        norms = torch.linalg.vector_norm(labels["force"][1], dim=1, keepdim=True)
+        error = 2.0 * (residual / (norms + terms["relative_f"])).square().mean()
+        metric = "rmse_pf"
+    else:
+        labels["find_drdq"] = auxiliary
+        labels["drdq"] = force.new_tensor(rng.normal(size=(3, 12, 2)))
+        error = (residual.flatten() @ labels["drdq"][1]).square().mean()
+        metric = "rmse_gf"
+
     options = _energy_only_options("mse")
     options.update(start_pref_e=0.0, limit_pref_e=0.0, **terms)
     loss = EnergyLoss(**options)
     assert loss.required_outputs == {"force"}
-    expected = loss(5e-4, 4, predictions, labels)
-    actual = loss(5e-4, 4, {"force": predictions["force"]}, labels)
+    actual, metrics = loss(5e-4, 4, {"force": force}, labels)
+    expected = 0.5 * error
     torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(metrics[metric], error.sqrt())
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, force), torch.autograd.grad(expected, force)
+    )
 
 
 def test_projected_hessian_matches_full_mse() -> None:

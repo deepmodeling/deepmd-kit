@@ -4,30 +4,30 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from deepmd.dpmodel.utils.network import LayerNorm as DPLayerNorm
+from deepmd.dpmodel.nn.network import LayerNorm as DPLayerNorm
 from deepmd.pt.model.network.init import (
     normal_,
     ones_,
     zeros_,
 )
-from deepmd.pt.utils import (
-    env,
-)
-from deepmd.pt.utils.env import (
-    DEFAULT_PRECISION,
-    PRECISION_DICT,
-)
 from deepmd.pt.utils.utils import (
     get_generator,
     to_numpy_array,
+)
+from deepmd.pt_expt.runtime import (
+    env,
+)
+from deepmd.pt_expt.runtime.env import (
+    DEFAULT_PRECISION,
+    PRECISION_DICT,
+)
+from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
 )
 
-device = env.DEVICE
-
 
 def empty_t(shape: tuple[int, ...], precision: torch.dtype) -> torch.Tensor:
-    return torch.empty(shape, dtype=precision, device=device)
+    return torch.empty(shape, dtype=precision, device=env.DEVICE)
 
 
 class LayerNorm(nn.Module):

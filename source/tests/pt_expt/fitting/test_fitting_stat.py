@@ -13,6 +13,9 @@ from pathlib import (
 import numpy as np
 import torch
 
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
@@ -25,17 +28,14 @@ from deepmd.pt_expt.entrypoints.main import (
 from deepmd.pt_expt.fitting import (
     EnergyFittingNet,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt_expt.utils.multi_task import (
+from deepmd.pt_expt.train.multi_task import (
     preprocess_shared_params,
 )
 from deepmd.utils.argcheck import (
     normalize,
-)
-from deepmd.utils.compat import (
-    update_deepmd_input,
 )
 
 

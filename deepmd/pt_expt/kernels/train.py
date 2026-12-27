@@ -14,17 +14,18 @@ from typing import (
     Any,
     NamedTuple,
 )
+from weakref import (
+    WeakKeyDictionary,
+)
 
 import torch
 
-import deepmd.pt.cxx_op  # noqa: F401
-from deepmd.pt_expt.utils.amp import (
-    amp_device_error,
-    resolve_amp_mode,
+from deepmd.config.charge_state import (
+    CHARGE_OFFSET,
 )
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         NeighborGraph,
     )
 
@@ -37,20 +38,30 @@ class Head(IntEnum):
     DESCRIPTOR = 2
 
 
-def supports_invariant_head(fitting: Any) -> bool:
-    """Match a shared scalar network without residual time scaling."""
+def supports_invariant_head(fitting: Any, *, gated: bool = False) -> bool:
+    """Match a shared residual MLP or a SwiGLU fitting network."""
     if not (
         fitting.mixed_types
         and fitting.precision == "float32"
-        and fitting.activation_function in ("tanh", "silu")
         and not fitting.numb_fparam
         and not fitting.numb_aparam
-        and not fitting.resnet_dt
-        and not fitting.exclude_types
         and not fitting.eval_return_middle_output
     ):
         return False
-    layers = fitting.nets[()].layers
+    net = fitting.nets[()]
+    if gated:
+        return (
+            fitting.activation_function == "silu"
+            and net.experts is None
+            and net.out_dim == 1
+        )
+    if (
+        fitting.activation_function not in ("tanh", "silu")
+        or fitting.resnet_dt
+        or fitting.exclude_types
+    ):
+        return False
+    layers = net.layers
     for layer in layers:
         hidden = layer is not layers[-1]
         if (
@@ -149,22 +160,49 @@ class Layout:
             self.dependencies.append((len(self.weights), derivatives))
         self.weights.append(tensor)
 
-    def invariant_head(self, fitting: Any) -> None:
-        """Bind a standard scalar or multichannel network in layer order."""
+    def charge_spin_lookup(self, embedding: Any) -> None:
+        """Bind the charge and multiplicity tables in lookup order."""
+        self.integer(CHARGE_OFFSET)
+        self.weight(embedding.charge_embedding.adam_type_embedding)
+        self.weight(embedding.spin_embedding.adam_type_embedding)
+
+    def invariant_head(self, fitting: Any, *, gated: bool = False) -> None:
+        """Bind the case encoder and each projection in evaluation order."""
         if self.outputs.head == Head.DESCRIPTOR:
             return
-        layers = fitting.nets[()].layers
-        self.integer(len(layers) - 1)
+        net = fitting.nets[()]
+        layers = (*net.hidden_layers, net.output_layer) if gated else net.layers
+        film = net.case_film if gated else None
+        depth = len(layers) - 1
+        self.integer(depth)
         self.integer(fitting.dim_case_embd)
-        self.integer(fitting.activation_function == "tanh")
+        if not gated:
+            self.integer(fitting.activation_function == "tanh")
         if fitting.dim_case_embd:
             self.weight(fitting.case_embd)
-        for layer in layers:
-            self.weight(layer.w)
+            if gated:
+                self.integer(film is not None)
+        if film is not None:
+            self.weight(film.case_layer1.w)
+            self.weight(film.case_layer2.w)
+            self.weight(film.adam_case_film_scale_strength_log)
+            # Only a shift followed by a nonlinearity affects physical
+            # derivatives. All layers share one shift-strength parameter.
             self.weight(
-                layer.b,
-                derivatives=Derivative.NONE if layer is layers[-1] else Derivative.ALL,
+                film.adam_case_film_shift_strength_log,
+                derivatives=Derivative.ALL if depth else Derivative.NONE,
             )
+        if gated:
+            self.integer(net.output_layer.b is not None)
+        for index, layer in enumerate(layers):
+            if film is not None:
+                self.weight(film.projectors[index])
+            self.weight(layer.w)
+            if layer.b is not None:
+                self.weight(
+                    layer.b,
+                    derivatives=Derivative.NONE if index == depth else Derivative.ALL,
+                )
 
     def buffer(self, tensor: torch.Tensor) -> None:
         self.buffers.append(tensor.contiguous())
@@ -233,8 +271,8 @@ def _long_range_vjp(
     seeds: tuple[torch.Tensor | None, ...],
 ) -> tuple[torch.Tensor | None, ...]:
     """Contract the selected partial derivatives without traversing DDP hooks."""
-    from deepmd.pt_expt.train.compiled import (
-        region_grad,
+    from torch._functorch import (
+        config,
     )
 
     pairs = [
@@ -246,11 +284,33 @@ def _long_range_vjp(
     if not pairs or not inputs:
         return (None,) * len(leaves)
     outputs, gradients = zip(*pairs, strict=True)
-    result = iter(region_grad(outputs, inputs, gradients))
+    # AOTAutograd also checks buffer donation during a retained backward.
+    with config.patch(donated_buffer=False):
+        result = iter(
+            torch.autograd.grad(
+                outputs,
+                inputs,
+                gradients,
+                allow_unused=True,
+                retain_graph=torch._C._autograd._get_current_graph_task_keep_graph(),
+            )
+        )
     return tuple(next(result) if leaf is not None else None for leaf in leaves)
 
 
-class _TrainingStep(torch.autograd.Function):
+_recordings: WeakKeyDictionary[torch.nn.Module, Any] = WeakKeyDictionary()
+
+
+def readout_recording(module: torch.nn.Module) -> Any:
+    """Keep graph storage out of model state and release it with the module."""
+    recording = _recordings.get(module)
+    if recording is None:
+        recording = torch.classes.deepmd_train.ReadoutReplay()
+        _recordings[module] = recording
+    return recording
+
+
+class TrainingStep(torch.autograd.Function):
     """Own one batch's saved tensors and the optional external derivative graph."""
 
     @staticmethod
@@ -453,7 +513,7 @@ class _TrainingStep(torch.autograd.Function):
         )
 
 
-def _batch(
+def bind_batch(
     learned: Any,
     graph: NeighborGraph,
     atype: torch.Tensor,
@@ -472,7 +532,7 @@ def _batch(
         atype.long().contiguous(),
         graph.n_node.long().contiguous(),
         None if graph.n_local is None else graph.n_local.long().contiguous(),
-        graph.global_count.long().contiguous(),
+        None if graph.n_global is None else graph.n_global.long().contiguous(),
         vector.new_empty(0, dtype=torch.float32)
         if condition is None
         else condition.float().contiguous(),
@@ -490,115 +550,3 @@ def _batch(
         graph.edge_index.long().contiguous(),
         graph.edge_mask.bool().contiguous(),
     )
-
-
-def evaluate(
-    model: Any,
-    parts: tuple[Any, Any],
-    engine: Any,
-    graph: NeighborGraph,
-    atype: torch.Tensor,
-    *,
-    charge_spin: torch.Tensor | None,
-    fparam: torch.Tensor | None,
-    aparam: torch.Tensor | None,
-    topologies: dict | None,
-    spin: torch.Tensor | None,
-    request: frozenset[str] | None = None,
-    head: Head = Head.ENERGY,
-    compute_virial: bool = True,
-) -> dict[str, torch.Tensor]:
-    """Apply a resolved graph plan to the task's current parameters and statistics."""
-    atomic = model.atomic_model
-    learned, pair = parts
-    d, fitting = learned.descriptor, learned.fitting_net
-    dtype = resolve_amp_mode(d)
-    if dtype is not None and (error := amp_device_error(dtype, graph.edge_vec.device)):
-        raise RuntimeError(error)
-    energy = head == Head.ENERGY
-    name = fitting.var_name
-    outputs = Outputs(
-        head,
-        request is None or f"atom_{name}" in request,
-        request is None or name in request,
-        Derivative.select(
-            energy and (request is None or "force" in request),
-            energy and compute_virial and (request is None or "virial" in request),
-            spin is not None and (request is None or "force_mag" in request),
-        ),
-        learned.requires_l1(),
-    )
-    references = d.ntypes if energy and fitting.needs_vacuum_descriptor() else 0
-    inputs = _batch(learned, graph, atype, charge_spin, references)
-    if spin is None:
-        layout = engine.Layout(d, fitting, dtype, inputs, outputs)
-    else:
-        moments = spin.detach().reshape(atype.numel(), 3).float()
-        if references:
-            moments = torch.cat((moments, learned.vacuum_spin.to(moments)))
-        layout = engine.Layout(d, fitting, dtype, inputs, outputs, spin=moments)
-    terms = None
-    if head != Head.DESCRIPTOR:
-        terms = Terms(
-            fitting.bias_atom_e.double().contiguous(),
-            learned.out_bias[0].double().contiguous(),
-            None if energy else learned.out_std[0].double().contiguous(),
-            None if learned is atomic else atomic.out_bias[0].double().contiguous(),
-            None if pair is None else pair.pair_table,
-            energy or fitting.distinguish_types,
-            not energy and fitting.intensive,
-        )
-    long_range = None
-    if learned.has_long_range():
-        from deepmd.pt_expt.train.long_range import (
-            prepare_long_range,
-        )
-
-        long_range = prepare_long_range(
-            learned,
-            graph,
-            inputs.types[: atype.shape[0]],
-            inputs.weight.bool(),
-            charge_spin,
-            fparam,
-            aparam,
-            topologies,
-            force=bool(outputs.derivatives & Derivative.FORCE),
-            virial=bool(outputs.derivatives & Derivative.VIRIAL),
-        )
-    values, total, force, virial, force_mag = _TrainingStep.apply(
-        engine.ops,
-        inputs,
-        terms,
-        layout,
-        long_range,
-        *layout.weights,
-        *(long_range.parameters if long_range is not None else ()),
-    )
-    if head == Head.DESCRIPTOR:
-        from deepmd.pt_expt.train.property import (
-            evaluate_property,
-        )
-
-        return evaluate_property(
-            learned,
-            values,
-            graph,
-            inputs.types,
-            inputs.weight.bool(),
-            fparam,
-            aparam,
-            request=request,
-        )
-    result = {"mask": inputs.weight.int()}
-    if values is not None:
-        result[name] = values
-    if total is not None:
-        result[f"{name}_redu"] = total
-    if force is not None:
-        result["energy_derv_r"] = force.to(graph.edge_vec.dtype)[:, None, :]
-    if virial is not None:
-        result["energy_derv_c_redu"] = virial.to(graph.edge_vec.dtype)[:, None, :]
-    if force_mag is not None:
-        result["energy_derv_r_mag"] = force_mag.to(spin.dtype)[:, None, :]
-    return result

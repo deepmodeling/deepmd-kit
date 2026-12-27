@@ -3,9 +3,6 @@
 
 import logging
 import math
-from functools import (
-    partial,
-)
 from pathlib import (
     Path,
 )
@@ -38,8 +35,10 @@ from deepmd.infer import (
     DeepPot,
 )
 from deepmd.infer.deep_eval import (
-    freeze_single_artifact,
-    warn_unfrozen_checkpoint,
+    load_single_model,
+)
+from deepmd.pretrained.registry import (
+    resolve_model_source,
 )
 
 if TYPE_CHECKING:
@@ -54,46 +53,16 @@ if TYPE_CHECKING:
         NeighborList,
     )
 
-    from deepmd.infer.deep_eval import (
-        DeepEvalBackend,
-    )
-
 __all__ = ["DP", "SpinFilter"]
 
 log = logging.getLogger(__name__)
 
 
-def _checkpoint_freezer(
-    evaluator: "DeepEvalBackend", head: str | None, *, freeze_requested: bool
-) -> "Callable[..., list[str]] | None":
-    """Select an exporter for the loaded checkpoint's model and head."""
-    from deepmd.pt.infer.deep_eval import DeepEval as PTDeepEval
-    from deepmd.pt.model.model.sezm_model import (
-        SeZMModel,
-    )
-    from deepmd.pt_expt.infer.deep_eval import DeepEval as PTExptDeepEval
-
-    if isinstance(evaluator, PTDeepEval) and isinstance(
-        evaluator.get_model(), SeZMModel
-    ):
-        from deepmd.pt.entrypoints.freeze_pt2 import (
-            export_sezm_to_pt2,
-        )
-
-        return partial(
-            export_sezm_to_pt2,
-            head=head if evaluator.multi_task else None,
-            with_comm=False,
-        )
-    if isinstance(evaluator, PTExptDeepEval):
-        return evaluator.graph_freezer(freeze_requested)
-    return None
-
-
 class DP(Calculator):
     """Implementation of ASE deepmd calculator.
 
-    Implemented properties are `energy`, `forces` and `stress`
+    The calculator accepts fully periodic or non-periodic structures.
+    Stress is available only for fully periodic structures.
 
     Parameters
     ----------
@@ -111,11 +80,13 @@ class DP(Calculator):
     nlist_backend : str, optional
         Neighbor search for models using the extended-coordinate input schema.
         The default ``"auto"`` selects an available accelerated search.
+        PT SeZM/DPA4 checkpoints also accept ``"vesin"`` and ``"nv"`` here
+        to select the graph search, or ``"native"`` for uncached search.
     neighbor_graph_method : str, optional
         Graph search for PT-expt graph models or PT SeZM/DPA4, by default
         ``"auto"``. Single-frame CUDA inference prefers Vesin. PT-expt graph
         models also accept ``"dense"``, ``"ase"``, ``"cell"``, ``"vesin"``,
-        and ``"nv"``; SeZM edge-vector inputs accept ``"vesin"`` and ``"nv"``.
+        and ``"nv"``. PT SeZM checkpoints accept ``"vesin"`` and ``"nv"``.
     neighbor_skin : float, optional
         Vesin candidate-search skin in angstrom, by default 1.0. Set to zero
         to rebuild candidates every step. All searches still use the model's
@@ -124,10 +95,10 @@ class DP(Calculator):
     freeze : bool, optional
         Export an eligible ``.pt`` checkpoint to ``.pt2`` for inference,
         by default False.
-        Supports PT DPA4/SeZM and graph-eligible PT-expt models. Each call
-        retains a private artifact for its evaluator's lifetime and atomically
-        publishes a copy as ``<checkpoint-stem>-ase_single.pt2`` beside the
-        checkpoint. Concurrent processes retain their own selected model heads;
+        Supports portable PT DPA4/SeZM energy models and graph-eligible PT-expt
+        models. Each call retains a private artifact for its evaluator's lifetime and
+        atomically publishes a copy as ``<checkpoint-stem>-ase_single.pt2`` beside
+        the checkpoint. Concurrent processes retain their own selected model heads;
         the last publication replaces the shared copy. Export uses the
         backend's freeze-time kernel policy and omits the
         multi-rank communication artifact. DPA4C models are also compressed
@@ -187,44 +158,41 @@ class DP(Calculator):
             raise ValueError(
                 f"neighbor_skin must be finite and non-negative, got {neighbor_skin}"
             )
-        model_path = Path(model).resolve()
-        self.dp = DeepPot(
-            str(model_path),
-            auto_batch_size=False,
-            neighbor_list=neighbor_list,
-            head=head,
-            nlist_backend=nlist_backend,
-            neighbor_graph_method=neighbor_graph_method,
-            neighbor_skin=neighbor_skin,
-        )
-        freezer = (
-            _checkpoint_freezer(self.dp.deep_eval, head, freeze_requested=freeze)
-            if model_path.suffix == ".pt"
-            else None
-        )
-        if freezer is not None and freeze:
-            output = model_path.with_name(f"{model_path.stem}-ase_single.pt2")
-            # Release the eager model before the exporter constructs its model.
-            self.dp.close()
-            del self.dp
-            log.info("Freezing ASE checkpoint %s to %s", model_path, output)
-            self.dp = freeze_single_artifact(
-                str(model_path),
-                freezer,
-                lambda path: DeepPot(
-                    path,
-                    auto_batch_size=False,
-                    neighbor_list=neighbor_list,
-                    nlist_backend=nlist_backend,
-                    neighbor_graph_method=neighbor_graph_method,
-                    neighbor_skin=neighbor_skin,
-                ),
-                owner=lambda dp: dp.deep_eval,
-                publish_path=output,
-                prefix=f".{model_path.stem}-ase-",
+        model_path = str(Path(resolve_model_source(str(model))).resolve())
+
+        def load(path: str, **options: Any) -> DeepPot:
+            backend = nlist_backend
+            method = neighbor_graph_method
+            skin = neighbor_skin
+            # Only PT SeZM checkpoints accept nlist_backend for a graph.
+            # Their single-domain export uses the PT-expt graph interface.
+            if path != model_path and backend != "auto":
+                if backend == "native":
+                    skin = 0.0
+                else:
+                    method = backend
+                backend = "auto"
+            return DeepPot(
+                path,
+                auto_batch_size=False,
+                neighbor_list=neighbor_list,
+                nlist_backend=backend,
+                neighbor_graph_method=method,
+                neighbor_skin=skin,
+                **options,
             )
-        elif freezer is not None:
-            warn_unfrozen_checkpoint(log, "ASE", "DP(..., freeze=True)")
+
+        self.dp = load_single_model(
+            model_path,
+            load,
+            lambda dp: dp.deep_eval.graph_freezer(freeze),
+            head=head,
+            freeze=freeze,
+            interface="ASE",
+            hint="DP(..., freeze=True)",
+            logger=log,
+            owner=lambda dp: dp.deep_eval,
+        )
         if self.dp.has_spin:
             self.implemented_properties = [
                 *self.implemented_properties,
@@ -246,6 +214,12 @@ class DP(Calculator):
         self._cached_numbers: np.ndarray | None = None
         self._cached_types: np.ndarray | None = None
         self._cached_type_dict: dict[str, int] = {}
+        self._cache_virial = False
+
+    def reset(self) -> None:
+        """Clear the results and the observed lattice derivative requirement."""
+        super().reset()
+        self._cache_virial = False
 
     def check_state(self, atoms: "Atoms", tol: float = 1e-15) -> list[str]:
         """Compare the physical inputs, including frame and atomic parameters."""
@@ -340,16 +314,23 @@ class DP(Calculator):
         atoms : Optional[Atoms], optional
             atoms object to run the calculation on, by default None
         properties : list[str], optional
-            unused, only for function signature compatibility,
-            by default ["energy", "forces", "stress"]
+            Request stress or virial to include the lattice derivative.
+            Energy and forces are cached together for each configuration.
         system_changes : list[str], optional
             unused, only for function signature compatibility, by default all_changes
         """
+        pbc = (self.atoms if atoms is None else atoms).pbc
+        periodic_axes = np.count_nonzero(pbc)
+        if periodic_axes not in (0, 3):
+            raise ValueError(
+                "The ASE calculator requires a fully periodic or non-periodic "
+                f"structure, got pbc={pbc.tolist()}."
+            )
         if atoms is not None:
             self._store_atoms(atoms)
 
         coord = self.atoms.positions.reshape(1, -1)
-        if not self.atoms.pbc.any():
+        if not periodic_axes:
             self._cell = None
         elif self._cell is None or not np.array_equal(self._cell, self.atoms.cell):
             self._inverse_volume = 1.0 / self.atoms.get_volume()
@@ -383,6 +364,12 @@ class DP(Calculator):
                     "Set one three-component initial magnetic moment per atom."
                 )
             spin_inputs["spin"] = moments[None, ...]
+        # Some optimizers ask for forces and then stress at the very same
+        # geometry. Include the observed derivative in subsequent evaluations
+        # so the pair of requests shares one model call and one replay layout.
+        lattice = "stress" in properties or "virial" in properties
+        if lattice and not system_changes and "forces" in self.results:
+            self._cache_virial = True
         outputs = self.dp.eval(
             coords=coord,
             cells=cell,
@@ -390,6 +377,7 @@ class DP(Calculator):
             fparam=fparam,
             aparam=aparam,
             charge_spin=charge_spin,
+            _request_virial=lattice or self._cache_virial,
             # Replacing either snapshot establishes a new input version.
             _input_versions=(atype, cell),
             **spin_inputs,
@@ -403,6 +391,10 @@ class DP(Calculator):
         # see https://gitlab.com/ase/ase/-/merge_requests/2485
         self.results["free_energy"] = e[0][0]
         self.results["forces"] = f[0]
+        self.results.pop("stress", None)
+        if v is None:
+            self.results.pop("virial", None)
+            return
         virial = v[0].reshape(3, 3)
         self.results["virial"] = virial
 

@@ -26,53 +26,39 @@ Do not call a DPA4 `.pt2` archive a compressed model: DPA4 does not support
 
 ## DPA4/SeZM deployment
 
-Before export, read
-`../../deepmd-python-inference/references/dpa4-freeze-policy.md` and explicitly
-choose the freeze-time inference environment. Then freeze a DPA4/SeZM checkpoint
-with the standard PyTorch command:
+Choose the [inference settings](../../deepmd-python-inference/references/dpa4-freeze-policy.md)
+before export. For a PyTorch Exportable checkpoint, including a native-spin
+or bridged energy model, run
 
 ```bash
-dp --pt freeze -c model.ckpt.pt -o frozen_model
+dp --pt-expt freeze -c model.ckpt.pt -o frozen_model.pt2
 ```
 
-The backend detects DPA4/SeZM and writes `frozen_model.pt2`. Validate the archive
-in the actual target environment. For a multi-task checkpoint, select the head
-during export:
-
-```bash
-dp --pt freeze -c model.ckpt.pt -o frozen_model --head SELECTED_BRANCH
-```
+For a single-precision PyTorch DPA4/SeZM energy checkpoint without spin or
+zone bridging, use `dp --pt freeze` with the same arguments. Both commands
+export a PyTorch Exportable graph for the target device. For a multi-task
+checkpoint, add `--head SELECTED_BRANCH`. Keep the default communication
+settings for multi-rank runs.
 
 Create and consume the archive on the same target physical compute node and
 allocation: inspect the native checkpoint -> freeze `.pt2` -> `run 0` -> bounded
 MD -> production. Do not freeze in job or node A and move the archive to B unless
 portability has been independently validated for that exact device and toolchain.
 
-Two DPA4 `.pt2` export contracts exist. `dp --pt freeze` uses the DPA4-specific
-`edge_vec` ABI. `dp --pt-expt freeze --lower-kind graph` uses the NeighborGraph
-ABI. They share a suffix but are not interchangeable contracts, and a `.pt2`
-suffix alone does not prove multi-rank support. A multi-rank archive must report
-`has_comm_artifact=true` and contain
-`model/data/deepmd/forward_lower_with_comm.pt2`.
-
 ## DPA4C deployment
 
-DPA4C uses the PyTorch Exportable backend. Choose the inference policy before
-export because `DP_CUDA_INFER`, `DP_TF32_INFER`, and `DP_AMP_INFER` are captured
-in the exported archive. A conservative accelerated policy for molecular
-dynamics is:
+DPA4C uses PyTorch Exportable. CUDA export automatically selects level 2
+acceleration. Choose the precision settings before export.
 
 ```bash
-export DP_CUDA_INFER=1
 export DP_TF32_INFER=0
 export DP_AMP_INFER=0
 dp --pt-expt freeze -c model.ckpt.pt -o frozen_model --lower-kind graph
 dp --pt-expt compress -i frozen_model.pt2 -o compressed_model.pt2
 ```
 
-A compressed DPA4C archive needs `DP_CUDA_INFER` of at least `1` to use the
-fused path. Higher precision-policy settings require task-specific accuracy and
-stability validation before molecular-dynamics production.
+Validate the accuracy and stability of reduced-precision settings before
+production molecular dynamics.
 
 Create and consume DPA4C archives on the same target physical compute node and
 allocation: inspect the native checkpoint -> freeze `.pt2` -> compress `.pt2`
@@ -91,15 +77,9 @@ pair_style      deepmd frozen_model.pt2
 pair_coeff      * * O H
 ```
 
-`atom_modify map yes` must appear before `read_data` for the documented DPA4
-route. Ordinary DPA4 energy models use `pair_style deepmd`; spin models may
-require a different documented route and must not be treated as ordinary energy
-models without inspection.
-
-Single-rank DPA4 execution is covered for supported `edge_vec`, graph, and
-dense/nlist archives. Multi-rank execution is supported only when the archive
-contains the with-communication artifact required by its ABI; fail closed when
-that metadata or nested artifact is absent.
+Set `atom_modify map yes` before `read_data`. Use `pair_style deepmd` for
+ordinary energy models. For native-spin DPA4 or DPA4C models, use
+`units metal`, `atom_style spin` and `pair_style dpa4spin`.
 
 ## Atom-type mapping
 
@@ -151,8 +131,7 @@ workflows.
 1. Confirm the model loads without format or backend errors.
 1. Keep DPA4/DPA4C export, `run 0`, canary, and production on the same target
    physical compute node and allocation unless artifact portability is proven.
-1. For multi-rank execution, verify the archive's communication metadata and
-   nested with-comm artifact before launching MPI.
+1. For multi-rank execution, validate `run 0` with the intended MPI rank count.
 1. Stage `run 0` -> short NVE when physically appropriate -> short requested
    ensemble -> production; do not jump from a successful load to a long run.
 1. Require finite thermodynamics, stable atom count, and no mapping, box, or

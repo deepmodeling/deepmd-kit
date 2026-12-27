@@ -15,7 +15,7 @@ from deepmd.dpmodel.fitting import (
 from deepmd.dpmodel.model.ener_model import (
     EnergyModel,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     frame_id_from_n_node,
 )
 
@@ -61,7 +61,7 @@ def test_forward_common_atomic_graph_ragged():
     from deepmd.dpmodel.fitting import (
         InvarFitting,
     )
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         NeighborGraph,
     )
 
@@ -81,14 +81,15 @@ def test_forward_common_atomic_graph_ragged():
     assert np.all(np.isfinite(out["energy"]))
 
 
-def test_compact_nodes_recounts_frames_and_renumbers_edges():
+def test_compact_nodes_recounts_frames_and_renumbers_edges() -> None:
     """A padded graph compacts onto its real nodes, frame blocks intact.
 
     Two frames padded to a width of four: frame 0 holds three real atoms and
     frame 1 holds two, so the flat axis carries phantoms at 3, 6 and 7.
     """
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         NeighborGraph,
+        attach_edge_csr,
         compact_nodes,
         expand_node_values,
     )
@@ -100,6 +101,7 @@ def test_compact_nodes_recounts_frames_and_renumbers_edges():
         edge_vec=np.arange(9, dtype=np.float64).reshape(3, 3),
         edge_mask=np.ones(3, dtype=bool),
     )
+    graph = attach_edge_csr(graph, len(node_mask), destination_sorted=True)
     compacted, keep_index = compact_nodes(graph, node_mask)
 
     np.testing.assert_array_equal(compacted.n_node, [3, 2])
@@ -112,6 +114,12 @@ def test_compact_nodes_recounts_frames_and_renumbers_edges():
     # The edge payload is untouched: no edge is dropped, only renumbered.
     np.testing.assert_array_equal(compacted.edge_vec, graph.edge_vec)
     np.testing.assert_array_equal(compacted.edge_mask, graph.edge_mask)
+
+    assert compacted.destination_sorted
+    np.testing.assert_array_equal(compacted.destination_row_ptr, [0, 0, 1, 2, 2, 3])
+    np.testing.assert_array_equal(compacted.source_row_ptr, [0, 1, 2, 2, 3, 3])
+    np.testing.assert_array_equal(compacted.destination_order, graph.destination_order)
+    np.testing.assert_array_equal(compacted.source_order, graph.source_order)
 
     # Gathering onto the compact axis and expanding back is the identity on
     # the real nodes and zero on the phantoms.
@@ -126,7 +134,7 @@ def test_compact_nodes_refuses_to_drop_a_node_that_carries_an_edge():
     """Renumbering a node with an edge would silently redirect that edge."""
     import pytest
 
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         NeighborGraph,
         compact_nodes,
     )

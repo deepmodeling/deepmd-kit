@@ -22,6 +22,11 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.config.charge_state import (
+    CHARGE_OFFSET,
+    CHARGE_TABLE_ROWS,
+    MULTIPLICITY_TABLE_ROWS,
+)
 from deepmd.dpmodel import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
@@ -36,23 +41,18 @@ from deepmd.dpmodel.common import (
     get_xp_precision,
     to_numpy_array,
 )
-from deepmd.dpmodel.utils.network import (
-    NativeLayer,
-)
-from deepmd.dpmodel.utils.seed import (
-    child_seed,
-)
-from deepmd.dpmodel.utils.type_embed import (
-    remap_atype_to_padding,
-)
-from deepmd.utils.charge_state import (
-    CHARGE_OFFSET,
-    CHARGE_TABLE_ROWS,
-    MULTIPLICITY_TABLE_ROWS,
-)
-from deepmd.utils.element_prior import (
+from deepmd.dpmodel.elements.prior import (
     ELEMENT_PRIOR_FEATURES,
     element_prior,
+)
+from deepmd.dpmodel.nn.network import (
+    NativeLayer,
+)
+from deepmd.dpmodel.nn.seed import (
+    child_seed,
+)
+from deepmd.dpmodel.nn.type_embed import (
+    remap_atype_to_padding,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
@@ -79,7 +79,7 @@ class ElementPrior(NativeOP):
 
         p_t = f_t W, \\qquad f_t = (d_t - \\mu) / \\sigma,
 
-    with the descriptors ``d_t`` of :func:`deepmd.utils.element_prior.element_descriptors`, their per-column
+    with the descriptors ``d_t`` of :func:`deepmd.dpmodel.elements.prior.element_descriptors`, their per-column
     mean ``\\mu`` and scale ``\\sigma`` over the full periodic table, and a
     projection ``W`` of shape ``(8, embed_dim)``. ``W`` starts at zero, so a
     fresh model adds exactly zero and reproduces the embedding it was built

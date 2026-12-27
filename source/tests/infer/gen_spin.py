@@ -42,7 +42,7 @@ def _build_yaml(yaml_path: str) -> None:
     from deepmd.dpmodel.model.model import (
         get_model,
     )
-    from deepmd.dpmodel.utils.serialization import (
+    from deepmd.dpmodel.serialization import (
         save_dp_model,
     )
 
@@ -107,7 +107,7 @@ def _build_dpa3_mpi_yaml(yaml_path: str) -> None:
     from deepmd.dpmodel.model.model import (
         get_model,
     )
-    from deepmd.dpmodel.utils.serialization import (
+    from deepmd.dpmodel.serialization import (
         save_dp_model,
     )
 
@@ -174,7 +174,7 @@ def _build_dpa3_single_yaml(yaml_path: str) -> None:
     from deepmd.dpmodel.model.model import (
         get_model,
     )
-    from deepmd.dpmodel.utils.serialization import (
+    from deepmd.dpmodel.serialization import (
         save_dp_model,
     )
 
@@ -293,7 +293,7 @@ def main(*, dpa3_only=False, reuse_model_devi=False):
 
     if not dpa3_only:
         if reuse_model_devi:
-            from deepmd.dpmodel.utils.serialization import (
+            from deepmd.dpmodel.serialization import (
                 load_dp_model,
             )
 

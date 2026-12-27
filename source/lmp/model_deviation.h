@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <deque>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -43,13 +44,8 @@ class ModelDeviation : protected Pointers {
   // ``atomic``, ``relative`` or ``relative_v``. Returns the number of words
   // consumed, or zero when ``arg[iarg]`` names another keyword. ``is_key``
   // tells the keywords of the pair style, none of which can stand for the
-  // level of a relative deviation. The levels are converted to the units of
-  // the models by ``ener_unit_cvt_factor``, as the deviation itself is.
-  int parse(int narg,
-            char** arg,
-            int iarg,
-            double ener_unit_cvt_factor,
-            bool (*is_key)(const std::string&));
+  // level of a relative deviation. Levels are read in LAMMPS units.
+  int parse(int narg, char** arg, int iarg, bool (*is_key)(const std::string&));
   // Size the ensemble and, for an ensemble that writes its deviation, open
   // the output file on rank 0, appending to it when the run continues a
   // restart. ``magnetic`` adds the magnetic force. The conversion factors
@@ -89,10 +85,9 @@ class ModelDeviation : protected Pointers {
   // The stored rows, (nall * width()) in atom order.
   std::vector<double>& rows() { return rows_; }
 
-  // Rows [first, first + n) of the stored outputs, and the accumulation of
-  // such rows onto the atoms of ``list``.
-  int pack_reverse(int n, int first, double* buf) const;
-  void unpack_reverse(int n, const int* list, const double* buf);
+  // Copy the first model's owner rows after reverse communication.
+  void driving_forces(std::vector<double>& force,
+                      std::vector<double>& force_mag) const;
 
   // Reduce the deviation of the stored outputs over all ranks and append it
   // to the output file.
@@ -130,21 +125,23 @@ void cite_model(CiteMe* citeme, const std::vector<std::string>& keys);
 // neighbor list covers the largest cutoff; each model selects its neighbors.
 template <class Model, class Init>
 double load_ensemble(const std::vector<std::string>& paths,
-                     Model& first,
+                     std::unique_ptr<Model>& first,
                      std::deque<Model>& others,
                      Init init,
                      const std::string& style,
                      LAMMPS* lmp) {
-  init(first, paths[0]);
-  others.clear();
+  // LAMMPS reuses the pair object on repeated pair_style commands. Each
+  // model accepts init only once, and the C API wrappers own raw handles.
+  first.reset(new Model());
+  init(*first, paths[0]);
   for (std::size_t ii = 1; ii < paths.size(); ++ii) {
     others.emplace_back();
     init(others.back(), paths[ii]);
   }
-  double cutoff = first.cutoff();
+  double cutoff = first->cutoff();
   for (Model& model : others) {
-    if (model.dim_fparam() != first.dim_fparam() ||
-        model.dim_aparam() != first.dim_aparam()) {
+    if (model.dim_fparam() != first->dim_fparam() ||
+        model.dim_aparam() != first->dim_aparam()) {
       lmp->error->all(FLERR,
                       "pair style " + style +
                           ": ensemble models must have the same frame and "
@@ -153,7 +150,7 @@ double load_ensemble(const std::vector<std::string>& paths,
     cutoff = std::max(cutoff, model.cutoff());
   }
   if (lmp->citeme) {
-    cite_model(lmp->citeme, first.get_citation_keys());
+    cite_model(lmp->citeme, first->get_citation_keys());
     for (const Model& model : others) {
       cite_model(lmp->citeme, model.get_citation_keys());
     }
@@ -161,34 +158,34 @@ double load_ensemble(const std::vector<std::string>& paths,
   return cutoff;
 }
 
+// The element list of a spin model describes the physical atoms even
+// when numb_types() includes additional virtual spin sites. Unnamed
+// models support only positional indices.
+template <class Model>
+std::vector<std::string> model_type_names(Model& model) {
+  std::string text;
+  model.get_type_map(text);
+  std::istringstream input(text);
+  std::vector<std::string> names;
+  for (std::string name; input >> name;) {
+    names.push_back(name);
+  }
+  if (names.empty()) {
+    names.resize(model.numb_types());
+  }
+  return names;
+}
+
 // Every model receives the type indices selected by pair_coeff for the first
-// model. Unselected elements may differ. A model with no element names still
-// has numb_types() positional types. An out-of-range index is compatible
-// only if every model ignores it.
+// model. Unselected elements may differ. An out-of-range positional index
+// is compatible only if every model ignores it.
 template <class Model>
 void check_ensemble_types(const std::vector<int>& mapping,
-                          Model& first,
+                          const std::vector<std::string>& first_types,
                           std::deque<Model>& others,
                           Error* error) {
-  if (others.empty()) {
-    return;
-  }
-  const auto types = [](Model& model) {
-    std::string text;
-    model.get_type_map(text);
-    std::istringstream input(text);
-    std::vector<std::string> names;
-    for (std::string name; input >> name;) {
-      names.push_back(name);
-    }
-    if (names.empty()) {
-      names.resize(model.numb_types());
-    }
-    return names;
-  };
-  const auto first_types = types(first);
   for (auto& model : others) {
-    const auto other_types = types(model);
+    const auto other_types = model_type_names(model);
     for (std::size_t ii = 0; ii < mapping.size(); ++ii) {
       if (mapping[ii] < 0) {
         continue;  // NULL in pair_coeff

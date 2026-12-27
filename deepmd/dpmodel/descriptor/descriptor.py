@@ -16,7 +16,7 @@ import array_api_compat
 from deepmd.dpmodel.array_api import (
     Array,
 )
-from deepmd.utils.env_mat_stat import (
+from deepmd.dpmodel.stats.environment import (
     StatItem,
 )
 from deepmd.utils.path import (

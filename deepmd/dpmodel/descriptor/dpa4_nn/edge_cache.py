@@ -675,10 +675,10 @@ def _edge_distances(
         cKDTree,
     )
 
-    from deepmd.dpmodel.utils.nlist import (
+    from deepmd.dpmodel.neighbor.nlist import (
         extend_coord_with_ghosts,
     )
-    from deepmd.dpmodel.utils.region import (
+    from deepmd.dpmodel.neighbor.region import (
         normalize_coord,
     )
 

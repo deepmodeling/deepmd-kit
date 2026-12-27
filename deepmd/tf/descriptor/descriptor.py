@@ -17,18 +17,18 @@ if TYPE_CHECKING:
 from deepmd.common import (
     j_get_type,
 )
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.tf.env import (
     GLOBAL_TF_FLOAT_PRECISION,
     tf,
 )
 from deepmd.tf.utils import (
     PluginVariant,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 from deepmd.utils.plugin import (
     make_plugin_registry,

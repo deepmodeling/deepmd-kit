@@ -4,7 +4,7 @@ import unittest.mock
 
 import numpy as np
 
-from deepmd.utils.out_stat import (
+from deepmd.dpmodel.stats.output import (
     ReduStatAccumulator,
     ReduStatScanner,
     compute_stats_do_not_distinguish_types,
@@ -337,7 +337,7 @@ class TestGetReduStatScanner(unittest.TestCase):
 
 
 def test_sampled_fit_excludes_empty_rows():
-    from deepmd.utils.out_stat import (
+    from deepmd.dpmodel.stats.output import (
         compute_stats_do_not_distinguish_types,
         sampled_fit_rmse,
         sampled_redu_stats,

@@ -13,22 +13,24 @@ from typing import (
 import numpy as np
 import torch
 
-from deepmd.dpmodel.utils.batch import (
+from deepmd.data.lmdb.system import (
+    LmdbDataSystem,
+)
+from deepmd.dpmodel.batch import (
     normalize_batch,
     split_batch,
-)
-from deepmd.dpmodel.utils.lmdb_data_system import (
-    LmdbDataSystem,
 )
 from deepmd.pt_expt.model.batch_graph import (
     BatchGraph,
     build_batch_graph,
 )
-from deepmd.pt_expt.utils.contact_clamp import (
+from deepmd.pt_expt.neighbor.contact_clamp import (
     ContactClamp,
 )
-from deepmd.pt_expt.utils.env import (
-    DEVICE,
+from deepmd.pt_expt.runtime import (
+    env,
+)
+from deepmd.pt_expt.runtime.env import (
     GLOBAL_PT_FLOAT_PRECISION,
 )
 
@@ -59,36 +61,24 @@ class Batch(NamedTuple):
 def to_device(batch: dict[str, Any], *, asynchronous: bool = False) -> Batch:
     """Transfer a normalized batch, preserving integer types and optional inputs."""
     inputs, labels = split_batch(batch)
-    for key in ("fparam", "charge_spin"):
-        if key in inputs and not labels.get(f"find_{key}", True):
-            inputs.pop(key)
     for fields in (inputs, labels):
-        flags = []
         for key, value in fields.items():
-            if isinstance(value, (float, np.bool_)):
-                flags.append(key)
+            # Homogeneous availability is known on the host. A partial
+            # selection travels with the labels as a Boolean frame vector.
+            if isinstance(value, np.bool_):
+                fields[key] = bool(value)
                 continue
-            if not isinstance(value, np.ndarray):
+            if not isinstance(value, (np.ndarray, float)):
                 continue
-            tensor = torch.from_numpy(value)
+            tensor = torch.from_numpy(np.asarray(value))
             dtype = (
-                tensor.dtype
-                if np.issubdtype(value.dtype, np.integer)
-                else GLOBAL_PT_FLOAT_PRECISION
+                GLOBAL_PT_FLOAT_PRECISION
+                if tensor.is_floating_point()
+                else tensor.dtype
             )
             if asynchronous:
                 tensor = tensor.pin_memory()
-            fields[key] = tensor.to(DEVICE, dtype=dtype, non_blocking=True)
-        if flags:
-            # Transfer scalar availability flags together, keeping each loss
-            # input a zero-dimensional tensor on the consumer's device.
-            values = torch.tensor(
-                [float(fields[key]) for key in flags],
-                dtype=GLOBAL_PT_FLOAT_PRECISION,
-                device="cpu",
-                pin_memory=asynchronous,
-            ).to(DEVICE, non_blocking=True)
-            fields.update(zip(flags, values.unbind(), strict=True))
+            fields[key] = tensor.to(env.DEVICE, dtype=dtype, non_blocking=True)
     return Batch(inputs, labels)
 
 
@@ -102,7 +92,7 @@ class BatchPrefetch:
     def __init__(self, data: LmdbDataSystem, model: torch.nn.Module | None) -> None:
         self.data = data
         self.model = model
-        self._stream = torch.cuda.Stream(device=DEVICE)
+        self._stream = torch.cuda.Stream(device=env.DEVICE)
         self._worker = ThreadPoolExecutor(max_workers=1)
         self._pending: (
             tuple[
@@ -122,7 +112,7 @@ class BatchPrefetch:
         return self._busy_steps >= 8
 
     def mark_backward(self) -> None:
-        self._backward_done.record(torch.cuda.current_stream(DEVICE))
+        self._backward_done.record(torch.cuda.current_stream(env.DEVICE))
 
     def observe_overlap(self) -> None:
         # When backward has already finished by the time optimizer work is
@@ -132,7 +122,7 @@ class BatchPrefetch:
 
     def submit(self) -> None:
         """Order reads of immutable graph configuration after initialization."""
-        self._stream.wait_stream(torch.cuda.current_stream(DEVICE))
+        self._stream.wait_stream(torch.cuda.current_stream(env.DEVICE))
         decoded = self._worker.submit(self.data.peek_batch)
         self._pending = decoded, self._worker.submit(self._stage, decoded)
 
@@ -143,7 +133,7 @@ class BatchPrefetch:
         if raw is None:
             return None
         try:
-            with torch.cuda.device(DEVICE), torch.cuda.stream(self._stream):
+            with torch.cuda.device(env.DEVICE), torch.cuda.stream(self._stream):
                 batch = to_device(normalize_batch(raw), asynchronous=True)
                 graph = batch.geometry(self.model) if self.model is not None else None
                 return batch, graph, self._stream.record_event()
@@ -168,7 +158,7 @@ class BatchPrefetch:
         if result is None:
             return to_device(normalize_batch(raw))
         batch, graph, event = result
-        stream = torch.cuda.current_stream(DEVICE)
+        stream = torch.cuda.current_stream(env.DEVICE)
         stream.wait_event(event)
         tensors = [*batch.inputs.values(), *batch.labels.values()]
         if graph is not None:
@@ -218,7 +208,7 @@ class BatchPlanner:
 
     def update(self, batch: Batch, geometry: BatchGraph | None) -> None:
         """Sample device headroom to decide whether speculative prefetch is safe."""
-        if DEVICE.type != "cuda":
+        if env.DEVICE.type != "cuda":
             return
         nodes = batch.inputs["atype"].numel()
         edges = geometry.graph.edge_vec.shape[0] if geometry is not None else 0
@@ -233,10 +223,10 @@ class BatchPlanner:
         )
         self._steps += 1
         if self._sample:
-            stats = torch.cuda.memory_stats_as_nested_dict(DEVICE)
+            stats = torch.cuda.memory_stats_as_nested_dict(env.DEVICE)
             self._base = stats["allocated_bytes"]["all"]["current"]
             self._peak = stats["allocated_bytes"]["all"]["peak"]
-            free, _ = torch.cuda.mem_get_info(DEVICE)
+            free, _ = torch.cuda.mem_get_info(env.DEVICE)
             cached = stats["reserved_bytes"]["all"]["current"] - self._base
             self._budget = free + cached
             self._profiled_work = self._work
@@ -245,7 +235,7 @@ class BatchPlanner:
         """Learn from full batches without resetting the user's peak counters."""
         if not self._sample:
             return
-        stats = torch.cuda.memory_stats_as_nested_dict(DEVICE)
+        stats = torch.cuda.memory_stats_as_nested_dict(env.DEVICE)
         peak = stats["allocated_bytes"]["all"]["peak"]
         if peak > self._peak:
             self._scale = max(1.0, (peak - self._base) / self._work)

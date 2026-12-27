@@ -14,6 +14,9 @@ from pathlib import (
 import numpy as np
 import torch
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
 from deepmd.infer.deep_eval import (
     DeepEval,
 )
@@ -37,10 +40,9 @@ from deepmd.pt.utils.stat import (
 )
 from deepmd.pt.utils.utils import (
     to_numpy_array,
-    to_torch_tensor,
 )
-from deepmd.utils.data import (
-    DataRequirementItem,
+from deepmd.pt_expt.runtime.tensor import (
+    to_torch_tensor,
 )
 
 from .model.test_permutation import (
@@ -193,10 +195,60 @@ class FinetuneTest:
 
         self.tearDown()
 
+    def tearDown(self) -> None:
+        for f in os.listdir("."):
+            if f.startswith("model") and f.endswith(".pt"):
+                os.remove(f)
+            if f in ["lcurve.out"]:
+                os.remove(f)
+            if f in ["stat_files"]:
+                shutil.rmtree(f)
+
+
+class TestEnergyModelSeA(FinetuneTest, unittest.TestCase):
+    def setUp(self) -> None:
+        input_json = str(Path(__file__).parent / "water/se_atten.json")
+        with open(input_json) as f:
+            self.config = json.load(f)
+        self.data_file = [str(Path(__file__).parent / "water/data/single")]
+        self.config["training"]["training_data"]["systems"] = self.data_file
+        self.config["training"]["validation_data"]["systems"] = self.data_file
+        self.config["model"] = deepcopy(model_se_e2_a)
+        self.config["training"]["numb_steps"] = 1
+        self.config["training"]["save_freq"] = 1
+        self.testkey = None
+
+
+class TestEnergyZBLModelSeA(FinetuneTest, unittest.TestCase):
+    def setUp(self) -> None:
+        input_json = str(Path(__file__).parent / "water/se_atten.json")
+        with open(input_json) as f:
+            self.config = json.load(f)
+        self.data_file = [str(Path(__file__).parent / "water/data/single")]
+        self.config["training"]["training_data"]["systems"] = self.data_file
+        self.config["training"]["validation_data"]["systems"] = self.data_file
+        self.config["model"] = deepcopy(model_zbl)
+        self.config["training"]["numb_steps"] = 1
+        self.config["training"]["save_freq"] = 1
+        self.testkey = None
+
+
+class TestEnergyDOSModelSeA(FinetuneTest, unittest.TestCase):
+    def setUp(self) -> None:
+        input_json = str(Path(__file__).parent / "dos/input.json")
+        with open(input_json) as f:
+            self.config = json.load(f)
+        self.data_file = [str(Path(__file__).parent / "dos/data/global_system")]
+        self.config["training"]["training_data"]["systems"] = self.data_file
+        self.config["training"]["validation_data"]["systems"] = self.data_file
+        self.config["model"] = deepcopy(model_dos)
+        self.config["training"]["numb_steps"] = 1
+        self.config["training"]["save_freq"] = 1
+        self.testkey = "dos"
+
+
+class MixedTypeFinetuneTest(FinetuneTest):
     def test_finetune_change_type(self) -> None:
-        if not self.mixed_types:
-            # skip when not mixed_types
-            return
         # get data
         data = DpLoaderSet(
             self.data_file,
@@ -280,62 +332,8 @@ class FinetuneTest:
 
             self.tearDown()
 
-    def tearDown(self) -> None:
-        for f in os.listdir("."):
-            if f.startswith("model") and f.endswith(".pt"):
-                os.remove(f)
-            if f in ["lcurve.out"]:
-                os.remove(f)
-            if f in ["stat_files"]:
-                shutil.rmtree(f)
 
-
-class TestEnergyModelSeA(FinetuneTest, unittest.TestCase):
-    def setUp(self) -> None:
-        input_json = str(Path(__file__).parent / "water/se_atten.json")
-        with open(input_json) as f:
-            self.config = json.load(f)
-        self.data_file = [str(Path(__file__).parent / "water/data/single")]
-        self.config["training"]["training_data"]["systems"] = self.data_file
-        self.config["training"]["validation_data"]["systems"] = self.data_file
-        self.config["model"] = deepcopy(model_se_e2_a)
-        self.config["training"]["numb_steps"] = 1
-        self.config["training"]["save_freq"] = 1
-        self.mixed_types = False
-        self.testkey = None
-
-
-class TestEnergyZBLModelSeA(FinetuneTest, unittest.TestCase):
-    def setUp(self) -> None:
-        input_json = str(Path(__file__).parent / "water/se_atten.json")
-        with open(input_json) as f:
-            self.config = json.load(f)
-        self.data_file = [str(Path(__file__).parent / "water/data/single")]
-        self.config["training"]["training_data"]["systems"] = self.data_file
-        self.config["training"]["validation_data"]["systems"] = self.data_file
-        self.config["model"] = deepcopy(model_zbl)
-        self.config["training"]["numb_steps"] = 1
-        self.config["training"]["save_freq"] = 1
-        self.mixed_types = False
-        self.testkey = None
-
-
-class TestEnergyDOSModelSeA(FinetuneTest, unittest.TestCase):
-    def setUp(self) -> None:
-        input_json = str(Path(__file__).parent / "dos/input.json")
-        with open(input_json) as f:
-            self.config = json.load(f)
-        self.data_file = [str(Path(__file__).parent / "dos/data/global_system")]
-        self.config["training"]["training_data"]["systems"] = self.data_file
-        self.config["training"]["validation_data"]["systems"] = self.data_file
-        self.config["model"] = deepcopy(model_dos)
-        self.config["training"]["numb_steps"] = 1
-        self.config["training"]["save_freq"] = 1
-        self.mixed_types = False
-        self.testkey = "dos"
-
-
-class TestEnergyModelDPA1(FinetuneTest, unittest.TestCase):
+class TestEnergyModelDPA1(MixedTypeFinetuneTest, unittest.TestCase):
     def setUp(self) -> None:
         input_json = str(Path(__file__).parent / "water/se_atten.json")
         with open(input_json) as f:
@@ -346,11 +344,10 @@ class TestEnergyModelDPA1(FinetuneTest, unittest.TestCase):
         self.config["model"] = deepcopy(model_dpa1)
         self.config["training"]["numb_steps"] = 1
         self.config["training"]["save_freq"] = 1
-        self.mixed_types = True
         self.testkey = None
 
 
-class TestEnergyModelDPA2(FinetuneTest, unittest.TestCase):
+class TestEnergyModelDPA2(MixedTypeFinetuneTest, unittest.TestCase):
     def setUp(self) -> None:
         input_json = str(Path(__file__).parent / "water/se_atten.json")
         with open(input_json) as f:
@@ -363,7 +360,6 @@ class TestEnergyModelDPA2(FinetuneTest, unittest.TestCase):
 
         self.config["training"]["numb_steps"] = 1
         self.config["training"]["save_freq"] = 1
-        self.mixed_types = True
         self.testkey = None
 
 

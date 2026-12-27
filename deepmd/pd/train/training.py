@@ -28,14 +28,23 @@ from paddle.framework import (
 from deepmd.common import (
     symlink_prefix_files,
 )
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
+from deepmd.dpmodel.stats.output import (
+    ReduStatScanner,
+)
 from deepmd.dpmodel.train.entrypoint import (
     validate_training_backend,
 )
+from deepmd.dpmodel.train.finetune import (
+    warn_configuration_mismatch_during_finetune,
+)
+from deepmd.dpmodel.train.learning_rate import (
+    BaseLR,
+)
 from deepmd.dpmodel.train.schedule import (
     resolve_step_schedule,
-)
-from deepmd.dpmodel.utils.learning_rate import (
-    BaseLR,
 )
 from deepmd.loggers.training import (
     format_training_message,
@@ -75,15 +84,6 @@ from deepmd.pd.utils.stat import (
 from deepmd.pd.utils.utils import (
     nvprof_context,
     to_numpy_array,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
-)
-from deepmd.utils.finetune import (
-    warn_configuration_mismatch_during_finetune,
-)
-from deepmd.utils.out_stat import (
-    ReduStatScanner,
 )
 from deepmd.utils.path import (
     DPH5Path,

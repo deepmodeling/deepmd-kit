@@ -9,10 +9,7 @@ from pathlib import (
 
 import numpy as np
 
-from deepmd.utils.finetune import (
-    get_index_between_two_maps,
-)
-from deepmd.utils.preset_out_bias import (
+from deepmd.config.output_bias import (
     REFERENCE_CHARGE_SPIN_KEY,
     REFERENCE_SPIN_KEY,
     bundled_preset_out_bias_tables,
@@ -24,6 +21,9 @@ from deepmd.utils.preset_out_bias import (
     recover_nonfinite_preset_bias,
     remap_preset_out_bias,
     resolve_preset_out_bias_tables,
+)
+from deepmd.config.type_map import (
+    get_index_between_two_maps,
 )
 
 
@@ -278,7 +278,7 @@ class TestBundledTables(unittest.TestCase):
     def test_omol25_names_the_neutral_ground_state(self) -> None:
         # the table is computed from neutral ground-state atoms, so every
         # entry names the charge and the Hund multiplicity of its atom
-        from deepmd.utils.vacuum_reference import (
+        from deepmd.dpmodel.elements.vacuum_reference import (
             unpaired_electrons,
         )
 

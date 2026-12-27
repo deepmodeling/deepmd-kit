@@ -15,12 +15,12 @@ import torch
 from deepmd.dpmodel.descriptor.repformers import (
     DescrptBlockRepformers as DescrptBlockRepformersDP,
 )
-from deepmd.pt.utils.spin import (
-    concat_switch_virtual,
-)
 from deepmd.pt_expt.common import (
     register_dpmodel_mapping,
     torch_module,
+)
+from deepmd.pt_expt.neighbor.virtual import (
+    concat_switch_virtual,
 )
 
 

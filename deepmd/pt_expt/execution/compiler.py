@@ -12,11 +12,11 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     PME_MESH,
     flatten_topologies,
 )
-from deepmd.pt.utils.compile_compat import (
+from deepmd.pt_expt.execution.compat import (
     apply_global_compile_patches,
     build_inductor_compile_options,
     build_make_fx_decompositions,
@@ -25,15 +25,38 @@ from deepmd.pt.utils.compile_compat import (
     replace_sym_numel_with_method,
     strip_saved_tensor_detach,
 )
+from deepmd.pt_expt.runtime.precision import (
+    training_dtype,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+    )
     from types import (
         NotImplementedType,
     )
 
-    from deepmd.dpmodel.utils.neighbor_graph.topology import (
+    from deepmd.dpmodel.neighbor.graph.topology import (
         Topology,
     )
+
+
+def trace_precision(
+    device: torch.device,
+) -> tuple[torch.dtype | None, torch.dtype | None, str]:
+    """Identify the casting and matrix multiplication choices recorded by FX."""
+    autocast = (
+        torch.get_autocast_dtype(device.type)
+        if torch.is_autocast_enabled(device.type)
+        else None
+    )
+    return training_dtype(), autocast, torch.get_float32_matmul_precision()
+
+
+def input_dtypes(*fields: torch.Tensor | None) -> tuple[torch.dtype | None, ...]:
+    """FX specializes both casts and the presence of optional fields."""
+    return tuple(x.dtype if x is not None else None for x in fields)
 
 
 def topology_inputs(topologies: dict[str, Topology]) -> tuple[torch.Tensor, ...]:
@@ -174,3 +197,54 @@ def compile_lower(
         dynamic=True,
         options=inductor_options,
     )
+
+
+class CompiledRegion:
+    """Compile the differentiable part of one task adjoining a CUDA descriptor."""
+
+    def __init__(
+        self, model: torch.nn.Module, compile_opts: dict[str, Any] | None = None
+    ) -> None:
+        self.model = model
+        self.compile_opts = compile_opts
+        self._graphs: dict[tuple, torch.nn.Module] = {}
+
+    def clear(self) -> None:
+        """Release compiled training graphs at the precision boundary."""
+        self._graphs.clear()
+
+    def trace(self, fn: Callable, *sample: torch.Tensor | None) -> torch.nn.Module:
+        """Trace symbolic batch axes and explicit tensor state."""
+        from torch.fx.experimental.proxy_tensor import (
+            make_fx,
+        )
+
+        traced = make_fx(
+            fn,
+            tracing_mode="symbolic",
+            _allow_non_fake_inputs=True,
+            decomposition_table=build_make_fx_decompositions(),
+        )(*sample)
+        return compile_lower(traced, self.compile_opts, {"cpp.simdlen": 0})
+
+    def run(
+        self,
+        key: tuple,
+        trace: Callable[[], torch.nn.Module],
+        first: torch.Tensor,
+        *inputs: torch.Tensor | None,
+    ) -> Any:
+        """Pass live task inputs through the cached derivative contract."""
+        from torch._functorch import (
+            config,
+        )
+
+        key = trace_precision(first.device), key
+        graph = self._graphs.get(key)
+        if graph is None:
+            graph = trace()
+            self._graphs[key] = graph
+        # AOTAutograd may specialize lazily. A retained long-range pullback
+        # needs each of its saved tensors for every subsequent invocation.
+        with config.patch(donated_buffer=False):
+            return graph(first, *inputs)

@@ -28,8 +28,8 @@ inference step.  This module fuses it into two functional operators:
     cross-lane ``tl.sum`` chains with batched axis-1 reductions; the win-list
     table :func:`~.tile_configs.rotate_mix_bwd_block_config` decides per
     ``(C_wide, lmax)`` key, and both mixers up to rank two reach it.  The
-    compact degree kernel is addressed through compile-time slot tables
-    (:func:`_kernel_layout`) shared by the forward and backward kernels.
+    forward and backward kernels share the compile-time slot tables of
+    :func:`compact_degree_kernel_layout`.
 
 ``sezm_triton::so2_mixing_stack``
     The whole mixing stack -- ``n_layers - 1`` gated layers followed by one
@@ -124,7 +124,7 @@ from torch.library import (
 )
 
 from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
-    compact_degree_kernel_entries,
+    compact_degree_kernel_layout,
     destination_operand,
 )
 from deepmd.pt_expt.descriptor.dpa4_nn.edge_cache import (
@@ -133,6 +133,13 @@ from deepmd.pt_expt.descriptor.dpa4_nn.edge_cache import (
 from deepmd.pt_expt.kernels.autotune import (
     TRITON_LOWER_KINDS,
     register_autotuner,
+)
+from deepmd.pt_expt.kernels.so2 import (
+    mixing_weights,
+    rotate_mix_supported,
+    value_path_supported,
+    value_radial_inputs,
+    value_wigner_operand,
 )
 
 from .gated_activation import (
@@ -184,8 +191,6 @@ __all__ = [
     "make_triton_rotate_mix",
     "make_triton_value_path",
     "prepare_triton_value_path_weights",
-    "split_precomposed_radial",
-    "value_wigner_operand",
 ]
 
 try:
@@ -196,50 +201,7 @@ try:
 except ImportError:  # pragma: no cover - exercised only without triton
     SO2_VALUE_PATH_TRITON_AVAILABLE = False
 
-_SUPPORTED_FOCUS_DIMS = (32, 64, 96, 128)
-_MAX_LMAX = 6
-_MAX_MIXER_RANK = 4
-
 _ROTATE_MIX_BWD_CONFIG = (1, 2)  # per-edge backward (warps, stages)
-
-
-def _compact_entries(lmax: int) -> list[tuple[int, int, int, int, int]]:
-    """Enumerate dense entries of the compact ``mmax == 1`` degree kernel."""
-    return compact_degree_kernel_entries(lmax, 1)
-
-
-@cache
-def _kernel_layout(
-    lmax: int, rank: int
-) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
-    """Column offsets, column counts and basis rows of the compact kernel.
-
-    The compact slots are numbered in the dense enumeration order of
-    :func:`_compact_entries`. Each slot owns ``rank`` consecutive columns,
-    with one basis row per column.
-
-    Parameters
-    ----------
-    lmax : int
-        Maximum degree.
-    rank : int
-        Channel-basis rank; zero returns three empty tables.
-
-    Returns
-    -------
-    tuple of tuple
-        ``(KCOL, KNB, KBAS)``: the first column of every compact slot, the
-        number of columns it owns, and the channel-basis row of every
-        ``(slot, column)`` pair.
-    """
-    if rank <= 0:
-        return (), (), ()
-    n_slots = len({slot for slot, *_ in _compact_entries(lmax)})
-    return (
-        tuple(range(0, n_slots * rank, rank)),
-        (rank,) * n_slots,
-        tuple(range(rank)) * n_slots,
-    )
 
 
 # ======================================================================
@@ -692,9 +654,8 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
         degree contraction and is applied once per output row) and stores
         focus-major with channel decode ``c = f * CF + cf``.  ``RANK == 0`` is
         the mixer-free variant: each reduced row is multiplied by the radial
-        feature of its degree.  ``KCOL``, ``KNB`` and ``KBAS`` carry the
-        compile-time layout of the compact kernel (see
-        :func:`_kernel_layout`).
+        feature of its degree. The tables ``KCOL``, ``KNB`` and ``KBAS`` give
+        each compact slot's first column, column count and basis rows.
         """
         NS0: tl.constexpr = L + 1
         RED: tl.constexpr = 3 * L + 1
@@ -2995,12 +2956,47 @@ def _wigner_strides(wigner: Tensor) -> tuple[bool, int, int, int]:
 
 
 def _kernel_layout_args(
-    lmax: int, rank: int
+    cb: Tensor, lmax: int, rank: int, c_wide: int
 ) -> tuple[int, int, int, tuple, tuple, tuple]:
-    """Return the row width, basis count, rank-one fold flag and slot tables."""
-    kcol, knb, kbas = _kernel_layout(int(lmax), int(rank))
-    kcw = kcol[-1] + knb[-1] if kcol else 0
-    return kcw, int(rank), int(rank == 1), kcol, knb, kbas
+    """Compile-time compact-kernel layout of one rotate-mix launch.
+
+    Parameters
+    ----------
+    cb : Tensor
+        Channel basis with ``rank * c_wide`` elements for a low-rank mixer.
+    lmax : int
+        Maximum degree.
+    rank : int
+        Channel-basis rank; zero for the mixer-free variant.
+    c_wide : int
+        Number of channels each basis row spans.
+
+    Returns
+    -------
+    tuple
+        The per-edge kernel width, number of basis rows, uniform rank-one
+        folding flag and three compact layout tables.
+    """
+    if rank and cb.numel() != rank * c_wide:
+        raise ValueError(
+            f"expected {rank} channel-basis rows of {c_wide} elements, "
+            f"got {cb.numel()} elements"
+        )
+    return _rotate_layout(int(lmax), int(rank))
+
+
+@cache
+def _rotate_layout(lmax: int, rank: int) -> tuple[int, int, int, tuple, tuple, tuple]:
+    """Pad the basis lookup to the fixed rank stride of the Triton kernels."""
+    layout = compact_degree_kernel_layout(lmax, 1, rank)
+    rows = tuple(
+        row + min(r, width - 1)
+        for row, width in zip(layout.basis_rows, layout.widths, strict=True)
+        for r in range(rank)
+    )
+    nbas = layout.basis_count
+    fold = int(nbas == 1)
+    return layout.projection_width, nbas, fold, layout.offsets, layout.widths, rows
 
 
 def _launch_rotate_mix(
@@ -3034,7 +3030,7 @@ def _launch_rotate_mix(
     if _has_no_edges(n_edge):
         return u
     xd, dd, xd_sn, xd_sd = _destination_launch_args(x, src, x_dst, dst)
-    kcw, nbas, fold, kcol, knb, kbas = _kernel_layout_args(lmax, rank)
+    kcw, nbas, fold, kcol, knb, kbas = _kernel_layout_args(cb, lmax, rank, c_wide)
     packed, w_se, w_sr, w_sk = _wigner_strides(wigner)
     warps, stages = rotate_mix_fwd_config(c_wide, int(lmax))
     wrap_triton(_rotate_mix_fwd_kernel)[(n_edge,)](
@@ -3118,7 +3114,7 @@ def _launch_rotate_mix_bwd(
     block_cfg = rotate_mix_bwd_block_config(c_wide, int(lmax), int(rank))
     packed, w_se, w_sr, w_sk = _wigner_strides(wigner)
     _, gw_se, gw_sr, gw_sk = _wigner_strides(grad_wigner)
-    kcw, nbas, fold, kcol, knb, kbas = _kernel_layout_args(lmax, rank)
+    kcw, nbas, fold, kcol, knb, kbas = _kernel_layout_args(cb, lmax, rank, c_wide)
     if block_cfg is not None:
         block_e, warps, stages = block_cfg
         wrap_triton(_rotate_mix_bwd_block_kernel)[(triton.cdiv(n_edge, block_e),)](
@@ -6049,149 +6045,6 @@ _mixing_stack_op.register_autograd(
 _mixing_stack_op.register_autocast("cuda", torch.bfloat16)
 
 
-def split_precomposed_radial(
-    conv: SO2Convolution, radial_feat: Tensor
-) -> tuple[Tensor, Tensor]:
-    """Split block-precomposed radial coefficients into the mixer and attention terms.
-
-    Parameters
-    ----------
-    conv : SO2Convolution
-        The convolution consuming the coefficients.
-    radial_feat : Tensor
-        Compact degree kernel followed by the ``l = 0`` radial features
-        or their precomposed single-head logit.
-
-    Returns
-    -------
-    kc : Tensor
-        Compact degree kernel with shape (E, n_kc), a strided view.
-    rad_l0 : Tensor
-        ``l = 0`` radial features with shape (E, 1, C_wide), a strided view
-        standing in for the per-degree features, of which every consumer of a
-        precomposed block reads only the ``l = 0`` row. The precomposed
-        single-head logit occupies one column with shape (E, 1).
-
-    Raises
-    ------
-    ValueError
-        If the packed width differs from the mixer and attention widths.
-    """
-    n_kc = conv.radial_degree_mixer.proj_out_dim
-    attention_width = 1 if conv._precomposed_radial_logit else conv.hidden_channels
-    if radial_feat.shape[1] != n_kc + attention_width:
-        raise ValueError(
-            f"precomposed radial coefficients must have width {n_kc} + "
-            f"{attention_width}; got {radial_feat.shape[1]}"
-        )
-    if conv._precomposed_radial_logit:
-        return radial_feat[:, :n_kc], radial_feat[:, n_kc:]
-    return radial_feat[:, :n_kc], radial_feat[:, None, n_kc:]
-
-
-def _mixer_basis(mixer) -> Tensor:
-    """Return the contiguous rank rows as a flat channel basis."""
-    return mixer.channel_basis.reshape(-1)
-
-
-def _check_kernel_width(kc: Tensor, mixer, lmax: int, basis: Tensor) -> None:
-    """Reject a projected kernel whose width disagrees with the layout tables.
-
-    Raises
-    ------
-    ValueError
-        If the projection width differs from the compact slot widths of the
-        mixer layout, which would make the fused kernels read the wrong
-        columns.
-    """
-    if basis.numel() != mixer.rank * mixer.channels:
-        raise ValueError("the channel basis must have one row per rank component")
-    kcol, knb, _ = _kernel_layout(int(lmax), int(mixer.rank))
-    width = kcol[-1] + knb[-1] if kcol else 0
-    if int(kc.shape[1]) != width:
-        raise ValueError(
-            "the projected degree kernel must have one column per compact rank "
-            f"slot of the mixer layout; got {kc.shape[1]}, expected {width}"
-        )
-
-
-def _degree_kernel(
-    conv: SO2Convolution, radial_feat: Tensor
-) -> tuple[Tensor, Tensor, Tensor, int]:
-    """Project the radial features and build the compact degree kernel.
-
-    Returns the projected radial features with shape (E, lmax+1, C_wide), the
-    compact kernel ``kc``, the flattened channel basis ``cb`` and the mixer
-    rank (zero for the mixer-free degree-wise multiply, whose ``kc`` is the
-    projected radial feature itself). Precomposed coefficients with shape
-    (E, n_kc + C_wide) are split instead (see :func:`split_precomposed_radial`),
-    and the returned radial features are then the ``l = 0`` row alone, with
-    shape (E, 1, C_wide).
-    """
-    mixer = conv.radial_degree_mixer
-    if radial_feat.ndim == 2:
-        kc, rad_l0 = split_precomposed_radial(conv, radial_feat)
-        basis = _mixer_basis(mixer)
-        _check_kernel_width(kc, mixer, conv.lmax, basis)
-        return rad_l0, kc, basis, mixer.rank
-    if conv.radial_hidden_proj is not None:
-        rad_feat = conv.radial_hidden_proj(radial_feat)  # (E, lmax+1, C_wide)
-    else:
-        rad_feat = radial_feat
-    if mixer is None:
-        return rad_feat, rad_feat, rad_feat.new_zeros(1), 0
-    kc = torch.matmul(rad_feat.flatten(1), mixer.weight)  # (E, kernel * rank)
-    basis = _mixer_basis(mixer)
-    _check_kernel_width(kc, mixer, conv.lmax, basis)
-    return rad_feat, kc, basis, mixer.rank
-
-
-def value_wigner_operand(conv: SO2Convolution, edge_cache: EdgeCache) -> Tensor:
-    """Wigner operand of the value and attention streams.
-
-    The dense block-diagonal blocks are the general interface: the array-API
-    rotation, the dense rotation kernels and the zonal coupling gather all read
-    arbitrary entries of them. A block whose fused inference path reads only the
-    structural non-zeros never needs them, and the operators consume one packed
-    run per edge instead (see :mod:`.wigner_packed`). The transposed rotate-back
-    of the attention span reads the same run: a slot addresses an entry
-    ``(row, column)`` of ``D``, and ``Dt = D^T`` at ``(column, row)`` is that
-    slot.
-
-    Parameters
-    ----------
-    conv : SO2Convolution
-        The convolution block whose value stream is being evaluated.
-    edge_cache : EdgeCache
-        The step's edge feature cache.
-
-    Returns
-    -------
-    Tensor
-        Dense blocks with shape (E, D, D), or packed runs with shape
-        (E, 3 D - 2).
-
-    Raises
-    ------
-    RuntimeError
-        If the dense blocks were skipped and the active mode binds no provider
-        for the packed runs.
-    """
-    if edge_cache.D_full is not None:
-        return edge_cache.D_full
-    provider = (
-        getattr(conv, "_cuda_value_train", None)
-        if getattr(conv, "training", False)
-        else getattr(conv, "_inference_runs", None)
-    )
-    if provider is None:
-        raise RuntimeError(
-            "the value stream has no Wigner operand: the dense blocks were "
-            "skipped and the active mode binds no packed-run provider"
-        )
-    return provider.edge_runs(edge_cache)
-
-
 def _rotate_mix_message(
     conv: SO2Convolution,
     x: Tensor,
@@ -6283,7 +6136,7 @@ class _TritonRotateMix:
             Projected radial features with shape (E, lmax+1, C_wide).
         """
         conv = self._conv
-        rad_feat, kc, cb, rank = _degree_kernel(conv, radial_feat)
+        rad_feat, kc, cb, rank = value_radial_inputs(conv, radial_feat)
         return _rotate_mix_message(conv, x, edge_cache, kc, cb, rank), rad_feat
 
 
@@ -6306,19 +6159,8 @@ def _rotate_mix_supported(conv: SO2Convolution) -> bool:
     """
     return (
         SO2_VALUE_PATH_TRITON_AVAILABLE
-        and conv.mmax == 1
-        and 1 <= conv.lmax <= _MAX_LMAX
-        and conv.so2_focus_dim in _SUPPORTED_FOCUS_DIMS
         and conv.hidden_channels >= 128
-        and conv.node_wise_grid_product is None
-        and conv.so2_linears[0].weight_m0.dtype is torch.float32
-        and (
-            conv.radial_degree_mixer is None
-            or (
-                conv.radial_degree_mixer.mode == "degree_channel"
-                and 1 <= conv.radial_degree_mixer.rank <= _MAX_MIXER_RANK
-            )
-        )
+        and rotate_mix_supported(conv)
     )
 
 
@@ -6395,53 +6237,13 @@ class _TritonSO2ValuePath:
 
             self._fp16x3 = mixing_stack_fp16x3
 
-    def _assemble_weights(
-        self, *, differentiable: bool
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        """Assemble the SO(2) block weights and gate projections per layer.
-
-        Returns ``(w0_all, w1_all, gw_all)`` with shapes
-        ``(n_layers, F, M0, M0)``, ``(n_layers, F, M1, M1)`` and
-        ``(n_gated, F, Cf, lmax * Cf)``, all in the ``(in, out)`` convention.
-        """
-        conv = self._conv
-        m0 = (conv.lmax + 1) * conv.so2_focus_dim
-        w0_list, w1_list, gw_list = [], [], []
-        # A parity map has no W_v block, so its |m| = 1 block is
-        # [[W_u, 0], [0, W_u]] and the kernels read the shared W_u of one sign.
-        m1 = (1 if conv.parity else 2) * conv.lmax * conv.so2_focus_dim
-        for layer, linear in enumerate(conv.so2_linears):
-            weight = linear._build_so2_weight()
-            if not differentiable:
-                weight = weight.detach()
-            weight = weight.permute(1, 0, 2)  # (F, D_m*Cf, D_m*Cf)
-            w0_list.append(weight[:, :m0, :m0])
-            w1_list.append(weight[:, m0 : m0 + m1, m0 : m0 + m1])
-            non_linear = conv.non_linearities[layer]
-            if type(non_linear).__name__ == "GatedActivation":
-                gate = non_linear.gate_linear.weight
-                if not differentiable:
-                    gate = gate.detach()
-                gw_list.append(
-                    gate.view(
-                        conv.so2_focus_dim,
-                        conv.n_focus,
-                        conv.lmax * conv.so2_focus_dim,
-                    ).permute(1, 0, 2)
-                )
-        return (
-            torch.stack(w0_list).contiguous(),
-            torch.stack(w1_list).contiguous(),
-            torch.stack(gw_list).contiguous(),
-        )
-
     def prepare_inference_weights(self) -> None:
         """Cache fixed packed weights after checkpoint loading and evaluation."""
         if self._conv.training:
             raise RuntimeError("SO(2) inference weights require evaluation mode")
         self._bind_stack()
         with torch.no_grad():
-            weights = self._assemble_weights(differentiable=False)
+            weights = mixing_weights(self._conv, differentiable=False)
         for name, weight in zip(_PACKED_WEIGHT_BUFFER_NAMES, weights, strict=True):
             if name in self._conv._buffers:
                 setattr(self._conv, name, weight)
@@ -6456,7 +6258,7 @@ class _TritonSO2ValuePath:
             gw_all = getattr(self._conv, "_triton_gw_all", None)
             if w0_all is not None and w1_all is not None and gw_all is not None:
                 return w0_all, w1_all, gw_all
-        return self._assemble_weights(differentiable=differentiable)
+        return mixing_weights(self._conv, differentiable=differentiable)
 
     def __call__(
         self,
@@ -6492,7 +6294,7 @@ class _TritonSO2ValuePath:
         w0_all, w1_all, gw_all = self._pack_weights(differentiable=self._conv.training)
 
         # === Step 1. Radial features and the compact degree kernel ===
-        rad_feat, kc, cb, rank = _degree_kernel(conv, radial_feat)
+        rad_feat, kc, cb, rank = value_radial_inputs(conv, radial_feat)
 
         # === Step 2. Fused rotate-to-local + degree mixing (focus-major) ===
         # The backward's segment reductions walk the endpoint CSR views,
@@ -6552,50 +6354,6 @@ def prepare_triton_value_path_weights(model: torch.nn.Module) -> None:
             prepare_radial()
 
 
-def _is_supported(conv: SO2Convolution) -> bool:
-    """Return whether ``conv`` matches the fused value-path configuration."""
-    if (
-        conv.mmax != 1
-        or not 1 <= conv.lmax <= _MAX_LMAX
-        or conv.mixing_layers < 2
-        or conv.so2_focus_dim not in _SUPPORTED_FOCUS_DIMS
-        or conv.node_wise_grid_product is not None
-        or conv.use_so2_attn_res
-        or conv.layer_scale
-        # Kernels accumulate in fp32; refuse other precisions rather than
-        # silently down-casting a double-precision model.
-        or conv.so2_linears[0].weight_m0.dtype is not torch.float32
-    ):
-        return False
-    mixer = conv.radial_degree_mixer
-    if mixer is not None and (
-        mixer.mode != "degree_channel" or not 1 <= mixer.rank <= _MAX_MIXER_RANK
-    ):
-        return False
-    if any(type(norm).__name__ != "Identity" for norm in conv.so2_inter_norms):
-        return False
-    if any(linear.bias0 is not None for linear in conv.so2_linears):
-        return False
-    if any(
-        linear.in_channels != conv.so2_focus_dim
-        or linear.out_channels != conv.so2_focus_dim
-        for linear in conv.so2_linears
-    ):
-        return False
-    non_linears = conv.non_linearities
-    if any(
-        type(non_linears[layer]).__name__ != "GatedActivation"
-        or (
-            getattr(non_linears[layer].scalar_act, "activation", None)
-            or getattr(non_linears[layer], "activation_function", None)
-        )
-        != "silu"
-        for layer in range(conv.mixing_layers - 1)
-    ):
-        return False
-    return type(non_linears[conv.mixing_layers - 1]).__name__ == "Identity"
-
-
 def make_triton_value_path(conv: SO2Convolution) -> _TritonSO2ValuePath | None:
     """Build the fused Triton value-path entry for a convolution block.
 
@@ -6613,7 +6371,7 @@ def make_triton_value_path(conv: SO2Convolution) -> _TritonSO2ValuePath | None:
         mixer absent or ``degree_channel`` with rank 1..4, fp32 weights);
         otherwise ``None`` and the caller falls back to the reference path.
     """
-    if not SO2_VALUE_PATH_TRITON_AVAILABLE or not _is_supported(conv):
+    if not SO2_VALUE_PATH_TRITON_AVAILABLE or not value_path_supported(conv):
         return None
     return _TritonSO2ValuePath(conv)
 

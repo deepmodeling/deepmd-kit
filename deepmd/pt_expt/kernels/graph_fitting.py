@@ -11,8 +11,8 @@ the force / virial assembly differentiates through.
 evaluates the energy and the descriptor cotangent of an inference step
 together, in one kernel for the whole network where that kernel serves the
 run, with results bitwise those of the per-layer kernels. The CUDA kernels are
-``source/op/pt/graph_fitting.cu`` and the CPU kernel
-``source/op/pt/cpu/graph_fitting_cpu.cc``.
+``source/op/pt/fitting/graph_fitting.cu`` and the CPU kernel
+``source/op/pt/fitting/graph_fitting_cpu.cc``.
 
 The operator is descriptor-agnostic: any graph-lowered energy model whose
 fitting is a plain MLP over the flat node axis (see

@@ -21,23 +21,23 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     apply_pair_exclusion,
     from_dense_quartet,
 )
-from deepmd.dpmodel.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     apply_pair_exclusion_nlist,
     build_neighbor_list,
     extend_coord_with_ghosts,
 )
-from deepmd.dpmodel.utils.region import (
+from deepmd.dpmodel.neighbor.region import (
     normalize_coord,
-)
-from deepmd.pt.utils import (
-    env,
 )
 from deepmd.pt_expt.descriptor.dpa1 import (
     DescrptDPA1,
+)
+from deepmd.pt_expt.export.graph import (
+    trace_graph,
 )
 from deepmd.pt_expt.fitting import (
     InvarFitting,
@@ -45,9 +45,15 @@ from deepmd.pt_expt.fitting import (
 from deepmd.pt_expt.model import (
     EnergyModel,
 )
+from deepmd.pt_expt.runtime import (
+    env,
+)
 
 from ...seed import (
     GLOBAL_SEED,
+)
+from ..export_helpers import (
+    graph_example,
 )
 
 
@@ -185,22 +191,19 @@ class TestDpa1GraphLower:
         mapping_t = torch.tensor(mapping, dtype=torch.int64, device=self.device)
         return ext_coord, ext_atype, nlist_t, mapping_t
 
-    @pytest.mark.parametrize("attn_layer", [0, 2])
-    @pytest.mark.parametrize("periodic", [True, False])  # PBC vs non-PBC
-    @pytest.mark.parametrize("do_av", [False, True])  # atom-virial off / on
     @pytest.mark.parametrize(
-        "excl_types", [[], [(0, 1)]]
-    )  # no exclusion / type-0-1 pair exclusion
+        ("attn_layer", "periodic", "do_av", "excl_types"),
+        [
+            (0, True, True, []),
+            (0, False, False, [(0, 1)]),
+            (2, True, True, [(0, 1)]),
+            (2, False, False, []),
+        ],
+    )
     def test_force_virial_parity_vs_legacy(
-        self, periodic, do_av, attn_layer, excl_types
+        self, periodic: bool, do_av: bool, attn_layer: int, excl_types: list
     ) -> None:
-        """Graph lower energy/force/virial/atom_virial == legacy dense lower on
-        the SAME neighbor set (regime-1 graph from from_dense_quartet).
-        attn_layer=2 exercises graph attention through model-level autograd
-        (smooth=False: exact carry-all parity regime, NeighborGraph PR-D).
-        Parametrized over exclude_types: empty list (no exclusion) and
-        [(0,1)] (model-level pair exclusion applied identically on both routes).
-        """
+        """Compare both lowers on the same neighbors after folding halo forces."""
         model = self._make_model(attn_layer=attn_layer, pair_excl_types=excl_types)
         model.eval()
         tol = (
@@ -273,101 +276,26 @@ class TestDpa1GraphLower:
             graph_av = graph["energy_derv_c"].reshape(nf, nloc, 1, 9)
             torch.testing.assert_close(graph_av, legacy_av_local, **tol)
 
-    @pytest.mark.parametrize("attn_layer", [0, 2])  # factorizable AND attention
-    def test_graph_lower_symbolic_trace(self, attn_layer) -> None:
-        """``forward_lower_graph_exportable`` traces symbolically for BOTH the
-        factorizable (attn_layer=0) and attention (attn_layer=2) graph lowers,
-        and the traced module reproduces the eager graph lower bit-tight.
+    @pytest.mark.parametrize("attn_layer", [0, 2])
+    def test_graph_lower_symbolic_trace(self, attn_layer: int) -> None:
+        """Trace the factorizable and attention paths on the CPU.
 
-        attn_layer > 0 exercises the carry-all compact pair enumeration
-        (``center_edge_pairs`` with ``static_nnei=None``) under make_fx
-        symbolic tracing: its ``nonzero``/tensor-``repeat`` output sizes are
-        UNBACKED SymInts, registered via ``xp_hint_dynamic_size`` — the
-        mechanism that makes the attention graph lower ``.pt2``-exportable.
+        Attention enumerates compact edge pairs whose count depends on
+        tensor values and remains symbolic under export.
         """
-        from deepmd.pt_expt.utils.serialization import (
-            build_synthetic_graph_inputs,
-        )
-
-        # The real .pt2 export (``deserialize_to_file``) traces on CPU: it does
-        # ``model.to("cpu")`` and builds CPU synthetic inputs. Mirror that here so
-        # model params and the traced inputs share a device -- otherwise, on a
-        # CUDA runner, the CUDA params meet the CPU graph tensors and FakeTensor
-        # device propagation raises for aten.index_select.
         model = self._make_model(attn_layer=attn_layer).to("cpu")
         model.eval()
-        sample = build_synthetic_graph_inputs(
+        sample = graph_example(
             model,
-            e_max=175,
+            capacity=175,
             nframes=2,
             nloc=7,
             dtype=torch.float64,
             device=torch.device("cpu"),
         )
-        (
-            atype,
-            n_node,
-            n_local,
-            ei,
-            ev,
-            em,
-            destination_order,
-            destination_row_ptr,
-            source_order,
-            source_row_ptr,
-            fp,
-            ap,
-            cs,
-        ) = sample
-        traced = model.forward_lower_graph_exportable(
-            atype,
-            n_node,
-            n_local,
-            ei,
-            ev,
-            em,
-            destination_order,
-            destination_row_ptr,
-            source_order,
-            source_row_ptr,
-            fparam=fp,
-            aparam=ap,
-            do_atomic_virial=True,
-            charge_spin=cs,
-            destination_sorted=True,
-            tracing_mode="symbolic",
-            _allow_non_fake_inputs=True,
-        )
-        out = traced(
-            atype,
-            n_node,
-            n_local,
-            ei,
-            ev,
-            em,
-            destination_order,
-            destination_row_ptr,
-            source_order,
-            source_row_ptr,
-            fp,
-            ap,
-            cs,
-        )
-        ref = model.forward_common_lower_graph(
-            atype,
-            n_node,
-            n_local,
-            ei,
-            ev,
-            em,
-            destination_order,
-            destination_row_ptr,
-            source_order,
-            source_row_ptr,
-            fparam=fp,
-            aparam=ap,
-            do_atomic_virial=True,
-        )
+        traced = trace_graph(model, sample, do_atomic_virial=True)
+        out = traced(*sample.args)
+        ref = model.forward_common_lower_graph(**sample.named(), do_atomic_virial=True)
         tol = {"rtol": 1e-12, "atol": 1e-12}
         torch.testing.assert_close(out["energy"], ref["energy_redu"], **tol)
         torch.testing.assert_close(

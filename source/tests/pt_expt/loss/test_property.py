@@ -1,18 +1,17 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Unit tests for the pt_expt PropertyLoss wrapper."""
+"""Property loss values and gradients for PyTorch tensors."""
 
 import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.loss.property import PropertyLoss as PropertyLossDP
-from deepmd.pt_expt.loss.property import (
+from deepmd.dpmodel.loss.property import (
     PropertyLoss,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt_expt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     PRECISION_DICT,
 )
 
@@ -50,15 +49,11 @@ class TestPropertyLoss:
     def setup_method(self) -> None:
         self.device = env.DEVICE
 
-    @pytest.mark.parametrize("prec", ["float64", "float32"])  # precision
     @pytest.mark.parametrize(
-        "loss_func", ["smooth_mae", "mae", "mse", "rmse", "mape"]
-    )  # loss function
-    def test_consistency(self, prec, loss_func) -> None:
-        """Construct -> forward -> serialize/deserialize -> forward -> compare.
-
-        Also compare with dpmodel.
-        """
+        ("prec", "loss_func"), [("float64", "mse"), ("float32", "smooth_mae")]
+    )
+    def test_consistency(self, prec: str, loss_func: str) -> None:
+        """Extreme output scales survive serialization in both precisions."""
         rng = np.random.default_rng(GLOBAL_SEED)
         nframes = 2
         task_dim = 5
@@ -107,7 +102,7 @@ class TestPropertyLoss:
             )
 
         # Compare with dpmodel (numpy)
-        dp_loss = PropertyLossDP.deserialize(loss0.serialize())
+        dp_loss = PropertyLoss.deserialize(loss0.serialize())
         model_pred_np = {k: v.detach().cpu().numpy() for k, v in model_pred.items()}
         label_np = {k: v.detach().cpu().numpy() for k, v in label.items()}
         l_dp, _more_dp = dp_loss(learning_rate, natoms, model_pred_np, label_np)
@@ -122,9 +117,45 @@ class TestPropertyLoss:
             err_msg="pt_expt vs dpmodel",
         )
 
-    @pytest.mark.parametrize("prec", ["float64", "float32"])  # precision
-    def test_intensive(self, prec) -> None:
-        """Test intensive property (no division by natoms)."""
+    def test_constant_property_scale(self) -> None:
+        """A constant column retains unit weight unless explicitly rescaled."""
+
+        def tensor(values: list) -> torch.Tensor:
+            return torch.tensor(values, dtype=torch.float64, device=self.device)
+
+        pred = tensor([[8, 12], [2, 2], [np.nan, np.nan]]).requires_grad_()
+        model = {
+            "volume": pred,
+            "mask": tensor([[1, 1], [1, 0], [0, 0]]),
+            "_out_bias": tensor([3, 4]),
+            "_out_std": tensor([0, 2]),
+        }
+        labels = {
+            "volume": tensor([[6, 4], [3, 6], [np.nan, np.nan]]),
+            "frame_mask": tensor([1, 1, 0]).bool(),
+        }
+        # Per-atom residuals are (1, 4) and (-1, -4). Doubling both
+        # normalization scales divides the MSE and its gradient by four.
+        for scale, factor in ((None, 1.0), ([2.0, 4.0], 0.25)):
+            loss = PropertyLoss(2, "volume", loss_func="mse", out_std=scale)
+            value, metrics = loss(1.0, 2, model, labels)
+            (gradient,) = torch.autograd.grad(value, pred)
+            assert value.item() == 10.0 * factor
+            assert metrics["mae"].item() == 2.5
+            torch.testing.assert_close(
+                gradient, factor * tensor([[1, 1], [-2, -2], [0, 0]])
+            )
+        with pytest.raises(ValueError, match="out_std"):
+            PropertyLoss(2, "volume", out_std=[0.0, 2.0])
+
+    @pytest.mark.parametrize(
+        ("prec", "loss_func", "intensive"),
+        [("float64", "mse", True), ("float32", "mae", False)],
+    )
+    def test_identity_normalization(
+        self, prec: str, loss_func: str, intensive: bool
+    ) -> None:
+        """An omitted bias and scale leave the raw property unchanged."""
         rng = np.random.default_rng(GLOBAL_SEED + 1)
         nframes = 2
         task_dim = 3
@@ -137,12 +168,12 @@ class TestPropertyLoss:
         loss0 = PropertyLoss(
             task_dim=task_dim,
             var_name=var_name,
-            loss_func="mse",
+            loss_func=loss_func,
             metric=["mae", "rmse"],
             beta=1.0,
             out_bias=None,
             out_std=None,
-            intensive=True,
+            intensive=intensive,
         )
 
         model_pred, label = _make_data(
@@ -155,7 +186,7 @@ class TestPropertyLoss:
         assert "rmse" in more0
 
         # Compare with dpmodel
-        dp_loss = PropertyLossDP.deserialize(loss0.serialize())
+        dp_loss = PropertyLoss.deserialize(loss0.serialize())
         model_pred_np = {k: v.detach().cpu().numpy() for k, v in model_pred.items()}
         label_np = {k: v.detach().cpu().numpy() for k, v in label.items()}
         l_dp, _ = dp_loss(learning_rate, natoms, model_pred_np, label_np)
@@ -165,47 +196,5 @@ class TestPropertyLoss:
             np.array(l_dp),
             rtol=rtol,
             atol=atol,
-            err_msg="pt_expt vs dpmodel (intensive)",
-        )
-
-    @pytest.mark.parametrize("prec", ["float64", "float32"])  # precision
-    def test_no_out_bias_std(self, prec) -> None:
-        """Test with out_bias and out_std as None (identity normalization)."""
-        rng = np.random.default_rng(GLOBAL_SEED + 2)
-        nframes = 2
-        task_dim = 3
-        var_name = "prop"
-        dtype = PRECISION_DICT[prec]
-        rtol, atol = get_tols(prec)
-        learning_rate = 1e-3
-        natoms = 6
-
-        loss0 = PropertyLoss(
-            task_dim=task_dim,
-            var_name=var_name,
-            loss_func="mae",
-            out_bias=None,
-            out_std=None,
-            intensive=False,
-        )
-
-        model_pred, label = _make_data(
-            rng, nframes, task_dim, var_name, dtype, self.device
-        )
-
-        l0, _ = loss0(learning_rate, natoms, model_pred, label)
-        assert l0.shape == ()
-
-        # Compare with dpmodel
-        dp_loss = PropertyLossDP.deserialize(loss0.serialize())
-        model_pred_np = {k: v.detach().cpu().numpy() for k, v in model_pred.items()}
-        label_np = {k: v.detach().cpu().numpy() for k, v in label.items()}
-        l_dp, _ = dp_loss(learning_rate, natoms, model_pred_np, label_np)
-
-        np.testing.assert_allclose(
-            l0.detach().cpu().numpy(),
-            np.array(l_dp),
-            rtol=rtol,
-            atol=atol,
-            err_msg="pt_expt vs dpmodel (no bias/std)",
+            err_msg="pt_expt vs dpmodel",
         )

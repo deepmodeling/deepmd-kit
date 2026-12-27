@@ -20,11 +20,11 @@ from deepmd.dpmodel.descriptor.dpa1 import (
 from deepmd.dpmodel.descriptor.make_base_descriptor import (
     GraphFeatures,
 )
-from deepmd.dpmodel.utils.env_mat_stat import (
-    merge_env_stat,
-)
-from deepmd.dpmodel.utils.type_embed import (
+from deepmd.dpmodel.nn.type_embed import (
     remap_atype_to_padding,
+)
+from deepmd.dpmodel.stats.env_mat import (
+    merge_env_stat,
 )
 from deepmd.pt_expt.common import (
     register_buffer_replacing_slot,
@@ -32,6 +32,7 @@ from deepmd.pt_expt.common import (
 )
 from deepmd.pt_expt.descriptor.base_descriptor import (
     BaseDescriptor,
+    GraphLowerState,
 )
 from deepmd.pt_expt.kernels.cuda.dpa1.graph_compress import (
     dpa1_graph_compress,
@@ -65,14 +66,15 @@ from deepmd.pt_expt.kernels.triton.dpa1.se_conv import (
 from deepmd.pt_expt.kernels.triton.env_mat import edge_env_mat as _edge_env_mat_triton
 from deepmd.pt_expt.kernels.triton.env_mat import env_mat as _env_mat_triton
 from deepmd.pt_expt.kernels.utils import (
+    backend_device_type,
     cuda_infer_level,
     triton_infer_level,
 )
-from deepmd.pt_expt.utils.amp import (
-    supports_block_kernels,
-)
-from deepmd.pt_expt.utils.update_sel import (
+from deepmd.pt_expt.neighbor.selection import (
     UpdateSel,
+)
+from deepmd.pt_expt.runtime.precision import (
+    supports_block_kernels,
 )
 
 
@@ -344,25 +346,13 @@ def _without_magnetic_force(
 @BaseDescriptor.register("se_atten")
 @BaseDescriptor.register("dpa1")
 @torch_module
-class DescrptDPA1(DescrptDPA1DP):
+class DescrptDPA1(GraphLowerState, DescrptDPA1DP):
     _update_sel_cls = UpdateSel
+    supports_fused_energy_only = True
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._promote_degree_gain()
-        # Persisted graph-routing knob (first-class training configuration):
-        # ``disable_graph_lower()`` used to flip only the plain dpmodel bool,
-        # which a Trainer checkpoint restart silently reset (the fresh model
-        # is rebuilt from config before ``load_state_dict``, and neither the
-        # state-dict keys nor ``_extra_state.model_params`` carried the
-        # choice) -- on a binding-sel system that switched the training
-        # equation and gradients without warning.  A persistent buffer rides
-        # every pt_expt state_dict, so save/restart round-trips it.
-        torch.nn.Module.register_buffer(
-            self,
-            "graph_lower_disabled",
-            torch.zeros((), dtype=torch.bool, device="cpu"),
-        )
 
     def _promote_degree_gain(self) -> None:
         """Promote the dpmodel raw degree gains from a buffer to a Parameter."""
@@ -390,42 +380,6 @@ class DescrptDPA1(DescrptDPA1DP):
         obj = super().deserialize(data)
         obj._promote_degree_gain()
         return obj
-
-    def disable_graph_lower(self) -> None:
-        """Persisted variant of the dpmodel escape hatch (see base class).
-
-        The buffer (and the routing bool) are PER-TASK state: multi-task
-        ``share_params`` shares network submodules, not this buffer, so
-        disabling the graph lower on one task branch does not propagate to
-        branches sharing the same descriptor weights -- each branch owns
-        its routing decision.
-        """
-        super().disable_graph_lower()
-        self.graph_lower_disabled.fill_(True)
-
-    def _load_from_state_dict(
-        self,
-        state_dict: dict[str, Any],
-        prefix: str,
-        *args: Any,
-        **kwargs: Any,
-    ) -> None:
-        # Back-compat: checkpoints written before the knob was persisted lack
-        # the buffer; default to the fresh module's value (graph enabled)
-        # instead of failing the strict load.
-        key = prefix + "graph_lower_disabled"
-        if key not in state_dict:
-            state_dict[key] = self.graph_lower_disabled.detach().clone()
-        else:
-            # Re-sync the dpmodel-side routing bool from the RESTORED value
-            # here, at load time, where the incoming tensor is real.  The
-            # routing predicate itself must stay a plain python bool:
-            # ``uses_graph_lower()`` runs inside traced forwards (the dense
-            # adapter gate), and reading the buffer there would emit a
-            # data-dependent ``bool(FakeTensor)`` guard that breaks
-            # torch.export (GuardOnDataDependentSymNode Eq(u0, 1)).
-            self._graph_lower_disabled = bool(state_dict[key])
-        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def share_params(
         self,
@@ -475,7 +429,7 @@ class DescrptDPA1(DescrptDPA1DP):
         check_frequency
             The overflow check frequency
         """
-        from deepmd.pt_expt.utils.tabulate import (
+        from deepmd.pt_expt.export.tabulate import (
             DPTabulate,
         )
 
@@ -685,10 +639,10 @@ class DescrptDPA1(DescrptDPA1DP):
         )
 
     def supports_graph_export(self) -> bool:
-        """Compressed DPA1 must trace its fused opaque operator."""
-        if not self.geo_compress:
-            return True
-        return self._fused_eligible("cuda")
+        """Only the CUDA graph operator can trace the geometric tables."""
+        return not self.geo_compress or (
+            backend_device_type() == "cuda" and self._fused_eligible("cuda")
+        )
 
     def _fused_eligible(self, backend: str) -> bool:
         """Whether a fused descriptor kernel can serve this block.
@@ -1114,19 +1068,17 @@ class DescrptDPA1(DescrptDPA1DP):
         atom_bias: torch.Tensor,
         do_atomic_virial: bool,
         spin: torch.Tensor | None = None,
+        *,
+        compute_force: bool = True,
     ) -> tuple[torch.Tensor, ...] | None:
         """End-to-end fused energy / force / virial from the edge stream.
 
-        Collapses this descriptor, the energy fitting and the analytic force /
-        virial assembly into one value-returning CUDA operator (no autograd
-        tape). Returns ``(energy, atom_energy, force, virial, atom_virial,
-        force_mag)``, with a rank-one empty magnetic-force sentinel, or ``None``
-        when the descriptor or fitting is not fused-eligible or the operator
-        library is unavailable -- the caller then uses the autograd lower. The
-        geo-compressed descriptor dispatches to its tabulated operator
-        (:func:`~deepmd.pt_expt.kernels.cuda.dpa1.graph_compress.dpa1_graph_compress_energy_force`);
-        the embedding-MLP descriptor to
-        :func:`~deepmd.pt_expt.kernels.cuda.dpa1.graph_energy_force.dpa1_graph_energy_force`.
+        The tabulated and embedding-network descriptors use the same energy
+        fitting and ownership mask. An eager energy-only call evaluates the
+        descriptor and fitting forwards without source CSR or a rotation
+        output. Derivative requests also run the analytic reverse pass.
+        An unsupported graph or network returns ``None`` for the caller to
+        select the autograd lower.
 
         Parameters
         ----------
@@ -1146,6 +1098,9 @@ class DescrptDPA1(DescrptDPA1DP):
         spin : torch.Tensor or None
             Optional per-node magnetic moments. DPA1 does not consume them;
             supplying one makes the caller select a spin-capable fallback.
+        compute_force : bool
+            Whether to evaluate coordinate derivatives. Energy-only calls
+            return empty tensors for every derivative.
 
         Returns
         -------
@@ -1155,15 +1110,34 @@ class DescrptDPA1(DescrptDPA1DP):
         """
         from deepmd.pt_expt.kernels.graph_fitting import (
             fitting_eligible,
+            graph_fitting,
         )
 
-        if not (
-            self._fused_eligible("cuda")
-            and fitting_eligible(fit, gated=False)
-            and _has_graph_fields(graph, _DUAL_CSR_FIELDS)
-        ):
+        if not (self._fused_eligible("cuda") and fitting_eligible(fit, gated=False)):
+            return None
+        if compute_force and not _has_graph_fields(graph, _DUAL_CSR_FIELDS):
             return None
         type_embedding = self.type_embedding.call()
+        if not compute_force:
+            from deepmd.pt_expt.kernels.edge_force_virial import (
+                frame_scalar_sum,
+            )
+
+            if self.geo_compress and not _has_graph_fields(
+                graph, _DESTINATION_CSR_FIELDS
+            ):
+                return None
+            forward = (
+                dpa1_graph_compress if self.geo_compress else dpa1_graph_descriptor
+            )
+            descriptor, _ = forward(
+                self, graph, atype, type_embedding, write_rotation=False
+            )
+            raw = graph_fitting(fit, descriptor, atype, atom_bias)[fit.var_name]
+            atom_energy = raw * ownership[:, None]
+            energy = frame_scalar_sum(atom_energy, graph.n_node)
+            empty = descriptor.new_empty(0)
+            return energy, atom_energy, empty, empty, empty, empty
         node_capacity = atype.shape[0]
         if self.geo_compress:
             from deepmd.pt_expt.kernels.cuda.dpa1.graph_compress import (

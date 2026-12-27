@@ -14,27 +14,23 @@ from typing import (
     Any,
 )
 
-from deepmd.dpmodel.common import (
-    to_numpy_array,
-)
-from deepmd.dpmodel.utils.batch import (
-    normalize_batch,
-)
-from deepmd.dpmodel.utils.dist_check import (
-    pair_margin_frame_mask,
-    select_frames,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
-    min_pair_dist_requirement,
-)
-from deepmd.utils.data_config import (
+from deepmd.data.config import (
     DataConfig,
     data_group_configs,
 )
-from deepmd.utils.stat_file import (
+from deepmd.data.fields import (
+    DataRequirementItem,
+    min_pair_dist_requirement,
+)
+from deepmd.data.stat_file import (
     StatFileMode,
     StatFileSpec,
+)
+from deepmd.dpmodel.batch import (
+    normalize_training_batch,
+)
+from deepmd.dpmodel.common import (
+    to_numpy_array,
 )
 
 from .trainer import (
@@ -89,22 +85,9 @@ def iter_training_task_configs(
     """Yield task configs, treating single-task input as one ``Default`` task."""
     model_params = config["model"]
     training_params = config["training"]
-    if "model_dict" not in model_params:
-        validation_data_params = training_params.get("validation_data")
-        yield TrainingTaskConfig(
-            key=DEFAULT_TASK_KEY,
-            model_params=model_params,
-            training_data_params=training_params["training_data"],
-            validation_data_params=validation_data_params,
-            stat_file=training_params.get("stat_file"),
-            valid_numb_batch=_valid_numb_batch(validation_data_params),
-            stat_file_mode=training_params.get("stat_file_mode", "update"),
-        )
-        return
-
-    data_dict = training_params["data_dict"]
-    for task_key, task_model_params in model_params["model_dict"].items():
-        task_data_params = data_dict[task_key]
+    models = model_params.get("model_dict", {DEFAULT_TASK_KEY: model_params})
+    for task_key, task_model_params in models.items():
+        task_data_params = _task_data_params(training_params, task_key)
         validation_data_params = task_data_params.get("validation_data")
         yield TrainingTaskConfig(
             key=task_key,
@@ -327,15 +310,11 @@ def next_training_batch(
     """
     discarded = 0
     while True:
-        raw_batch = data.get_batch()
-        batch = normalize_batch(raw_batch)
-        frame_mask = pair_margin_frame_mask(
-            batch, getattr(raw_batch, "pair_filter_enabled", filter_enabled)
+        batch = normalize_training_batch(
+            data.get_batch(), filter_enabled=filter_enabled
         )
-        if frame_mask is None or frame_mask.all():
+        if batch is not None:
             return batch
-        if frame_mask.any():
-            return select_frames(batch, frame_mask)
         discarded += 1
         if discarded >= data.get_batch_pass_length():
             raise RuntimeError(

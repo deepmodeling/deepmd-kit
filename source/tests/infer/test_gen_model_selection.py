@@ -15,7 +15,10 @@ def generator(monkeypatch):
     # Standalone gen scripts import their sibling helpers by their short names.
     monkeypatch.syspath_prepend(str(Path(__file__).parent))
     module = importlib.import_module(".gen_dpa4c_long_range", __package__)
-    from deepmd.pt_expt.utils import (
+    from deepmd.pt_expt.execution import (
+        capabilities,
+    )
+    from deepmd.pt_expt.export import (
         serialization,
     )
 
@@ -23,7 +26,7 @@ def generator(monkeypatch):
     monkeypatch.setattr(module, "ensure_inductor_compiler", lambda: None)
     monkeypatch.setattr(module, "load_custom_ops", lambda: None)
     monkeypatch.setattr(module, "_model_dict", lambda cfg: {"config": cfg})
-    monkeypatch.setattr(serialization, "mesh_freeze_supported", lambda: True)
+    monkeypatch.setattr(capabilities, "mesh_freeze_supported", lambda: True)
     monkeypatch.setattr(
         serialization,
         "deserialize_to_file",
@@ -104,12 +107,12 @@ def test_old_torch_keeps_mesh_reference_and_compressed_periodic_model(
     generator, monkeypatch
 ):
     module, calls = generator
-    from deepmd.pt_expt.utils import (
-        serialization,
+    from deepmd.pt_expt.execution import (
+        capabilities,
     )
 
     monkeypatch.setenv("DP_VARIANT", "cuda")
-    monkeypatch.setattr(serialization, "mesh_freeze_supported", lambda: False)
+    monkeypatch.setattr(capabilities, "mesh_freeze_supported", lambda: False)
     module.main()
     assert [Path(path).name for path, _, _ in calls["graph"]] == [
         "deeppot_dpa4c_long_range.pt2",

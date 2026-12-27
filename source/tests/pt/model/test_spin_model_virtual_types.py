@@ -4,7 +4,7 @@
 ``deepmd/pt_expt`` subclasses the dpmodel ``SpinModel`` without overriding
 these methods, so a divergence here means the same weights give different
 answers depending on the backend.  ``-1`` reaches this code in ordinary use:
-``deepmd/utils/data.py`` appends it as the virtual-atom padding for mixed-type
+``deepmd/data/reader.py`` appends it as the virtual-atom padding for mixed-type
 systems, and batched extended regions are padded to a uniform ``nall``.
 """
 

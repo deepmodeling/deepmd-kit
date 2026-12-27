@@ -46,8 +46,8 @@ span was built, measured slower at equal memory, and removed
 
 Supported configuration
 -----------------------
-The operator reuses the Triton value-path constraints: ``mmax == 1``, degree
-1 to 6, a gated stack with an identity final layer, supported focus widths,
+The fused local value path requires ``mmax == 1``, degree 1 to 6, a gated
+stack with an identity final layer, supported focus widths,
 and a radial mixer that is absent or ``degree_channel`` with rank at most 4.
 Its additional bounds are at most 256 wide channels for degrees 1--5, or 384
 wide channels at degree 6, and at most 4 focus streams. The competition head
@@ -82,9 +82,18 @@ from torch import (
 from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
     destination_operand,
 )
+from deepmd.pt_expt.kernels.so2 import (
+    mixing_weights,
+    value_path_supported,
+    value_radial_inputs,
+)
+
+from .wigner_tables import (
+    wigner_run_tables,
+)
 
 if TYPE_CHECKING:
-    from deepmd.pt.model.descriptor.sezm_nn.so2 import (
+    from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
         SO2Convolution,
     )
 
@@ -1037,9 +1046,6 @@ class SO2ValueTrainCuda:
 
     def __init__(self, conv: SO2Convolution) -> None:
         self._conv = conv
-        from deepmd.pt_expt.kernels.cuda.dpa4.so2_conv import (
-            wigner_run_tables,
-        )
 
         run_coeff, _, run_exponents, _ = wigner_run_tables(conv.lmax)
         # The table is a non-persistent buffer of the convolution: it moves
@@ -1080,44 +1086,6 @@ class SO2ValueTrainCuda:
                 store[key] = runs
         return runs
 
-    def _pack_weights(self, *, differentiable: bool) -> tuple[Tensor, Tensor, Tensor]:
-        """Stack the SO(2) block weights and gate projections per layer.
-
-        Mirrors the Triton value path: ``(w0_all, w1_all, gw_all)`` with
-        shapes ``(n_layers, F, M0, M0)``, ``(n_layers, F, M1, M1)`` and
-        ``(n_gated, F, Cf, lmax * Cf)``, all in the ``(in, out)`` convention.
-        """
-        conv = self._conv
-        m0 = (conv.lmax + 1) * conv.so2_focus_dim
-        w0_list, w1_list, gw_list = [], [], []
-        # A parity map has no W_v block, so its |m| = 1 block is
-        # [[W_u, 0], [0, W_u]] and the kernels read the shared W_u of one sign.
-        m1 = (1 if conv.parity else 2) * conv.lmax * conv.so2_focus_dim
-        for layer, linear in enumerate(conv.so2_linears):
-            weight = linear._build_so2_weight()
-            if not differentiable:
-                weight = weight.detach()
-            weight = weight.permute(1, 0, 2)  # (F, D_m*Cf, D_m*Cf)
-            w0_list.append(weight[:, :m0, :m0])
-            w1_list.append(weight[:, m0 : m0 + m1, m0 : m0 + m1])
-            non_linear = conv.non_linearities[layer]
-            if type(non_linear).__name__ == "GatedActivation":
-                gate = non_linear.gate_linear.weight
-                if not differentiable:
-                    gate = gate.detach()
-                gw_list.append(
-                    gate.view(
-                        conv.so2_focus_dim,
-                        conv.n_focus,
-                        conv.lmax * conv.so2_focus_dim,
-                    ).permute(1, 0, 2)
-                )
-        return (
-            torch.stack(w0_list).contiguous(),
-            torch.stack(w1_list).contiguous(),
-            torch.stack(gw_list).contiguous(),
-        )
-
     def __call__(
         self,
         x: Tensor,
@@ -1147,30 +1115,13 @@ class SO2ValueTrainCuda:
         from deepmd.pt_expt.descriptor.dpa4_nn.edge_cache import (
             cached_edge_csr,
         )
-        from deepmd.pt_expt.kernels.triton.sezm.so2_value_path import (
-            _mixer_basis,
-        )
 
         conv = self._conv
         src = edge_cache.src
         ensure_registered()
         runs = self.edge_runs(edge_cache)
-        w0_all, w1_all, gw_all = self._pack_weights(differentiable=conv.training)
-
-        rad_feat = (
-            conv.radial_hidden_proj(radial_feat)
-            if conv.radial_hidden_proj is not None
-            else radial_feat
-        )
-        mixer = conv.radial_degree_mixer
-        if mixer is None:
-            kc = rad_feat
-            cb = rad_feat.new_zeros(1)
-            rank = 0
-        else:
-            kc = torch.matmul(rad_feat.flatten(1), mixer.weight)
-            cb = _mixer_basis(mixer)
-            rank = mixer.rank
+        w0_all, w1_all, gw_all = mixing_weights(conv, differentiable=conv.training)
+        rad_feat, kc, cb, rank = value_radial_inputs(conv, radial_feat)
 
         # The endpoint CSR views are built once per step and kept on the edge
         # cache (the caller normally pre-populates the source view); a
@@ -1229,16 +1180,9 @@ def make_cuda_so2_value(conv: SO2Convolution) -> SO2ValueTrainCuda | None:
 
     Returns ``None`` unless the CUDA operator is loaded and ``conv`` matches
     the supported configuration; the caller then keeps the narrower fused
-    paths. The Triton value-path constraints are reused as the base
-    admission, with the kernel-specific bounds on top.
+    paths. The CUDA kernel imposes additional bounds on the local value stream.
     """
-    if not op_available():
-        return None
-    from deepmd.pt_expt.kernels.triton.sezm.so2_value_path import (
-        _is_supported,
-    )
-
-    if not _is_supported(conv):
+    if not op_available() or not value_path_supported(conv):
         return None
     c_wide = conv.n_focus * conv.so2_focus_dim
     if conv.n_focus > 4 or c_wide > 384 or (c_wide > 256 and conv.lmax != 6):

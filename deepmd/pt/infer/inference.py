@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import logging
 from copy import (
     deepcopy,
 )
@@ -15,18 +14,19 @@ from deepmd.pt.modifier import (
 from deepmd.pt.train.wrapper import (
     ModelWrapper,
 )
-from deepmd.pt.utils.env import (
-    DEVICE,
-    JIT,
-)
-from deepmd.utils.pt_checkpoint import (
-    normalize_pt_model_params,
+from deepmd.pt_expt.checkpoint import (
+    CheckpointPath,
     select_checkpoint_head,
+)
+from deepmd.pt_expt.runtime import (
+    env,
+)
+from deepmd.pt_expt.runtime.env import (
+    JIT,
 )
 
 if torch.__version__.startswith("2"):
     import torch._dynamo
-log = logging.getLogger(__name__)
 
 
 class Tester:
@@ -35,37 +35,25 @@ class Tester:
         model_ckpt: str | torch.nn.Module,
         head: str | None = None,
     ) -> None:
-        """Construct a DeePMD tester.
-
-        Args:
-        - config: The Dict-like configuration with training options.
-        """
-        # Model
-        state_dict = torch.load(model_ckpt, map_location=DEVICE, weights_only=True)
-        if "model" in state_dict:
-            state_dict = state_dict["model"]
-        model_params = normalize_pt_model_params(
-            state_dict["_extra_state"]["model_params"]
+        """Load the selected checkpoint branch and its optional modifier."""
+        state_dict, _, self.head = select_checkpoint_head(
+            CheckpointPath.load(model_ckpt), head
         )
-        self.multi_task = "model_dict" in model_params
-        if self.multi_task:
-            assert head is not None, "Head must be specified in multitask mode!"
-            self.head = head
-            assert head in model_params["model_dict"], (
-                f"Specified head {head} not found in model {model_ckpt}! "
-                f"Available ones are {list(model_params['model_dict'].keys())}."
-            )
-            state_dict = select_checkpoint_head(state_dict, head)
-            model_params = state_dict["_extra_state"]["model_params"]
-
+        self.multi_task = self.head is not None
+        model_params = state_dict["_extra_state"]["model_params"]
         model_params.pop(
             "hessian_mode", None
         )  # wrapper Hessian to Energy model due to JIT limit
         self.model_params = deepcopy(model_params)
-        self.model = get_model(model_params).to(DEVICE)
+        from deepmd.pt_expt.kernels.utils import (
+            kernel_target,
+        )
+
+        with kernel_target(env.DEVICE):
+            self.model = get_model(model_params).to(env.DEVICE)
         self.modifier = None
         if "modifier" in model_params:
-            modifier = get_data_modifier(model_params["modifier"]).to(DEVICE)
+            modifier = get_data_modifier(model_params["modifier"]).to(env.DEVICE)
             if modifier.jitable:
                 self.modifier = modifier
 

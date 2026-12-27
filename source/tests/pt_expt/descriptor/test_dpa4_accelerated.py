@@ -10,7 +10,7 @@ import pytest
 import torch
 
 try:
-    import deepmd.pt.cxx_op  # noqa: F401
+    import deepmd.pt_expt.runtime.cxx_op  # noqa: F401
 except ImportError:
     pass
 
@@ -45,7 +45,7 @@ from deepmd.pt_expt.kernels.triton.sezm.force_assembly import (
 from deepmd.pt_expt.kernels.triton.sezm.so2_value_path import (
     SO2_VALUE_PATH_TRITON_AVAILABLE,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
 

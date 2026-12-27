@@ -4,10 +4,10 @@ import unittest
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.utils.env_mat import (
+from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     edge_env_mat,
     from_dense_quartet,
 )

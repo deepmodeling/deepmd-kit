@@ -10,6 +10,7 @@ from typing import (
 )
 
 import numpy as np
+import pytest
 
 from deepmd.dpmodel.descriptor.dpa4 import (
     DescrptDPA4,
@@ -211,6 +212,21 @@ def test_serialize_roundtrip_keeps_the_schedule() -> None:
     assert first_mismatch(rebuilt.serialize(), descriptor.serialize()) is None
     inputs = make_inputs()
     assert np.array_equal(run_forward(rebuilt, inputs), run_forward(descriptor, inputs))
+
+
+@pytest.mark.parametrize(
+    ("key", "reason"),
+    [
+        ("radial_embedding.net.0.matrix", r"RadialMLP.*0\.matrix"),
+        ("blocks.0.so2_conv.adamw_attn_logit_w", "SO2Convolution.*adamw_attn_logit_w"),
+    ],
+)
+def test_descriptor_requires_configured_weights(key: str, reason: str) -> None:
+    """Every active projection must restore its trained weights."""
+    data = make_descriptor(n_atten_head=1).serialize()
+    del data["@variables"][key]
+    with pytest.raises(ValueError, match=reason):
+        DescrptDPA4.deserialize(data)
 
 
 def test_model_config_reaches_the_block_list() -> None:

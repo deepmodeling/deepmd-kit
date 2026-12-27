@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include <limits>
 
-#include "../cuda_device_profile.h"
-#include "../cuda_workspace.h"
+#include "device/cuda_device_profile.h"
+#include "runtime/cuda_workspace.h"
 #include "scalar_pairs.h"
 
 namespace deepmd::training {
@@ -52,9 +52,16 @@ __global__ void pack_scalar_pairs(const int* owners,
                                   const float* second,
                                   float* packed_first,
                                   float* packed_second,
-                                  int2* pairs) {
+                                  int2* pairs,
+                                  int* sizes,
+                                  int tiles,
+                                  int tile) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= *count) {
+  const int n = *count;
+  if (i < tiles) {
+    sizes[i] = min(tile, max(0, n - i * tile));
+  }
+  if (i >= n) {
     return;
   }
   const int a = owners[i];
@@ -73,24 +80,28 @@ bool use_scalar_pairs(int64_t count) {
 ScalarPairs group_scalar_pairs(const float* first,
                                const float* second,
                                int64_t count,
-                               int* workspace,
+                               int64_t tile,
                                float* packed,
                                cudaStream_t stream) {
   constexpr int threads = 256;
+  int* workspace = reinterpret_cast<int*>(packed + 2 * count);
   int* partner = workspace + 2 * count;
   int* owners = partner + count;
-  auto* pairs = reinterpret_cast<int2*>(owners + count);
-  int* pair_count = workspace + 6 * count;
+  // Packing only reads owners and partners. Its output reuses the hash
+  // table, which has two words per input and is dead after matching.
+  auto* pairs = reinterpret_cast<int2*>(workspace);
+  int* pair_count = owners + count;
+  int* sizes = pair_count + 1;
   workspace::check_cuda(
       cudaMemsetAsync(workspace, 0xff, 3 * count * sizeof(int), stream));
   workspace::check_cuda(cudaMemsetAsync(pair_count, 0, sizeof(int), stream));
   const int blocks = (count + threads - 1) / threads;
   match_scalar_pairs<<<blocks, threads, 0, stream>>>(
       first, second, count, workspace, partner, owners, pair_count);
-  pack_scalar_pairs<<<blocks, threads, 0, stream>>>(owners, partner, pair_count,
-                                                    first, second, packed,
-                                                    packed + count, pairs);
-  return {pairs, pair_count};
+  pack_scalar_pairs<<<blocks, threads, 0, stream>>>(
+      owners, partner, pair_count, first, second, packed, packed + count, pairs,
+      sizes, (count + tile - 1) / tile, tile);
+  return {pairs, sizes};
 }
 
 }  // namespace deepmd::training

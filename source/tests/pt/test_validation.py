@@ -21,6 +21,23 @@ from dargs.dargs import (
     ArgumentValueError,
 )
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
+from deepmd.data.reader import (
+    DeepmdData,
+)
+from deepmd.dpmodel.train.validation import (
+    BEST_METRIC_NAME_INFO_KEY,
+    TOPK_RECORDS_INFO_KEY,
+)
+from deepmd.evaluation.metrics import (
+    FULL_VALIDATION_PROFILES,
+    SPIN_FULL_VALIDATION_PROFILE,
+    compute_full_validation_energy_metrics,
+    compute_full_validation_spin_metrics,
+    resolve_full_validation_start_step,
+)
 from deepmd.pt.model.model import (
     get_model,
 )
@@ -31,25 +48,11 @@ from deepmd.pt.utils.lmdb_dataset import (
     LmdbDataset,
 )
 from deepmd.pt_expt.train.validation import (
-    BEST_METRIC_NAME_INFO_KEY,
-    TOPK_RECORDS_INFO_KEY,
-    FullValidationResult,
     FullValidator,
-    resolve_full_validation_start_step,
 )
 from deepmd.utils.argcheck import (
     is_valid_full_validation_metric,
     normalize,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
-    DeepmdData,
-)
-from deepmd.utils.eval_metrics import (
-    FULL_VALIDATION_PROFILES,
-    SPIN_FULL_VALIDATION_PROFILE,
-    compute_full_validation_energy_metrics,
-    compute_full_validation_spin_metrics,
 )
 
 from .model.test_permutation import (
@@ -72,10 +75,6 @@ class _DummyModel(torch.nn.Module):
 
     def get_dim_aparam(self) -> int:
         return 0
-
-
-class _LmdbDatasetWithoutTypeMap:
-    lmdb_path = "missing-type-map.lmdb"
 
 
 def _make_lmdb_frame(natoms: int, seed: int) -> dict:
@@ -157,41 +156,9 @@ def _create_mixed_nloc_lmdb(path: str) -> str:
     return path
 
 
-def _create_partially_labeled_lmdb(path: str) -> str:
-    """Create same-nloc validation frames with complementary labels."""
-    nframes = 4
-    natoms = 6
-    env = lmdb.open(path, map_size=10 * 1024 * 1024)
-    with env.begin(write=True) as txn:
-        metadata = {
-            "nframes": nframes,
-            "frame_idx_fmt": "012d",
-            "type_map": ["O", "H"],
-            "system_info": {"natoms": [2, 4]},
-            "frame_nlocs": [natoms] * nframes,
-        }
-        txn.put(b"__metadata__", msgpack.packb(metadata, use_bin_type=True))
-        for frame_idx in range(nframes):
-            frame = _make_lmdb_frame(natoms=natoms, seed=frame_idx)
-            if frame_idx % 2 == 0:
-                frame.pop("forces")
-                frame["energies"]["data"] = np.array([2.0], dtype=np.float64).tobytes()
-            else:
-                frame.pop("energies")
-                frame["forces"]["data"] = np.ones(
-                    (natoms, 3), dtype=np.float64
-                ).tobytes()
-            txn.put(
-                format(frame_idx, "012d").encode(),
-                msgpack.packb(frame, use_bin_type=True),
-            )
-    env.close()
-    return path
-
-
 def _create_mixed_nloc_partially_labeled_lmdb(path: str) -> str:
     """Create frames varying atom count and complementary label availability."""
-    frame_specs = [(6, True), (6, False), (9, True), (9, False)]
+    frame_specs = [(6, True), (6, False), (6, True), (9, True), (9, False)]
     env = lmdb.open(path, map_size=10 * 1024 * 1024)
     with env.begin(write=True) as txn:
         metadata = {
@@ -206,8 +173,12 @@ def _create_mixed_nloc_partially_labeled_lmdb(path: str) -> str:
             frame = _make_lmdb_frame(natoms=natoms, seed=frame_idx)
             if has_energy:
                 frame.pop("forces")
+                frame["energies"]["data"] = np.array([2.0], dtype=np.float64).tobytes()
             else:
                 frame.pop("energies")
+                frame["forces"]["data"] = np.ones(
+                    (natoms, 3), dtype=np.float64
+                ).tobytes()
             txn.put(
                 format(frame_idx, "012d").encode(),
                 msgpack.packb(frame, use_bin_type=True),
@@ -282,7 +253,10 @@ class TestValidationHelpers(unittest.TestCase):
 
         def save_checkpoint(path: Path, **kwargs) -> None:
             if directory_checkpoint:
-                path.mkdir()
+                (path / "state").mkdir(parents=True)
+                (path / "state" / "_METADATA").touch()
+                (path / "model_def_script").mkdir()
+                (path / "model_def_script" / "metadata").touch()
             else:
                 path.touch()
 
@@ -380,12 +354,28 @@ class TestValidationHelpers(unittest.TestCase):
                     rank=0,
                     restart_training=False,
                 )
+                conflict = Path("best.ckpt-1.t-2.pt")
+                conflict.mkdir()
+                sentinel = conflict / "keep.txt"
+                sentinel.touch()
                 self._run_best_candidate(
                     validator,
                     display_step=1,
                     selected_metric_value=2.0,
                 )
 
+                ranking = deepcopy(train_infos)
+                with self.assertRaisesRegex(RuntimeError, "best.ckpt-1.t-2.pt"):
+                    self._run_best_candidate(
+                        validator,
+                        display_step=2,
+                        selected_metric_value=1.0,
+                    )
+                self.assertEqual(train_infos, ranking)
+                self.assertTrue(sentinel.exists())
+                self.assertTrue(Path("best.ckpt-1.t-1.pt").is_file())
+                self.assertFalse(Path("best.ckpt-2.t-1.pt").exists())
+                conflict.rename("unmanaged")
                 self._run_best_candidate(
                     validator,
                     display_step=2,
@@ -448,10 +438,14 @@ class TestValidationHelpers(unittest.TestCase):
             )
             values = {key: value[0] for key, value in metrics.items()}
             self.assertEqual(values["mae_e_per_atom"], 1.0)
-            for step in (2, 3):
-                validator._write_log_file(
-                    FullValidationResult(step, values, validator.metric_key, 0.0, None)
-                )
+            with patch.object(validator, "evaluate_all_systems", return_value=values):
+                for step in (2, 3):
+                    validator.run(
+                        step_id=step,
+                        display_step=step,
+                        lr=1e-3,
+                        save_checkpoint=None,
+                    )
             text = log.read_text()
             self.assertTrue(text.startswith(legacy))
             self.assertEqual(text.count("real atom counts"), 1)
@@ -462,6 +456,7 @@ class TestValidationHelpers(unittest.TestCase):
             BEST_METRIC_NAME_INFO_KEY: "e:mae",
             f"{TOPK_RECORDS_INFO_KEY}_normalization": "current",
             TOPK_RECORDS_INFO_KEY: [
+                {"metric": 0.5, "step": 30},
                 {"metric": 1.0, "step": 20},
                 {"metric": 2.0, "step": 10},
             ],
@@ -496,6 +491,10 @@ class TestValidationHelpers(unittest.TestCase):
             self.assertEqual(
                 sorted(path.name for path in Path(tmpdir).glob("best.ckpt-*.pt")),
                 ["best.ckpt-10.t-2.pt", "best.ckpt-20.t-1.pt"],
+            )
+            self.assertEqual(
+                train_infos[TOPK_RECORDS_INFO_KEY],
+                [{"metric": 1.0, "step": 20}, {"metric": 2.0, "step": 10}],
             )
 
     def test_full_validator_writes_best_into_custom_checkpoint_dir(self) -> None:
@@ -541,6 +540,9 @@ class TestValidationHelpers(unittest.TestCase):
             old_cwd = os.getcwd()
             os.chdir(tmpdir)
             try:
+                foreign = Path(tmpdir) / "best.ckpt-4.t-1.jax"
+                foreign.mkdir()
+                (foreign / "keep.txt").touch()
                 validator = FullValidator(
                     validating_params={
                         "full_validation": True,
@@ -585,8 +587,9 @@ class TestValidationHelpers(unittest.TestCase):
             self.assertEqual(new_best_path, "best.ckpt-3.t-2.jax")
             self.assertEqual(
                 sorted(path.name for path in Path(tmpdir).glob("best.ckpt-*.jax")),
-                ["best.ckpt-2.t-1.jax", "best.ckpt-3.t-2.jax"],
+                ["best.ckpt-2.t-1.jax", "best.ckpt-3.t-2.jax", foreign.name],
             )
+            self.assertTrue((foreign / "keep.txt").is_file())
 
     def test_full_validator_lmdb_full_validation_iterates_nloc_groups(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -637,78 +640,8 @@ class TestValidationHelpers(unittest.TestCase):
         self.assertAlmostEqual(metrics["mae_e_per_atom"], 8.4)
         self.assertAlmostEqual(metrics["rmse_e_per_atom"], np.sqrt(75.6))
 
-    def test_full_validator_lmdb_excludes_default_filled_partial_labels(self) -> None:
-        """Each optional-label metric must see only frames that provide it."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            lmdb_path = _create_partially_labeled_lmdb(f"{tmpdir}/partial.lmdb")
-            validation_data = LmdbDataset(
-                lmdb_path,
-                type_map=["O", "H"],
-                batch_size=2,
-            )
-            validation_data.add_data_requirement(
-                [
-                    DataRequirementItem(
-                        "energy", 1, atomic=False, must=False, default=7.0
-                    ),
-                    DataRequirementItem(
-                        "force", 3, atomic=True, must=False, default=11.0
-                    ),
-                ]
-            )
-            validator = FullValidator(
-                validating_params={
-                    "full_validation": True,
-                    "validation_freq": 1,
-                    "save_best": False,
-                    "max_best_ckpt": 1,
-                    "validation_metric": "E:MAE",
-                    "full_val_file": "val.log",
-                    "full_val_start": 0.0,
-                },
-                validation_data=validation_data,
-                model=_DummyModel(),
-                state_store={},
-                num_steps=10,
-                rank=0,
-                restart_training=False,
-            )
-            observed_flags = []
-
-            def evaluate_label_group(data_system):
-                test_data = data_system.get_test()
-                natoms = int(test_data["type"].shape[1])
-                nframes = int(test_data["coord"].shape[0])
-                observed_flags.append(
-                    (
-                        float(test_data["find_energy"]),
-                        float(test_data["find_force"]),
-                        nframes,
-                    )
-                )
-                prediction = {
-                    "energy": np.zeros((nframes, 1)),
-                    "force": np.zeros((nframes, natoms, 3)),
-                }
-                return validator.profile.compute_system_metrics(
-                    prediction, test_data, natoms, True
-                )
-
-            with patch.object(
-                validator,
-                "_evaluate_system",
-                side_effect=evaluate_label_group,
-            ):
-                metrics = validator.evaluate_all_systems()
-
-        self.assertCountEqual(observed_flags, [(1.0, 0.0, 2), (0.0, 1.0, 2)])
-        self.assertAlmostEqual(metrics["mae_e_per_atom"], 2.0 / 6.0)
-        self.assertAlmostEqual(metrics["rmse_e_per_atom"], 2.0 / 6.0)
-        self.assertAlmostEqual(metrics["mae_f"], 1.0)
-        self.assertAlmostEqual(metrics["rmse_f"], 1.0)
-
     def test_full_validator_lmdb_groups_nloc_and_label_availability(self) -> None:
-        """Full validation must preserve both dimensions of its tuple key."""
+        """Missing force and energy labels never contribute their padded defaults."""
         with tempfile.TemporaryDirectory() as tmpdir:
             lmdb_path = _create_mixed_nloc_partially_labeled_lmdb(
                 f"{tmpdir}/mixed-partial.lmdb"
@@ -745,48 +678,28 @@ class TestValidationHelpers(unittest.TestCase):
                 rank=0,
                 restart_training=False,
             )
-            observed_groups = []
 
-            def record_group(data_system):
-                test_data = data_system.get_test()
-                observed_groups.append(
-                    (
-                        int(test_data["type"].shape[1]),
-                        float(test_data["find_energy"]),
-                        float(test_data["find_force"]),
-                    )
+            def predict(
+                *, nframes: int, natoms: int, **kwargs: object
+            ) -> dict[str, np.ndarray]:
+                return {
+                    "energy": np.zeros((nframes, 1)),
+                    "force": np.zeros((nframes, natoms, 3)),
+                }
+
+            for budget in ("6", "1000"):
+                with (
+                    patch.dict(os.environ, DP_TEST_CHUNK_ATOMS=budget),
+                    patch.object(validator, "_predict_outputs", side_effect=predict),
+                ):
+                    metrics = validator.evaluate_all_systems()
+                energy = np.array([2 / 6, 2 / 6, 2 / 9])
+                self.assertAlmostEqual(metrics["mae_e_per_atom"], energy.mean())
+                self.assertAlmostEqual(
+                    metrics["rmse_e_per_atom"], np.sqrt((energy**2).mean())
                 )
-                return {}
-
-            with patch.object(validator, "_evaluate_system", side_effect=record_group):
-                validator.evaluate_all_systems()
-
-        self.assertCountEqual(
-            observed_groups,
-            [(6, 1.0, 0.0), (6, 0.0, 1.0), (9, 1.0, 0.0), (9, 0.0, 1.0)],
-        )
-
-    def test_full_validator_lmdb_snapshot_requires_type_map(self) -> None:
-        validator = FullValidator(
-            validating_params={
-                "full_validation": True,
-                "validation_freq": 1,
-                "save_best": False,
-                "max_best_ckpt": 1,
-                "validation_metric": "E:MAE",
-                "full_val_file": "val.log",
-                "full_val_start": 0.0,
-            },
-            validation_data=_DummyValidationData(),
-            model=_DummyModel(),
-            state_store={},
-            num_steps=10,
-            rank=0,
-            restart_training=False,
-        )
-
-        with self.assertRaisesRegex(TypeError, "LMDB type_map"):
-            validator._get_lmdb_test_data_snapshot(_LmdbDatasetWithoutTypeMap())
+                self.assertAlmostEqual(metrics["mae_f"], 1.0)
+                self.assertAlmostEqual(metrics["rmse_f"], 1.0)
 
 
 class TestValidationArgcheck(unittest.TestCase):

@@ -1,31 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Tests for SpinModel + comm_dict end-to-end.
-
-Two coverage levels:
-
-1. ``test_spin_forward_common_lower_exportable_with_comm_traces``:
-   verifies the trace machinery (positional comm-tensor plumbing,
-   has_spin injection, make_fx symbolic mode) on a spin model with a
-   non-GNN descriptor (se_e2_a). The non-GNN case is the cheapest
-   smoke test since se_e2_a's `call` accepts and drops comm_dict —
-   exercising the wrapper/spin model layers without paying for GNN
-   compile cost.
-
-2. ``test_spin_dpa3_eager_parity``: end-to-end value-correctness for
-   a spin DPA3 model running through ``call_common_lower`` in eager
-   mode, with a comm_dict whose self-exchange mirrors the mapping.
-   Asserts the result matches the no-comm reference. This proves
-   ``SpinModel.call_common_lower`` correctly forwards comm_dict
-   through to the GNN repflow, AND that the spin branch of
-   ``_exchange_ghosts`` (real/virtual split + concat_switch_virtual)
-   reproduces the regular gather path on real values.
-"""
+"""Dense compression and inter-rank exchange for virtual-spin models."""
 
 from __future__ import (
     annotations,
 )
 
-import ctypes
 from typing import (
     TYPE_CHECKING,
 )
@@ -33,10 +12,17 @@ from typing import (
 import numpy as np
 import torch
 
-import deepmd.pt_expt.utils.comm  # noqa: F401  # lgtm[py/unused-import]  - opaque op registration
+import deepmd.pt_expt.execution.communication  # noqa: F401  # lgtm[py/unused-import]  - opaque op registration
 from deepmd.dpmodel.model.model import get_model as get_model_dp
 from deepmd.pt_expt.model.spin_ener_model import (
     SpinEnergyModel,
+)
+
+from .test_export_with_comm import (
+    _self_comm_dict,
+)
+from .test_spin_ener_model import (
+    SPIN_DATA,
 )
 
 if TYPE_CHECKING:
@@ -44,145 +30,22 @@ if TYPE_CHECKING:
         Path,
     )
 
-SPIN_GNN_DATA = {
-    "type_map": ["O", "H", "B"],
-    "descriptor": {
-        "type": "se_e2_a",
-        "sel": [20, 20, 20],
-        "rcut_smth": 0.50,
-        "rcut": 4.00,
-        "neuron": [3, 6],
-        "resnet_dt": False,
-        "axis_neuron": 2,
-        "precision": "float64",
-        "type_one_side": True,
-        "seed": 1,
-    },
-    "fitting_net": {
-        "neuron": [5, 5],
-        "resnet_dt": True,
-        "precision": "float64",
-        "seed": 1,
-    },
-    "spin": {
-        "use_spin": [True, False, False],
-        "virtual_scale": [0.3140],
-    },
-}
-
-
-def _addr_of(np_arr: np.ndarray) -> int:
-    return np_arr.ctypes.data_as(ctypes.c_void_p).value
-
-
-def _build_self_comm_inputs(nloc: int, nghost: int):
-    """Build trivial-but-valid comm tensors for tracing."""
-    keepalive: list[np.ndarray] = []
-    indices = np.zeros(max(1, nghost), dtype=np.int32)
-    keepalive.append(indices)
-    addr = _addr_of(indices)
-    nswap = 1
-    return (
-        torch.tensor([addr], dtype=torch.int64),  # send_list
-        torch.zeros(nswap, dtype=torch.int32),  # send_proc
-        torch.zeros(nswap, dtype=torch.int32),  # recv_proc
-        torch.tensor([max(1, nghost)], dtype=torch.int32),  # send_num
-        torch.tensor([max(1, nghost)], dtype=torch.int32),  # recv_num
-        torch.zeros(1, dtype=torch.int64),  # communicator
-        torch.tensor(nloc, dtype=torch.int32),  # nlocal
-        torch.tensor(nghost, dtype=torch.int32),  # nghost
-    ), keepalive
-
 
 def test_compressed_spin_snapshot(tmp_path: Path) -> None:
     """A virtual-spin snapshot preserves compression on the dense export path."""
-    from deepmd.pt_expt.entrypoints.compress import (
+    from deepmd.pt_expt.export.compress import (
         compress_model,
     )
-    from deepmd.pt_expt.utils.serialization import (
+    from deepmd.pt_expt.export.serialization import (
         serialize_from_file,
     )
 
-    model = SpinEnergyModel.deserialize(get_model_dp(SPIN_GNN_DATA).serialize())
+    model = SpinEnergyModel.deserialize(get_model_dp(SPIN_DATA).serialize())
     path = str(tmp_path / "spin.pte")
     compress_model(model, path, min_nbor_dist=0.5)
     archive = serialize_from_file(path)
     assert archive["lower_input_kind"] == "nlist"
     assert archive["model"]["backbone_model"]["descriptor"]["compress"]
-
-
-def test_spin_forward_common_lower_exportable_with_comm_traces() -> None:
-    """The spin variant of forward_common_lower_exportable_with_comm
-    produces a callable traced GraphModule.
-    """
-    dp_model = get_model_dp(SPIN_GNN_DATA)
-    model = SpinEnergyModel.deserialize(dp_model.serialize()).to("cpu")
-    model.eval()
-
-    # Build sample inputs (nframes=1 to match the override's nb=1
-    # constraint; spin doubles natoms). nlist width must match the
-    # model's sum(sel); the descriptor's _format_nlist asserts this.
-    nloc = 6  # 3 real + 3 virtual
-    nall = 8  # 1 ghost on each side
-    n_dim_coord = 3
-    nnei = sum(SPIN_GNN_DATA["descriptor"]["sel"])
-    ext_coord = torch.zeros(1, nall, n_dim_coord, dtype=torch.float64)
-    ext_atype = torch.zeros(1, nall, dtype=torch.int64)
-    ext_spin = torch.zeros(1, nall, n_dim_coord, dtype=torch.float64)
-    nlist = torch.zeros(1, nloc, nnei, dtype=torch.int64)
-    mapping = torch.zeros(1, nall, dtype=torch.int64)
-    fparam = None
-    aparam = None
-    charge_spin = None
-
-    comm_inputs, _keepalive = _build_self_comm_inputs(nloc=nloc, nghost=nall - nloc)
-
-    # The trace should succeed without raising. We do NOT verify
-    # numerical correctness here — that would require a real spin GNN
-    # model + live MPI (deferred to Phase 5 LAMMPS).  This test only
-    # checks the trace-time machinery: positional arg plumbing,
-    # has_spin injection, and that make_fx symbolic mode produces a
-    # valid GraphModule.
-    traced = model.forward_common_lower_exportable_with_comm(
-        ext_coord,
-        ext_atype,
-        ext_spin,
-        nlist,
-        mapping,
-        fparam,
-        aparam,
-        charge_spin,
-        *comm_inputs,
-        do_atomic_virial=True,
-        tracing_mode="symbolic",
-        _allow_non_fake_inputs=True,
-    )
-    # The traced module must be a torch.nn.Module that can be invoked.
-    assert isinstance(traced, torch.nn.Module)
-    # And calling it with the same inputs returns a dict with the
-    # expected keys.
-    out = traced(
-        ext_coord,
-        ext_atype,
-        ext_spin,
-        nlist,
-        mapping,
-        fparam,
-        aparam,
-        charge_spin,
-        *comm_inputs,
-    )
-    assert isinstance(out, dict)
-    # forward_common_lower internal output names; specifics depend on
-    # the model's output def, just check at least one is present.
-    assert any(k.startswith("energy") for k in out), (
-        f"expected an 'energy*' key in trace output; got {list(out.keys())}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# 2. End-to-end value parity for spin DPA3 in eager mode
-# ---------------------------------------------------------------------------
 
 
 SPIN_DPA3_DATA = {
@@ -296,27 +159,9 @@ def test_spin_dpa3_eager_parity() -> None:
     # branch peels back to real_nloc=nloc_real and real_nall=nall_real.
     # Sendlist must point to REAL local indices for each real ghost
     # slot (mapping_real[nloc_real:nall_real]).
-    keepalive: list = []
-    sendlist_indices = mapping_real[0, nloc_real:].astype(np.int32)
-    keepalive.append(sendlist_indices)
-    addr = sendlist_indices.ctypes.data_as(ctypes.c_void_p).value
-    nswap = 1
-    nghost_real_count = nall_real - nloc_real
-    comm_dict = {
-        "send_list": torch.tensor([addr], dtype=torch.int64),
-        "send_proc": torch.zeros(nswap, dtype=torch.int32),
-        "recv_proc": torch.zeros(nswap, dtype=torch.int32),
-        "send_num": torch.tensor([nghost_real_count], dtype=torch.int32),
-        "recv_num": torch.tensor([nghost_real_count], dtype=torch.int32),
-        "communicator": torch.zeros(1, dtype=torch.int64),
-        # nlocal/nghost are the REAL counts (the override's spin branch
-        # halves nloc/nall internally).  In production C++ side passes
-        # real counts here too — see DeepSpinPT.cc.
-        "nlocal": torch.tensor(nloc_real, dtype=torch.int32),
-        "nghost": torch.tensor(nghost_real_count, dtype=torch.int32),
-        # Triggers spin branch in the override.
-        "has_spin": torch.tensor([1], dtype=torch.int32),
-    }
+    owners = mapping_t[0, nloc_real:].to(torch.int32).contiguous()
+    comm_dict = _self_comm_dict(owners, nloc_real)
+    comm_dict["has_spin"] = torch.tensor([1], dtype=torch.int32)
 
     # Fresh coord tensor (the first call's backward graph would otherwise
     # be reused / cause double-backward errors).

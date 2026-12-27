@@ -1,125 +1,119 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Model loading and lazy access to exportable PyTorch weights."""
 
-import json
+import io
 from collections.abc import (
     Callable,
-    Iterator,
-)
-from contextlib import (
-    contextmanager,
-    nullcontext,
 )
 from copy import (
     deepcopy,
 )
+from dataclasses import (
+    dataclass,
+)
 from functools import (
     cached_property,
-    partial,
 )
-from threading import (
-    Lock,
+from itertools import (
+    chain,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
 
 import torch
 
+from deepmd.dpmodel.neighbor.graph import (
+    unflatten_topologies,
+)
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
     ModelOutputDef,
-    OutputVariableCategory,
     OutputVariableDef,
-)
-from deepmd.dpmodel.utils.neighbor_graph import (
-    unflatten_topologies,
 )
 from deepmd.infer.deep_eval import (
     FeatureEvaluator,
 )
+from deepmd.pt_expt.export import (
+    serialization,
+)
+from deepmd.pt_expt.export.archive import (
+    LOWER_INPUT_KINDS,
+    ArchiveRecords,
+    decode_model_record,
+    load_pte,
+    place_program,
+    read_archive,
+)
 from deepmd.pt_expt.infer.charge_state import (
     ChargeStateFold,
 )
-from deepmd.pt_expt.utils.canonical_graph import (
+from deepmd.pt_expt.kernels.utils import (
+    backend_device,
+    kernel_target,
+)
+from deepmd.pt_expt.neighbor.canonical_graph import (
     CANONICAL_LOWER_KIND,
 )
-from deepmd.utils.pt_checkpoint import (
-    detect_pt_checkpoint_backend,
-)
 
-_export_lock = Lock()
-
-
-@contextmanager
-def _export_target(device: torch.device) -> Iterator[None]:
-    """Keep the selected backend device through CPU tracing and packaging."""
-    from deepmd.pt_expt.utils import (
-        env,
+if TYPE_CHECKING:
+    from torch._inductor.package import (
+        AOTICompiledModel,
     )
 
-    with (
-        _export_lock,
-        torch.cuda.device(device) if device.type == "cuda" else nullcontext(),
-    ):
-        previous = env.DEVICE
-        env.DEVICE = device
-        try:
-            yield
-        finally:
-            env.DEVICE = previous
 
+@dataclass(frozen=True)
+class GraphFreezer:
+    """The selected head's portable weights before target-specific compression."""
 
-def _export_graph(
-    source: str | torch.nn.Module,
-    output: str,
-    *,
-    device: torch.device,
-    head: str | None,
-    compress: bool,
-) -> list[str]:
-    """Export a training checkpoint or a snapshot of live weights without modifying them."""
-    from deepmd.pt_expt.entrypoints.compress import (
-        compress_model,
-    )
-    from deepmd.pt_expt.entrypoints.main import (
-        export_checkpoint,
-    )
-    from deepmd.pt_expt.model.model import (
-        BaseModel,
-    )
-    from deepmd.pt_expt.utils.serialization import (
-        deserialize_to_file,
-    )
+    device: torch.device
+    record: dict[str, Any]
+    compress: bool
 
-    with _export_target(device):
-        if isinstance(source, str):
-            return export_checkpoint(
-                source,
-                output,
-                head=head,
-                lower_kind="graph",
-                with_comm=False,
-                compress=compress,
-            )
-        if compress:
-            return compress_model(
-                BaseModel.deserialize(source.serialize()), output, with_comm=False
-            )
-        return deserialize_to_file(
-            output,
-            {"model": source.serialize()},
-            lower_kind="auto",
-            with_comm=False,
-            do_atomic_virial=True,
+    def __call__(self, output: str) -> list[str]:
+        from deepmd.pt_expt.export.compress import (
+            compress_model,
         )
+
+        with kernel_target(self.device):
+            if self.compress:
+                return compress_model(
+                    serialization.deserialize_model(self.record),
+                    output,
+                    model_def_script=self.record["model_def_script"],
+                    with_comm=False,
+                )
+            return serialization.deserialize_to_file(
+                output,
+                self.record,
+                lower_kind="auto",
+                with_comm=False,
+                do_atomic_virial=True,
+            )
+
+
+def _load_package(source: str | bytes, device: torch.device) -> "AOTICompiledModel":
+    """Bind an on-disk or nested AOTInductor package to the selected device."""
+    from torch._inductor import (
+        aoti_load_package,
+    )
+
+    return aoti_load_package(
+        io.BytesIO(source) if isinstance(source, bytes) else source,
+        run_single_threaded=True,
+        device_index=device.index if device.index is not None else -1,
+    )
 
 
 class BoxedGraph:
     """Resolve a flat tensor input and named output schema once per package."""
 
     def __init__(
-        self, package: Any, device: torch.device, checkpoint: bytes | None = None
+        self,
+        package: "AOTICompiledModel",
+        device: torch.device,
+        checkpoint: bytes | None = None,
     ) -> None:
         from torch.utils import (
             _pytree,
@@ -139,19 +133,9 @@ class BoxedGraph:
     @cached_property
     def checkpoint(self) -> "BoxedGraph":
         """Load the lower-memory program on the first frame that needs it."""
-        import io
-
-        from torch._inductor import (
-            aoti_load_package,
-        )
-
         if self._checkpoint is None:
             raise RuntimeError("The graph has no checkpointed program")
-        runner = aoti_load_package(
-            io.BytesIO(self._checkpoint),
-            run_single_threaded=True,
-            device_index=self.device.index if self.device.index is not None else -1,
-        )
+        runner = _load_package(self._checkpoint, self.device)
         self._checkpoint = None
         return BoxedGraph(runner, self.device)
 
@@ -172,59 +156,90 @@ class LoadedModel(FeatureEvaluator):
         """Live models compute derivatives through autograd during evaluation."""
         return self.model_path is None or self.model_path.endswith(".pt")
 
-    def graph_freezer(self, compress: bool) -> Callable[..., list[str]] | None:
+    def eager_record(self) -> dict[str, Any]:
+        """Snapshot the selected head for export or reconstruction on another device."""
+        with kernel_target(self._device):
+            record = serialization.serialize_model(self._model, self._selected_params)
+        # An explicit neighbor limit can override the live model's default.
+        record["lower_input_kind"] = self.metadata["lower_input_kind"]
+        return record
+
+    def graph_freezer(self, freeze_requested: bool) -> GraphFreezer | None:
         """Bind a single-domain export without retaining the eager evaluator."""
-        from deepmd.pt_expt.entrypoints.compress import (
+        from deepmd.pt_expt.export.compress import (
             can_auto_compress,
         )
         from deepmd.pt_expt.model.graph_lower import (
             model_exports_graph_lower,
         )
 
-        if not model_exports_graph_lower(self._model):
+        if self.metadata[
+            "lower_input_kind"
+        ] != "graph" or not model_exports_graph_lower(self._model):
             return None
-
-        with _export_target(self._device):
-            automatic = compress and can_auto_compress(self._dpmodel)
-        return partial(
-            _export_graph,
-            device=self._device,
-            head=self._selected_head,
-            compress=automatic,
-        )
+        if not freeze_requested:
+            return GraphFreezer(self._device, {}, False)
+        with kernel_target(self._device):
+            automatic = can_auto_compress(self._model)
+        return GraphFreezer(self._device, self.eager_record(), automatic)
 
     def _load_model(
         self,
-        model_file: str | torch.nn.Module,
+        model_file: str | torch.nn.Module | dict,
         head: str | int | None,
         device: str | torch.device | None = None,
     ) -> None:
-        from deepmd.pt_expt.utils.env import (
-            DEVICE,
-        )
-
-        # Ensure every loaded instance owns its output-key map rather than
-        # mutating the class-level default (e.g. DeepProperty.change_output_def).
-        self._OUTDEF_DP2BACKEND = dict(type(self)._OUTDEF_DP2BACKEND)
         self.model_path = model_file if isinstance(model_file, str) else None
-        self._device = torch.device(device) if device is not None else DEVICE
-        if self._device.type == "cuda" and self._device.index is None:
-            self._device = torch.device("cuda", torch.cuda.current_device())
+        self._device = backend_device(device)
         self._is_pt2 = isinstance(model_file, str) and model_file.endswith(".pt2")
         # Only a compressed ``.pt2`` folds its charge state into constants; a
         # model that reads the condition as an ordinary input needs no rebuild.
         self._charge_state_fold: ChargeStateFold | None = None
         self._dpmodel_charge_state: tuple[float, ...] | None = None
 
-        if isinstance(model_file, torch.nn.Module):
+        if isinstance(model_file, (torch.nn.Module, dict)):
             if head is not None:
                 raise ValueError("A head can only be selected on a checkpoint")
             self._selected_head = None
-            self._init_eager(getattr(model_file, "original_model", model_file), {})
-        elif self._is_pt2:
-            self._load_pt2(model_file)
-        elif model_file.endswith(".pte"):
-            self._load_pte(model_file)
+            # A caller's live module can be borrowed only in evaluation mode
+            # on this device. Force derivatives cannot save inference tensors.
+            if isinstance(model_file, torch.nn.Module) and (
+                model_file.training
+                or any(
+                    t.is_inference() or t.device != self._device
+                    for t in chain(model_file.parameters(), model_file.buffers())
+                )
+            ):
+                model_file = serialization.serialize_model(model_file, {})
+            with kernel_target(self._device):
+                if isinstance(model_file, dict):
+                    model = serialization.deserialize_model(model_file)
+                    self._model_def_script = deepcopy(
+                        model_file.get("model_def_script") or {}
+                    )
+                    requested = model_file.get("lower_input_kind")
+                else:
+                    model = model_file
+                    self._model_def_script = {}
+                    requested = None
+                self._selected_params = self._model_def_script
+                self._init_eager(model, requested)
+        elif self._is_pt2 or model_file.endswith(".pte"):
+            from deepmd.config.branches import (
+                resolve_checkpoint_head,
+            )
+
+            resolve_checkpoint_head(None, head)
+            # The graph may refer to custom operators during deserialization.
+            from deepmd.pt_expt.kernels.utils import (
+                ensure_exported_kernels,
+            )
+
+            ensure_exported_kernels()
+            if self._is_pt2:
+                self._load_pt2(model_file)
+            else:
+                self._load_pte(model_file)
         elif model_file.endswith(".pt"):
             self._load_pt(model_file, head=head)
         else:
@@ -234,232 +249,95 @@ class LoadedModel(FeatureEvaluator):
                 "`.pt` (training checkpoint)."
             )
 
-    @property
-    def _dpmodel(self) -> torch.nn.Module | None:
-        """Materialize optional weights only when a caller needs the model."""
-        if self._model is None and self._model_json:
-            self._init_from_model_json(self._model_json)
-            self._model_json = ""
-        return self._model
-
-    @_dpmodel.setter
-    def _dpmodel(self, model: torch.nn.Module | None) -> None:
-        self._model = model
-
-    def _init_archive(self, model_json: str | bytes) -> None:
-        """Prefer the frozen ABI for differentiable energy models with complete metadata."""
-        defs = self.metadata.get("fitting_output_defs", ())
-        if model_json and not any(
-            d["name"] == "energy" and d.get("r_differentiable", False) for d in defs
-        ):
-            self._init_from_model_json(model_json)
-        else:
-            self._init_from_metadata()
-            self._model_json = model_json
-
-    @staticmethod
-    def _model_data(model_json: str | bytes) -> dict[str, Any]:
-        """Decode the serialized model without allocating device weights."""
-        from deepmd.pt_expt.utils.serialization import (
-            _json_to_numpy,
-        )
-
-        return _json_to_numpy(json.loads(model_json))["model"]
-
-    def _init_from_model_json(self, model_json_str: str | bytes) -> None:
-        """Deserialize model.json and derive model API from the dpmodel instance.
-
-        The deserialized model is placed on the device of the evaluator, which
-        a ``.pt2`` loader resolves from its package before calling this.
-        """
-        from deepmd.pt_expt.model.model import (
-            BaseModel,
-        )
-
-        model_data = self._model_data(model_json_str)
-        model_type = model_data.get("type")
-        if model_type == "spin_ener":
-            from deepmd.pt_expt.model.spin_model import (
-                SpinModel,
-            )
-
-            self._dpmodel = SpinModel.deserialize(model_data)
-            self._is_spin = True
-        else:
-            # Registry-dispatched: wrapper classes registered in the pt_expt
-            # BaseModel registry (e.g. the native-spin models, type
-            # "native_spin") come back as their pt_expt torch classes and
-            # declare spin via the base-model capability method.
-            self._dpmodel = BaseModel.deserialize(model_data)
-            self._is_spin = self._dpmodel.has_spin()
-        self._dpmodel.to(self._device).eval()
-
-        self._rcut = self._dpmodel.get_rcut()
-        self._type_map = self._dpmodel.get_type_map()
-        self._sel = list(self._dpmodel.get_sel())
-        self._mixed_types = bool(self._dpmodel.mixed_types())
-        if self._is_spin:
-            spin_fitting_defs = self._dpmodel.model_output_def().def_outp.get_data()
-            # Keep only physical fitting outputs; mask is derived by ModelOutputDef.
-            fitting_defs = [
-                vdef for name, vdef in spin_fitting_defs.items() if name != "mask"
-            ]
-            self._model_output_def = ModelOutputDef(FittingOutputDef(fitting_defs))
-        else:
-            self._model_output_def = ModelOutputDef(self._dpmodel.atomic_output_def())
-
-    def _init_from_metadata(self) -> None:
-        """Initialize DeepEval from ``metadata.json`` alone.
-
-        Used when the ``.pt2`` / ``.pte`` archive ships no ``model.json``
-        (e.g. for backends that do not travel through the dpmodel round-trip).
-        The metadata contract is the same one the C++ ``DeepPotPTExpt``
-        reader consumes, so anything that validates against the C++ side
-        automatically validates here.
-
-        ``self._dpmodel`` is left as ``None`` to signal the metadata-only
-        mode.  Inference does not need it: it runs through
-        ``aoti_load_package`` / the exported module and uses plain
-        attributes (``self._rcut``, ``self._sel``, ``self._mixed_types``,
-        ``self._model_output_def``) for all metadata-level queries.
-        """
-        self._dpmodel = None
-        self._is_spin = bool(self.metadata.get("is_spin", False))
+        self._is_spin = bool(self.metadata["is_spin"])
         self._rcut = float(self.metadata["rcut"])
         self._type_map = list(self.metadata["type_map"])
-        self._sel = [int(s) for s in self.metadata["sel"]]
+        self._sel = list(self.metadata["sel"])
         self._mixed_types = bool(self.metadata["mixed_types"])
-
-        fitting_defs = []
-        for vdef in self.metadata["fitting_output_defs"]:
-            fitting_defs.append(
-                OutputVariableDef(
-                    name=vdef["name"],
-                    shape=list(vdef["shape"]),
-                    reducible=vdef.get("reducible", False),
-                    r_differentiable=vdef.get("r_differentiable", False),
-                    c_differentiable=vdef.get("c_differentiable", False),
-                    atomic=vdef.get("atomic", True),
-                    category=int(
-                        vdef.get("category", OutputVariableCategory.OUT.value)
-                    ),
-                    r_hessian=vdef.get("r_hessian", False),
-                    magnetic=vdef.get("magnetic", False),
-                    intensive=vdef.get("intensive", False),
-                )
+        if self._is_spin and self.metadata["lower_input_kind"] == "nlist":
+            self._virtual_scale = torch.as_tensor(
+                self.metadata["virtual_scale"], dtype=torch.float64, device=self._device
             )
-        self._model_output_def = ModelOutputDef(FittingOutputDef(fitting_defs))
+        # The dense lower returns internal names. Graph programs expose
+        # public predictions and use the same definitions as eager models.
+        if self.metadata["lower_input_kind"] in ("graph", CANONICAL_LOWER_KIND):
+            self.graph_outputs = self._model_output_def.translated(
+                self.metadata["output_kind"]
+            )
+            self._OUTDEF_DP2BACKEND = {
+                field.name: key for key, field in self.graph_outputs.items()
+            }
 
-    def _load_pte(self, model_file: str) -> None:
-        """Load a .pte (torch.export) model file.
+    @property
+    def _dpmodel(self) -> torch.nn.Module | None:
+        """Materialize portable weights only for operations that require them."""
+        if self._model is None and self._model_json:
+            record = decode_model_record(self._model_json)
+            with kernel_target(self._device):
+                model = serialization.deserialize_model(record)
+                self._model = model.to(self._device).eval()
+        return self._model
 
-        ``model.json`` is optional: when present it is used to reconstruct
-        the dpmodel instance (enabling dpmodel-level introspection such as
-        ``eval_descriptor``); when absent we fall back to pure metadata
-        mode via :meth:`_init_from_metadata`.  ``metadata.json`` is the
-        only contract the inference path actually requires.
-        """
-        extra_files = {
-            "model.json": "",
-            "model_def_script.json": "",
-            "metadata.json": "",
-        }
-        # A frozen archive records the custom operators its graph calls, so the
-        # schemas must exist before the exported program is deserialized.
-        from deepmd.pt_expt.kernels.utils import (
-            ensure_exported_kernels,
+    def _init_archive(self, records: ArchiveRecords) -> None:
+        """Bind the frozen interface without materializing its model weights."""
+        self.metadata = records.metadata
+        self._model_def_script = records.model_def_script or {}
+        # The portable record remains independent of live charge tables
+        # and of any replacement of the file at its original path.
+        self._model_json = records.model_json
+        self._model_output_def = ModelOutputDef(
+            FittingOutputDef(
+                [
+                    OutputVariableDef(**field)
+                    for field in self.metadata["fitting_output_defs"]
+                ]
+            )
         )
 
-        ensure_exported_kernels()
-        # Archive loading stages raw storages on CPU before restoring their
-        # recorded devices, including when the caller selects another default.
-        with torch.device("cpu"):
-            exported = torch.export.load(model_file, extra_files=extra_files)
+    def _load_pte(self, model_file: str) -> None:
+        """Load an exported program and place its tensors on the evaluator device."""
+        exported, records = load_pte(model_file)
         if any(
             t.device != self._device
             for t in exported.state_dict.values()
             if isinstance(t, torch.Tensor)
         ):
-            from torch.export.passes import (
-                move_to_device_pass,
+            exported = place_program(
+                exported,
+                self._device,
+                frozenset(records.metadata.get("host_inputs", ())),
             )
-
-            exported = move_to_device_pass(exported, self._device)
         self.exported_module = exported.module()
-        mds = extra_files["model_def_script.json"]
-        self._model_def_script = json.loads(mds) if mds else {}
-        md = extra_files["metadata.json"]
-        if not md:
-            raise ValueError(
-                f"Invalid .pte file '{model_file}': missing 'metadata.json'"
-            )
-        self.metadata = json.loads(md)
+        self._init_archive(records)
 
-        self._init_archive(extra_files["model.json"])
+        # A virtual-site program can store the displacement scales solely
+        # in its construction parameters or its portable spin record.
+        if (
+            self.metadata["is_spin"]
+            and self.metadata["lower_input_kind"] == "nlist"
+            and "virtual_scale" not in self.metadata
+        ):
+            from deepmd.dpmodel.spin import (
+                Spin,
+            )
+
+            scale = (self._model_def_script.get("spin") or {}).get("virtual_scale")
+            if scale is None and self._model_json:
+                record = decode_model_record(self._model_json)
+                scale = record["model"]["spin"]["virtual_scale"]
+            if scale is None:
+                raise ValueError(
+                    "Virtual-spin neighbor selection requires virtual_scale in "
+                    "the archive metadata, model definition or portable weights."
+                )
+            spin = Spin(use_spin=self.metadata["use_spin"], virtual_scale=scale)
+            self.metadata["virtual_scale"] = spin.get_virtual_scale_mask().tolist()
 
     def _load_pt2(self, model_file: str) -> None:
-        """Load a .pt2 (AOTInductor) model file.
-
-        ``model.json`` is optional — it only enables the dpmodel
-        round-trip (used by ``eval_descriptor``, ``eval_typeebd``, etc.).
-        Pure AOTI inference (``DeepPot.eval`` / ``dp test`` / ASE
-        calculator) only needs ``metadata.json``, matching the contract
-        the C++ ``DeepPotPTExpt`` reader enforces.
-
-        Archive entries are located under ``model/extra/`` so that the
-        PyTorch 2.11 ``load_pt2`` loader accepts the archive without the
-        "outdated pt2 file" fallback warning.  A compressed charge-conditioned
-        archive carries a second compiled artifact beside the inference lower,
-        which :class:`ChargeStateFold` loads to serve a runtime condition.
-        """
-        import zipfile
-
-        from torch._inductor import (
-            aoti_load_package,
-        )
-
-        from deepmd.pt_expt.kernels.utils import (
-            ensure_exported_kernels,
-        )
-        from deepmd.pt_expt.utils.serialization import (
-            PT2_BINARY_PREFIX,
-            PT2_EXTRA_PREFIX,
-        )
-
-        ensure_exported_kernels()
-
-        md_entry = PT2_EXTRA_PREFIX + "metadata.json"
-        model_json_entry = PT2_EXTRA_PREFIX + "model.json"
-        mds_entry = PT2_EXTRA_PREFIX + "model_def_script.json"
-
-        # Read metadata from the .pt2 ZIP archive
-        with zipfile.ZipFile(model_file, "r") as zf:
-            names = zf.namelist()
-            if md_entry not in names:
-                raise ValueError(
-                    f"Invalid .pt2 file '{model_file}': missing '{md_entry}'"
-                )
-            self.metadata = json.loads(zf.read(md_entry))
-            # Pin both schedules to the same weights even if another process
-            # atomically replaces the archive before a large frame arrives.
-            checkpoint = None
-            if self.metadata.get("canonical_checkpoint"):
-                entry = PT2_BINARY_PREFIX + "forward_lower_checkpointed.pt2"
-                if entry not in names:
-                    raise ValueError(
-                        f"Invalid .pt2 file '{model_file}': missing '{entry}'"
-                    )
-                checkpoint = zf.read(entry)
-            model_json_str = ""
-            if model_json_entry in names:
-                model_json_str = zf.read(model_json_entry)
-            mds = ""
-            if mds_entry in names:
-                mds = zf.read(mds_entry).decode("utf-8")
-
-        # A package runs on the device it was compiled for: a package compiled
-        # for the CPU on the CPU whether or not a CUDA device is visible. The
-        # deserialized model below follows it.
+        """Load the compiled lower and any declared auxiliary programs."""
+        records = read_archive(model_file, for_inference=True)
+        # Portable weights follow the compiled package's device, even when
+        # the evaluator defaults to CUDA and the package targets the CPU.
         package = torch._C._aoti.AOTIModelPackageLoader.load_metadata_from_package(
             model_file, "model"
         )
@@ -471,277 +349,113 @@ class LoadedModel(FeatureEvaluator):
                 "device is available; freeze it on the CPU to run it there."
             )
 
-        self._model_def_script = json.loads(mds) if mds else {}
-        self._init_archive(model_json_str)
-        runner = aoti_load_package(
-            model_file,
-            run_single_threaded=True,
-            device_index=self._device.index if self._device.index is not None else -1,
-        )
+        self._init_archive(records)
+        runner = _load_package(model_file, self._device)
         self.exported_module = None
-        self._charge_state_fold = ChargeStateFold.load(
-            model_file, self.metadata, runner, self._device
-        )
+        if records.charge_state is not None:
+            self._charge_state_fold = ChargeStateFold(
+                self.metadata,
+                runner,
+                _load_package(records.charge_state, self._device),
+                self._device,
+            )
         self._pt2_runner = runner
-        if self.metadata.get("lower_input_kind") in ("graph", CANONICAL_LOWER_KIND):
-            self._pt2_runner = BoxedGraph(runner, self._device, checkpoint)
+        if self.metadata["lower_input_kind"] in ("graph", CANONICAL_LOWER_KIND):
+            self._pt2_runner = BoxedGraph(runner, self._device, records.checkpoint)
 
     def _load_pt(self, model_file: str, head: str | int | None = None) -> None:
-        """Load a `.pt` training checkpoint (eager mode, no torch.export)."""
-        from deepmd.pt_expt.entrypoints.main import (
-            load_checkpoint_model,
+        """Restore a training checkpoint for eager evaluation."""
+        from deepmd.pt_expt.model.checkpoint import (
+            restore_checkpoint,
         )
 
-        checkpoint = torch.load(
-            model_file, map_location=self._device, weights_only=True
-        )
-        checkpoint_backend = detect_pt_checkpoint_backend(checkpoint)
-        state_dict = checkpoint
-        if isinstance(state_dict, dict) and "model" in state_dict:
-            state_dict = state_dict["model"]
-        if checkpoint_backend == "pt":
-            raise ValueError(
-                f"Checkpoint '{model_file}' uses the regular `pt` parameter "
-                "dialect. Load it with `dp --pt`, or export it to `.pt2` / "
-                "`.pte` before loading it with `pt_expt`."
-            )
-        if checkpoint_backend is None:
-            raise ValueError(
-                f"Cannot determine the parameter dialect of checkpoint "
-                f"'{model_file}': its state dictionary is ambiguous or does "
-                "not contain backend-specific parameter names. Load it with "
-                "the backend that produced it, or use an unambiguous "
-                "pt_expt training checkpoint."
-            )
-        extra = state_dict.get("_extra_state") if isinstance(state_dict, dict) else None
-        if not (isinstance(extra, dict) and "model_params" in extra):
-            raise ValueError(
-                f"Invalid .pt file '{model_file}': expected a pt_expt training "
-                "checkpoint containing '_extra_state' with nested "
-                "'model_params'. If this is a legacy pt-trained checkpoint, "
-                "load it with `dp --pt` instead. If this is an exported model, "
-                "use a `.pte` or `.pt2` artifact."
-            )
+        with kernel_target(self._device):
+            selected = restore_checkpoint(self._take_checkpoint(model_file), head)
+            # The selected branch supplies the runtime interface. The complete
+            # training script remains available to show/model-branch.
+            self._selected_head = selected.head
+            self._model_def_script = selected.script
+            self._selected_params = selected.params
+            self._init_eager(selected.model)
 
-        # Strip the `CompiledModel` wrapper that pt_expt training applies
-        # after compilation.  The saved state_dict has
-        # `model.Default.original_model.X` keys (the real weights).  Some
-        # checkpoints additionally carry
-        # `model.Default.compiled_forward_lower._orig_mod._param_constant*`
-        # / `_tensor_constant*` keys (graph constants baked into a compiled
-        # forward — duplicates of the real weights, useless for eager
-        # inference).  Drop the latter and unwrap the former.
-        cleaned: dict[str, Any] = {}
-        compiled_marker = ".compiled_forward_lower."
-        # Per-task buffer copies registered on CompiledModel (bias_atom_e,
-        # case_embd) — real values live on the original model's fitting net.
-        task_buf_marker = "._task_"
-        wrapper_infix = ".original_model."
-        for key, value in state_dict.items():
-            if compiled_marker in key:
-                continue
-            if task_buf_marker in key:
-                continue
-            if wrapper_infix in key:
-                key = key.replace(wrapper_infix, ".", 1)
-            cleaned[key] = value
-        state_dict = cleaned
-
-        from deepmd.utils.model_branch_dict import (
-            get_model_dict,
-        )
-
-        params = extra["model_params"]
-        if "model_dict" in params:
-            # Multi-task: pick the requested task (defaults to "Default" if present).
-            heads = list(params["model_dict"].keys())
-            aliases, _ = get_model_dict(params["model_dict"])
-            # Match the regular PT loader: show passes an integer sentinel
-            # to load the first branch while inspecting all model metadata.
-            if isinstance(head, int):
-                head = heads[0]
-            if head is None:
-                if "Default" in aliases:
-                    head = "Default"
-                else:
-                    raise ValueError(
-                        f"Multi-task checkpoint '{model_file}' has tasks "
-                        f"{heads}; pass --task to select one."
-                    )
-            if head not in aliases:
-                head = next(
-                    (name for name in aliases if name.lower() == head.lower()), head
-                )
-            if head not in aliases:
-                raise ValueError(
-                    f"Task '{head}' not found in checkpoint '{model_file}'. "
-                    f"Available tasks: {heads}; aliases: {list(aliases)}."
-                )
-            head = aliases[head]
-
-        else:
-            # Single-task checkpoints have no branch to select or export.
-            head = None
-
-        model, _ = load_checkpoint_model(state_dict, head)
-        # Preserve the canonical branch actually loaded for downstream exporters.
-        self._selected_head = head
-        self._init_eager(model, params)
-
-    def _init_eager(self, model: torch.nn.Module, params: dict[str, Any]) -> None:
+    def _init_eager(self, model: torch.nn.Module, requested: str | None = None) -> None:
         """Prepare the native graph or extended-coordinate runner for a live model."""
         model = model.to(self._device).eval()
 
+        from deepmd.pt_expt.export.metadata import (
+            collect_common_graph_metadata,
+        )
         from deepmd.pt_expt.model.graph_lower import (
             model_uses_graph_lower,
         )
-        from deepmd.pt_expt.utils.serialization import (
-            collect_common_graph_metadata,
-        )
 
-        use_graph_lower = model_uses_graph_lower(model)
-        lower_kind = "graph" if use_graph_lower else "nlist"
-        topology_names = model.atomic_model.required_topologies()
-        self._dpmodel = model
-        self._is_spin = bool(model.has_spin())
-        self._rcut = model.get_rcut()
-        self._type_map = model.get_type_map()
-        self._sel = list(model.get_sel())
-        self._mixed_types = bool(model.mixed_types())
-        if self._is_spin:
-            self._model_output_def = ModelOutputDef(
-                FittingOutputDef(
-                    [
-                        OutputVariableDef(
-                            "energy",
-                            shape=[1],
-                            reducible=True,
-                            r_differentiable=True,
-                            c_differentiable=True,
-                            atomic=True,
-                            magnetic=True,
-                        )
-                    ]
-                )
+        if requested not in (None, "auto") and requested not in LOWER_INPUT_KINDS:
+            raise ValueError(f"Unsupported lower_input_kind {requested!r}.")
+        # Portable records retain the neighborhood semantics. Both graph
+        # layouts use the ordinary graph interface for eager evaluation.
+        use_graph_lower = requested != "nlist" and model_uses_graph_lower(model)
+        if requested in ("graph", CANONICAL_LOWER_KIND) and not use_graph_lower:
+            raise ValueError(f"{type(model).__name__} has no eager graph interface.")
+        if not use_graph_lower and model.atomic_model.requires_full_neighbor_list():
+            raise ValueError(
+                f"{type(model).__name__} requires all neighbors within the cutoff "
+                "and cannot be evaluated through the dense lower."
             )
-        else:
-            self._model_output_def = ModelOutputDef(model.atomic_output_def())
-        # Keep every branch for show/model-branch; inference still uses only
-        # the selected model and its branch-specific metadata below.
-        self._model_def_script = deepcopy(params)
-        self.metadata = collect_common_graph_metadata(
-            model, lower_kind=lower_kind, is_spin=self._is_spin
-        )
-        reads_global = bool(self.metadata.get("graph_reads_n_global", False))
+        lower_kind = "graph" if use_graph_lower else "nlist"
+        self._model = model
+        self._model_output_def = model.model_output_def()
+        self.metadata = collect_common_graph_metadata(model, lower_kind=lower_kind)
+        # The graph lower returns translated owner outputs. An extended
+        # neighbor list returns derivatives for the caller to fold.
         if use_graph_lower:
-            self._OUTDEF_DP2BACKEND = {
-                definition.name: key
-                for key, definition in model.translated_output_def().items()
-            }
-        else:
-            self._OUTDEF_DP2BACKEND = dict(type(self)._OUTDEF_DP2BACKEND)
+            from deepmd.pt_expt.execution.graph import (
+                GraphInputs,
+            )
 
-        # The live model supplies its own graph output translation. Export
-        # support is independent of the neighborhood used for evaluation.
-        # The dense runner emits internal keys consumed by
-        # ``communicate_extended_output``, while the graph runner emits local
-        # public keys consumed directly by ``_eval_model_graph``.
-        #
-        # Graph:      (..., source_row_ptr, fparam, aparam, charge_spin,
-        #              *topology inputs)
-        # Graph spin: (..., source_row_ptr, spin, fparam, aparam, charge_spin)
-        # Nlist:      (ext_coord, ext_atype, nlist, mapping, fparam, aparam)
-        # Nlist spin: (ext_coord, ext_atype, ext_spin, nlist, mapping, fparam, aparam)
-        if use_graph_lower:
-            magnetic = self._is_spin
+            fields = GraphInputs.program_fields(magnetic=self.metadata["is_spin"])
+            topology_names = self.metadata.get("topologies", ())
+            reads_global = self.metadata.get("graph_reads_n_global", False)
+            topology_slice = slice(len(fields), -1 if reads_global else None)
 
+            @kernel_target(self._device)
             def _eager_runner_graph(
-                atype: torch.Tensor,
-                n_node: torch.Tensor,
-                n_local: torch.Tensor,
-                edge_index: torch.Tensor,
-                edge_vec: torch.Tensor,
-                edge_mask: torch.Tensor,
-                destination_order: torch.Tensor,
-                destination_row_ptr: torch.Tensor,
-                source_order: torch.Tensor,
-                source_row_ptr: torch.Tensor,
-                *tail: torch.Tensor | None,
+                *values: torch.Tensor | None,
+                request: frozenset[str] | None = None,
+                do_atomic_virial: bool = False,
             ) -> dict[str, torch.Tensor]:
-                spin = tail[0] if magnetic else None
-                fparam, aparam, charge_spin, *values = tail[1:] if magnetic else tail
-                n_global = values.pop() if reads_global else None
-                result = model.forward_common_lower_graph(
-                    atype,
-                    n_node,
-                    n_local,
-                    edge_index,
-                    edge_vec,
-                    edge_mask,
-                    destination_order,
-                    destination_row_ptr,
-                    source_order,
-                    source_row_ptr,
-                    destination_sorted=True,
-                    do_atomic_virial=True,
-                    fparam=fparam,
-                    aparam=aparam,
-                    charge_spin=charge_spin,
-                    spin=spin,
-                    n_global=n_global,
-                    topologies=unflatten_topologies(topology_names, tuple(values)),
+                graph = GraphInputs(
+                    **dict(zip(fields, values[: len(fields)], strict=True))
                 )
-                return model._translate_eager_call(result, atype, do_atomic_virial=True)
+                return graph.evaluate(
+                    model,
+                    unflatten_topologies(topology_names, values[topology_slice]),
+                    destination_sorted=True,
+                    do_atomic_virial=do_atomic_virial,
+                    request=request,
+                    n_global=values[-1] if reads_global else None,
+                )
 
             self.exported_module = _eager_runner_graph
-        else:
-            if self._is_spin:
+            return
 
-                def _eager_runner_spin(
-                    ext_coord: torch.Tensor,
-                    ext_atype: torch.Tensor,
-                    ext_spin: torch.Tensor,
-                    nlist: torch.Tensor,
-                    mapping: torch.Tensor | None,
-                    fparam: torch.Tensor | None,
-                    aparam: torch.Tensor | None,
-                    charge_spin: torch.Tensor | None = None,
-                ) -> dict[str, torch.Tensor]:
-                    ext_coord = ext_coord.detach().requires_grad_(True)
-                    return model.forward_common_lower(
-                        ext_coord,
-                        ext_atype,
-                        ext_spin,
-                        nlist,
-                        mapping,
-                        fparam=fparam,
-                        aparam=aparam,
-                        charge_spin=charge_spin,
-                        do_atomic_virial=True,
-                    )
+        @kernel_target(self._device)
+        def _eager_runner_nlist(
+            ext_coord: torch.Tensor,
+            ext_atype: torch.Tensor,
+            *values: torch.Tensor | None,
+            do_atomic_virial: bool = False,
+        ) -> dict[str, torch.Tensor]:
+            # The optional extended spin precedes the neighbor list and
+            # mapping. All dense programs end with the same condition slots.
+            *geometry, fparam, aparam, charge_spin = values
+            return model.forward_common_lower(
+                ext_coord.detach().requires_grad_(True),
+                ext_atype,
+                *geometry,
+                fparam=fparam,
+                aparam=aparam,
+                charge_spin=charge_spin,
+                do_atomic_virial=do_atomic_virial,
+            )
 
-                self.exported_module = _eager_runner_spin
-            else:
-
-                def _eager_runner(
-                    ext_coord: torch.Tensor,
-                    ext_atype: torch.Tensor,
-                    nlist: torch.Tensor,
-                    mapping: torch.Tensor | None,
-                    fparam: torch.Tensor | None,
-                    aparam: torch.Tensor | None,
-                    charge_spin: torch.Tensor | None = None,
-                ) -> dict[str, torch.Tensor]:
-                    ext_coord = ext_coord.detach().requires_grad_(True)
-                    return model.forward_common_lower(
-                        ext_coord,
-                        ext_atype,
-                        nlist,
-                        mapping,
-                        fparam=fparam,
-                        aparam=aparam,
-                        charge_spin=charge_spin,
-                        do_atomic_virial=True,
-                    )
-
-                self.exported_module = _eager_runner
+        self.exported_module = _eager_runner_nlist

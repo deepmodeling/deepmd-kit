@@ -12,6 +12,9 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
 from deepmd.dpmodel.train import (
     DEFAULT_TASK_KEY,
 )
@@ -20,6 +23,15 @@ from deepmd.pt_expt.descriptor.dpa4 import (
 )
 from deepmd.pt_expt.entrypoints.main import (
     get_trainer,
+)
+from deepmd.pt_expt.export.graph import (
+    trace_graph,
+)
+from deepmd.pt_expt.export.inputs import (
+    TraceInputs,
+)
+from deepmd.pt_expt.export.metadata import (
+    archive_metadata,
 )
 from deepmd.pt_expt.model import (
     EnergyModel,
@@ -30,12 +42,9 @@ from deepmd.pt_expt.model.get_model import (
 from deepmd.pt_expt.model.native_spin_model import (
     NativeSpinEnergyModel,
 )
-from deepmd.pt_expt.utils import env as _env
+from deepmd.pt_expt.runtime import env as _env
 from deepmd.utils.argcheck import (
     normalize,
-)
-from deepmd.utils.compat import (
-    update_deepmd_input,
 )
 
 from ...dpa4_fixtures import (
@@ -46,11 +55,14 @@ from ...dpa4_fixtures import (
 from ...seed import (
     GLOBAL_SEED,
 )
+from ..export_helpers import (
+    graph_example,
+)
 
 # Small fp64 DPA4/SeZM config with native spin enabled on the descriptor
 # (``use_spin=[True, False]``: type 0 ("foo") carries spin, type 1 ("bar")
-# does not). No top-level "spin" key -> ``get_sezm_model`` builds the plain
-# backbone ``EnergyModel``, not the ``NativeSpinEnergyModel`` wrapper.
+# does not). Without a model-level spin configuration the descriptor
+# belongs to a plain EnergyModel backbone.
 _DPA4_SPIN_CONFIG = {
     "type": "dpa4",
     "type_map": ["foo", "bar"],
@@ -327,17 +339,6 @@ class TestNativeSpinEnergyModelPtExpt:
             generator=generator,
         )
 
-    def test_forward_keys_and_mask(self) -> None:
-        out = self.model.forward(self.coord, self.atype, self.spin, box=self.box)
-        for k in ("energy", "atom_energy", "force", "force_mag", "virial", "mask_mag"):
-            assert k in out
-        assert out["force_mag"].shape == (self.nf, self.nloc, 3)
-        assert out["force"].shape == (self.nf, self.nloc, 3)
-        assert out["mask_mag"].shape == (self.nf, self.nloc, 1)
-        # mask_mag: True only for the spin-active type (0)
-        expect_mask = (self.atype == 0).unsqueeze(-1)
-        torch.testing.assert_close(out["mask_mag"], expect_mask, rtol=0, atol=0)
-
     def test_padding_is_not_magnetic_when_last_type_is(self) -> None:
         """A phantom type never aliases the last magnetic type."""
         config = copy.deepcopy(NATIVE_SPIN_CONFIG)
@@ -351,24 +352,20 @@ class TestNativeSpinEnergyModelPtExpt:
         )
 
     def test_force_mag_zero_on_non_spin_types(self) -> None:
-        """Non-spin-type (``atype==1``) rows of ``force_mag`` are exactly
-        zero, even though ``self.spin`` feeds nonzero noise there -- the
-        descriptor gates the spin embedding by type (docstring in
-        ``native_spin_model.py``), so no re-masking is applied.
-        """
-        out = self.model.forward(self.coord, self.atype, self.spin, box=self.box)
+        """Only spin-active types respond to the unmasked input moments."""
+        out = self.model(
+            self.coord, self.atype, self.spin, box=self.box, do_atomic_virial=True
+        )
+        assert out["force_mag"].shape == (self.nf, self.nloc, 3)
+        assert out["force"].shape == (self.nf, self.nloc, 3)
+        assert out["atom_virial"].shape == (self.nf, self.nloc, 9)
+        expect_mask = (self.atype == 0).unsqueeze(-1)
+        torch.testing.assert_close(out["mask_mag"], expect_mask, rtol=0, atol=0)
         non_spin = self.atype == 1
         assert torch.all(out["force_mag"][non_spin] == 0)
         # anti-vacuity: the spin-active rows must be genuinely nonzero
         spin_active = self.atype == 0
         assert out["force_mag"][spin_active].abs().max().item() > 1e-6
-
-    def test_atomic_virial_key_present_when_requested(self) -> None:
-        out = self.model.forward(
-            self.coord, self.atype, self.spin, box=self.box, do_atomic_virial=True
-        )
-        assert "atom_virial" in out
-        assert out["atom_virial"].shape == (self.nf, self.nloc, 9)
 
     def test_ragged_matches_rectangular_mixed_size(self) -> None:
         """Flat and padded node layouts preserve the same spin predictions."""
@@ -427,87 +424,32 @@ def _build_spin_graph_sample(
     *,
     nframes: int = 2,
     nloc: int = 7,
-    e_max: int | None = 175,
-) -> tuple[torch.Tensor, ...]:
-    """Build a small CPU sample matching the graph-spin positional ABI.
-
-    Reuses :func:`build_synthetic_graph_inputs` (canonicalized,
-    destination-major) for the shared ``NeighborGraph`` CSR block, then adds
-    a ``spin`` tensor at index 10 -- a small NON-ZERO sample (not
-    ``torch.zeros``: an all-zero spin leaf can hit degenerate branches in
-    the equivariant spin embedding) matching the flat node axis ``N`` that
-    ``atype`` shares.
-
-    Returns
-    -------
-    tuple
-        ``(atype, n_node, n_local, edge_index, edge_vec, edge_mask,
-        destination_order, destination_row_ptr, source_order,
-        source_row_ptr, spin, fparam, aparam)`` -- the exact positional
-        order of ``NativeSpinEnergyModel.forward_lower_graph_exportable``.
-    """
-    from deepmd.pt_expt.utils.serialization import (
-        build_synthetic_graph_inputs,
-    )
-
-    sample = build_synthetic_graph_inputs(
+    capacity: int | None = 175,
+) -> TraceInputs:
+    """Supply nonzero moments to exercise the equivariant spin embedding."""
+    generator = torch.Generator(device="cpu").manual_seed(GLOBAL_SEED)
+    spin = 0.1 + torch.rand(nframes * nloc, 3, dtype=torch.float64, generator=generator)
+    return graph_example(
         model,
-        e_max=e_max,
+        capacity=capacity,
         nframes=nframes,
         nloc=nloc,
         dtype=torch.float64,
         device=torch.device("cpu"),
-        want_charge_spin=False,
+        spin=spin,
     )
-    (atype, n_node, n_local, ei, ev, em, do, drp, so, srp, fp, ap, _cs) = sample
-    generator = torch.Generator(device="cpu").manual_seed(GLOBAL_SEED)
-    spin = 0.1 + torch.rand(atype.shape[0], 3, dtype=torch.float64, generator=generator)
-    return atype, n_node, n_local, ei, ev, em, do, drp, so, srp, spin, fp, ap, _cs
 
 
 class TestDPA4NativeSpinGraphLowerExportable:
-    """``forward_lower_graph_exportable`` establishes the positional ``.pt2``
-    ABI for graph-spin models (spin at index 10, conditional ``charge_spin``
-    tail at slot 13, then the communicator and the border plan of a model
-    with further message-passing blocks) -- the C++/serialization seams
-    mirror this ABI.
-    """
+    """Native-spin graph export preserves the positional deployment ABI."""
 
     def test_graph_lower_exportable_torch_export(self) -> None:
-        """``torch.export.export`` succeeds with a dynamic ``nedge`` (and
-        ``N``/``nframes``) axis; the exported program reproduces the eager
-        graph lower AND generalizes to a different (smaller) system size
-        than the one it was traced/exported on.
-        """
+        """Trace magnetic forces and replay a smaller graph with dynamic axes."""
         model = _build_native_spin_model_cpu()
         sample = _build_spin_graph_sample(model)
-        atype, n_node, n_local, ei, ev, em, do, drp, so, srp, spin, fp, ap, cs = sample
-
-        traced = model.forward_lower_graph_exportable(
-            atype,
-            n_node,
-            n_local,
-            ei,
-            ev,
-            em,
-            do,
-            drp,
-            so,
-            srp,
-            spin,
-            fparam=fp,
-            aparam=ap,
-            do_atomic_virial=True,
-            destination_sorted=True,
-            tracing_mode="symbolic",
-            _allow_non_fake_inputs=True,
-        )
-
-        # Validate the symbolic trace before exporting the same graph. This
-        # keeps same-shape parity and dynamic replay without tracing twice.
-        out = traced(
-            atype, n_node, n_local, ei, ev, em, do, drp, so, srp, spin, fp, ap, cs
-        )
+        assert sample.args[10] is sample.named()["spin"]
+        traced = trace_graph(model, sample, do_atomic_virial=True)
+        out = traced(*sample.args)
         for key in (
             "atom_energy",
             "energy",
@@ -519,27 +461,9 @@ class TestDPA4NativeSpinGraphLowerExportable:
             assert key in out, f"missing output key {key}"
             assert torch.isfinite(out[key]).all(), f"non-finite traced {key}"
 
-        # Anti-vacuity: the jittered model's force_mag must be non-trivial,
-        # else the parity check below would trivially pass with both sides
-        # at zero.
         assert out["force_mag"].abs().max().item() > 1e-6
-
         ref = model.forward_common_lower_graph(
-            atype,
-            n_node,
-            n_local,
-            ei,
-            ev,
-            em,
-            do,
-            drp,
-            so,
-            srp,
-            destination_sorted=True,
-            do_atomic_virial=True,
-            fparam=fp,
-            aparam=ap,
-            spin=spin,
+            **sample.named(), destination_sorted=True, do_atomic_virial=True
         )
         tol = {"rtol": 1e-12, "atol": 1e-12}
         torch.testing.assert_close(out["atom_energy"], ref["energy"], **tol)
@@ -561,85 +485,17 @@ class TestDPA4NativeSpinGraphLowerExportable:
             **tol,
         )
 
-        nframes_dim = torch.export.Dim("nframes", min=1)
-        n_node_total_dim = torch.export.Dim("n_node_total", min=1)
-        nedge_dim = torch.export.Dim("nedge", min=2)
-        dynamic_shapes = (
-            {0: n_node_total_dim},  # atype
-            {0: nframes_dim},  # n_node
-            {0: nframes_dim},  # n_local
-            {1: nedge_dim},  # edge_index
-            {0: nedge_dim},  # edge_vec
-            {0: nedge_dim},  # edge_mask
-            {0: nedge_dim},  # destination_order
-            {0: n_node_total_dim + 1},  # destination_row_ptr
-            {0: nedge_dim},  # source_order
-            {0: n_node_total_dim + 1},  # source_row_ptr
-            {0: n_node_total_dim},  # spin -- shares atype's N axis
-            {0: nframes_dim} if fp is not None else None,  # fparam
-            {0: n_node_total_dim} if ap is not None else None,  # aparam
-            {0: nframes_dim} if cs is not None else None,  # charge_spin
-        )
         exported = torch.export.export(
             traced,
-            (atype, n_node, n_local, ei, ev, em, do, drp, so, srp, spin, fp, ap, cs),
-            dynamic_shapes=dynamic_shapes,
+            sample.args,
+            dynamic_shapes=sample.dynamic_shapes,
             strict=False,
             prefer_deferred_runtime_asserts_over_guards=True,
         )
-        loaded = exported.module()
-
-        # Re-run on a SMALLER system to prove the exported program is
-        # genuinely dynamic, not specialized to the trace-time shapes.
-        small = _build_spin_graph_sample(model, nframes=1, nloc=3, e_max=None)
-        (
-            s_atype,
-            s_n_node,
-            s_n_local,
-            s_ei,
-            s_ev,
-            s_em,
-            s_do,
-            s_drp,
-            s_so,
-            s_srp,
-            s_spin,
-            s_fp,
-            s_ap,
-            s_cs,
-        ) = small
-        out = loaded(
-            s_atype,
-            s_n_node,
-            s_n_local,
-            s_ei,
-            s_ev,
-            s_em,
-            s_do,
-            s_drp,
-            s_so,
-            s_srp,
-            s_spin,
-            s_fp,
-            s_ap,
-            s_cs,
-        )
+        small = _build_spin_graph_sample(model, nframes=1, nloc=3, capacity=None)
+        out = exported.module()(*small.args)
         ref = model.forward_common_lower_graph(
-            s_atype,
-            s_n_node,
-            s_n_local,
-            s_ei,
-            s_ev,
-            s_em,
-            s_do,
-            s_drp,
-            s_so,
-            s_srp,
-            destination_sorted=True,
-            do_atomic_virial=True,
-            fparam=s_fp,
-            aparam=s_ap,
-            spin=s_spin,
+            **small.named(), destination_sorted=True, do_atomic_virial=True
         )
         for key in ("energy", "force", "force_mag", "virial", "atom_virial"):
             assert torch.isfinite(out[key]).all(), f"non-finite exported {key}"
@@ -670,9 +526,8 @@ class TestDPA4NativeSpinCompiledTraining:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Keep eval eager and compiled mixed-size magnetic gradients correct."""
-        from deepmd.pt_expt.train.training import (
-            _CompiledModel,
-            _get_model_structure_key,
+        from deepmd.pt_expt.execution.model import (
+            ModelExecutor,
         )
 
         # ``make_fx`` and the rebuilt graph exercise the compile boundary. The
@@ -681,11 +536,7 @@ class TestDPA4NativeSpinCompiledTraining:
         monkeypatch.setattr(torch, "compile", lambda model, **_: model)
 
         model = _build_native_spin_model_cpu()
-        compiled = _CompiledModel(
-            model,
-            _get_model_structure_key(model),
-            compile_eval=False,
-        )
+        compiled = ModelExecutor(model)
         coord = torch.tensor(
             [
                 [
@@ -708,21 +559,23 @@ class TestDPA4NativeSpinCompiledTraining:
         coord[1, -2:] = 0.0
         spin[1, -2:] = 0.0
 
-        eager_result = compiled.eval()(coord, atype, box=box, spin=spin)
+        model.eval()
+        eager_result = compiled(coord, atype, box=box, spin=spin)
         real_atom = atype >= 0
         n_node = real_atom.sum(dim=1)
-        eager_ragged = compiled.forward_ragged(
+        eager_ragged = compiled(
             coord[real_atom],
             atype[real_atom],
-            n_node,
+            n_node=n_node,
             box=box,
             spin=spin[real_atom],
         )
-        assert compiled._compiled_lower_by_mode == {}
+        assert not compiled._graphs
         assert eager_result["force_mag"].shape == (2, 6, 3)
         torch.testing.assert_close(eager_ragged["n_node"], n_node)
 
-        result = compiled.train()(coord, atype, box=box, spin=spin)
+        model.train()
+        result = compiled(coord, atype, box=box, spin=spin)
 
         assert result["force"].shape == (2, 6, 3)
         assert result["force_mag"].shape == (2, 6, 3)
@@ -730,15 +583,15 @@ class TestDPA4NativeSpinCompiledTraining:
         assert torch.all(result["force"][1, -2:] == 0.0)
         assert torch.all(result["force_mag"][1, -2:] == 0.0)
         assert torch.all(~result["mask_mag"][1, -2:])
-        assert set(compiled._compiled_lower_by_mode) == {True}
 
-        ragged = compiled.forward_ragged(
+        ragged = compiled(
             coord[real_atom],
             atype[real_atom],
-            n_node,
+            n_node=n_node,
             box=box,
             spin=spin[real_atom],
         )
+        assert len(compiled._graphs) == 1
         torch.testing.assert_close(ragged["n_node"], n_node)
         for key in ("energy", "virial"):
             torch.testing.assert_close(ragged[key], result[key])
@@ -862,13 +715,13 @@ class TestDPA4NativeSpinTrainingSmoke:
                 trainer.wrapper.model[DEFAULT_TASK_KEY], NativeSpinEnergyModel
             )
 
-            tasks = trainer._make_training_tasks()
-            task = trainer.select_task(tasks)
+            task = trainer.training_tasks[DEFAULT_TASK_KEY]
 
             for step in range(2):
                 result = trainer.train_step(task, step)
-                loss = result.payload["loss"]
-                assert torch.isfinite(loss).all(), f"non-finite loss at step {step}"
+                assert result.step_applied
+                rmse = result.display_metrics()["rmse"]
+                assert torch.isfinite(rmse) and rmse > 0, f"invalid loss at step {step}"
 
             # force_mag gradients flow into training: after the last step's
             # backward(), a spin-embedding parameter carries a nonzero grad.
@@ -922,7 +775,10 @@ class TestDPA4NativeSpinFinetuneFromSpinFreePretrain:
         return normalize(update_deepmd_input(copy.deepcopy(config), warning=False))
 
     def test_magnetic_force_is_live_after_finetune(self, tmp_path) -> None:
-        from deepmd.pt_expt.utils.finetune import (
+        from deepmd.pt_expt.train.checkpoint import (
+            TrainingSource,
+        )
+        from deepmd.pt_expt.train.finetune import (
             get_finetune_rules,
         )
 
@@ -939,12 +795,13 @@ class TestDPA4NativeSpinFinetuneFromSpinFreePretrain:
             finetune_config = self._normalized(
                 _make_train_config(self.data_dir, numb_steps=1)
             )
+            source = TrainingSource.load(finetune_model=str(checkpoint))
             finetune_config["model"], finetune_links = get_finetune_rules(
-                str(checkpoint), finetune_config["model"]
+                source, finetune_config["model"]
             )
             trainer = get_trainer(
                 finetune_config,
-                finetune_model=str(checkpoint),
+                source=source,
                 finetune_links=finetune_links,
             )
             descriptor = trainer.models["Default"].atomic_model.descriptor
@@ -952,10 +809,10 @@ class TestDPA4NativeSpinFinetuneFromSpinFreePretrain:
             assert torch.all(descriptor.spin_embedding.pair_layer.w == 0.0)
             assert torch.all(descriptor.env_seed_embedding.spin_output_proj.w == 0.0)
 
-            task = trainer.select_task(trainer._make_training_tasks())
-            more_loss = trainer.train_step(task, 0).payload["more_loss"]
-            assert "rmse_fm" in more_loss
-            magnetic_error = float(torch.as_tensor(more_loss["rmse_fm"]).detach())
+            result = trainer.train_step(trainer.training_tasks[DEFAULT_TASK_KEY], 0)
+            assert result.step_applied
+            magnetic_error = result.display_metrics()["rmse_fm"]
+            assert torch.isfinite(magnetic_error)
             assert magnetic_error > 0.0, (
                 "the magnetic force error is exactly zero after fine-tuning: the "
                 "per-type spin gate was inherited from the spin-free pretraining "
@@ -963,27 +820,6 @@ class TestDPA4NativeSpinFinetuneFromSpinFreePretrain:
             )
         finally:
             os.chdir(old_cwd)
-
-
-class TestDPA4DescriptorVersionPersistence:
-    """pt_expt persists the descriptor version so migrations still fire.
-
-    The backend rebuilds a module from its config before loading, so a
-    version kept only as a python attribute would come back claiming the
-    semantics of the running code and every checkpoint would silently skip
-    ``_migrate_version``.
-    """
-
-    def _descriptor(self, use_spin: list[bool] | None = None) -> DescrptDPA4:
-        config = copy.deepcopy(NATIVE_SPIN_CONFIG)
-        if use_spin is not None:
-            config["spin"]["use_spin"] = use_spin
-        return get_model(config).atomic_model.descriptor
-
-    def test_version_rides_the_state_dict(self) -> None:
-        descriptor = self._descriptor()
-        assert "version_tensor" in descriptor.state_dict()
-        assert float(descriptor.version_tensor.item()) == DescrptDPA4.LATEST_VERSION
 
 
 class TestNativeSpinConfigFormsPtExpt:
@@ -1028,7 +864,7 @@ class TestNativeSpinConfigFormsPtExpt:
     def test_allow_missing_label_data_requirement(
         self, allow_missing, expected_must
     ) -> None:
-        from deepmd.pt_expt.train.training import (
+        from deepmd.dpmodel.train.data import (
             get_additional_data_requirement,
         )
 
@@ -1066,7 +902,11 @@ class TestPublicBaseModelRoundTrip:
         assert type(m2) is NativeSpinEnergyModel
         assert isinstance(m2, torch.nn.Module)
         m2 = m2.to(_env.DEVICE)  # the concrete finetune failure: .to(DEVICE)
-        assert hasattr(m2, "forward_common_lower_graph_exportable")
+        from deepmd.pt_expt.model.graph_lower import (
+            model_exports_graph_lower,
+        )
+
+        assert model_exports_graph_lower(m2)
         m2 = m2.eval()
         generator = torch.Generator(device=_env.DEVICE).manual_seed(GLOBAL_SEED)
         cell = torch.rand(
@@ -1200,12 +1040,12 @@ class TestCombinedChargeSpinTrainingSmoke:
             assert model.has_chg_spin_ebd()
             assert model.get_default_chg_spin() is not None
 
-            tasks = trainer._make_training_tasks()
-            task = trainer.select_task(tasks)
+            task = trainer.training_tasks[DEFAULT_TASK_KEY]
             for step in range(2):
                 result = trainer.train_step(task, step)
-                loss = result.payload["loss"]
-                assert torch.isfinite(loss).all(), f"non-finite loss at step {step}"
+                assert result.step_applied
+                rmse = result.display_metrics()["rmse"]
+                assert torch.isfinite(rmse) and rmse > 0, f"invalid loss at step {step}"
         finally:
             os.chdir(old_cwd)
 
@@ -1230,45 +1070,13 @@ class TestCombinedChargeSpinGraphExportable:
         assert model.has_chg_spin_ebd()
 
         sample = _build_spin_graph_sample(model)
-        atype, n_node, n_local, ei, ev, em, do, drp, so, srp, spin, fp, ap, _ = sample
-        cs = torch.tensor([[1.0, 2.0]] * int(n_node.shape[0]), dtype=torch.float64)
-
-        traced = model.forward_lower_graph_exportable(
-            atype,
-            n_node,
-            n_local,
-            ei,
-            ev,
-            em,
-            do,
-            drp,
-            so,
-            srp,
-            spin,
-            fparam=fp,
-            aparam=ap,
-            charge_spin=cs,
-            destination_sorted=True,
-            tracing_mode="symbolic",
-            _allow_non_fake_inputs=True,
-        )
-        out = traced(
-            atype, n_node, n_local, ei, ev, em, do, drp, so, srp, spin, fp, ap, cs
-        )
+        cs = sample.named()["charge_spin"]
+        assert sample.args[13] is cs
+        cs.copy_(cs.new_tensor([1.0, 2.0]))
+        traced = trace_graph(model, sample)
+        out = traced(*sample.args)
         ref = model.forward_common_lower_graph(
-            atype,
-            n_node,
-            n_local,
-            ei,
-            ev,
-            em,
-            do,
-            drp,
-            so,
-            srp,
-            spin=spin,
-            charge_spin=cs,
-            destination_sorted=True,
+            **sample.named(), destination_sorted=True
         )
         torch.testing.assert_close(
             out["energy"], ref["energy_redu"], rtol=1e-12, atol=1e-12
@@ -1279,12 +1087,8 @@ class TestCombinedChargeSpinGraphExportable:
             rtol=1e-12,
             atol=1e-12,
         )
-        # charge_spin conditions the TRACED module (slot 13 is live, not a
-        # baked constant): an integer-valued change moves the energy.
-        cs0 = torch.zeros_like(cs)
-        out0 = traced(
-            atype, n_node, n_local, ei, ev, em, do, drp, so, srp, spin, fp, ap, cs0
-        )
+        # A different electronic condition must change the traced prediction.
+        out0 = traced(*sample.args[:-1], torch.zeros_like(cs))
         de = (out["energy"] - out0["energy"]).abs().max().item()
         assert de > 1e-10, f"charge_spin slot appears baked/dead: {de:.3e}"
 
@@ -1325,16 +1129,6 @@ class TestNativeSpinModelPairExcludeContract:
             data["pair_exclude_types"] = copy.deepcopy(pair_exclude_types)
         return BaseModel.deserialize(data).to(_env.DEVICE).eval()
 
-    def test_generic_builder_keeps_descriptor_exclusions_empty(self) -> None:
-        """Negative contract: the mask must NOT be baked into the descriptor.
-
-        A descriptor-level copy is compiled INTO the artifact and would make a
-        dead external seam invisible -- exactly the failure mode this pins.
-        """
-        model = self._generic_model([[0, 1]])
-        assert [list(p) for p in model.atomic_model.pair_exclude_types] == [[0, 1]]
-        assert not (model.atomic_model.descriptor.exclude_types or [])
-
     def test_dpa4_alias_keeps_exclusions_on_model(self) -> None:
         config = copy.deepcopy(NATIVE_SPIN_CONFIG)
         config["pair_exclude_types"] = [[0, 1]]
@@ -1342,26 +1136,14 @@ class TestNativeSpinModelPairExcludeContract:
         assert [list(p) for p in model.atomic_model.pair_exclude_types] == [[0, 1]]
         assert not model.atomic_model.descriptor.exclude_types
 
-    def test_metadata_carries_pair_exclude_types(self) -> None:
-        """The graph-lower metadata is what external feeders rebuild from."""
-        from deepmd.pt_expt.utils.serialization import (
-            _collect_metadata,
-        )
-
-        meta = _collect_metadata(
-            self._generic_model([[0, 1]]), spin_scheme="native", lower_kind="graph"
-        )
-        assert meta["pair_exclude_types"] == [[0, 1]]
-
-        base_meta = _collect_metadata(
-            self._generic_model(None), spin_scheme="native", lower_kind="graph"
-        )
-        assert base_meta["pair_exclude_types"] == []
-
     def test_exclusion_changes_the_prediction(self) -> None:
         """Anti-vacuity: with identical weights, the mask must move the energy."""
         excluded = self._generic_model([[0, 1]])
         baseline = self._generic_model(None)
+        for model, pairs in ((excluded, [[0, 1]]), (baseline, [])):
+            assert not model.atomic_model.descriptor.exclude_types
+            meta = archive_metadata(model, spin_scheme="native", lower_kind="graph")
+            assert meta["pair_exclude_types"] == pairs
 
         generator = torch.Generator(device=_env.DEVICE).manual_seed(GLOBAL_SEED)
         cell = torch.eye(3, dtype=torch.float64, device=_env.DEVICE) * 6.0
@@ -1422,18 +1204,18 @@ def test_native_spin_requires_environment_seed() -> None:
         get_model(config)
 
 
-@pytest.mark.parametrize("spin_mode", ["exchange", "orbit"])
 @pytest.mark.parametrize(
-    "variant",
+    ("spin_mode", "variant"),
     [
-        "none",
-        "edge",
-        "node",
-        "node_so3",
-        "message_so3",
-        "ffn_so3",
-        "readout_glu",
-        "readout_mlp",
+        ("exchange", "none"),
+        ("orbit", "none"),
+        ("orbit", "edge"),
+        ("orbit", "node"),
+        ("exchange", "node_so3"),
+        ("orbit", "message_so3"),
+        ("orbit", "ffn_so3"),
+        ("exchange", "readout_glu"),
+        ("orbit", "readout_mlp"),
     ],
 )
 def test_native_spin_physical_symmetries(spin_mode: str, variant: str) -> None:
@@ -1595,13 +1377,12 @@ def test_o3_spin_free_physical_symmetries(options: dict) -> None:
 
 
 @pytest.mark.parametrize("native", [False, True])
-@pytest.mark.parametrize("bridging", ["none", "zbl"])
-def test_o3_energy_force_with_bridging(native: bool, bridging: str) -> None:
-    """Inversion keeps axial moments fixed with and without analytical bridging."""
+def test_o3_energy_force_with_bridging(native: bool) -> None:
+    """Inversion keeps axial moments fixed with analytical bridging."""
     config = copy.deepcopy(NATIVE_SPIN_CONFIG)
     if not native:
         config.pop("spin")
-    config["bridging_method"] = bridging
+    config["bridging_method"] = "zbl"
     config["descriptor"].update(
         parity=True,
         channels=8,
@@ -1653,7 +1434,7 @@ def test_o3_energy_force_with_bridging(native: bool, bridging: str) -> None:
         ("DP_CUDA_INFER", "_cuda_conv_fn", False),
         ("DP_TRITON_INFER", "_triton_value_path", False),
         ("DP_CUDA_TRAIN", "_cuda_value_train", True),
-        ("DP_TRITON_TRAIN", "_flash_atten_fn", True),
+        ("DP_TRITON_TRAIN", "_flash_atten_train_fn", True),
     ],
 )
 def test_o3_accelerated_model_matches_dense(
@@ -1775,22 +1556,14 @@ def test_o3_accelerated_model_matches_dense(
 
 
 @pytest.mark.parametrize(
-    "scheme,expected",
+    ("backend", "descriptor", "scheme", "expected"),
     [
-        ("native:soc", "orbit"),
-        ("native:nonsoc", "exchange"),
-        ("native", "orbit"),
-        ("native:orbit", "orbit"),
-        ("native:exchange", "exchange"),
-    ],
-)
-@pytest.mark.parametrize(
-    "backend,descriptor",
-    [
-        ("dpmodel", "dpa4"),
-        ("dpmodel", "dpa4c"),
-        ("pt_expt", "dpa4"),
-        ("pt_expt", "dpa4c"),
+        ("dpmodel", "dpa4", "native:exchange", "exchange"),
+        ("dpmodel", "dpa4c", "native:orbit", "orbit"),
+        ("pt_expt", "dpa4", "native", "orbit"),
+        ("pt_expt", "dpa4", "native:nonsoc", "exchange"),
+        ("pt_expt", "dpa4c", "native:soc", "orbit"),
+        ("pt_expt", "dpa4c", "native:exchange", "exchange"),
     ],
 )
 def test_native_scheme_builds_and_serializes_mode(

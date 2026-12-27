@@ -8,10 +8,8 @@ from itertools import (
 import pytest
 import torch
 
-from deepmd.pt.utils import (
-    compile_compat,
-)
-from deepmd.pt.utils.compile_compat import (
+from deepmd.pt_expt.execution import compat as compile_compat
+from deepmd.pt_expt.execution.compat import (
     build_inductor_compile_options,
     build_make_fx_decompositions,
     forbidden_dims_from_model,

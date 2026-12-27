@@ -10,9 +10,15 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from deepmd.dpmodel.utils import EnvMat as DPEnvMat
-from deepmd.dpmodel.utils.seed import (
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
+from deepmd.dpmodel.neighbor.env_mat import EnvMat as DPEnvMat
+from deepmd.dpmodel.nn.seed import (
     child_seed,
+)
+from deepmd.dpmodel.stats.environment import (
+    StatItem,
 )
 from deepmd.pt.model.descriptor import (
     prod_env_mat,
@@ -20,13 +26,6 @@ from deepmd.pt.model.descriptor import (
 from deepmd.pt.model.network.mlp import (
     EmbeddingNet,
     NetworkCollection,
-)
-from deepmd.pt.utils import (
-    env,
-)
-from deepmd.pt.utils.env import (
-    PRECISION_DICT,
-    RESERVED_PRECISION_DICT,
 )
 from deepmd.pt.utils.env_mat_stat import (
     EnvMatStatSe,
@@ -43,11 +42,12 @@ from deepmd.pt.utils.update_sel import (
 from deepmd.pt.utils.utils import (
     ActivationFn,
 )
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
+from deepmd.pt_expt.runtime import (
+    env,
 )
-from deepmd.utils.env_mat_stat import (
-    StatItem,
+from deepmd.pt_expt.runtime.env import (
+    PRECISION_DICT,
+    RESERVED_PRECISION_DICT,
 )
 from deepmd.utils.path import (
     DPPath,

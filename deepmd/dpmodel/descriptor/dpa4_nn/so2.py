@@ -14,9 +14,16 @@ from __future__ import (
 )
 
 import math
+from dataclasses import (
+    replace,
+)
+from functools import (
+    cache,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
+    NamedTuple,
 )
 
 import array_api_compat
@@ -38,10 +45,10 @@ from deepmd.dpmodel.common import (
     get_xp_precision,
     to_numpy_array,
 )
-from deepmd.dpmodel.utils.network import (
+from deepmd.dpmodel.nn.network import (
     Identity,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.utils.version import (
@@ -94,8 +101,16 @@ from .utils import (
     init_trunc_normal_fan_in_out,
     kernels_enabled,
 )
+from .variables import (
+    collect_module_variables,
+    restore_module_variables,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+    )
+
     from deepmd.dpmodel.array_api import (
         Array,
     )
@@ -109,6 +124,7 @@ __all__ = [
     "SO2Convolution",
     "SO2Linear",
     "compact_degree_kernel_entries",
+    "compact_degree_kernel_layout",
     "destination_operand",
 ]
 
@@ -651,6 +667,18 @@ class SO2Linear(NativeOP):
         return obj
 
 
+def radial_mixing(mode: str, rank: int) -> tuple[str, int]:
+    """Resolve the radial SO(2) layout before constructing any degree blocks."""
+    mode, rank = str(mode).lower(), int(rank)
+    if mode not in {"none", "degree", "degree_channel"}:
+        raise ValueError(
+            "`radial_so2_mode` must be one of 'none', 'degree', or 'degree_channel'"
+        )
+    if rank < 0:
+        raise ValueError("`radial_so2_rank` must be non-negative")
+    return mode, rank
+
+
 def compact_degree_kernel_entries(
     lmax: int, mmax: int
 ) -> list[tuple[int, int, int, int, int]]:
@@ -680,6 +708,39 @@ def compact_degree_kernel_entries(
         slot_offset += num_l * num_l
         row_offset += len(starts) * num_l
     return entries
+
+
+def _compact_degree_kernel_size(lmax: int, mmax: int) -> int:
+    """Count independent degree pairs, sharing the two signs of each order."""
+    return sum((lmax - m + 1) ** 2 for m in range(mmax + 1))
+
+
+class _DegreeKernelLayout(NamedTuple):
+    """First column, column count and first channel-basis row per compact slot."""
+
+    offsets: tuple[int, ...]
+    widths: tuple[int, ...]
+    basis_rows: tuple[int, ...]
+    projection_width: int
+    basis_count: int
+
+
+@cache
+def compact_degree_kernel_layout(
+    lmax: int, mmax: int, rank: int
+) -> _DegreeKernelLayout:
+    """Lay out the projection columns of a low-rank radial degree mixer.
+
+    Both signs of a nonzero order share a slot. Each slot owns rank columns
+    starting at basis row zero. Rank zero denotes a mixer-free kernel.
+    """
+    if rank == 0:
+        return _DegreeKernelLayout((), (), (), 0, 0)
+    count = _compact_degree_kernel_size(lmax, mmax)
+    width = count * rank
+    return _DegreeKernelLayout(
+        tuple(range(0, width, rank)), (rank,) * count, (0,) * count, width, rank
+    )
 
 
 class DynamicRadialDegreeMixer(NativeOP):
@@ -724,12 +785,11 @@ class DynamicRadialDegreeMixer(NativeOP):
         self.channels = int(channels)
         if self.channels < 1:
             raise ValueError("`channels` must be positive")
-        self.mode = str(mode).lower()
-        if self.mode not in {"degree", "degree_channel"}:
-            raise ValueError("`mode` must be one of 'degree' or 'degree_channel'")
-        self.rank = int(rank)
-        if self.rank < 0:
-            raise ValueError("`rank` must be non-negative")
+        self.mode, self.rank = radial_mixing(mode, rank)
+        if self.mode == "none":
+            raise ValueError(
+                "A radial mixer requires 'degree' or 'degree_channel' mode"
+            )
         self.precision = precision
         prec = PRECISION_DICT[self.precision.lower()]
 
@@ -737,9 +797,7 @@ class DynamicRadialDegreeMixer(NativeOP):
         self.reduced_dim = (self.lmax + 1) + sum(
             2 * (self.lmax - m + 1) for m in range(1, self.mmax + 1)
         )
-        self.degree_kernel_size = sum(
-            (self.lmax - m + 1) ** 2 for m in range(self.mmax + 1)
-        )
+        self.degree_kernel_size = _compact_degree_kernel_size(self.lmax, self.mmax)
         self.input_dim = (self.lmax + 1) * self.channels
         if self.mode == "degree":
             self.proj_out_dim = self.degree_kernel_size
@@ -1100,7 +1158,8 @@ class SO2Convolution(NativeOP):
     performs edge message passing in the reduced m-major local layout. The
     operation pipeline is:
 
-    1. `pre_focus_mix`: project node features `(N, D, C)` to the SO(2) hidden width.
+    1. Project source and optional destination features independently to
+       the SO(2) hidden width.
     2. rotate global -> local reduced basis with cached `D_to_m`.
     3. radial modulation in reduced layout.
     4. `mixing_layers` stacked local mixers:
@@ -1111,9 +1170,8 @@ class SO2Convolution(NativeOP):
        output-side head gate).
     7. `post_focus_mix`: project aggregated hidden messages back to `(N, D, C)`.
 
-    Equivariance is preserved because both `pre_focus_mix` and `post_focus_mix`
-    only mix the channel axis for each `(l, m)` coefficient and never mix
-    coefficient indices across `(l, m)`.
+    The endpoint and output projections preserve equivariance by mixing only
+    channels, with the same weights for all orders of a given degree.
 
     ``parity=True`` restricts local maps to the reflection-preserving
     operators required by the native-spin descriptor. The default keeps
@@ -1227,8 +1285,8 @@ class SO2Convolution(NativeOP):
         Low-rank channel factorization rank for ``radial_so2_mode="degree_channel"``.
         ``0`` uses the full per-channel dynamic degree kernel.
     two_source_message
-        Add the projected destination rows from the edge cache to the
-        gathered source rows before rotation.
+        Project source and destination features independently and add the
+        two endpoint rows before rotating each edge into the local frame.
     radial_preprojected
         Accept radial features at the hidden width without a projection.
     edge_cartesian
@@ -1397,14 +1455,9 @@ class SO2Convolution(NativeOP):
             else int(self.attn_focus_dim // self.n_atten_head)
         )
         self.mlp_bias = bool(mlp_bias)
-        self.radial_so2_mode = str(radial_so2_mode).lower()
-        if self.radial_so2_mode not in {"none", "degree", "degree_channel"}:
-            raise ValueError(
-                "`radial_so2_mode` must be one of 'none', 'degree', or 'degree_channel'"
-            )
-        self.radial_so2_rank = int(radial_so2_rank)
-        if self.radial_so2_rank < 0:
-            raise ValueError("`radial_so2_rank` must be non-negative")
+        self.radial_so2_mode, self.radial_so2_rank = radial_mixing(
+            radial_so2_mode, radial_so2_rank
+        )
         self.edge_cartesian = bool(edge_cartesian)
         self.node_cartesian = str(node_cartesian)
         (
@@ -1447,6 +1500,7 @@ class SO2Convolution(NativeOP):
         seed_node_wise_s2 = child_seed(seed, 8)
         seed_message_node_s2 = child_seed(seed, 9)
         seed_node_cartesian = child_seed(seed, 10)
+        seed_so3_dst = child_seed(seed, 16)
 
         # === Step 2. Edge mixing core: SO(2) rotation stack or Cartesian product ===
         if self.edge_cartesian:
@@ -1753,6 +1807,17 @@ class SO2Convolution(NativeOP):
             seed=seed_so3_pre,
         )
 
+        if self.two_source_message:
+            self.dst_focus_mix = SO3Linear(
+                lmax=self.lmax,
+                in_channels=self.channels,
+                out_channels=self.hidden_channels,
+                precision=precision,
+                mlp_bias=self.mlp_bias,
+                trainable=trainable,
+                seed=seed_so3_dst,
+            )
+
         # === Step 10. Post-focus channel mixing ===
         self.post_focus_mix = SO3Linear(
             lmax=self.lmax,
@@ -1785,10 +1850,8 @@ class SO2Convolution(NativeOP):
         # Layout support is a property of the block, so it is expressed
         # independently of the backend: the kernel only serves the ``mmax == 1``
         # attention layout without the optional focus-mix / value / output
-        # projections (the deployed DPA4 configuration). Whichever of the
-        # mutually exclusive inference gates is active then supplies the
-        # implementation, and ``self._flash_atten_fn`` being bound is what marks
-        # the fused path as live. The array-API reference leaves the hook unbound.
+        # projections. Backends bind inference and training independently
+        # because only the latter requires derivatives through the force loss.
         self._flash_atten_layout_ok = (
             self.n_atten_head > 0
             and self.mmax == 1
@@ -1827,11 +1890,10 @@ class SO2Convolution(NativeOP):
         # implementations of their own: one fused operator for the value stream
         # up to the attention aggregation (``_cuda_value_train``), and the
         # segmented attention softmax / flash aggregation pair for the
-        # attention span (``_flash_atten_trains`` marks the bound aggregation
-        # as training-capable). The array-API reference leaves every hook
-        # unbound and trains through the dense expression.
+        # attention span. The array-API reference trains through the dense
+        # expression with both hooks unbound.
         self._cuda_value_train = None
-        self._flash_atten_trains = False
+        self._flash_atten_train_fn = None
         self.trainable = bool(trainable)
 
     def call(
@@ -1858,14 +1920,42 @@ class SO2Convolution(NativeOP):
             Message updates with shape (N, D, C).
         """
         # === Step 1. Pre-focus channel mixing on full width ===
-        # (N, D, C_wide), C_wide = F * Cf
-        x = self.pre_focus_mix(x[:, :, None, :])[:, :, 0, :]
-        return self.call_projected(x, edge_cache, radial_feat)
+        source, edge_cache = self.project_endpoints(x[:, :, None, :], edge_cache)
+        return self.call_projected(source[:, :, 0, :], edge_cache, radial_feat)
+
+    def project_endpoints(
+        self, features: Array, edge_cache: EdgeCache
+    ) -> tuple[Array, EdgeCache]:
+        """Project node features before exchanging the source halo.
+
+        Parameters
+        ----------
+        features : Array
+            Node coefficients with shape (N, D, 1, C).
+        edge_cache : EdgeCache
+            Geometry shared by the convolutions of the current evaluation.
+
+        Returns
+        -------
+        source : Array
+            Projected source features with shape (N, D, 1, C_wide).
+        edge_cache : EdgeCache
+            For a two-source message, a shallow copy carrying this layer's
+            destination features with shape (N, D, C_wide).
+        """
+        source = self.pre_focus_mix(features)
+        if self.two_source_message:
+            # Physical destinations are owned and need no halo exchange.
+            # Masked edges can index ghosts, so the full node axis is retained.
+            edge_cache = replace(
+                edge_cache, destination_message=self.dst_focus_mix(features)[:, :, 0, :]
+            )
+        return source, edge_cache
 
     def call_projected(
         self, x: Array, edge_cache: EdgeCache, radial_feat: Array
     ) -> Array:
-        """Aggregate source features projected before halo exchange."""
+        """Aggregate projected source rows and any cached destination projection."""
         # === Step 2. Node update from the edge messages ===
         if self.n_atten_head == 0:
             out = self.forward_envelope(x, edge_cache, radial_feat)
@@ -1973,15 +2063,13 @@ class SO2Convolution(NativeOP):
         training = getattr(self, "training", False)
         enabled = kernels_enabled(self)
         run_cuda = self._cuda_conv_fn is not None and not training and enabled
-        run_flash = (
-            self._flash_atten_fn is not None
-            and (not training or self._flash_atten_trains)
-            and enabled
-        )
         if run_cuda:
             return self.forward_attention_cuda(x, edge_cache, radial_feat, x_l0_node)
-        if run_flash:
-            return self.forward_attention_flash(x, edge_cache, radial_feat, x_l0_node)
+        aggregate = self._flash_atten_train_fn if training else self._flash_atten_fn
+        if aggregate is not None and enabled:
+            return self.forward_attention_flash(
+                x, edge_cache, radial_feat, x_l0_node, aggregate
+            )
         return self.forward_attention_dense(x, edge_cache, radial_feat, x_l0_node)
 
     def forward_attention_cuda(
@@ -2040,6 +2128,7 @@ class SO2Convolution(NativeOP):
         edge_cache: EdgeCache,
         radial_feat: Array,
         x_l0_node: Array,
+        aggregate: Callable[..., Array],
     ) -> Array:
         """
         Evaluate the attention path with the fused flash aggregation.
@@ -2060,6 +2149,8 @@ class SO2Convolution(NativeOP):
             Per-edge radial features with shape (E, lmax+1, C).
         x_l0_node : Array
             Node scalar channels with shape (N, Fa, Ca).
+        aggregate : callable
+            Fused aggregation kernel for the current execution mode.
 
         Returns
         -------
@@ -2089,7 +2180,7 @@ class SO2Convolution(NativeOP):
         dst = edge_cache.dst
         order, row_ptr = self._cached_edge_csr_fn(edge_cache, "dst", x.shape[0])
         rotation = self._flash_rotation_operand(edge_cache)
-        pre_gate = self._flash_atten_fn(
+        pre_gate = aggregate(
             x_local,
             rotation,
             self.rotate_inv_rescale_full,
@@ -3164,133 +3255,77 @@ class SO2Convolution(NativeOP):
         else:
             self.adam_so2_layer_scales = None
 
-    def _sub_modules(self) -> list[tuple[str, NativeOP]]:
-        """Single equivariant sub-modules keyed by their pt ``state_dict`` prefixes."""
-        modules: list[tuple[str, NativeOP]] = []
-        if self.edge_cartesian:
-            modules.append(("edge_cartesian_tp", self.edge_cartesian_tp))
-        if self.node_cartesian_tp is not None:
-            modules.append(("node_cartesian_tp", self.node_cartesian_tp))
-        if self.attn_qk_norm is not None:
-            modules.append(("attn_qk_norm", self.attn_qk_norm))
-            modules.append(("attn_q_proj", self.attn_q_proj))
-            modules.append(("attn_k_proj", self.attn_k_proj))
-            if self.attn_focus_mix is not None:
-                modules.append(("attn_focus_mix", self.attn_focus_mix))
-            if self.attn_v_proj is not None:
-                modules.append(("attn_v_proj", self.attn_v_proj))
-            if self.attn_o_proj is not None:
-                modules.append(("attn_o_proj", self.attn_o_proj))
-            modules.append(("attn_output_gate_norm", self.attn_output_gate_norm))
-        if self.focus_compete_norm is not None:
-            modules.append(("focus_compete_norm", self.focus_compete_norm))
-        if self.radial_hidden_proj is not None:
-            modules.append(("radial_hidden_proj", self.radial_hidden_proj))
-        if self.radial_degree_mixer is not None:
-            modules.append(("radial_degree_mixer", self.radial_degree_mixer))
-        if self.node_wise_grid_product is not None:
-            modules.append(("node_wise_grid_product", self.node_wise_grid_product))
-        if self.message_node_grid_product is not None:
-            modules.append(
-                ("message_node_grid_product", self.message_node_grid_product)
-            )
-        modules.append(("pre_focus_mix", self.pre_focus_mix))
-        modules.append(("post_focus_mix", self.post_focus_mix))
-        return modules
+    _MIXING_STACK = (
+        "so2_linears",
+        "so2_inter_norms",
+        "non_linearities",
+        "so2_layer_attn_res",
+    )
+    _ATTENTION_VARIABLES = (
+        "adamw_attn_logit_w",
+        "adamw_attn_z_bias_raw",
+        "adamw_attn_gate_w",
+        "adamw_focus_compete_w",
+        "focus_compete_bias",
+    )
 
-    def _variables(self) -> dict[str, Any]:
-        """Variables keyed by the pt ``state_dict`` key names."""
-        variables: dict[str, Any] = {}
-        # === Single equivariant sub-modules ===
-        for prefix, sub in self._sub_modules():
-            for key, value in sub.serialize().get("@variables", {}).items():
-                variables[f"{prefix}.{key}"] = value
-        # === SO(2) mixing stack (absent under the Cartesian edge core) ===
-        if not self.edge_cartesian:
-            for attr in (
-                "so2_linears",
-                "so2_inter_norms",
-                "non_linearities",
-                "so2_layer_attn_res",
-            ):
-                sub_list = getattr(self, attr)
-                if sub_list is None:
-                    continue
-                for i, sub in enumerate(sub_list):
-                    for key, value in sub.serialize().get("@variables", {}).items():
-                        variables[f"{attr}.{i}.{key}"] = value
-            if self.adam_so2_layer_scales is not None:
-                for i, value in enumerate(self.adam_so2_layer_scales):
-                    variables[f"adam_so2_layer_scales.{i}"] = to_numpy_array(value)
-        # === Raw attention and cross-focus competition parameters ===
-        for name in (
-            "adamw_attn_logit_w",
-            "adamw_attn_z_bias_raw",
-            "adamw_attn_gate_w",
-            "adamw_focus_compete_w",
-            "focus_compete_bias",
-        ):
+    def _checkpoint_modules(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Return the single modules and module lists in checkpoint order."""
+        names = (
+            *(("edge_cartesian_tp",) if self.edge_cartesian else ()),
+            "node_cartesian_tp",
+            "attn_qk_norm",
+            "attn_q_proj",
+            "attn_k_proj",
+            "attn_focus_mix",
+            "attn_v_proj",
+            "attn_o_proj",
+            "attn_output_gate_norm",
+            "focus_compete_norm",
+            "radial_hidden_proj",
+            "radial_degree_mixer",
+            "node_wise_grid_product",
+            "message_node_grid_product",
+            "pre_focus_mix",
+            *(("dst_focus_mix",) if self.two_source_message else ()),
+            "post_focus_mix",
+        )
+        return names, () if self.edge_cartesian else self._MIXING_STACK
+
+    def _variables(self) -> dict[str, np.ndarray]:
+        """Collect variables under their PyTorch state-dict names."""
+        variables = collect_module_variables(self, *self._checkpoint_modules())
+        if not self.edge_cartesian and self.adam_so2_layer_scales is not None:
+            for i, value in enumerate(self.adam_so2_layer_scales):
+                variables[f"adam_so2_layer_scales.{i}"] = to_numpy_array(value)
+        for name in self._ATTENTION_VARIABLES:
             value = getattr(self, name)
             if value is not None:
                 variables[name] = to_numpy_array(value)
         return variables
 
-    def _load_variables(self, variables: dict[str, Any]) -> None:
-        """Load variables keyed by the pt ``state_dict`` key names."""
+    def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
+        """Load variables under their PyTorch state-dict names."""
+        restore_module_variables(self, variables, *self._checkpoint_modules())
+        if not self.edge_cartesian and self.adam_so2_layer_scales is not None:
+            # Assign the entire list so the backend rebuilds its ParameterList
+            # without assigning NumPy arrays to individual parameter slots.
+            self.adam_so2_layer_scales = [
+                np.asarray(
+                    variables[f"adam_so2_layer_scales.{i}"],
+                    dtype=PRECISION_DICT[self.precision.lower()],
+                )
+                for i in range(len(self.adam_so2_layer_scales))
+            ]
         compute_prec = PRECISION_DICT[self.compute_precision]
-        prec = PRECISION_DICT[self.precision.lower()]
-        # === Single equivariant sub-modules ===
-        for attr, sub in self._sub_modules():
-            prefix = f"{attr}."
-            sub_variables = {
-                key[len(prefix) :]: value
-                for key, value in variables.items()
-                if key.startswith(prefix)
-            }
-            data = sub.serialize()
-            data["@variables"] = sub_variables
-            setattr(self, attr, type(sub).deserialize(data))
-        # === SO(2) mixing stack (absent under the Cartesian edge core) ===
-        if not self.edge_cartesian:
-            for attr in (
-                "so2_linears",
-                "so2_inter_norms",
-                "non_linearities",
-                "so2_layer_attn_res",
-            ):
-                sub_list = getattr(self, attr)
-                if sub_list is None:
-                    continue
-                for i, sub in enumerate(sub_list):
-                    prefix = f"{attr}.{i}."
-                    sub_variables = {
-                        key[len(prefix) :]: value
-                        for key, value in variables.items()
-                        if key.startswith(prefix)
-                    }
-                    data = sub.serialize()
-                    data["@variables"] = sub_variables
-                    sub_list[i] = type(sub).deserialize(data)
-            if self.adam_so2_layer_scales is not None:
-                # Rebuild the per-layer scales locally and assign the list once.
-                # Under pt_expt ``adam_so2_layer_scales`` is a ParameterList whose
-                # elements reject direct numpy assignment; reassigning the whole
-                # list lets the backend rebuild the container cleanly while the
-                # numeric values stay identical.
-                self.adam_so2_layer_scales = [
-                    np.asarray(variables[f"adam_so2_layer_scales.{i}"], dtype=prec)
-                    for i in range(len(self.adam_so2_layer_scales))
-                ]
-        # === Raw attention and cross-focus competition parameters ===
-        for name in (
-            "adamw_attn_logit_w",
-            "adamw_attn_z_bias_raw",
-            "adamw_attn_gate_w",
-            "adamw_focus_compete_w",
-            "focus_compete_bias",
-        ):
-            if name in variables:
-                setattr(self, name, np.asarray(variables[name], dtype=compute_prec))
+        for name in self._ATTENTION_VARIABLES:
+            value = variables.get(name)
+            if (value is None) != (getattr(self, name) is None):
+                raise ValueError(
+                    f"SO2Convolution weight {name!r} does not match the configuration"
+                )
+            if value is not None:
+                setattr(self, name, np.asarray(value, dtype=compute_prec))
 
     def serialize(self) -> dict[str, Any]:
         """Serialize the SO2Convolution to a dict."""

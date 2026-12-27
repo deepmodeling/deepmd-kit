@@ -12,8 +12,8 @@
 #include <variant>
 #include <vector>
 
-#include "../cuda_workspace.h"
-#include "../dual.cuh"
+#include "device/dual.cuh"
+#include "runtime/cuda_workspace.h"
 
 #ifdef __CUDACC__
 #include <cuda_bf16.h>
@@ -239,6 +239,17 @@ struct Field {
     }
   }
 
+  // One lane owns this contribution. Only fields with other consumers
+  // can have a live cotangent on entry.
+  template <class S>
+  __device__ void contribute(Index i, S value) const {
+    if (exclusive) {
+      set_grad(i, value);
+    } else {
+      add(i, value);
+    }
+  }
+
   template <class S>
   __device__ void atomic_add(Index i, S value) const {
     if (packed_grad()) {
@@ -282,7 +293,7 @@ struct Config {
   bool state, electronic;
   Head head;
   int fields;
-  bool requires_l1;
+  bool requires_l1, coupled;
   float rcut, eps;
   int channels{}, lmax{};
 };

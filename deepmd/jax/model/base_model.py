@@ -3,7 +3,11 @@
 from deepmd.dpmodel.model.base_model import (
     make_base_model,
 )
+from deepmd.dpmodel.model.transform_output import (
+    reduce_dense_output,
+)
 from deepmd.dpmodel.output_def import (
+    OutputVariableDef,
     get_deriv_name,
     get_hessian_name,
     get_reduce_name,
@@ -67,7 +71,7 @@ def forward_common_atomic(
                 charge_spin_: jnp.ndarray | None,
                 *,
                 _kk: str = kk,
-                _atom_axis: int = -(len(vdef.shape) + 1),
+                _definition: OutputVariableDef = vdef,
             ) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
                 atomic_ret_ = self.atomic_model.forward_common_atomic(
                     cc_ext[None, ...],
@@ -80,7 +84,9 @@ def forward_common_atomic(
                     if charge_spin_ is not None
                     else None,
                 )
-                output = jnp.sum(atomic_ret_[_kk][0], axis=_atom_axis)
+                output = reduce_dense_output(
+                    atomic_ret_[_kk], _definition, atomic_ret_.get("mask")
+                )[0]
                 # This function is vmapped over frames; strip the leading
                 # singleton frame dimension so the aux tree has the same
                 # batched shape as a direct forward_common_atomic call.
@@ -110,20 +116,11 @@ def forward_common_atomic(
         else:
             vv = get_atomic_ret()[kk]
         model_predict[kk] = vv
-        shap = vdef.shape
-        atom_axis = -(len(shap) + 1)
         if vdef.reducible:
             kk_redu = get_reduce_name(kk)
-            if vdef.intensive:
-                mask = atomic_ret["mask"] if "mask" in atomic_ret else None
-                if mask is not None:
-                    model_predict[kk_redu] = jnp.sum(vv, axis=atom_axis) / jnp.sum(
-                        mask, axis=-1, keepdims=True
-                    )
-                else:
-                    model_predict[kk_redu] = jnp.mean(vv, axis=atom_axis)
-            else:
-                model_predict[kk_redu] = jnp.sum(vv, axis=atom_axis)
+            model_predict[kk_redu] = reduce_dense_output(
+                vv, vdef, atomic_ret.get("mask")
+            )
             kk_derv_r, kk_derv_c = get_deriv_name(kk)
             if vdef.r_differentiable:
                 if vdef.r_hessian:
@@ -169,7 +166,7 @@ def forward_common_atomic(
                         charge_spin_: jnp.ndarray | None,
                         *,
                         _kk: str = kk,
-                        _atom_axis: int = atom_axis - 1,
+                        _atom_axis: int = -(len(vdef.shape) + 2),
                     ) -> jnp.ndarray:
                         # This derivative is for the coordinate-weighted atomic
                         # virial correction, so it must run its own transformed

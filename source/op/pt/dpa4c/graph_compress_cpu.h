@@ -27,7 +27,7 @@
 #include <malloc.h>
 #endif
 
-#include "../pair_potential.h"
+#include "graph/pair_potential.h"
 
 namespace deepmd_dpa4c_cpu {
 

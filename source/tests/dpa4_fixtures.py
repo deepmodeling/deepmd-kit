@@ -1,12 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Shared DPA4 test fixtures used across test roots.
-
-``jitter_zero_arrays`` is imported by ``source/tests/common/dpmodel``,
-``source/tests/pt_expt`` test modules that need a message-sensitive DPA4
-fixture. ``source/tests/infer/gen_dpa4.py`` keeps its own inline copy
-(mirror of this module) because it is a standalone script that runs
-outside pytest's package machinery.
-"""
+"""Shared DPA4 fixtures for the Python tests and native inference generators."""
 
 import numpy as np
 

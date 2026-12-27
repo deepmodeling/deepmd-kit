@@ -34,10 +34,10 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
-from deepmd.dpmodel.utils.network import (
+from deepmd.dpmodel.nn.network import (
     Identity,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.utils.version import (
@@ -55,10 +55,15 @@ from .norm import (
 )
 from .so2 import (
     SO2Convolution,
+    radial_mixing,
 )
 from .utils import (
     ATTN_RES_MODES,
     get_promoted_dtype,
+)
+from .variables import (
+    collect_module_variables,
+    restore_module_variables,
 )
 
 if TYPE_CHECKING:
@@ -69,7 +74,7 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.array_api import (
         Array,
     )
-    from deepmd.dpmodel.utils.expert_route import (
+    from deepmd.dpmodel.nn.expert_route import (
         UnitRoute,
     )
 
@@ -298,7 +303,7 @@ class SeZMInteractionBlock(NativeOP):
     experts
         Number of experts and of element increments ``(n_experts, n_elements)``
         of the maps of every FFN subblock (see
-        :class:`~deepmd.dpmodel.utils.expert_linear.ExpertWeights`); None
+        :class:`~deepmd.dpmodel.nn.expert_linear.ExpertWeights`); None
         builds plain subblocks. Every subblock is a unit of the route with
         coefficients of its own.
     seed
@@ -399,8 +404,9 @@ class SeZMInteractionBlock(NativeOP):
             raise ValueError(
                 "`so2_attn_res` must be one of 'none', 'independent', or 'dependent'"
             )
-        self.radial_so2_mode = str(radial_so2_mode).lower()
-        self.radial_so2_rank = int(radial_so2_rank)
+        self.radial_so2_mode, self.radial_so2_rank = radial_mixing(
+            radial_so2_mode, radial_so2_rank
+        )
         self.edge_cartesian = bool(edge_cartesian)
         self.node_cartesian = str(node_cartesian)
         self.n_atten_head = int(n_atten_head)
@@ -810,12 +816,11 @@ class SeZMInteractionBlock(NativeOP):
         radial_feat: Array,
         comm_dict: dict[str, Array] | None = None,
     ) -> Array:
-        """Project the source rows, exchange their halos and evaluate the SO(2) unit."""
-        conv = self.so2_conv
+        """Project both endpoints and exchange the source halo before convolution."""
         pre = x if self.node_lmax == self.lmax else x[:, : self.mp_ebed_dim, :, :]
         if self.so2_pre_norm:
             pre = self.pre_so2_norm(pre)
-        source = conv.pre_focus_mix(pre)
+        source, edge_cache = self.so2_conv.project_endpoints(pre, edge_cache)
         if comm_dict is not None:
             source = self._exchange_features(source, comm_dict)
         return self._run_projected_so2(source[:, :, 0, :], edge_cache, radial_feat)
@@ -1075,72 +1080,32 @@ class SeZMInteractionBlock(NativeOP):
         block_summary = partial_block
         return block_output, block_summary, None, None
 
+    _FFN_LISTS = ("ffns", "pre_ffn_norms", "post_ffn_norms")
+    _ATTENTION_MODULES = ("full_attn_res_so2", "block_attn_res_so2")
+    _ATTENTION_LISTS = ("full_attn_res_ffns", "block_attn_res_ffns")
+
+    def _checkpoint_modules(self) -> tuple[str, ...]:
+        """Return the single modules preceding the FFN lists in checkpoint order."""
+        return ("pre_so2_norm", "post_so2_norm", "so2_conv")
+
     def _variables(self) -> dict[str, np.ndarray]:
-        variables: dict[str, np.ndarray] = {}
-        if self.pre_so2_norm is not None:
-            pre_so2_vars = self.pre_so2_norm.serialize().get("@variables", {})
-            for key, value in pre_so2_vars.items():
-                variables[f"pre_so2_norm.{key}"] = value
-        if self.post_so2_norm is not None:
-            post_so2_vars = self.post_so2_norm.serialize().get("@variables", {})
-            for key, value in post_so2_vars.items():
-                variables[f"post_so2_norm.{key}"] = value
-        for key, value in self.so2_conv.serialize()["@variables"].items():
-            variables[f"so2_conv.{key}"] = value
-        for i, ffn in enumerate(self.ffns):
-            for key, value in ffn.serialize()["@variables"].items():
-                variables[f"ffns.{i}.{key}"] = value
-        for i, norm in enumerate(self.pre_ffn_norms):
-            if norm is not None:
-                for key, value in norm.serialize().get("@variables", {}).items():
-                    variables[f"pre_ffn_norms.{i}.{key}"] = value
-        for i, norm in enumerate(self.post_ffn_norms):
-            if norm is not None:
-                for key, value in norm.serialize().get("@variables", {}).items():
-                    variables[f"post_ffn_norms.{i}.{key}"] = value
+        variables = collect_module_variables(
+            self, self._checkpoint_modules(), self._FFN_LISTS
+        )
         if self.adam_ffn_layer_scales is not None:
             for i, scale in enumerate(self.adam_ffn_layer_scales):
                 variables[f"adam_ffn_layer_scales.{i}"] = to_numpy_array(scale)
-        if self.full_attn_res_so2 is not None:
-            for key, value in self.full_attn_res_so2.serialize()["@variables"].items():
-                variables[f"full_attn_res_so2.{key}"] = value
-        if self.full_attn_res_ffns is not None:
-            for i, attn in enumerate(self.full_attn_res_ffns):
-                for key, value in attn.serialize()["@variables"].items():
-                    variables[f"full_attn_res_ffns.{i}.{key}"] = value
-        if self.block_attn_res_so2 is not None:
-            for key, value in self.block_attn_res_so2.serialize()["@variables"].items():
-                variables[f"block_attn_res_so2.{key}"] = value
-        if self.block_attn_res_ffns is not None:
-            for i, attn in enumerate(self.block_attn_res_ffns):
-                for key, value in attn.serialize()["@variables"].items():
-                    variables[f"block_attn_res_ffns.{i}.{key}"] = value
+        variables.update(
+            collect_module_variables(
+                self, self._ATTENTION_MODULES, self._ATTENTION_LISTS
+            )
+        )
         return variables
 
     def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
-        def load(module: NativeOP, prefix: str) -> NativeOP:
-            data = module.serialize()
-            data["@variables"] = {
-                key[len(prefix) :]: value
-                for key, value in variables.items()
-                if key.startswith(prefix)
-            }
-            return type(module).deserialize(data)
-
-        if self.pre_so2_norm is not None:
-            self.pre_so2_norm = load(self.pre_so2_norm, "pre_so2_norm.")
-        if self.post_so2_norm is not None:
-            self.post_so2_norm = load(self.post_so2_norm, "post_so2_norm.")
-        self.so2_conv = load(self.so2_conv, "so2_conv.")
-        self.ffns = [load(ffn, f"ffns.{i}.") for i, ffn in enumerate(self.ffns)]
-        self.pre_ffn_norms = [
-            load(norm, f"pre_ffn_norms.{i}.") if norm is not None else None
-            for i, norm in enumerate(self.pre_ffn_norms)
-        ]
-        self.post_ffn_norms = [
-            load(norm, f"post_ffn_norms.{i}.") if norm is not None else None
-            for i, norm in enumerate(self.post_ffn_norms)
-        ]
+        restore_module_variables(
+            self, variables, self._checkpoint_modules(), self._FFN_LISTS
+        )
         if self.adam_ffn_layer_scales is not None:
             self.adam_ffn_layer_scales = [
                 np.asarray(
@@ -1149,22 +1114,9 @@ class SeZMInteractionBlock(NativeOP):
                 )
                 for i in range(len(self.adam_ffn_layer_scales))
             ]
-        if self.full_attn_res_so2 is not None:
-            self.full_attn_res_so2 = load(self.full_attn_res_so2, "full_attn_res_so2.")
-        if self.full_attn_res_ffns is not None:
-            self.full_attn_res_ffns = [
-                load(attn, f"full_attn_res_ffns.{i}.")
-                for i, attn in enumerate(self.full_attn_res_ffns)
-            ]
-        if self.block_attn_res_so2 is not None:
-            self.block_attn_res_so2 = load(
-                self.block_attn_res_so2, "block_attn_res_so2."
-            )
-        if self.block_attn_res_ffns is not None:
-            self.block_attn_res_ffns = [
-                load(attn, f"block_attn_res_ffns.{i}.")
-                for i, attn in enumerate(self.block_attn_res_ffns)
-            ]
+        restore_module_variables(
+            self, variables, self._ATTENTION_MODULES, self._ATTENTION_LISTS
+        )
 
     def serialize(self) -> dict[str, Any]:
         return {

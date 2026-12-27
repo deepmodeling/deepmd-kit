@@ -3,9 +3,9 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/library.h>
 
-#include "../graph_ops.h"
 #include "batch.h"
 #include "engine.h"
+#include "graph/edge_force_virial.h"
 
 namespace deepmd::training {
 namespace {
@@ -77,7 +77,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> nodes(
     const Tensor& types,
     const Tensor& counts,
     const Optional& local,
-    const Tensor& global,
+    const Optional& global,
     const Tensor& state,
     const Optional& reference,
     Index ntypes,
@@ -88,13 +88,13 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> nodes(
   const Index n = types.numel(), nf = counts.numel();
   TORCH_CHECK(nf > 0 && ntypes > 0 &&
                   (references == 0 || references == ntypes) &&
-                  global.numel() == nf && (!local || local->numel() == nf) &&
+                  (!local || local->numel() == nf) &&
                   (!state.numel() ||
                    (state.numel() == 2 * nf &&
                     (!references ||
                      (reference && reference->numel() == 2 * references)))),
               "Inconsistent CUDA training node or frame counts");
-  for (auto* t : {&types, &counts, &global, &state}) {
+  for (auto* t : {&types, &counts, &state}) {
     check_tensor(*t, device);
   }
   if (local) {
@@ -114,18 +114,21 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> nodes(
         references, type.data_ptr<Index>(), frame.data_ptr<Index>(),
         live.data_ptr<float>());
   }
-  Tensor count = global, charge = state;
+  auto count = frame_atom_counts(types, ptr, local ? *local : counts,
+                                 global ? *global : Tensor{});
+  Tensor charge = state;
   if (references) {
     const Index total = nf + 1 + references;
-    count = at::empty({total}, global.options());
+    auto expanded = at::empty({total}, count.options());
     if (state.numel()) {
       charge = at::empty({total, 2}, state.options());
     }
     reference_frames<<<grid(total), threads, 0, stream>>>(
-        global.const_data_ptr<Index>(), state.const_data_ptr<float>(),
+        count.const_data_ptr<Index>(), state.const_data_ptr<float>(),
         reference ? reference->const_data_ptr<float>() : nullptr, nf, total,
-        count.data_ptr<Index>(),
+        expanded.data_ptr<Index>(),
         charge.numel() ? charge.data_ptr<float>() : nullptr);
+    count = std::move(expanded);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {type, frame, count, live, charge};

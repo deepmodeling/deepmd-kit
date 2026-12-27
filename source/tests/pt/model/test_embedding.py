@@ -403,7 +403,8 @@ class TestEmbeddingEntrypoint(unittest.TestCase):
                 feature[:, :, 1] = charge_spin[:, :1]
             return desc, feature, feature.sum(axis=1)
 
-        dp = unittest.mock.Mock()
+        dp = unittest.mock.MagicMock()
+        dp.__enter__.return_value = dp
         dp.get_type_map.return_value = ["A", "B"]
         dp.get_dim_fparam.return_value = 1
         dp.get_dim_aparam.return_value = 0
@@ -421,6 +422,7 @@ class TestEmbeddingEntrypoint(unittest.TestCase):
                 dtype="fp64",
             )
 
+        dp.__exit__.assert_called_once_with(None, None, None)
         self.assertEqual(dp.eval_embedding.call_count, 6)
         with h5py.File(output, "r") as h5file:
             self.assertEqual(set(h5file.keys()), {"sys", "sys_1"})

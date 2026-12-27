@@ -10,14 +10,14 @@ if TYPE_CHECKING:
         DPAtomicModel,
     )
 
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.dpmodel.common import (
     NativeOP,
 )
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 
 from .base_model import (
@@ -46,8 +46,7 @@ class FrozenModel(NativeOP, BaseModel):
             Backend,
         )
 
-        inp_backend: Backend = Backend.detect_backend_by_model(model_file)()
-        data = inp_backend.serialize_hook(model_file)
+        data = Backend.read_model(model_file, training=False)
         self.model = BaseModel.deserialize(data["model"])
 
     def call(self, *args: Any, **kwargs: Any) -> Any:

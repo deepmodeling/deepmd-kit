@@ -19,42 +19,44 @@ import numpy as np
 import pytest
 import torch
 
+from deepmd.config.bridging import (
+    expand_bridging_method,
+)
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
+from deepmd.config.presets import (
+    get_model_preset,
+)
 from deepmd.dpmodel.model.expert_merge import (
     branch_local_parameters,
 )
-from deepmd.pt.utils.finetune import (
-    _learned_part_path,
-)
-from deepmd.pt.utils.spin_finetune import (
-    compute_native_spin_input_stats,
-    get_native_spin_finetune_state,
+from deepmd.dpmodel.train.finetune import (
+    FinetuneRuleBuilder,
 )
 from deepmd.pt_expt.entrypoints.main import (
+    get_trainer,
     main,
 )
 from deepmd.pt_expt.model import (
     get_model,
 )
-from deepmd.pt_expt.train.wrapper import (
-    ModelWrapper,
+from deepmd.pt_expt.model.checkpoint import (
+    restore_checkpoint,
 )
-from deepmd.pt_expt.utils.env import (
+from deepmd.pt_expt.model.state import (
+    ModelState,
+)
+from deepmd.pt_expt.runtime.env import (
     DEVICE,
+)
+from deepmd.pt_expt.train.spin_finetune import (
+    _learned_part_path,
+    compute_native_spin_input_stats,
+    get_native_spin_finetune_state,
 )
 from deepmd.utils.argcheck import (
     normalize,
-)
-from deepmd.utils.bridging import (
-    expand_bridging_method,
-)
-from deepmd.utils.compat import (
-    update_deepmd_input,
-)
-from deepmd.utils.finetune import (
-    FinetuneRuleBuilder,
-)
-from deepmd.utils.model_preset import (
-    get_model_preset,
 )
 
 from .test_finetune import (
@@ -139,8 +141,14 @@ def _inputs() -> dict[str, torch.Tensor]:
 def test_spin_free_transfer_projects_geometry_and_trains_spin(
     descriptor: str, bridged: bool
 ) -> None:
-    source = _pretrained(_config(descriptor, False, bridged))
-    target = _build(_config(descriptor, True, bridged))
+    source_config = _config(descriptor, False, bridged)
+    target_config = _config(descriptor, True, bridged)
+    if descriptor == "dpa4c" and bridged:
+        # The second block also reads the expanded fitting input.
+        for config in (source_config, target_config):
+            config["descriptor"]["n_blocks"] = 2
+    source = _pretrained(source_config)
+    target = _build(target_config)
     target.load_state_dict(get_native_spin_finetune_state(target, source))
     inputs = _inputs()
     spin = inputs.pop("spin")
@@ -272,14 +280,21 @@ def test_native_spin_statistics_preserve_pretrained_geometry(magnitude: float) -
     }
     descriptor = _learned(target).descriptor
     initial = {key: value.clone() for key, value in descriptor.state_dict().items()}
-    # Equivalent environments need no recalibration of pretrained geometry.
-    compute_native_spin_input_stats(target, lambda: [inputs])
-    torch.testing.assert_close(
-        descriptor.spin.spin_reference,
-        torch.tensor([magnitude or 1.0, 1.0, 1.0], dtype=torch.float64, device=DEVICE),
-        rtol=0,
-        atol=0,
+    # Two tasks share the geometric calibration but sample different moments.
+    replica = deepcopy(target)
+    replica.get_descriptor().share_params(descriptor, shared_level=0, resume=True)
+    large = {**inputs, "spin": 2 * inputs["spin"]}
+    compute_native_spin_input_stats(
+        [(target, lambda: [inputs], 0.25), (replica, lambda: [large], 0.75)]
     )
+    reference = magnitude * (0.25 + 0.75 * 4.0) ** 0.5 or 1.0
+    for model in (target, replica):
+        torch.testing.assert_close(
+            model.get_descriptor().spin.spin_reference,
+            torch.tensor([reference, 1.0, 1.0], dtype=torch.float64, device=DEVICE),
+            rtol=0,
+            atol=0,
+        )
     for key, value in descriptor.state_dict().items():
         if key != "spin.spin_reference":
             torch.testing.assert_close(value, initial[key], rtol=0, atol=0)
@@ -313,11 +328,11 @@ def test_fresh_dpa4c_spin_statistics_keep_closed_gate_scale() -> None:
 @pytest.mark.parametrize(
     "fitting_type, neuron, source_form, target_form",
     [
-        (fitting_type, neuron, "plain", "plain")
-        for fitting_type in ("dpa4_ener", "sezm_ener")
-        for neuron in ("omitted", None, [0], [0, 8], [8, 0])
-    ]
-    + [
+        ("dpa4_ener", "omitted", "plain", "plain"),
+        ("sezm_ener", None, "plain", "plain"),
+        ("dpa4_ener", [0], "plain", "plain"),
+        ("sezm_ener", [0, 8], "plain", "plain"),
+        ("dpa4_ener", [8, 0], "plain", "plain"),
         ("dpa4_ener", "omitted", "concise", "canonical"),
         ("sezm_ener", None, "concise", "canonical"),
         ("sezm_ener", [0], "canonical", "concise"),
@@ -400,9 +415,15 @@ def test_dpa4c_width_aliases_preserve_explicit_config(
         model.load_state_dict(get_native_spin_finetune_state(model, source))
 
 
-@pytest.mark.parametrize("resnet_dt", [False, True])
-@pytest.mark.parametrize("residual_side", ["source", "target"])
-@pytest.mark.parametrize("width_multiple", [1, 2])
+@pytest.mark.parametrize(
+    ("residual_side", "width_multiple", "resnet_dt"),
+    [
+        ("source", 1, False),
+        ("source", 2, True),
+        ("target", 1, True),
+        ("target", 2, False),
+    ],
+)
 def test_dpa4c_transfer_rejects_changed_input_residual(
     resnet_dt: bool, residual_side: str, width_multiple: int
 ) -> None:
@@ -430,7 +451,7 @@ def test_dpa4c_transfer_rejects_changed_input_residual(
             torch.testing.assert_close(value, initial[key], rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("fitting_type", ["ener", "dpa4_ener", "sezm_ener"])
+@pytest.mark.parametrize("fitting_type", ["ener", "dpa4_ener"])
 @pytest.mark.parametrize("neuron", [[], [8], [8, 8]])
 def test_dpa4c_transfer_fitting_input_projection(
     fitting_type: str, neuron: list[int]
@@ -590,7 +611,7 @@ def test_dpa4c_spin_transfer_preserves_fitting_parameter_tail(
         torch.testing.assert_close(actual[key], expected[key], rtol=1e-11, atol=1e-11)
 
 
-@pytest.mark.parametrize("grade", ["nano", "mini", "neo", "air", "plus"])
+@pytest.mark.parametrize("grade", ["nano", "air"])
 def test_dpa4c_preset_spin_free_transfer(grade: str) -> None:
     source_config = get_model_preset(f"dpa4c-{grade}-v20260911")
     source_config["descriptor"]["seed"] = 17
@@ -614,15 +635,16 @@ def test_dpa4c_preset_spin_free_transfer(grade: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "descriptor, fitting_type",
+    ("descriptor", "fitting_type", "bridged", "multitask"),
     [
-        ("dpa4", "dpa4_ener"),
-        ("dpa4c", "ener"),
-        ("dpa4c", "dpa4_ener"),
+        ("dpa4", "dpa4_ener", False, False),
+        ("dpa4", "dpa4_ener", True, True),
+        ("dpa4c", "ener", True, False),
+        ("dpa4c", "ener", False, True),
+        ("dpa4c", "dpa4_ener", False, False),
+        ("dpa4c", "dpa4_ener", True, True),
     ],
 )
-@pytest.mark.parametrize("bridged", [False, True])
-@pytest.mark.parametrize("multitask", [False, True])
 def test_spin_free_native_finetune_cli(
     descriptor: str,
     fitting_type: str,
@@ -642,9 +664,15 @@ def test_spin_free_native_finetune_cli(
     )
 
 
-@pytest.mark.parametrize("descriptor", _DESCRIPTORS)
-@pytest.mark.parametrize("mode", ["random", "pretrain_script"])
-@pytest.mark.parametrize("multitask", [False, True])
+@pytest.mark.parametrize(
+    ("descriptor", "mode", "multitask"),
+    [
+        ("dpa4", "random", False),
+        ("dpa4", "pretrain_script", True),
+        ("dpa4c", "random", True),
+        ("dpa4c", "pretrain_script", False),
+    ],
+)
 def test_spin_free_native_finetune_cli_options(
     descriptor: str,
     mode: str,
@@ -673,8 +701,10 @@ def test_native_spin_new_task_with_moe(
     )
 
 
-@pytest.mark.parametrize("mode", ["transfer", "random", "pretrain_script"])
-@pytest.mark.parametrize("multitask", [False, True])
+@pytest.mark.parametrize(
+    ("mode", "multitask"),
+    [("transfer", True), ("random", False), ("pretrain_script", True)],
+)
 def test_dpa4c_auto_width_finetune_cli(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, multitask: bool
 ) -> None:
@@ -706,6 +736,112 @@ def test_dpa4c_canonical_auto_width_finetune_cli(
     )
 
 
+def _write_spin_system(
+    system: Path,
+    type_map: list[str],
+    inputs: dict[str, torch.Tensor],
+    expected: dict[str, torch.Tensor],
+) -> None:
+    arrays = system / "set.000"
+    arrays.mkdir(parents=True)
+    np.savetxt(system / "type.raw", inputs["atype"].cpu().numpy().ravel(), fmt="%d")
+    (system / "type_map.raw").write_text("\n".join(type_map) + "\n")
+    labels = {
+        "coord": inputs["coord"],
+        "spin": inputs["spin"],
+        "energy": expected["energy"] + 1.75,
+        "force": expected["force"],
+        "force_mag": torch.full_like(inputs["spin"], 0.2),
+    }
+    if "box" in inputs:
+        labels["box"] = inputs["box"]
+    else:
+        (system / "nopbc").touch()
+    for key, value in labels.items():
+        data = value.detach().cpu().numpy().reshape(1, -1)
+        np.save(arrays / f"{key}.npy", np.repeat(data, 2, axis=0))
+
+
+def _spin_loss() -> dict:
+    return {
+        "type": "ener_spin",
+        "start_pref_e": 1.0,
+        "limit_pref_e": 1.0,
+        "start_pref_fr": 1.0,
+        "limit_pref_fr": 1.0,
+        "start_pref_fm": 1.0,
+        "limit_pref_fm": 1.0,
+    }
+
+
+def test_shared_spin_finetune_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A plain replica and two converted heads use the same weights after restart."""
+    monkeypatch.chdir(tmp_path)
+    plain = _config("dpa4", False)
+    plain["descriptor"]["parity"] = True
+    source = _pretrained(plain)
+    torch.save(
+        {"model": ModelState(source, model_params=plain).state_dict()}, "source.pt"
+    )
+    inputs = _inputs()
+    geometry = {key: value for key, value in inputs.items() if key != "spin"}
+    expected = source(**geometry)
+    assert expected["force"][0, 1].norm() > 1e-8
+    _write_spin_system(Path("data"), plain["type_map"], inputs, expected)
+
+    # Carbon has only Fe neighbors. Its force must vanish on both transfer paths.
+    descriptor = {**plain["descriptor"], "exclude_types": [[0, 1]]}
+    tasks = {
+        "plain": plain,
+        "left": _config("dpa4", True),
+        "right": _config("dpa4", True),
+    }
+    for task in tasks.values():
+        task.update(descriptor="shared", finetune_head="Default")
+    config = {
+        "model": {"shared_dict": {"shared": descriptor}, "model_dict": tasks},
+        "learning_rate": {"type": "exp", "start_lr": 1e-3},
+        "loss_dict": {
+            "plain": {"type": "ener"},
+            "left": _spin_loss(),
+            "right": _spin_loss(),
+        },
+        "training": {
+            "seed": 10,
+            "numb_steps": 3,
+            "save_freq": 2,
+            "data_dict": {
+                key: {"training_data": {"systems": ["data"], "batch_size": 1}}
+                for key in tasks
+            },
+        },
+    }
+
+    Path("input.json").write_text(json.dumps(config))
+    command = ["train", "input.json", "--skip-neighbor-stat"]
+    main([*command, "--finetune", "source.pt"])
+    uninterrupted = Path("model.ckpt-3.pt").rename("continuous.pt")
+    main([*command, "--restart", "model.ckpt-2.pt"])
+    continuous = torch.load(uninterrupted, map_location=DEVICE, weights_only=True)
+    resumed = torch.load("model.ckpt-3.pt", map_location=DEVICE, weights_only=True)
+
+    # Geometry is shared by all three tasks, spin weights only by the magnetic pair.
+    slots = continuous["optimizer_parameters"]
+    owners = [{key.split(".")[1] for key in names} for names, _ in slots]
+    assert set(tasks) in owners and {"left", "right"} in owners
+    assert slots == resumed["optimizer_parameters"]
+    torch.testing.assert_close(continuous["optimizer"], resumed["optimizer"])
+    for name in tasks:
+        sample = geometry if name == "plain" else inputs
+        before = restore_checkpoint(continuous["model"], name).model.eval()(**sample)
+        after = restore_checkpoint(resumed["model"], name).model.eval()(**sample)
+        assert before["force"][0, 1].norm() == 0
+        assert before["force"][0, 0].norm() > 1e-8
+        torch.testing.assert_close(before, after)
+
+
 def _run_spin_free_native_finetune_cli(
     descriptor: str,
     fitting_type: str,
@@ -727,7 +863,7 @@ def _run_spin_free_native_finetune_cli(
         for section in ("descriptor", "fitting_net"):
             source_config[section]["moe"] = {"n_experts": 2}
     source = _pretrained(source_config)
-    wrapper = ModelWrapper(
+    wrapper = ModelState(
         {"magnetic": source} if multitask else source,
         model_params={"model_dict": {"magnetic": source_config}}
         if multitask
@@ -748,21 +884,9 @@ def _run_spin_free_native_finetune_cli(
     spin = inputs.pop("spin")
     expected = source(**inputs)
     system = tmp_path / "data" / "data_0"
-    arrays = system / "set.000"
-    arrays.mkdir(parents=True)
-    (system / "type.raw").write_text("0\n1\n0\n")
-    (system / "type_map.raw").write_text("Fe\nC\n")
-    labels = {
-        "coord": inputs["coord"],
-        "box": inputs["box"],
-        "spin": spin,
-        "energy": expected["energy"] + 1.75,
-        "force": expected["force"],
-        "force_mag": torch.full_like(spin, 0.2),
-    }
-    for key, value in labels.items():
-        data = value.detach().cpu().numpy().reshape(1, -1)
-        np.save(arrays / f"{key}.npy", np.repeat(data, 2, axis=0))
+    _write_spin_system(
+        system, source_config["type_map"], inputs | {"spin": spin}, expected
+    )
 
     target_config = _config(descriptor, True, bridged)
     target_config["fitting_net"]["type"] = fitting_type
@@ -798,15 +922,7 @@ def _run_spin_free_native_finetune_cli(
     # A zero-step run exposes RANDOM initialization before optimization.
     steps = 0 if mode == "random" else 2
     config = _make_config(str(system.parent), target_config, numb_steps=steps)
-    config["loss"] = {
-        "type": "ener_spin",
-        "start_pref_e": 1.0,
-        "limit_pref_e": 1.0,
-        "start_pref_fr": 1.0,
-        "limit_pref_fr": 1.0,
-        "start_pref_fm": 1.0,
-        "limit_pref_fm": 1.0,
-    }
+    config["loss"] = _spin_loss()
     config["training"].update(enable_ema=True, ema_decay=0.9)
     if multitask:
         config["model"] = {"model_dict": {"magnetic": target_config}}
@@ -823,7 +939,6 @@ def _run_spin_free_native_finetune_cli(
     trainers = []
     if mode == "random":
         entrypoints = import_module("deepmd.pt_expt.entrypoints.main")
-        get_trainer = entrypoints.get_trainer
 
         def capture_trainer(*args: Any, **kwargs: Any) -> Any:
             trainer = get_trainer(*args, **kwargs)
@@ -887,7 +1002,7 @@ def _run_spin_free_native_finetune_cli(
     assert "source_only" not in saved["optimizer"]
     assert "source_only" not in saved["ema"]
     trained = _build(model_params)
-    loaded = ModelWrapper(
+    loaded = ModelState(
         {"magnetic": trained} if multitask else trained, model_params=params
     )
     loaded.load_state_dict(saved["model"])

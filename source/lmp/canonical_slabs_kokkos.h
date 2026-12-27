@@ -22,16 +22,12 @@ class CanonicalSlabsKokkos : protected Pointers {
   using Policy = Kokkos::RangePolicy<DeviceType>;
   using Keys = Kokkos::View<std::uint64_t*, DeviceType>;
 
-  explicit CanonicalSlabsKokkos(LAMMPS* lmp) : Pointers(lmp), graph(lmp) {}
+  CanonicalSlabsKokkos(LAMMPS* lmp, SlabProfile profile)
+      : Pointers(lmp), graph(lmp), profile(profile) {}
 
   // A selected edge requires one source word, a vector, a source-order
   // position and a packed sender interval. The candidate upper bound also
   // covers the guard rows in the model's edge bucket.
-  static std::int64_t edge_bound(std::int64_t candidates) {
-    const auto count = std::max<std::int64_t>(2, candidates);
-    return count + count / 256 + 64;
-  }
-
   static constexpr std::int64_t edge_bytes =
       sizeof(std::uint32_t) + 3 * sizeof(float) + 2 * sizeof(std::int64_t);
 
@@ -101,33 +97,29 @@ class CanonicalSlabsKokkos : protected Pointers {
 #endif
   }
 
-  bool needed(const SlabProfile& profile,
-              Graph& global,
-              List& list,
-              typename Graph::Candidates bounds,
-              const std::vector<int>& type_map) {
-    if (profile.hops <= 0 || profile.node_bytes <= 0 ||
-        profile.fixed_bytes < 0) {
+  bool needed(Graph& global, List& list, const std::vector<int>& type_map) {
+    // A replica needs a neighbor row for every potential center. The
+    // ordinary graph handles a partial list through its explicit indices.
+    const int n = global.nodes.total;
+    if (!n || n != global.nodes.owned || list.inum != atom->nlocal) {
+      pieces.clear();
       return false;
     }
     if (!budget) {
       budget = memory_limit();
     }
-    const int n = global.nnode_model;
-    const auto extent = edge_bound(bounds.total);
-    if (!n || (pieces.empty() &&
-               !Footprint{}.shortfall(profile, budget, n, extent))) {
+    const auto extent = Graph::edge_bound(global.nodes.candidates.total);
+    if (pieces.empty() && !Footprint{}.shortfall(profile, budget, n, extent)) {
       return false;
     }
-    if (!global.nodes_refreshed_last_build && !pieces.empty() &&
-        radius == profile.hops) {
+    if (!global.nodes.refreshed && !pieces.empty()) {
       return true;
     }
 
     // The shared list inspection has completed the preceding step. Its
     // edge arrays and the last slab's borrowed node view can now retire.
     global.release_edges();
-    graph.d_model2loc = {};
+    graph.nodes.d_model2loc = {};
     selected.model2loc = {};
     pieces.clear();
     constexpr std::int64_t per_node =
@@ -138,21 +130,18 @@ class CanonicalSlabsKokkos : protected Pointers {
     if (available <= profile.fixed_bytes) {
       error->one(FLERR, "Insufficient device memory for a canonical slab");
     }
-    selected.longest = bounds.longest;
-    prepare(global, list, profile.hops, type_map);
-    plan(profile, global, list, available);
+    selected.longest = global.nodes.candidates.longest;
+    prepare(global, list, type_map);
+    plan(global, list, available);
     return true;
   }
 
   // Resolve all subdivisions before evaluating the first root. Only the
   // ordered physical atom indices and two prefix lengths survive a rebuild.
   // No edge array or per-slab inverse map is retained.
-  void plan(const SlabProfile& profile,
-            const Graph& global,
-            const List& list,
-            std::int64_t available) {
+  void plan(const Graph& global, const List& list, std::int64_t available) {
     std::vector<Piece> planned;
-    const int n = global.nnode_model;
+    const int n = global.nodes.total;
     const auto rows = (available - profile.fixed_bytes) / profile.node_bytes;
     std::int64_t parts = 1 + (n - 1) / std::max<std::int64_t>(1, rows);
     // Allow one interpolation per bit of the node count. Subsequent
@@ -165,7 +154,7 @@ class CanonicalSlabsKokkos : protected Pointers {
       // Balanced intervals differ by at most one root. Reserve the
       // remaining root maps before committing this closure's replicas.
       const int count = n / parts + (int(planned.size()) < n % parts);
-      const auto extent = edge_bound(select(global, list, first, count));
+      const auto extent = Graph::edge_bound(select(global, list, first, count));
       const auto mapped = std::int64_t(selected.nodes) + n - first - count;
       const auto missing =
           peak.shortfall(profile, available, selected.nodes, extent, mapped);
@@ -174,7 +163,7 @@ class CanonicalSlabsKokkos : protected Pointers {
           error->one(FLERR,
                      "The complete {}-hop canonical slabs and their atom "
                      "maps exceed the available workspace",
-                     radius);
+                     profile.hops);
         }
         // Keep the measured halo in the width estimate. Fewer roots
         // may also reduce the candidate extent, so try the wider of the
@@ -260,8 +249,7 @@ class CanonicalSlabsKokkos : protected Pointers {
   }
 
   template <typename Model>
-  void evaluate(const SlabProfile& profile,
-                Graph& full,
+  void evaluate(Graph& full,
                 List& list,
                 double cutoff,
                 double conversion,
@@ -273,11 +261,11 @@ class CanonicalSlabsKokkos : protected Pointers {
                 const Values& atomic,
                 bool global,
                 bool per_atom) {
-    if (pieces.empty() || radius != profile.hops) {
+    if (pieces.empty()) {
       error->one(FLERR,
                  "No complete canonical slab plan for the current model");
     }
-    full_index = full.d_loc2model;
+    full_index = full.nodes.d_loc2model;
     forces = force;
     const auto space = graph.step_space();
     Kokkos::deep_copy(space, forces, 0.);
@@ -305,57 +293,35 @@ class CanonicalSlabsKokkos : protected Pointers {
     };
     std::vector<std::int64_t> layout;
     const DP_HaloExchange replicas{};
-    const int n = full.nnode_model;
-    const bool temporary = !model.requires_global_natoms();
-    if (temporary) {
-      model.set_global_natoms(n);
-    }
-    try {
-      for (const auto& piece : pieces) {
-        build(piece, full, list, cutoff, conversion);
-        if (local_energy.extent(0) < std::size_t(roots)) {
-          local_energy = Values("compact_canonical:slab_energy", roots);
-        }
-        const auto entries = 9 * std::size_t(selected.nodes);
-        if (per_atom && local_atomic.extent(0) < entries) {
-          local_atomic = Values("compact_canonical:slab_atomic", entries);
-        }
-        graph.prepare_step(step, layout, 1.);
-        model.compute_canonical_graph_gpu(
-            local_energy.data(), nullptr,
-            global ? local_virial.data() : nullptr,
-            per_atom ? local_atomic.data() : nullptr, graph.d_model_type.data(),
-            graph.d_source.data(), DP_CANONICAL_INDEX32,
-            graph.d_edge_vec.data(), graph.d_destination_row_ptr.data(),
-            graph.d_source_row_ptr.data(), graph.d_source_order.data(), nullptr,
-            nullptr, &replicas, nullptr, roots, selected.nodes,
-            graph.storage_count, stream, &step);
-        accumulate(energy, virial, atomic, global, per_atom);
+    for (const auto& piece : pieces) {
+      build(piece, full, list, cutoff, conversion);
+      if (local_energy.extent(0) < std::size_t(roots)) {
+        local_energy = Values("compact_canonical:slab_energy", roots);
       }
-    } catch (...) {
-      if (temporary) {
-        model.set_global_natoms(0);
+      const auto entries = 9 * std::size_t(selected.nodes);
+      if (per_atom && local_atomic.extent(0) < entries) {
+        local_atomic = Values("compact_canonical:slab_atomic", entries);
       }
-      throw;
-    }
-    if (temporary) {
-      model.set_global_natoms(0);
+      layout.clear();
+      Graph::append(layout, selected.model2loc.data());
+      Graph::append(layout, full_index.data());
+      Graph::append(layout, forces.data());
+      graph.prepare_step(step, layout);
+      model.compute_canonical_graph_gpu(
+          local_energy.data(), nullptr, global ? local_virial.data() : nullptr,
+          per_atom ? local_atomic.data() : nullptr, graph.d_model_type.data(),
+          graph.d_source.data(), DP_CANONICAL_INDEX32, graph.d_edge_vec.data(),
+          graph.d_destination_row_ptr.data(), graph.d_source_row_ptr.data(),
+          graph.d_source_order.data(), nullptr, nullptr, &replicas, nullptr,
+          roots, selected.nodes, graph.storage_count, stream, &step);
+      accumulate(energy, virial, atomic, global, per_atom);
     }
   }
 
   // Rank along the reciprocal normal with the largest face spacing. A
   // unique node suffix makes the order independent of the sorting backend.
-  void prepare(Graph& global,
-               List& list,
-               int hops,
-               const std::vector<int>& type_map) {
-    const int n = global.nnode_model, all = atom->nlocal + atom->nghost;
-    if (n != global.nloc_model || list.inum != atom->nlocal || hops <= 0) {
-      error->one(FLERR,
-                 "Canonical slabs require a complete folded list and a "
-                 "positive depth");
-    }
-    radius = hops;
+  void prepare(Graph& global, List& list, const std::vector<int>& type_map) {
+    const int n = global.nodes.total, all = atom->nlocal + atom->nghost;
     graph.setup(type_map, false);
     order = Keys("compact_canonical:spatial_order", n);
     distance = Indices("compact_canonical:depth", n);
@@ -363,17 +329,8 @@ class CanonicalSlabsKokkos : protected Pointers {
     if (static_cast<int>(selected.candidate_to_model.extent(0)) < all) {
       selected.candidate_to_model = Indices("compact_canonical:images", all);
     }
-    const auto ilist = list.d_ilist;
-    int invalid = 0;
-    Kokkos::parallel_reduce(
-        "compact_canonical:slab_list", Policy(0, list.inum),
-        KOKKOS_LAMBDA(int i, int& mismatch) { mismatch += ilist(i) != i; },
-        invalid);
-    if (invalid) {
-      error->one(
-          FLERR,
-          "Canonical slabs require an ordered complete local center list");
-    }
+    // A complete list can enumerate centers in any order. Candidate
+    // counts and neighbor rows below use the physical atom index.
     const auto* h = domain->h_inv;
     const double normal[3][3] = {
         {h[0], h[5], h[4]}, {0, h[1], h[3]}, {0, 0, h[2]}};
@@ -396,7 +353,7 @@ class CanonicalSlabsKokkos : protected Pointers {
     const bool wrap = domain->periodicity[axis];
     atomKK->sync(ExecutionSpaceFromDevice<DeviceType>::space, X_MASK);
     const auto x = atomKK->k_x.template view<DeviceType>();
-    const auto physical = global.d_model2loc;
+    const auto physical = global.nodes.d_model2loc;
     const auto sorted = order;
     Kokkos::parallel_for(
         "compact_canonical:slab_key", Policy(0, n), KOKKOS_LAMBDA(int m) {
@@ -419,17 +376,17 @@ class CanonicalSlabsKokkos : protected Pointers {
                       const List& list,
                       int first,
                       int count) {
-    const int n = global.nnode_model;
+    const int n = global.nodes.total;
     if (first < 0 || count <= 0 || first > n - count) {
       error->one(FLERR, "Invalid canonical slab root range");
     }
     const auto levels = distance;
     const auto sorted = order;
-    const auto physical = global.d_model2loc;
-    const auto owner = global.d_candidate_to_model;
+    const auto physical = global.nodes.d_model2loc;
+    const auto owner = global.nodes.d_candidate_to_model;
     const auto num = list.d_numneigh;
     const auto neighbors = list.d_neighbors;
-    const int outer = radius;
+    const int outer = profile.hops;
     Kokkos::parallel_for(
         "compact_canonical:slab_roots", Policy(0, n), KOKKOS_LAMBDA(int row) {
           const auto m = static_cast<std::uint32_t>(sorted(row));
@@ -503,8 +460,8 @@ class CanonicalSlabsKokkos : protected Pointers {
     selected.model2loc = piece.atoms;
     const auto atoms = piece.atoms;
     const auto mapping = selected.candidate_to_model;
-    const auto owner = global.d_candidate_to_model;
-    const auto physical = global.d_model2loc;
+    const auto owner = global.nodes.d_candidate_to_model;
+    const auto physical = global.nodes.d_model2loc;
     Kokkos::deep_copy(graph.step_space(), mapping, -1);
     Kokkos::parallel_for(
         "compact_canonical:slab_inverse", Policy(0, selected.nodes),
@@ -519,7 +476,7 @@ class CanonicalSlabsKokkos : protected Pointers {
           }
         });
     graph.materialize(&list, cutoff, conversion, true, false, false,
-                      Graph::EdgeStorage::Measured, &selected);
+                      CanonicalEdgeStorage::Measured, &selected);
     if (graph.storage_count > INT32_MAX) {
       error->one(FLERR,
                  "Canonical slab edge storage exceeds the compact range");
@@ -527,7 +484,7 @@ class CanonicalSlabsKokkos : protected Pointers {
   }
 
   Graph graph;
-  typename Graph::Selection selected{};
+  typename CanonicalNodesKokkos<DeviceType>::Selection selected{};
   int roots = 0;
 
   std::size_t replicas() const {
@@ -539,6 +496,7 @@ class CanonicalSlabsKokkos : protected Pointers {
   }
 
  private:
+  const SlabProfile profile;
   std::vector<Piece> pieces;
   std::int64_t budget = 0;
   Values forces, local_energy, local_atomic;
@@ -546,7 +504,6 @@ class CanonicalSlabsKokkos : protected Pointers {
   Indices full_index;
   Keys order;
   Indices distance;
-  int radius = 0;
 };
 
 }  // namespace LAMMPS_NS

@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """pt_expt SO(2) runtime bindings for accelerated inference kernels.
 
-The dpmodel SO(2) modules are array-API only. These wrappers inject the
-reference PT inference paths around three hot paths, mirroring
-``deepmd.pt.model.descriptor.sezm_nn.so2``:
+The accelerated implementations cover three operations:
 
 - the block-diagonal GEMM of :class:`SO2Linear`,
 - the two rotation hot paths of :class:`SO2Convolution`, and
@@ -38,6 +36,9 @@ from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
 from deepmd.pt_expt.common import (
     torch_module,
 )
+from deepmd.pt_expt.kernels.so2 import (
+    uniform_mixer,
+)
 from deepmd.pt_expt.kernels.utils import (
     cuda_infer_level,
     cuda_train_enabled,
@@ -46,7 +47,7 @@ from deepmd.pt_expt.kernels.utils import (
     use_cute_infer,
     use_cutile_infer,
 )
-from deepmd.pt_expt.utils.amp import (
+from deepmd.pt_expt.runtime.precision import (
     supports_block_kernels,
 )
 
@@ -163,8 +164,7 @@ class DynamicRadialDegreeMixer(DynamicRadialDegreeMixerDP):
         self._radial_mix_block = None
         if (
             max(self.triton_infer_level, self.triton_train_level) >= 1
-            and self.mode == "degree_channel"
-            and self.rank > 0
+            and uniform_mixer(self)
             and self.mmax == 1
         ):
             from deepmd.pt_expt.kernels.triton.sezm.radial_mix import (
@@ -288,32 +288,25 @@ class SO2Convolution(SO2ConvolutionDP):
         # eager reference off the CUDA fp32 path. The output-side head gate stays
         # a cheap node-level elementwise applied after the kernel.
         #
-        # Layout support is a property of the block, so it is expressed
-        # independently of the backend: the kernel only serves the ``mmax == 1``
-        # attention layout without the optional focus-mix / value / output
-        # projections (the deployed DPA4 configuration). Whichever of the
-        # mutually exclusive inference gates is active then supplies the
-        # implementation, and ``self._flash_atten_fn`` being bound is what marks
-        # the fused path as live.
-        # The cuTile aggregation is inference-only; the Triton one also serves
-        # training (analytic backward and second order), so it is bound
-        # whenever either gate asks for level 1 and ``_flash_atten_trains``
-        # marks it as training-capable for the dpmodel dispatch.
+        # A training kernel needs a second derivative. Bind the two modes
+        # independently so cuTile inference can coexist with Triton training.
         if self._flash_atten_layout_ok and self.use_cutile_infer:
             from deepmd.pt_expt.kernels.cutile.sezm.flash_atten import (
                 flash_atten_aggregate,
             )
 
             self._flash_atten_fn = flash_atten_aggregate
-        elif self._flash_atten_layout_ok and (
+        if self._flash_atten_layout_ok and (
             self.use_triton_infer or self.triton_train_level >= 1
         ):
             from deepmd.pt_expt.kernels.triton.sezm.flash_atten import (
                 flash_atten_aggregate,
             )
 
-            self._flash_atten_fn = flash_atten_aggregate
-            self._flash_atten_trains = self.triton_train_level >= 1
+            if self.use_triton_infer:
+                self._flash_atten_fn = flash_atten_aggregate
+            if self.triton_train_level >= 1:
+                self._flash_atten_train_fn = flash_atten_aggregate
 
         # === Step 13. Optional fused Triton SO(2) value-path operators ===
         # Fuses rotate-to-local, the radial degree mixing, the gated mixing
@@ -459,7 +452,7 @@ class SO2Convolution(SO2ConvolutionDP):
         """Return the Wigner rotation operand consumed by the flash attention kernel."""
         if edge_cache.Dt_full is not None:
             return edge_cache.Dt_full
-        from deepmd.pt_expt.kernels.triton.sezm.so2_value_path import (
+        from deepmd.pt_expt.kernels.so2 import (
             value_wigner_operand,
         )
 

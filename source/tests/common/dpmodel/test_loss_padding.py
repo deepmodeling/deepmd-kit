@@ -711,12 +711,13 @@ class TestPerFrameCountSource:
             **kwargs,
         )
 
-    @pytest.mark.parametrize("loss_func", ["mse", "mae"])
+    @pytest.mark.parametrize(
+        "loss_func,use_huber", [("mse", False), ("mae", False), ("mse", True)]
+    )
     @pytest.mark.parametrize("intensive", [False, True])
-    @pytest.mark.parametrize("use_huber", [False, True])
-    def test_mask_and_n_node_agree(self, loss_func, intensive, use_huber):
-        if use_huber and loss_func != "mse":
-            pytest.skip("huber replaces the mse branch only")
+    def test_mask_and_n_node_agree(
+        self, loss_func: str, intensive: bool, use_huber: bool
+    ) -> None:
         rng = np.random.default_rng(3)
         nf, nloc = 2, 3
         n_node = np.array([2, 3], dtype=np.int64)
@@ -1278,7 +1279,7 @@ class TestDPModelEnergyLossHessianGradAccum:
 
         torch = pytest.importorskip("torch")
         from deepmd.pt.loss.ener import EnergyStdLoss as PTEnergyStdLoss
-        from deepmd.pt.utils import (
+        from deepmd.pt_expt.runtime import (
             env,
         )
 
@@ -1422,7 +1423,7 @@ class TestDPModelEnergyLossHessianGradAccum:
 
         torch = pytest.importorskip("torch")
         from deepmd.pt.loss.ener import EnergyStdLoss as PTEnergyStdLoss
-        from deepmd.pt.utils import (
+        from deepmd.pt_expt.runtime import (
             env,
         )
 
@@ -1970,7 +1971,6 @@ class TestPropertyLossExtensiveGradAccum:
         import pytest
 
         torch = pytest.importorskip("torch")
-        # importing deepmd.pt sets a cuda:9999999 default-device trap; pin cpu.
         dev = "cpu"
         p = _rnd(2, PROP_TASK_DIM)
         lab = _rnd(2, PROP_TASK_DIM)
@@ -2963,7 +2963,7 @@ class TestDPModelEnerSpinLossForceMagMAEGradAccum:
 # Task 11 review fix: EnergySpinLoss flat-label reshape (data-loader shape)
 # ---------------------------------------------------------------------------
 # The data loader delivers per-atom vector labels FLAT: (nframes, natoms * 3)
-# (see ``deepmd/utils/data.py:892``), not the canonical (nframes, natoms, 3)
+# (see ``deepmd/data/reader.py:892``), not the canonical (nframes, natoms, 3)
 # shape that ``masked_atom_mean`` requires.  ``EnergySpinLoss.call`` bridges
 # this via ``xp.reshape(model_dict["force"], (-1, natoms, 3))`` (and the same
 # for ``force_mag``).  Every test above constructs already-3D labels, so that

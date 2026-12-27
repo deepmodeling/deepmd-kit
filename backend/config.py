@@ -44,7 +44,6 @@ if sys.version_info >= (3, 11):
 else:
     import tomli as tomllib
 
-CMAKE_MIN_VERSION = "3.25.2"
 SUPPORTED_CUDA_SPEC = SpecifierSet(">=12,<14")
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
@@ -132,17 +131,16 @@ def discover_package(module_name: str, root_env: str) -> str | None:
     str or None
         Resolved package directory, or ``None`` if not installed.
     """
-    spec = None
     explicit_root = os.environ.get(root_env)
-    if explicit_root is not None and explicit_root != "":
-        site_packages = Path(explicit_root).parent.absolute()
-        spec = FileFinder(str(site_packages)).find_spec(module_name)
-        if spec is None:
+    if explicit_root:
+        root = Path(explicit_root).absolute()
+        if not root.is_dir():
             raise RuntimeError(
-                f"Cannot find {module_name} under {root_env}={explicit_root!r}."
+                f"Expected a {module_name} package directory at {root_env}={explicit_root!r}."
             )
-    if spec is None:
-        spec = find_spec(module_name)
+        return str(root)
+
+    spec = find_spec(module_name)
     if spec is None and site.ENABLE_USER_SITE:
         user_site = site.getusersitepackages()
         if user_site:
@@ -161,8 +159,7 @@ class BuildConfig:
     """Immutable build configuration resolved from environment variables."""
 
     dp_variant: str
-    cmake_min_version: str
-    cmake_args: tuple[str, ...]
+    cmake_defines: tuple[tuple[str, str], ...]
     extra_scripts: tuple[tuple[str, str], ...]
     enable_tensorflow: bool
     enable_pytorch: bool
@@ -182,32 +179,17 @@ def resolve_build_config() -> BuildConfig:
         read_tf_version,
     )
 
-    cmake_args: list[str] = []
-    extra_scripts: list[tuple[str, str]] = []
-
     dp_variant = os.environ.get("DP_VARIANT", "cpu").strip().lower() or "cpu"
-    if dp_variant == "cpu":
-        pass
-    elif dp_variant == "cuda":
-        cmake_args.append("-DUSE_CUDA_TOOLKIT:BOOL=TRUE")
-        cuda_root = os.environ.get("CUDAToolkit_ROOT")
-        if cuda_root:
-            cmake_args.append(f"-DCUDAToolkit_ROOT:STRING={cuda_root}")
-    elif dp_variant == "rocm":
-        cmake_args.append("-DUSE_ROCM_TOOLKIT:BOOL=TRUE")
-        rocm_root = os.environ.get("ROCM_ROOT") or os.environ.get("ROCM_PATH")
-        if rocm_root:
-            cmake_args.append(f"-DCMAKE_HIP_COMPILER_ROCM_ROOT:STRING={rocm_root}")
-    else:
+    if dp_variant not in {"cpu", "cuda", "rocm"}:
         raise RuntimeError(f"Unsupported DP_VARIANT option: {dp_variant!r}")
-
-    if parse_bool_env("DP_BUILD_TESTING", False):
-        cmake_args.append("-DBUILD_TESTING:BOOL=TRUE")
-    if parse_bool_env("DP_ENABLE_NATIVE_OPTIMIZATION", False):
-        cmake_args.append("-DENABLE_NATIVE_OPTIMIZATION:BOOL=TRUE")
 
     dp_lammps_version = os.environ.get("DP_LAMMPS_VERSION", "")
     dp_lammps_kokkos = parse_bool_env("DP_ENABLE_LAMMPS_KOKKOS", False)
+    if dp_lammps_kokkos and not dp_lammps_version:
+        raise RuntimeError(
+            "DP_ENABLE_LAMMPS_KOKKOS=1 requires DP_LAMMPS_VERSION to build "
+            "the LAMMPS plugin"
+        )
     dp_ipi = parse_bool_env("DP_ENABLE_IPI", False)
     enable_tensorflow = parse_bool_env("DP_ENABLE_TENSORFLOW", True)
     enable_pytorch = parse_bool_env("DP_ENABLE_PYTORCH", True)
@@ -216,43 +198,11 @@ def resolve_build_config() -> BuildConfig:
     if cibuildwheel:
         validate_cuda_version(cuda_version)
 
-    if dp_lammps_version != "" or dp_ipi:
-        cmake_args.append("-DBUILD_CPP_IF:BOOL=TRUE")
-        use_tf_python_libs = "TRUE" if enable_tensorflow else "FALSE"
-        cmake_args.append(f"-DUSE_TF_PYTHON_LIBS:BOOL={use_tf_python_libs}")
-    else:
-        cmake_args.append("-DBUILD_CPP_IF:BOOL=FALSE")
-
-    if dp_lammps_version != "":
-        cmake_args.append(f"-DLAMMPS_VERSION={dp_lammps_version}")
-    if dp_lammps_kokkos:
-        if dp_lammps_version == "":
-            raise RuntimeError(
-                "DP_ENABLE_LAMMPS_KOKKOS=1 requires DP_LAMMPS_VERSION to build "
-                "the LAMMPS plugin"
-            )
-        cmake_args.append("-DDEEPMD_LAMMPS_KOKKOS:BOOL=TRUE")
-    else:
-        # Wheel builds reuse their CMake directory, so explicitly clear an
-        # option enabled by a previous invocation in that same cache.
-        cmake_args.append("-DDEEPMD_LAMMPS_KOKKOS:BOOL=FALSE")
-
-    if dp_ipi:
-        cmake_args.append("-DENABLE_IPI:BOOL=TRUE")
-        extra_scripts.append(("dp_ipi", "deepmd.entrypoints.ipi:dp_ipi"))
-
     tf_root: str | None = None
     tf_version = ""
     if enable_tensorflow:
         tf_root = discover_package("tensorflow", "TENSORFLOW_ROOT")
         tf_version = read_tf_version(tf_root)
-        cmake_args.append("-DENABLE_TENSORFLOW=ON")
-        if tf_version:
-            cmake_args.append(f"-DTENSORFLOW_VERSION={tf_version}")
-        if tf_root is not None:
-            cmake_args.append(f"-DTENSORFLOW_ROOT:PATH={tf_root}")
-    else:
-        cmake_args.append("-DENABLE_TENSORFLOW=OFF")
 
     pt_root: str | None = None
     pt_version = ""
@@ -266,22 +216,42 @@ def resolve_build_config() -> BuildConfig:
             )
         pt_root = discover_package("torch", "PYTORCH_ROOT")
         pt_version = read_pt_version(pt_root)
-        cmake_args.append("-DENABLE_PYTORCH=ON")
-        if pt_root is not None:
-            cmake_args.append(f"-DCMAKE_PREFIX_PATH={pt_root}")
-    else:
-        cmake_args.append("-DENABLE_PYTORCH=OFF")
 
-    final_cmake_args = (
-        "-DBUILD_PY_IF:BOOL=TRUE",
-        f"-DCIBUILDWHEEL={'1' if cibuildwheel else '0'}",
-        *cmake_args,
-    )
+    rocm_root = ""
+    if dp_variant == "rocm":
+        rocm_root = os.environ.get("ROCM_ROOT") or os.environ.get("ROCM_PATH", "")
+
+    # Wheels with the same tag share a CMake cache. Specify the complete
+    # Python build selection, including empty hints for disabled frameworks.
+    settings: dict[str, bool | str] = {
+        "BUILD_PY_IF": True,
+        "BUILD_CPP_IF": bool(dp_lammps_version) or dp_ipi,
+        "DEEPMD_INSTALL_SDK": False,
+        "CIBUILDWHEEL": cibuildwheel,
+        "USE_CUDA_TOOLKIT": dp_variant == "cuda",
+        "USE_ROCM_TOOLKIT": dp_variant == "rocm",
+        "BUILD_TESTING": parse_bool_env("DP_BUILD_TESTING", False),
+        "ENABLE_NATIVE_OPTIMIZATION": parse_bool_env(
+            "DP_ENABLE_NATIVE_OPTIMIZATION", False
+        ),
+        "LAMMPS_VERSION": dp_lammps_version,
+        "DEEPMD_LAMMPS_KOKKOS": dp_lammps_kokkos,
+        "ENABLE_IPI": dp_ipi,
+        "ENABLE_TENSORFLOW": enable_tensorflow,
+        "TENSORFLOW_VERSION": tf_version,
+        "TENSORFLOW_ROOT": tf_root or "",
+        "ENABLE_PYTORCH": enable_pytorch,
+        "PYTORCH_ROOT": pt_root or "",
+        "CMAKE_HIP_COMPILER_ROCM_ROOT": rocm_root,
+    }
+
     return BuildConfig(
         dp_variant=dp_variant,
-        cmake_min_version=CMAKE_MIN_VERSION,
-        cmake_args=final_cmake_args,
-        extra_scripts=tuple(extra_scripts),
+        cmake_defines=tuple(
+            (key, str(int(value)) if isinstance(value, bool) else value)
+            for key, value in settings.items()
+        ),
+        extra_scripts=(("dp_ipi", "deepmd.entrypoints.ipi:dp_ipi"),) if dp_ipi else (),
         enable_tensorflow=enable_tensorflow,
         enable_pytorch=enable_pytorch,
         tf_root=tf_root,
@@ -293,8 +263,10 @@ def resolve_build_config() -> BuildConfig:
     )
 
 
-def configure_scikit_build_env() -> BuildConfig:
-    """Populate scikit-build-core environment variables inside build hooks."""
+def scikit_build_settings(
+    config_settings: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Merge Python build defaults with the frontend's PEP 517 settings."""
     resolve_build_config.cache_clear()
     config = resolve_build_config()
     if config.dp_variant == "rocm":
@@ -305,6 +277,7 @@ def configure_scikit_build_env() -> BuildConfig:
                 os.environ["HIPFLAGS"] = (
                     f"{existing} {hipcc_flags}" if existing else hipcc_flags
                 )
-    os.environ["SKBUILD_CMAKE_VERSION"] = f">={config.cmake_min_version}"
-    os.environ["SKBUILD_CMAKE_ARGS"] = ";".join(config.cmake_args)
-    return config
+    # scikit-build-core merges definitions by key and appends user CMake
+    # arguments after them. Its cmake.args list is replaced as a whole.
+    defaults = {f"cmake.define.{key}": value for key, value in config.cmake_defines}
+    return defaults | (config_settings or {})

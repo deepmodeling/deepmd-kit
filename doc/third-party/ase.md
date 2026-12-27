@@ -41,7 +41,7 @@ The calculator matches chemical symbols to the model's type map. For custom type
 
 ### Freeze a PyTorch checkpoint
 
-For repeated calculations with a graph-compatible PT-expt or PyTorch DPA4/SeZM checkpoint, use `DP(model="model.pt", freeze=True)`. For a multi-task checkpoint, select the branch with `head`.
+For repeated calculations, use `DP(model="model.pt", freeze=True)` with a PT-expt graph checkpoint. ASE also uses PT-expt to freeze single-precision [PyTorch DPA4/SeZM energy checkpoints](../model/dpa4.md#freeze-to-pt2) without spin, zone bridging or a denoising head. For a multi-task checkpoint, select the branch with `head`.
 
 ```python
 from deepmd.calculator import DP
@@ -49,13 +49,13 @@ from deepmd.calculator import DP
 calc = DP(model="multitask.pt", head="water", freeze=True)
 ```
 
-Each call with `freeze=True` recompiles an eligible checkpoint and writes `<checkpoint-stem>-ase_single.pt2` beside it. To reuse this export, load `DP(model="multitask-ase_single.pt2")` directly. Use separate processes for concurrent exports. The last export to the same path determines which branch the file contains.
+Each call with `freeze=True` recompiles an eligible checkpoint. ASE writes `<checkpoint-stem>-ase_single.pt2` next to the checkpoint after resolving symbolic links. The log shows the output path. To reuse the export, load `DP(model="multitask-ase_single.pt2")` directly. Each calculator keeps its selected branch. The last export to the same path determines which branch the file contains.
 
-Supported DPA4C models are compressed automatically. If compression is unavailable, ASE logs the reason and freezes the ordinary model. The default `freeze=False` loads checkpoints directly, which avoids compilation but can make repeated calculations substantially slower. Frozen files and unsupported checkpoint types ignore `freeze`.
+Supported DPA4C models are compressed automatically. If compression is unavailable, ASE logs the reason and freezes the ordinary model. The default `freeze=False` loads checkpoints directly, which avoids compilation but can make repeated calculations substantially slower. Frozen files and checkpoints that require fixed-size neighbor lists ignore `freeze`.
 
 ## Evaluate structures from a file
 
-Use an ASE-readable format that preserves the cell and boundary conditions, such as extended XYZ. Set `pbc=False` for an isolated molecule. If any periodic axis is enabled, `DP` treats the cell as periodic in all three directions.
+Use an ASE-readable format that preserves the cell and boundary conditions, such as extended XYZ. Set `pbc=False` for an isolated structure or `pbc=True` for a fully periodic cell. The calculator rejects periodicity in only one or two directions.
 
 ::::{tab-set}
 
@@ -294,9 +294,9 @@ Start with the default `auto` search. For repeated steps on the same structure, 
 | Model input                        | Calculator option       | Choices                                       |
 | ---------------------------------- | ----------------------- | --------------------------------------------- |
 | PT-expt graph model                | `neighbor_graph_method` | `auto`, `vesin`, `nv`, `cell`, `ase`, `dense` |
-| PyTorch DPA4/SeZM edge vectors     | `neighbor_graph_method` | `auto`, `vesin`, `nv`                         |
+| Unfrozen PyTorch DPA4/SeZM         | `neighbor_graph_method` | `auto`, `vesin`, `nv`                         |
 | PyTorch models with neighbor lists | `nlist_backend`         | `auto`, `native`, `vesin`, `nv`               |
 
-Choose one option for your model. For example, `DP(model="model.pt2", neighbor_graph_method="vesin")` selects Vesin for a graph model. For PT-expt graph models, `auto` prefers Vesin on CUDA and the native cell search on CPU when available. For large systems, avoid the quadratic memory cost of a dense search.
+Choose one option for your model. For example, `DP(model="model.pt2", neighbor_graph_method="vesin")` selects Vesin for a graph model. For PT-expt graph models, including DPA4/SeZM `.pt2` files, `auto` prefers Vesin for a single frame on CUDA and the native cell search on CPU when available. The `dense` search also includes all neighbors within the cutoff but uses quadratic memory.
 
 See [neighbor search options](../inference/python.md#choosing-a-neighbor-search) for optional dependencies and [environment variables](../env.md) for runtime settings.

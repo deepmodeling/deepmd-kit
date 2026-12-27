@@ -6,8 +6,17 @@ from typing import (
 
 import numpy as np
 
-from deepmd.dpmodel.utils.expert_route import (
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
+from deepmd.dpmodel.nn.expert_route import (
     reject_moe,
+)
+from deepmd.dpmodel.stats.output import (
+    compute_stats_from_redu,
 )
 from deepmd.infer.deep_eval import (
     DeepEval,
@@ -65,15 +74,6 @@ from deepmd.tf.utils.network import (
 )
 from deepmd.tf.utils.spin import (
     Spin,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
-)
-from deepmd.utils.out_stat import (
-    compute_stats_from_redu,
 )
 from deepmd.utils.path import (
     DPPath,

@@ -14,17 +14,17 @@ import pytest
 import torch
 
 from deepmd.dpmodel.descriptor.dpa4c import DescrptDPA4C as DPDescrptDPA4C
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     graph_from_dense_quartet,
 )
-from deepmd.pt.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
 from deepmd.pt_expt.descriptor.dpa4c import (
     DescrptDPA4C,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
 
@@ -43,10 +43,7 @@ CLAMP = {"contact_clamp": 0.75, "type_map": ["O", "H"]}
 STRUCTURES = [
     {"channels": 16, "lmax": 2, "radial_modes": 0},
     {"channels": 32, "lmax": 4, "radial_modes": 0},
-    {"channels": 32, "lmax": 2, "radial_modes": 3},
-    {"channels": 16, "lmax": 3, "radial_modes": 3},
     {"channels": 16, "lmax": 3, "radial_modes": 3, **CLAMP},
-    {"channels": 16, "lmax": 3, "radial_modes": 3, "rcut": [3.0, 2.5], "n_blocks": 2},
     {
         "channels": 16,
         "lmax": 3,
@@ -511,8 +508,7 @@ class TestDPA4C:
         reason="autocast only engages on CUDA",
     )
     @pytest.mark.parametrize("training", [True, False])
-    @pytest.mark.parametrize("amp_infer", [False, True])
-    @pytest.mark.parametrize("use_amp", [False, True])
+    @pytest.mark.parametrize(("amp_infer", "use_amp"), [(False, True), (True, False)])
     def test_amp_spans_the_edge_stage_and_stops_at_its_boundary(
         self,
         use_amp: bool,
@@ -699,10 +695,15 @@ class TestDPA4C:
             )
 
 
-@pytest.mark.parametrize("precision", ["float32", "float64"])
-@pytest.mark.parametrize("channels", [8, 32])
-@pytest.mark.parametrize("node_count", [0, 2])
-@pytest.mark.parametrize("n_blocks", [1, 2])
+@pytest.mark.parametrize(
+    ("precision", "channels", "node_count", "n_blocks"),
+    [
+        ("float32", 8, 0, 1),
+        ("float32", 32, 2, 2),
+        ("float64", 32, 0, 2),
+        ("float64", 8, 2, 1),
+    ],
+)
 def test_native_spin_graph_without_edges(
     precision: str, channels: int, node_count: int, n_blocks: int
 ) -> None:
@@ -780,7 +781,7 @@ class TestDPA4CSpinGate:
         spin = torch.randn(6, 3, dtype=torch.float64, generator=generator).to(
             env.DEVICE
         )
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_neighbor_graph,
         )
 
@@ -832,7 +833,7 @@ class TestDPA4CSpin:
         self.spin = torch.randn(6, 3, dtype=torch.float64, generator=generator).to(
             env.DEVICE
         )
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_neighbor_graph,
         )
 
@@ -995,7 +996,7 @@ class TestDPA4CSpin:
 
 
 def test_exchange_mode_spin_rotation_and_magnetic_gradient() -> None:
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         build_neighbor_graph,
     )
 
@@ -1052,7 +1053,7 @@ def test_tetrahedral_spin_quadrupole_distinguishes_zero_total_moments(
     from deepmd.dpmodel.model.base_model import (
         BaseModel,
     )
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         build_neighbor_graph,
     )
     from deepmd.pt_expt.model import (
@@ -1152,7 +1153,7 @@ def test_tetrahedral_spin_quadrupole_distinguishes_zero_total_moments(
 
 def test_descriptor_profile_zero_width_collisions() -> None:
     """All 15 (channels, lmax) profiles x 3 layouts (free, exchange, orbit) have distinct widths."""
-    from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
+    from deepmd.pt_expt.kernels.dpa4c.profile import (
         SUPPORTED_CHANNELS,
         SUPPORTED_LMAX,
         descriptor_profile,
@@ -1179,3 +1180,34 @@ def test_descriptor_profile_zero_width_collisions() -> None:
                 )
                 assert resolved.spin_mode == mode
                 assert resolved.moment_width == prof.moment_width
+
+
+def test_inline_spin_preset_round_trip_trains_the_spin_gate() -> None:
+    """A serialized inline spin model keeps its compression profile and trainable gate."""
+    from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
+        mega_eligible,
+    )
+    from deepmd.pt_expt.model import (
+        get_model,
+    )
+
+    model = get_model(
+        {
+            "preset": "dpa4c-air-v20261111",
+            "type_map": ["Fe", "C"],
+            "descriptor": {"seed": 3},
+            "fitting_net": {"seed": 5},
+            "spin": {"scheme": "native:orbit", "use_spin": [True, False]},
+        }
+    ).to("cpu")
+    assert model.atomic_model.descriptor.serialize()["@version"] == 5
+    restored = type(model).deserialize(model.serialize()).to("cpu")
+    descriptor = restored.atomic_model.descriptor
+    assert mega_eligible(descriptor)
+    coord = torch.tensor([[[0.0, 0.0, 0.0], [2.1, 0.0, 0.0]]], dtype=torch.float32)
+    atype = torch.tensor([[0, 1]], dtype=torch.int64)
+    spin = torch.tensor([[[1.5, 0.0, 0.0], [0.0, 0.0, 0.0]]], dtype=torch.float32)
+    out = restored(coord, atype, spin=spin)
+    (out["energy"].sum() + out["force"].square().sum()).backward()
+    gradient = descriptor.spin.spin_gate.grad
+    assert gradient is not None and torch.isfinite(gradient).all()

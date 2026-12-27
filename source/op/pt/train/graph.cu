@@ -2,8 +2,8 @@
 #include <cub/block/block_reduce.cuh>
 #include <cub/device/device_radix_sort.cuh>
 
-#include "../pair_potential.h"
 #include "engine.h"
+#include "graph/pair_potential.h"
 
 namespace deepmd::training {
 namespace {
@@ -165,6 +165,13 @@ __global__ void scale_direction(float* dst,
   for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < size;
        i += Index(gridDim.x) * blockDim.x) {
     dst[i] = k ? scalbnf(src[i], k) : src[i];
+  }
+}
+
+__global__ void add_gradient(float* dst, const float* src, Index size) {
+  for (Index i = Index(blockIdx.x) * blockDim.x + threadIdx.x; i < size;
+       i += Index(gridDim.x) * blockDim.x) {
+    dst[i] += src[i];
   }
 }
 
@@ -435,7 +442,7 @@ void seed_output(const Program& p,
     if (seed.scale) {
       scale_direction<-1>
           <<<blocks(size), threads, 0, stream>>>(dst, src, size, seed.scale);
-    } else {
+    } else if (dst != src) {
       check_cuda(cudaMemcpyAsync(dst, src, size * sizeof(float),
                                  cudaMemcpyDeviceToDevice, stream));
     }
@@ -446,23 +453,47 @@ void seed_output(const Program& p,
   inject(p.l1, vector);
 }
 
+FeatureRows::FeatureRows(const Program& p, Index first, Index count) {
+  require(p.cfg.coupled && first >= 0 && count >= 0 &&
+              count <= p.graph.real - first,
+          "Expected a physical row interval in a coupled CUDA traversal");
+  auto slice = [&](const Field& field) {
+    const Index offset = first * field.width;
+    // The mixed pullback reads the physical adjoint from the tape. Only
+    // the loss adjoint receives contributions from the external VJP.
+    float* gradient = p.pass == Pass::Pullback ? field.h : field.g;
+    return Plane{field.v + offset, field.d ? field.d + offset : nullptr,
+                 gradient ? gradient + offset : nullptr, count * field.width,
+                 field.width};
+  };
+  descriptor = slice(*p.descriptor);
+  l1 = p.l1 ? slice(*p.l1) : Plane{};
+}
+
 // The external VJP consumes a physical direction. Only the displacement
 // exponent applies here, since no physical adjoint has entered this product.
-void feature_tangent(const Field& field,
-                     Index rows,
-                     float* output,
-                     const Exponents* scale,
-                     cudaStream_t stream) {
-  const Index size = rows * field.width;
+void FeatureRows::Plane::tangent(float* output,
+                                 const Exponents* scale,
+                                 cudaStream_t stream) const {
   if (!size) {
     return;
   }
+  require(direction && output,
+          "Expected a CUDA feature tangent and destination");
   if (scale) {
     scale_direction<1, true>
-        <<<blocks(size), threads, 0, stream>>>(output, field.d, size, scale);
+        <<<blocks(size), threads, 0, stream>>>(output, direction, size, scale);
   } else {
-    check_cuda(cudaMemcpyAsync(output, field.d, size * sizeof(float),
+    check_cuda(cudaMemcpyAsync(output, direction, size * sizeof(float),
                                cudaMemcpyDeviceToDevice, stream));
+  }
+}
+
+void FeatureRows::Plane::accumulate(const float* source,
+                                    cudaStream_t stream) const {
+  if (size) {
+    require(gradient && source, "Expected a CUDA feature gradient and source");
+    add_gradient<<<blocks(size), threads, 0, stream>>>(gradient, source, size);
   }
 }
 

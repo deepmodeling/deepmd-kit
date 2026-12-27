@@ -100,7 +100,7 @@ def main(*, reuse_dpa1=False):
         },
     }
 
-    from deepmd.pt_expt.utils.serialization import (
+    from deepmd.pt_expt.export.serialization import (
         deserialize_to_file as pt_expt_deserialize_to_file,
     )
 

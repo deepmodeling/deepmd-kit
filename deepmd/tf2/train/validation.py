@@ -5,6 +5,9 @@ from __future__ import (
     annotations,
 )
 
+from contextlib import (
+    contextmanager,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -26,6 +29,10 @@ from deepmd.tf2.utils.auto_batch_size import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Iterator,
+    )
+
     from deepmd.tf2.model.base_model import (
         BaseModel,
     )
@@ -44,7 +51,7 @@ class TF2FullValidator(FullValidatorBase):
         num_steps: int,
         rank: int,
         restart_training: bool,
-        symm_virial: bool = False,
+        loss: Any = None,
         checkpoint_dir: Any = None,
     ) -> None:
         self.validation_data = validation_data
@@ -56,10 +63,25 @@ class TF2FullValidator(FullValidatorBase):
             num_steps=num_steps,
             rank=rank,
             restart_training=restart_training,
-            symm_virial=symm_virial,
+            loss=loss,
             checkpoint_dir=checkpoint_dir,
             best_checkpoint_suffix=".tf2",
         )
+
+    @contextmanager
+    def evaluation_context(self) -> Iterator[None]:
+        """Keep training-only descriptor augmentation out of eager validation."""
+        descriptor = getattr(self.model.atomic_model, "descriptor", None)
+        set_training = getattr(descriptor, "set_training_mode", None)
+        if set_training is None:
+            yield
+            return
+        training = descriptor._in_training_mode()
+        set_training(False)
+        try:
+            yield
+        finally:
+            set_training(training)
 
     def _predict_outputs(
         self,
@@ -70,11 +92,17 @@ class TF2FullValidator(FullValidatorBase):
         fparam: np.ndarray | None,
         aparam: np.ndarray | None,
         charge_spin: np.ndarray | None,
+        include_atom_energy: bool = False,
         include_virial: bool,
         natoms: int,
         nframes: int,
     ) -> dict[str, np.ndarray]:
-        """Predict energy, force, and virial for the full validation batch."""
+        """Collect frame outputs or the atomic contributions for weighted energy."""
+        widths = self._prediction_widths(
+            natoms,
+            include_atom_energy=include_atom_energy,
+            include_virial=include_virial,
+        )
 
         def predict_batch(
             coord_batch: np.ndarray,
@@ -112,28 +140,19 @@ class TF2FullValidator(FullValidatorBase):
                 charge_spin=tf.convert_to_tensor(charge_spin_batch, tf.float64)
                 if charge_spin_batch is not None
                 else None,
-                do_atomic_virial=include_virial,
+                do_atomic_virial=False,
             )
-            prediction = {
-                "energy": np.asarray(to_tf_tensor(model_output["energy"])).reshape(
-                    -1, 1
-                ),
-                "force": np.asarray(to_tf_tensor(model_output["force"])).reshape(
-                    -1, natoms * 3
-                ),
+            if include_virial and "virial" not in model_output:
+                raise KeyError(
+                    "Full validation requested virial metrics, but model "
+                    "output does not contain `virial`."
+                )
+            return {
+                key: np.asarray(to_tf_tensor(model_output[key])).reshape(-1, width)
+                for key, width in widths.items()
             }
-            if include_virial:
-                if "virial" not in model_output:
-                    raise KeyError(
-                        "Full validation requested virial metrics, but model "
-                        "output does not contain `virial`."
-                    )
-                prediction["virial"] = np.asarray(
-                    to_tf_tensor(model_output["virial"])
-                ).reshape(-1, 9)
-            return prediction
 
-        batch_prediction = self.auto_batch_size.execute_all(
+        return self.auto_batch_size.execute_all(
             predict_batch,
             nframes,
             natoms,
@@ -144,10 +163,3 @@ class TF2FullValidator(FullValidatorBase):
             aparam,
             charge_spin,
         )
-        prediction = {
-            "energy": np.asarray(batch_prediction["energy"]),
-            "force": np.asarray(batch_prediction["force"]),
-        }
-        if include_virial:
-            prediction["virial"] = np.asarray(batch_prediction["virial"])
-        return prediction

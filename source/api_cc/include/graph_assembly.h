@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <vector>
 
 #include "commonPT.h"
@@ -153,6 +154,67 @@ inline SkinTopology buildSkinTopology(
     }
   });
   return topology;
+}
+
+/// Upload only the cached topology. The destination of each skin edge is
+/// implicit in the host rows and expands once on the model device.
+inline std::pair<torch::Tensor, torch::Tensor> uploadSkinTopology(
+    SkinTopology& topology, const torch::Device& device) {
+  const auto edges = static_cast<std::int64_t>(topology.source_ext.size());
+  const auto offsets =
+      torch::from_blob(topology.row_ptr.data(), {topology.node_count + 1},
+                       torch::kInt64)
+          .to(device);
+  const auto dst =
+      at::repeat_interleave(offsets.diff(), std::optional<std::int64_t>(edges))
+          .to(torch::kInt32);
+  const auto src =
+      torch::from_blob(topology.source_node.data(), {edges}, torch::kInt32)
+          .to(device);
+  const auto ext =
+      torch::from_blob(topology.source_ext.data(), {edges}, torch::kInt32)
+          .to(device);
+  return {torch::stack({src, dst}), ext};
+}
+
+/// Compact a destination-grouped skin on the model device. The surviving
+/// edges retain their original order within each row. A stable source sort
+/// preserves that order for the second CSR view as well.
+inline CanonicalGraphTensorPack assembleCanonicalGraph(
+    const torch::Tensor& index,
+    const torch::Tensor& source_ext,
+    const torch::Tensor& coord,
+    const torch::Tensor& atype,
+    const torch::Tensor& n_node,
+    const torch::Tensor& n_local,
+    const torch::Tensor& keep_table,
+    const int ntypes,
+    const double rcut,
+    const bool with_source_csr) {
+  const auto [vec, mask] =
+      skinDisplacements(source_ext, index.select(0, 1), coord, rcut);
+  const auto valid = applyPairExclusion(index, mask, atype, keep_table, ntypes);
+  // The dynamic edge extent requires one synchronization. Both CSR views
+  // use this same extent without reading device row pointers on the host.
+  const auto edges = torch::nonzero(valid).reshape({-1});
+  CanonicalGraphTensorPack graph;
+  graph.atype = atype;
+  graph.n_node = n_node;
+  graph.n_local = n_local;
+  graph.source = index.select(0, 0).index_select(0, edges);
+  graph.edge_vec = vec.index_select(0, edges).to(torch::kFloat32);
+  // Host neighbor lists address at most INT_MAX atoms. Only the node keys
+  // are narrow; searchsorted returns int64 offsets along the edge axis.
+  const auto nodes = torch::arange(atype.size(0) + 1, index.options());
+  graph.destination_row_ptr =
+      at::searchsorted(index.select(0, 1).index_select(0, edges), nodes);
+  if (with_source_csr) {
+    const auto [source, order] =
+        torch::sort(graph.source, /*stable=*/true, 0, false);
+    graph.source_row_ptr = at::searchsorted(source, nodes);
+    graph.source_order = order;
+  }
+  return padCanonicalGraph(std::move(graph));
 }
 
 namespace detail {

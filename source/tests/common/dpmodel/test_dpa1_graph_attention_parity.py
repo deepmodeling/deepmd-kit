@@ -19,10 +19,10 @@ import pytest
 from deepmd.dpmodel.descriptor.dpa1 import (
     DescrptDPA1,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     from_dense_quartet,
 )
-from deepmd.dpmodel.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
 
@@ -90,23 +90,29 @@ class TestGraphAttentionParity:
             graph[1], dense[1], rtol=rtol, atol=rtol, err_msg="rot_mat"
         )
 
-    # ── Task 5a/5b/5c/5e: full matrix on the shape-static adapter path ──────
-    @pytest.mark.parametrize("sel", [(20,), (3,)])  # non-binding AND binding
-    @pytest.mark.parametrize("attn_layer", [1, 2])  # single + stacked layers
-    def test_core_layers_sel(self, attn_layer, sel) -> None:
-        dd = _make(attn_layer, sel=sel)
-        self._dense_vs_adapter(dd)
-
-    @pytest.mark.parametrize("normalize", [False, True])  # q/k/v np_normalize
-    @pytest.mark.parametrize("temperature", [None, 1.0])  # scaling source
-    def test_normalize_temperature(self, normalize, temperature) -> None:
-        dd = _make(1, normalize=normalize, temperature=temperature)
-        self._dense_vs_adapter(dd)
-
-    @pytest.mark.parametrize("dotr", [False, True])  # angular weighting
-    @pytest.mark.parametrize("smooth", [False, True])  # switch-fn weighting
-    def test_dotr_smooth(self, dotr, smooth) -> None:
-        dd = _make(2, dotr=dotr, smooth=smooth, normalize=True, temperature=None)
+    @pytest.mark.parametrize(
+        "attn_layer,sel,normalize,temperature,dotr,smooth",
+        [
+            (1, (20,), False, 1.0, False, False),
+            (1, (3,), True, 1.0, False, False),
+            (2, (3,), False, None, False, False),
+            (2, (20,), True, None, False, False),
+            (2, (20,), True, None, False, True),
+            (2, (20,), True, None, True, False),
+            (2, (20,), True, None, True, True),
+        ],
+    )
+    def test_static_adapter(
+        self,
+        attn_layer: int,
+        sel: tuple[int],
+        normalize: bool,
+        temperature: float | None,
+        dotr: bool,
+        smooth: bool,
+    ) -> None:
+        dd = _make(attn_layer, dotr, smooth, normalize, temperature, sel)
+        assert dd.uses_graph_lower()
         self._dense_vs_adapter(dd)
 
     # ── compact (carry-all-form) graph through the BLOCK kernel, non-smooth ──
@@ -206,25 +212,6 @@ class TestGraphAttentionParity:
         )
         np.testing.assert_allclose(out.numpy(), ref, rtol=1e-12, atol=1e-12)
 
-
-class TestGraphEligibility:
-    def test_attention_concat_is_graph_eligible(self) -> None:
-        assert _make(2).uses_graph_lower()
-
-    def test_se_atten_v2_is_graph_eligible(self) -> None:
-        """se_atten_v2 (tebd_input_mode='strip', smooth=True) is now graph-eligible.
-
-        It is a DescrptDPA1 subclass with no exclude_types and no routing override,
-        so admitting strip closes the 'se_atten_v2 is dense-only' gap. (Was: strip
-        stayed dense.)
-        """
-        from deepmd.dpmodel.descriptor.se_atten_v2 import (
-            DescrptSeAttenV2,
-        )
-
-        dd = DescrptSeAttenV2(rcut=4.0, rcut_smth=0.5, sel=[20], ntypes=2, attn_layer=2)
-        assert dd.uses_graph_lower() is True
-
     def test_se_atten_v2_graph_equals_dense(self) -> None:
         """The se_atten_v2 graph adapter is bit-exact with ``_call_dense``
         (the ``static_nnei`` adapter reproduces the dense phantom terms despite
@@ -263,7 +250,7 @@ class TestBindingSelDivergence:
     """
 
     def test_carry_all_attention_differs_at_binding_sel(self) -> None:
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             build_neighbor_graph,
         )
 

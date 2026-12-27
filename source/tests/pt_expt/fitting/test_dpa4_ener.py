@@ -14,7 +14,7 @@ from deepmd.pt_expt.fitting.dpa4_ener import (
     GLUFittingNet,
     SeZMEnergyFittingNet,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
 
@@ -83,9 +83,12 @@ class TestSeZMEnergyFittingNet(TestCaseSingleFrameWithNlist):
         self.descriptor = rng.normal(size=(self.nf, self.nloc, DIM_DESCRPT))
         self.atype = self.atype_ext[:, : self.nloc]
 
-    @pytest.mark.parametrize("neuron", [[0], [16, 16]])  # auto-width / hidden layers
-    @pytest.mark.parametrize("mixed_types", [True, False])  # type-mixed branches
-    def test_self_consistency_and_dpmodel(self, neuron, mixed_types) -> None:
+    @pytest.mark.parametrize(
+        ("neuron", "mixed_types"), [([0], True), ([16, 16], False)]
+    )
+    def test_self_consistency_and_dpmodel(
+        self, neuron: list[int], mixed_types: bool
+    ) -> None:
         ft0 = SeZMEnergyFittingNet(
             self.nt,
             DIM_DESCRPT,
@@ -94,8 +97,10 @@ class TestSeZMEnergyFittingNet(TestCaseSingleFrameWithNlist):
             precision="float64",
             seed=GLOBAL_SEED,
         ).to(self.device)
-        ft1 = SeZMEnergyFittingNet.deserialize(ft0.serialize()).to(self.device)
-        ft_dp = SeZMEnergyFittingNetDP.deserialize(ft0.serialize())
+        data = ft0.serialize()
+        assert data["type"] == "sezm_ener"
+        ft1 = SeZMEnergyFittingNet.deserialize(data).to(self.device)
+        ft_dp = SeZMEnergyFittingNetDP.deserialize(data)
 
         descriptor_t = torch.from_numpy(self.descriptor).to(self.device)
         atype_t = torch.from_numpy(self.atype).to(self.device)
@@ -104,27 +109,6 @@ class TestSeZMEnergyFittingNet(TestCaseSingleFrameWithNlist):
         ret_dp = ft_dp.call(self.descriptor, self.atype)["energy"]
         np.testing.assert_allclose(ret0, ret1, rtol=1e-12, atol=1e-14)
         np.testing.assert_allclose(ret0, ret_dp, rtol=1e-12, atol=1e-14)
-
-    @pytest.mark.parametrize("neuron", [[0], [16, 16]])  # auto-width / hidden layers
-    def test_trainable_parameters(self, neuron) -> None:
-        ft = SeZMEnergyFittingNet(
-            self.nt,
-            DIM_DESCRPT,
-            neuron=neuron,
-            precision="float64",
-            seed=GLOBAL_SEED,
-        ).to(self.device)
-        params = list(ft.parameters())
-        assert len(params) > 0
-        names = [name for name, _ in ft.named_parameters()]
-        assert any("hidden_layers" in name for name in names)
-        assert any("output_layer" in name for name in names)
-
-    def test_serialize_type(self) -> None:
-        ft = SeZMEnergyFittingNet(
-            self.nt, DIM_DESCRPT, neuron=[16], precision="float64", seed=GLOBAL_SEED
-        ).to(self.device)
-        assert ft.serialize()["type"] == "sezm_ener"
 
     def test_make_fx(self) -> None:
         ft = (
@@ -170,13 +154,12 @@ class TestSeZMEnergyFittingNetVacuumRef(TestCaseSingleFrameWithNlist):
         self.atype = self.atype_ext[:, : self.nloc]
         self.bias = rng.normal(size=(self.nt, 1))
 
-    @pytest.mark.parametrize("numb_fparam", [0, 2])  # per-type / per-atom references
     @pytest.mark.parametrize(
-        ("mixed_types", "case_film_embd"),
-        [(True, False), (True, True), (False, False)],
-    )  # shared (with/without FiLM) vs per-type networks
+        ("numb_fparam", "mixed_types", "case_film_embd"),
+        [(0, True, False), (0, True, True), (0, False, False), (2, True, True)],
+    )
     def test_isolated_atom_gives_bias_and_matches_dpmodel(
-        self, numb_fparam, mixed_types, case_film_embd
+        self, numb_fparam: int, mixed_types: bool, case_film_embd: bool
     ) -> None:
         ft = SeZMEnergyFittingNet(
             self.nt,

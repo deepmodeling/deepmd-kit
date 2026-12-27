@@ -9,6 +9,9 @@ from typing import (
 
 import torch
 
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.dpmodel.output_def import (
     OutputVariableDef,
 )
@@ -20,9 +23,6 @@ from deepmd.pt.model.model.model import (
 )
 from deepmd.pt.utils.multi_task import (
     preprocess_shared_params,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 
 from .dp_model import (

@@ -46,6 +46,13 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.config.bridging import (
+    DEFAULT_SUPPORT,
+    drop_retired_descriptor_options,
+)
+from deepmd.config.charge_state import (
+    validate_charge_state,
+)
 from deepmd.dpmodel import (
     NativeOP,
 )
@@ -57,39 +64,32 @@ from deepmd.dpmodel.common import (
     get_xp_precision,
     to_numpy_array,
 )
-from deepmd.dpmodel.utils import (
-    EnvMat,
-)
-from deepmd.dpmodel.utils.contact_clamp import (
+from deepmd.dpmodel.neighbor.contact_clamp import (
     ContactClamp,
 )
-from deepmd.dpmodel.utils.exclude_mask import (
+from deepmd.dpmodel.neighbor.cutoff import (
+    resolve_block_cutoffs,
+)
+from deepmd.dpmodel.neighbor.env_mat import (
+    EnvMat,
+)
+from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
-from deepmd.dpmodel.utils.expert_route import (
-    ExpertComponent,
-    UnitRoute,
-)
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     apply_pair_exclusion,
     frame_id_from_n_node,
     graph_from_dense_quartet,
 )
-from deepmd.dpmodel.utils.seed import (
-    child_seed,
-)
-from deepmd.dpmodel.utils.update_sel import (
+from deepmd.dpmodel.neighbor.update_sel import (
     UpdateSel,
 )
-from deepmd.utils.block_cutoff import (
-    resolve_block_cutoffs,
+from deepmd.dpmodel.nn.expert_route import (
+    ExpertComponent,
+    UnitRoute,
 )
-from deepmd.utils.bridging import (
-    DEFAULT_SUPPORT,
-    drop_retired_descriptor_options,
-)
-from deepmd.utils.charge_state import (
-    validate_charge_state,
+from deepmd.dpmodel.nn.seed import (
+    child_seed,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
@@ -139,10 +139,19 @@ from .dpa4_nn.radial import (
     RadialBasis,
     RadialMLP,
 )
+from .dpa4_nn.so2 import (
+    radial_mixing,
+)
 from .dpa4_nn.utils import (
     ATTN_RES_MODES,
     get_promoted_dtype,
     kernels_enabled,
+)
+from .dpa4_nn.variables import (
+    collect_module_variables,
+    restore_module,
+    restore_module_variables,
+    variables_with_prefix,
 )
 from .dpa4_nn.wignerd import (
     WignerDCalculator,
@@ -158,18 +167,18 @@ if TYPE_CHECKING:
         Mapping,
     )
 
+    from deepmd.data.system import (
+        DeepmdDataSystem,
+    )
     from deepmd.dpmodel.array_api import (
         Array,
     )
-    from deepmd.dpmodel.utils.expert_route import (
-        ExpertCondition,
-        ExpertScenario,
-    )
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         NeighborGraph,
     )
-    from deepmd.utils.data_system import (
-        DeepmdDataSystem,
+    from deepmd.dpmodel.nn.expert_route import (
+        ExpertCondition,
+        ExpertScenario,
     )
     from deepmd.utils.path import (
         DPPath,
@@ -352,9 +361,10 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
     ntypes
         Number of element types.
     sel
-        Maximum number of neighbors per type within `rcut`.
-        - int: broadcast to all types, e.g. sel=100 with ntypes=2 → [100, 100]
-        - list[int]: sel[i] is the maximum number of type i atoms within `rcut`
+        Selection counts retained for configuration and serialization.
+        The graph includes every neighbor within the cutoff. Neighborhood
+        normalization uses the cutoff envelope and density floor independently
+        of ``sel``.
     rcut
         Cutoff radius in Å, or one radius per block in any order. The graph
         uses the largest radius; initial environment and geometric features
@@ -688,12 +698,12 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         Fraction of each pair's data edge at and below which the separation the
         descriptor reads is frozen; ``None`` reads every separation unchanged.
         The bridging composition sets it beside its analytical potential (see
-        :class:`~deepmd.dpmodel.utils.contact_clamp.ContactClamp`), and it needs
+        :class:`~deepmd.dpmodel.neighbor.contact_clamp.ContactClamp`), and it needs
         a ``type_map`` of element symbols.
     contact_support
         Rank, counted from the smallest, of the distinct per-frame shortest
         separation of a pair that becomes its data edge (see
-        :class:`~deepmd.dpmodel.utils.contact_clamp.ContactClamp`).
+        :class:`~deepmd.dpmodel.neighbor.contact_clamp.ContactClamp`).
     add_chg_spin_ebd
         If True, add frame-level charge/spin condition embedding to scalar type
         features before edge features are built.
@@ -704,10 +714,10 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
     moe
         Mixture of experts (MoE) of the feed-forward networks of the
         interaction blocks and of the read-out (see
-        :class:`~deepmd.dpmodel.utils.expert_linear.ExpertWeights`), as
+        :class:`~deepmd.dpmodel.nn.expert_linear.ExpertWeights`), as
         ``{"n_experts": K, "element": ..., "mat_prob": p, "router":
         {...}}`` with the defaults of
-        :func:`~deepmd.dpmodel.utils.expert_route.normalize_moe`. Every map of
+        :func:`~deepmd.dpmodel.nn.expert_route.normalize_moe`. Every map of
         these networks computes the atom ``i`` with the weight
         ``W + V_task + U_element(i) + sum_k c_k A_k``: the shared weight, the
         increment of the task of the model, the increment of the element of
@@ -730,6 +740,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
     actively used in the forward pass.
     """
 
+    _update_sel_cls = UpdateSel
     _ENV_DIM: int = 1  # Use se_r style (radial only) for EnvMatStatSe compatibility
     LATEST_VERSION: float = 1.5
 
@@ -809,7 +820,6 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         moe: dict[str, Any] | None = None,
     ) -> None:
         self.version = float(self.LATEST_VERSION)
-        self._graph_lower_disabled = False
         if env_exp is None:
             env_exp = [7, 5]
         if isinstance(env_exp, int):
@@ -1066,14 +1076,9 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             raise ValueError(
                 "`so2_attn_res` must be one of 'none', 'independent', or 'dependent'"
             )
-        self.radial_so2_mode = str(radial_so2_mode).lower()
-        if self.radial_so2_mode not in {"none", "degree", "degree_channel"}:
-            raise ValueError(
-                "`radial_so2_mode` must be one of 'none', 'degree', or 'degree_channel'"
-            )
-        self.radial_so2_rank = int(radial_so2_rank)
-        if self.radial_so2_rank < 0:
-            raise ValueError("`radial_so2_rank` must be non-negative")
+        self.radial_so2_mode, self.radial_so2_rank = radial_mixing(
+            radial_so2_mode, radial_so2_rank
+        )
         self.ffn_neurons = int(ffn_neurons)
         self.block_ffn_neurons = self._resolve_ffn_neurons(
             self.ffn_neurons,
@@ -1522,7 +1527,11 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         Array | None,
     ]:
         """
-        Compute the descriptor.
+        Adapt an explicit neighbor tensor to the graph equations.
+
+        This descriptor interface accepts a complete neighborhood padded
+        to a common width. Model evaluation uses :meth:`call_graph` directly
+        and never sizes a neighbor tensor from ``sel``.
 
         Parameters
         ----------
@@ -1669,17 +1678,10 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             embedding, l=1 into the backbone and per-edge source features).
             Ghost-free graphs need only per-local-atom spin.
         charge_spin
-            Frame-level charge/spin conditioning with shape ``(nf, 2)`` (or a
-            shape ``_canonicalize_charge_spin`` can broadcast to it), or
-            ``None``. This is the SAME per-descriptor canonicalization the
-            dense ``call`` adapter applies (default-fill from
-            ``default_chg_spin`` when configured, shape validation,
-            broadcast to ``nf``). The graph route applies this normalization
-            in ``call_graph``. ``nf`` is recovered from
-            ``graph.n_node.shape[0]`` (a static shape, safe under
-            ``torch.export``); each frame's node block must therefore hold
-            exactly ``N // nf`` nodes, which single-rank carry-all graphs
-            built from a rectangular ``(nf, nloc)`` input always satisfy.
+            Frame charge and spin multiplicity with shape (nf, 2). A single
+            pair broadcasts to all frames. When omitted, the descriptor uses
+            ``default_chg_spin``. The counts in ``graph.n_node`` assign each node
+            to its frame, including frames of unequal size.
         condition
             Conditions of the frames of the nodes, which an MoE descriptor
             reads (see :meth:`has_experts`); required with a router and
@@ -1690,8 +1692,10 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         Returns
         -------
         GraphFeatures
-            Invariant node features, optional site energies and requested
-            Cartesian vectors. The fitting rotation matrix is absent.
+            Invariant features with shape (N, dim_out) and optional site
+            energies with shape (N, 1) in global precision. Requested Cartesian
+            vectors have shape (N, 3, channels) and retain the precision of
+            the final node state. The fitting rotation matrix is absent.
 
         Raises
         ------
@@ -1786,11 +1790,10 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
 
         Returns
         -------
-        tuple[Array, Array]
-            Read-out with the SO(3) singleton axes still attached, shape
-            ``(n_out_nodes, 1, 1, channels)``, in global precision, and the
-            full multipole feature tensor ``x``. The public entries flatten
-            the singleton axes.
+        tuple[Array, Array, Array | None]
+            Scalar readout with shape (n_out_nodes, 1, 1, dim_out), the final
+            multipole state and an optional site energy with shape
+            (n_out_nodes, 1). The readout and site energy use global precision.
 
         Raises
         ------
@@ -2869,10 +2872,6 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         through the border plan that the main program of a native-spin model
         or of the compact canonical lower takes. Whether multi-rank is
         POSSIBLE at all is :meth:`supports_edge_parallel`.
-
-        The DENSE (nlist) lower remains comm-less — see
-        :meth:`dense_lower_supports_comm`; the freeze machinery consults both
-        so nlist-kind artifacts carry ``has_comm_artifact=False``.
         """
         return True
 
@@ -2881,16 +2880,11 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         return True
 
     def dense_lower_supports_comm(self) -> bool:
-        """The DPA4 dense (nlist) lower has no comm_dict implementation.
-
-        The dense adapter raises on ``comm_dict``; only the graph lower
-        exchanges ghosts. Consulted by the freeze machinery for non-graph
-        lower kinds so no dead-comm dense artifact is ever emitted.
-        """
+        """Only the graph lower exchanges ghost features."""
         return False
 
     def requires_full_neighbor_list(self) -> bool:
-        """Selection counts normalize features without truncating neighbors."""
+        """Every neighbor inside the cutoff contributes independently of ``sel``."""
         return True
 
     def supports_graph_vacuum(self) -> bool:
@@ -2898,22 +2892,8 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         return True
 
     def uses_graph_lower(self) -> bool:
-        """Whether this descriptor supports the sel-free NeighborGraph lower.
-
-        Returns
-        -------
-        bool
-            False only when the escape hatch has been pulled
-            (``disable_graph_lower()`` / ``_graph_lower_disabled``). Every
-            conditioning input DPA4 supports -- native spin
-            (``spin_embedding``), charge/spin FiLM (``charge_spin_embedding``),
-            and the contact clamp of a bridged model (``contact_clamp``) --
-            rides the graph lower: spin and charge_spin are threaded through
-            ``call_graph`` like any other per-node/per-frame input, and the
-            clamp acts on the edge lengths inside the shared ``_run_graph``
-            forward.
-        """
-        return not self._graph_lower_disabled
+        """All conditioning inputs and contact clamping use the graph lower."""
+        return True
 
     def uses_compact_edge_pairs(self) -> bool:
         """DPA4 attention is a per-edge scatter softmax; no pair axis."""
@@ -2955,10 +2935,6 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         """DPA4 accepts a frame-level ``charge_spin`` on ``call_graph`` (FiLM conditioning); overrides the ``BaseDescriptor`` default of ``False``."""
         return True
 
-    def disable_graph_lower(self) -> None:
-        """Route this descriptor through the legacy dense lower."""
-        self._graph_lower_disabled = True
-
     def graph_type_embedding_table(self) -> None:
         """DPA4 embeds types internally; the graph seam passes nothing."""
         return None
@@ -2977,25 +2953,30 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
     def dim_emb(self) -> int:
         return self.get_dim_emb()
 
-    # Every learned or measured member, shared by a sharing replica. The
-    # pair-exclusion mask, the contact clamp, which records the contacts of
-    # the training data of its branch, and the task increments and task
-    # embedding of the MoE stay branch-local.
-    _SHARED_ATTRIBUTES: ClassVar[tuple[str, ...]] = (
+    # Direct submodules use their attribute names as checkpoint prefixes.
+    _VARIABLE_MODULES = (
         "type_embedding",
         "charge_spin_embedding",
         "spin_embedding",
         "env_seed_embedding",
         "film_scale_norm",
         "film_shift_norm",
-        "film_scale_strength_log",
-        "film_shift_strength_log",
         "radial_basis",
-        "radial_embedding",
-        "blocks",
         "final_full_attn_res",
         "final_block_attn_res",
         "readout_norm",
+    )
+
+    # Every learned or measured member, shared by a sharing replica. The
+    # pair-exclusion mask, the contact clamp, which records the contacts of
+    # the training data of its branch, and the task increments and task
+    # embedding of the MoE stay branch-local.
+    _SHARED_ATTRIBUTES: ClassVar[tuple[str, ...]] = (
+        *_VARIABLE_MODULES,
+        "film_scale_strength_log",
+        "film_shift_strength_log",
+        "radial_embedding",
+        "blocks",
         "readout_pre_layers",
         "output_ffn",
         "expert_router",
@@ -3003,9 +2984,8 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         "stddev",
         "envelope_mass",
     )
-    # Members built from the native-spin flags, which may differ between
-    # replicas; they share their common learned layers.
-    _SPIN_ADAPTED_ATTRIBUTES: ClassVar[tuple[str, ...]] = (
+    # Members that share their learned layers but retain branch-local metadata.
+    _ADAPTED_SHARED_ATTRIBUTES: ClassVar[tuple[str, ...]] = (
         "spin_embedding",
         "env_seed_embedding",
     )
@@ -3086,7 +3066,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             member = getattr(self, name, None)
             if member is None:
                 continue
-            if name in self._SPIN_ADAPTED_ATTRIBUTES:
+            if name in self._ADAPTED_SHARED_ATTRIBUTES:
                 member.share_params(getattr(base_class, name))
             else:
                 setattr(self, name, getattr(base_class, name))
@@ -3228,41 +3208,15 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         if self.density_floor is not None:
             variables["envelope_mass"] = to_numpy_array(self.envelope_mass)
         variables["stddev"] = to_numpy_array(self.stddev)
-        # === Type embedding (always present) ===
-        for key, value in self.type_embedding.serialize()["@variables"].items():
-            variables[f"type_embedding.{key}"] = value
-        # === Frame charge/spin embedding (optional) ===
-        if self.add_chg_spin_ebd:
-            for key, value in self.charge_spin_embedding.serialize()[
-                "@variables"
-            ].items():
-                variables[f"charge_spin_embedding.{key}"] = value
-        # === Native per-atom spin embedding (optional) ===
-        if self.spin_embedding is not None:
-            for key, value in self.spin_embedding.serialize()["@variables"].items():
-                variables[f"spin_embedding.{key}"] = value
-        # === Environment FiLM stack (optional) ===
+        variables.update(collect_module_variables(self, self._VARIABLE_MODULES))
         if self.use_env_seed:
-            for key, value in self.env_seed_embedding.serialize()["@variables"].items():
-                variables[f"env_seed_embedding.{key}"] = value
-            if self.film_norm:
-                for key, value in self.film_scale_norm.serialize()[
-                    "@variables"
-                ].items():
-                    variables[f"film_scale_norm.{key}"] = value
-                for key, value in self.film_shift_norm.serialize()[
-                    "@variables"
-                ].items():
-                    variables[f"film_shift_norm.{key}"] = value
             variables["film_scale_strength_log"] = to_numpy_array(
                 self.film_scale_strength_log
             )
             variables["film_shift_strength_log"] = to_numpy_array(
                 self.film_shift_strength_log
             )
-        # === Radial basis and shared radial embedding ===
-        for key, value in self.radial_basis.serialize()["@variables"].items():
-            variables[f"radial_basis.{key}"] = value
+        # The radial network stores its weights under the inner layer list.
         for key, value in self.radial_embedding.serialize()["@variables"].items():
             variables[f"radial_embedding.net.{key}"] = value
         # === Wigner-D static buffers ===
@@ -3295,21 +3249,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         for i, block in enumerate(self.blocks):
             for key, value in block._variables().items():
                 variables[f"blocks.{i}.{key}"] = value
-        # === Descriptor-level attention residuals (optional, mutually exclusive) ===
-        if self.use_full_attn_res:
-            for key, value in self.final_full_attn_res.serialize()[
-                "@variables"
-            ].items():
-                variables[f"final_full_attn_res.{key}"] = value
-        if self.use_block_attn_res:
-            for key, value in self.final_block_attn_res.serialize()[
-                "@variables"
-            ].items():
-                variables[f"final_block_attn_res.{key}"] = value
-        # === Read-out normalization and pre-layers (optional) ===
-        if self.readout_norm is not None:
-            for key, value in self.readout_norm.serialize()["@variables"].items():
-                variables[f"readout_norm.{key}"] = value
+        # === Readout pre-layers ===
         for i, layer in enumerate(self.readout_pre_layers):
             for key, value in layer._variables().items():
                 variables[f"readout_pre_layers.{i}.{key}"] = value
@@ -3328,19 +3268,6 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
 
     def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
         """Load variables keyed by the pt ``state_dict`` key names."""
-
-        def take_prefix(prefix: str) -> dict[str, np.ndarray]:
-            return {
-                key[len(prefix) :]: value
-                for key, value in variables.items()
-                if key.startswith(prefix)
-            }
-
-        def load(module: Any, prefix: str) -> Any:
-            data = module.serialize()
-            data["@variables"] = take_prefix(prefix)
-            return type(module).deserialize(data)
-
         prec = PRECISION_DICT[self.precision]
         compute_prec = PRECISION_DICT[self.compute_precision]
         # === Descriptor-level statistics buffers ===
@@ -3362,52 +3289,27 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
                         name,
                         np.asarray(variables[key], dtype=np.float64),
                     )
-        # === Type embedding (always present) ===
-        self.type_embedding = load(self.type_embedding, "type_embedding.")
-        # === Frame charge/spin embedding (optional) ===
-        if self.add_chg_spin_ebd:
-            self.charge_spin_embedding = load(
-                self.charge_spin_embedding, "charge_spin_embedding."
-            )
-        # === Native per-atom spin embedding (optional) ===
-        if self.spin_embedding is not None:
-            self.spin_embedding = load(self.spin_embedding, "spin_embedding.")
-        # === Environment FiLM stack (optional) ===
+        restore_module_variables(self, variables, self._VARIABLE_MODULES)
         if self.use_env_seed:
-            self.env_seed_embedding = load(
-                self.env_seed_embedding, "env_seed_embedding."
-            )
-            if self.film_norm:
-                self.film_scale_norm = load(self.film_scale_norm, "film_scale_norm.")
-                self.film_shift_norm = load(self.film_shift_norm, "film_shift_norm.")
             self.film_scale_strength_log = np.asarray(
                 variables["film_scale_strength_log"], dtype=compute_prec
             )
             self.film_shift_strength_log = np.asarray(
                 variables["film_shift_strength_log"], dtype=compute_prec
             )
-        # === Radial basis and shared radial embedding ===
-        self.radial_basis = load(self.radial_basis, "radial_basis.")
-        self.radial_embedding = load(self.radial_embedding, "radial_embedding.net.")
+        self.radial_embedding = restore_module(
+            self.radial_embedding, variables, "radial_embedding.net"
+        )
         # === Interaction blocks ===
         for i, block in enumerate(self.blocks):
-            block._load_variables(take_prefix(f"blocks.{i}."))
-        # === Descriptor-level attention residuals (optional, mutually exclusive) ===
-        if self.use_full_attn_res:
-            self.final_full_attn_res = load(
-                self.final_full_attn_res, "final_full_attn_res."
-            )
-        if self.use_block_attn_res:
-            self.final_block_attn_res = load(
-                self.final_block_attn_res, "final_block_attn_res."
-            )
-        # === Read-out normalization and pre-layers (optional) ===
-        if self.readout_norm is not None:
-            self.readout_norm = load(self.readout_norm, "readout_norm.")
+            block._load_variables(variables_with_prefix(variables, f"blocks.{i}."))
+        # === Readout pre-layers ===
         for i, layer in enumerate(self.readout_pre_layers):
-            layer._load_variables(take_prefix(f"readout_pre_layers.{i}."))
+            layer._load_variables(
+                variables_with_prefix(variables, f"readout_pre_layers.{i}.")
+            )
         # === Output FFN ===
-        self.output_ffn._load_variables(take_prefix("output_ffn."))
+        self.output_ffn._load_variables(variables_with_prefix(variables, "output_ffn."))
         # === Task increments and router of the MoE (optional) ===
         self._load_task_and_router(variables)
 
@@ -3522,6 +3424,14 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             "moe": self.moe,
         }
 
+    @staticmethod
+    def validate_config(config: Mapping[str, Any]) -> None:
+        """Check the radial factorization of a normalized descriptor."""
+        radial_mixing(
+            config.get("radial_so2_mode", "degree_channel"),
+            config.get("radial_so2_rank", 1),
+        )
+
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> DescrptDPA4:
         data = data.copy()
@@ -3570,7 +3480,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             The minimum distance between two atoms.
         """
         local_jdata_cpy = local_jdata.copy()
-        min_nbor_dist, sel = UpdateSel().update_one_sel(
+        min_nbor_dist, sel = cls._update_sel_cls().update_one_sel(
             train_data,
             type_map,
             max(local_jdata_cpy["rcut"])

@@ -16,7 +16,7 @@ from deepmd.pt_expt.common import (
 from deepmd.pt_expt.descriptor.base_descriptor import (
     BaseDescriptor,
 )
-from deepmd.pt_expt.utils.update_sel import (
+from deepmd.pt_expt.neighbor.selection import (
     UpdateSel,
 )
 
@@ -27,6 +27,7 @@ class DescrptSeAttenV2(DescrptSeAttenV2DP):
     """se_atten_v2 inherits from DPA1 in dpmodel, so compression reuses DPA1 methods."""
 
     _update_sel_cls = UpdateSel
+    supports_fused_energy_only = True
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -80,6 +81,13 @@ class DescrptSeAttenV2(DescrptSeAttenV2DP):
         )
 
         return DescrptDPA1.call(self, *args, **kwargs)
+
+    def supports_graph_export(self) -> bool:
+        from deepmd.pt_expt.descriptor.dpa1 import (
+            DescrptDPA1,
+        )
+
+        return DescrptDPA1.supports_graph_export(self)
 
     def _fused_eligible(self, *args: Any, **kwargs: Any) -> bool:
         from deepmd.pt_expt.descriptor.dpa1 import (

@@ -20,14 +20,17 @@ import h5py
 from deepmd.common import (
     j_loader,
 )
+from deepmd.data.sampling import (
+    compute_total_numb_batch,
+)
+from deepmd.data.system import (
+    get_data,
+)
 from deepmd.dpmodel.train.entrypoint import (
     validate_training_backend,
 )
 from deepmd.dpmodel.train.schedule import (
     resolve_step_schedule,
-)
-from deepmd.dpmodel.utils import (
-    compute_total_numb_batch,
 )
 from deepmd.tf.env import (
     GLOBAL_ENER_FLOAT_PRECISION,
@@ -55,9 +58,6 @@ from deepmd.tf.utils.compat import (
 )
 from deepmd.tf.utils.finetune import (
     replace_model_params_with_pretrained_model,
-)
-from deepmd.utils.data_system import (
-    get_data,
 )
 from deepmd.utils.path import (
     DPPath,

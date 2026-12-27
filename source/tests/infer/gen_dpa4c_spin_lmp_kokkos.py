@@ -96,6 +96,9 @@ def _check_metadata(path: str) -> None:
 
 
 def main() -> None:
+    from deepmd.pt_expt.export.serialization import (
+        deserialize_to_file,
+    )
     from deepmd.pt_expt.kernels.dpa4c.canonical import (
         canonical_model_eligible,
         op_available,
@@ -103,11 +106,8 @@ def main() -> None:
     from deepmd.pt_expt.model.model import (
         BaseModel,
     )
-    from deepmd.pt_expt.utils.env import (
+    from deepmd.pt_expt.runtime.env import (
         DEVICE,
-    )
-    from deepmd.pt_expt.utils.serialization import (
-        deserialize_to_file,
     )
 
     if DEVICE.type != "cuda":

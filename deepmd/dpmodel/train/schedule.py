@@ -27,7 +27,7 @@ from typing import (
 
 import numpy as np
 
-from deepmd.dpmodel.utils.training_utils import (
+from deepmd.dpmodel.train.probability import (
     resolve_model_prob,
     resolve_model_prob_from_epochs,
 )

@@ -5,8 +5,8 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/library.h>
 
-#include "../cuda_tensor_utils.cuh"
-#include "../dual.cuh"
+#include "device/cuda_tensor_utils.cuh"
+#include "device/dual.cuh"
 
 namespace deepmd::training {
 

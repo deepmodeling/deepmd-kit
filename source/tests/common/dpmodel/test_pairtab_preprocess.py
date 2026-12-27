@@ -9,7 +9,7 @@ from unittest.mock import (
 
 import numpy as np
 
-from deepmd.utils.pair_tab import (
+from deepmd.dpmodel.pair_tab import (
     PairTab,
 )
 

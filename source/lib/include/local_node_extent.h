@@ -12,7 +12,16 @@ namespace deepmd {
 // operator. Associate a host launch bound with that exact input for this call.
 class LocalNodeExtent {
  public:
-  enum class Virial { None, Global, Atomic };
+  // The first three requests include forces. Energy-only evaluations have
+  // no coordinate adjoints. An unbound caller receives the archive outputs.
+  enum class Tally { None, Global, Atomic, EnergyOnly };
+
+  static constexpr bool forces(Tally request) {
+    return request != Tally::EnergyOnly;
+  }
+  static constexpr bool stress(Tally request) {
+    return request == Tally::Global || request == Tally::Atomic;
+  }
 
   // Immutable host facts for a frozen evaluation. Each model owns its
   // device tables. An empty mapping requests dynamic device dispatch.
@@ -27,7 +36,7 @@ class LocalNodeExtent {
 
   LocalNodeExtent(const void* counts,
                   std::int64_t rows,
-                  Virial virial = Virial::Atomic,
+                  Tally tally = Tally::Atomic,
                   Species* species = nullptr);
   ~LocalNodeExtent();
   LocalNodeExtent(const LocalNodeExtent&) = delete;
@@ -35,14 +44,14 @@ class LocalNodeExtent {
 
   static std::int64_t lookup(const void* counts, std::int64_t fallback);
 
-  static Virial virial(const void* counts);
+  static Tally tally(const void* counts);
   static Species* species(const void* counts);
 
  private:
   struct Bound {
     const void* counts;
     std::int64_t rows;
-    Virial virial;
+    Tally tally;
     Species* species;
   };
   const Bound previous_;
@@ -56,7 +65,10 @@ struct CanonicalWorkspace {
   struct Storage {
     virtual ~Storage() = default;
   };
+  // The descriptor and field solver share a session but have independent
+  // memory budgets. A captured execution can borrow both allocations.
   std::unique_ptr<Storage> storage;
+  std::unique_ptr<Storage> field;
   std::int64_t panel_bytes = 0;
   std::int64_t row_bound = 0;
   // Replicas share one panel size across distinct workspace lifetimes.
@@ -64,6 +76,8 @@ struct CanonicalWorkspace {
   // A geometry change can reuse storage but invalidates its layout.
   bool ready = false;
   bool replayable = true;
+
+  bool allocated() const { return storage || field; }
 
   using Binding = CanonicalBinding<CanonicalWorkspace*>;
 };

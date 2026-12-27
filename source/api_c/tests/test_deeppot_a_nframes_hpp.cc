@@ -6,8 +6,47 @@
 #include <fstream>
 #include <vector>
 
+#include "DeepPotPTExpt.h"
 #include "deepmd.hpp"
 #include "test_utils.h"
+
+TEST(TestHppFrameLayout, validates_frames_before_inference) {
+#if !defined(BUILD_PYTORCH) || !BUILD_PT_EXPT
+  GTEST_SKIP() << "PyTorch export support is not enabled.";
+#endif
+  using deepmd::hpp::deepmd_exception;
+  deepmd::hpp::DeepPot dp("../../tests/infer/deeppot_sea.pt2");
+  const std::vector<int> types = {0, 1};
+  const std::vector<double> coord = {0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 0};
+  const std::vector<double> box = {13, 0, 0, 0, 13, 0, 0, 0, 13};
+  std::vector<double> energy, force, virial, atom_energy, atom_virial;
+  double guarded_energy[2] = {0, 123};
+  EXPECT_THROW(dp.compute(guarded_energy[0], force, virial, coord, types, {}),
+               deepmd_exception);
+  EXPECT_EQ(guarded_energy[1], 123);
+  EXPECT_THROW(dp.compute(energy, force, virial, {0, 0, 0}, types, {}),
+               deepmd_exception);
+  EXPECT_THROW(dp.compute(energy, force, virial, atom_energy, atom_virial,
+                          coord, types, box),
+               deepmd_exception);
+  EXPECT_THROW(
+      dp.compute_mixed_type(energy, force, virial, 0, coord, types, {}),
+      deepmd_exception);
+  EXPECT_THROW(dp.compute_mixed_type(energy, force, virial, 2, coord,
+                                     {0, 1, 0, 1, 0}, {}),
+               deepmd_exception);
+  EXPECT_TRUE(energy.empty());
+  EXPECT_TRUE(force.empty());
+
+  deepmd::hpp::InputNlist list;
+  dp.compute(energy, force, virial, atom_energy, atom_virial, {}, {}, {}, 0,
+             list, 0);
+  EXPECT_EQ(energy, std::vector<double>{0});
+  EXPECT_EQ(virial, std::vector<double>(9, 0));
+  EXPECT_TRUE(force.empty());
+  EXPECT_TRUE(atom_energy.empty());
+  EXPECT_TRUE(atom_virial.empty());
+}
 
 template <class VALUETYPE>
 class TestInferDeepPotANFrames : public ::testing::Test {

@@ -8,6 +8,9 @@ import dpdata
 import numpy as np
 from packaging.version import parse as parse_version
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
 from deepmd.tf import (
     DeepPotential,
 )
@@ -32,9 +35,6 @@ from deepmd.tf.utils.data_system import (
 )
 from deepmd.tf.utils.sess import (
     run_sess,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
 )
 
 from .common import (
@@ -762,9 +762,9 @@ class TestPairwiseModel(tf.test.TestCase):
         }
         [e3, f3, v3] = sess.run([energy, force, virial], feed_dict=feed_dict_test)
 
-        np.testing.assert_allclose(e1 + e2, e3, 6)
-        np.testing.assert_allclose(f1 + f2, f3, 6)
-        np.testing.assert_allclose(v1 + v2, v3, 6)
+        np.testing.assert_almost_equal(e1 + e2, e3, default_places)
+        np.testing.assert_almost_equal(f1 + f2, f3, default_places)
+        np.testing.assert_almost_equal(v1 + v2, v3, default_places)
 
 
 def _init_models():

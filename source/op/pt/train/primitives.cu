@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-#include "../cuda_channels.cuh"
-#include "../cuda_reduction.cuh"
+#include "device/cuda_channels.cuh"
+#include "device/cuda_reduction.cuh"
 #include "program.cuh"
 
 namespace deepmd::training {
@@ -58,20 +58,12 @@ __global__ void pointwise(Field x, Field y, Field z, float factor) {
         x.add(a, adj * (1.f - t * t));
       } else {
         if constexpr (gated) {
-          if (x.exclusive) {
-            x.set_grad(b, adj * silu_s(u));
-          } else {
-            x.add(b, adj * silu_s(u));
-          }
+          x.contribute(b, adj * silu_s(u));
           adj *= x.get<S>(b);
         }
         S t = sigmoid_s(u);
         const S value = adj * t * (1.f + u * (1.f - t));
-        if (x.exclusive) {
-          x.set_grad(a, value);
-        } else {
-          x.add(a, value);
-        }
+        x.contribute(a, value);
       }
     } else {
       if constexpr (Function == Op::Add) {

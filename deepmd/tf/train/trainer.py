@@ -27,6 +27,10 @@ import deepmd.tf.op  # noqa: F401
 from deepmd.common import (
     symlink_prefix_files,
 )
+from deepmd.data.fields import (
+    DataRequirementItem,
+    require_scalar_find_flag,
+)
 from deepmd.dpmodel.train.entrypoint import (
     validate_training_backend,
 )
@@ -67,9 +71,6 @@ from deepmd.tf.utils.learning_rate import (
 )
 from deepmd.tf.utils.sess import (
     run_sess,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
 )
 from deepmd.utils.path import (
     DPPath,
@@ -716,8 +717,10 @@ class DPTrainer:
         for kk in batch.keys():
             if kk == "find_type" or kk == "type" or kk == "real_natoms_vec":
                 continue
-            if "find_" in kk:
-                feed_dict[self.place_holders[kk]] = batch[kk]
+            if kk.startswith("find_"):
+                feed_dict[self.place_holders[kk]] = require_scalar_find_flag(
+                    kk, batch[kk]
+                )
             else:
                 feed_dict[self.place_holders[kk]] = np.reshape(batch[kk], [-1])
         for ii in ["type"]:

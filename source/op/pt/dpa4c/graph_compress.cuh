@@ -24,7 +24,7 @@
 
 #include <cstdint>
 
-#include "../contact_clamp.cuh"
+#include "graph/contact_clamp.cuh"
 #include "graph_compress_launch.h"
 
 namespace deepmd_dpa4c {
@@ -404,7 +404,7 @@ __device__ __forceinline__ void accumulate_shfl_modes_with_derivative(
 }
 
 __device__ __forceinline__ float c3_envelope(float radius, float rcut) {
-  const float u = fminf(fmaxf(__fdividef(rcut - radius, rcut), 0.0f), 1.0f);
+  const float u = fminf(fmaxf(__fdiv_rn(rcut - radius, rcut), 0.0f), 1.0f);
   const float x = 1.0f - u;
   const float series =
       1.0f + x * (4.0f + x * (10.0f + x * (20.0f + 35.0f * x)));
@@ -417,15 +417,11 @@ __device__ __forceinline__ float c3_envelope_derivative(float radius,
   if (radius <= 0.0f || radius >= rcut) {
     return 0.0f;
   }
-  const float x = __fdividef(radius, rcut);
-  const float u = 1.0f - x;
-  const float x2 = x * x;
-  const float x3 = x2 * x;
-  const float series =
-      1.0f + 4.0f * x + 10.0f * x2 + 20.0f * x3 + 35.0f * x2 * x2;
-  const float derivative = 4.0f + 20.0f * x + 60.0f * x2 + 140.0f * x3;
-  const float u2 = u * u;
-  return __fdividef(-4.0f * u2 * u * series + u2 * u2 * derivative, rcut);
+  // Differentiating the cutoff polynomial cancels every power below
+  // x^4. The factored form retains the small slope at either endpoint.
+  const float u = __fdiv_rn(rcut - radius, rcut);
+  const float x2 = (1.0f - u) * (1.0f - u);
+  return __fdiv_rn(-280.0f * x2 * x2 * u * u * u, rcut);
 }
 
 // === Edge geometry and angular basis ===
@@ -454,17 +450,17 @@ struct EdgeGeometry {
 /// direction, the length that the radial table and the envelope read, and the
 /// slope of that length.
 template <bool Bridged>
-__device__ __forceinline__ EdgeGeometry load_geometry(const Arguments& args,
-                                                      long edge,
+__device__ __forceinline__ EdgeGeometry edge_geometry(const Arguments& args,
+                                                      float3 vector,
                                                       long source,
                                                       int source_type,
                                                       int center_type) {
   EdgeGeometry geometry;
   geometry.source = source;
   geometry.source_type = source_type;
-  const float x = args.edge_vec[edge * 3 + 0];
-  const float y = args.edge_vec[edge * 3 + 1];
-  const float z = args.edge_vec[edge * 3 + 2];
+  const float x = vector.x;
+  const float y = vector.y;
+  const float z = vector.z;
   geometry.squared_distance = x * x + y * y + z * z;
   const float square = geometry.squared_distance + args.eps * args.eps;
   geometry.inverse_radius = rsqrtf(square);
@@ -489,6 +485,22 @@ __device__ __forceinline__ EdgeGeometry load_geometry(const Arguments& args,
   }
   geometry.envelope = c3_envelope(geometry.seen, args.rcut);
   return geometry;
+}
+
+__device__ __forceinline__ float3 edge_vector(const Arguments& args,
+                                              long edge) {
+  const float* v = args.edge_vec + 3 * edge;
+  return make_float3(v[0], v[1], v[2]);
+}
+
+template <bool Bridged>
+__device__ __forceinline__ EdgeGeometry load_geometry(const Arguments& args,
+                                                      long edge,
+                                                      long source,
+                                                      int source_type,
+                                                      int center_type) {
+  return edge_geometry<Bridged>(args, edge_vector(args, edge), source,
+                                source_type, center_type);
 }
 
 // Closes the radial chain rule at the tail of the backward scan. The table

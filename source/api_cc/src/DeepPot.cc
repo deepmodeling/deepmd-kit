@@ -7,7 +7,6 @@
 #include "AtomMap.h"
 #include "BackendPlugin.h"
 #include "common.h"
-#include "device.h"
 
 using namespace deepmd;
 
@@ -51,11 +50,11 @@ void DeepPot::compute(ENERGYTYPE& dener,
                       const std::vector<VALUETYPE>& fparam_,
                       const std::vector<VALUETYPE>& aparam_,
                       const std::vector<double>& charge_spin) {
-  std::vector<ENERGYTYPE> dener_;
-  std::vector<VALUETYPE> datom_energy_, datom_virial_;
-  dp->computew(dener_, dforce_, dvirial, datom_energy_, datom_virial_, dcoord_,
-               datype_, dbox, fparam_, aparam_, charge_spin, false);
-  dener = dener_[0];
+  check_scalar_energy(dcoord_.size(), datype_.size(), dbox.size());
+  std::vector<ENERGYTYPE> energies;
+  compute(energies, dforce_, dvirial, dcoord_, datype_, dbox, fparam_, aparam_,
+          charge_spin);
+  dener = energies.front();
 }
 
 template <typename VALUETYPE>
@@ -126,12 +125,11 @@ void DeepPot::compute(ENERGYTYPE& dener,
                       const std::vector<VALUETYPE>& fparam_,
                       const std::vector<VALUETYPE>& aparam__,
                       const std::vector<double>& charge_spin) {
-  std::vector<ENERGYTYPE> dener_;
-  std::vector<VALUETYPE> datom_energy_, datom_virial_;
-  dp->computew(dener_, dforce_, dvirial, datom_energy_, datom_virial_, dcoord_,
-               datype_, dbox, nghost, lmp_list, ago, fparam_, aparam__,
-               charge_spin, false);
-  dener = dener_[0];
+  check_scalar_energy(dcoord_.size(), datype_.size(), dbox.size());
+  std::vector<ENERGYTYPE> energies;
+  compute(energies, dforce_, dvirial, dcoord_, datype_, dbox, nghost, lmp_list,
+          ago, fparam_, aparam__, charge_spin);
+  dener = energies.front();
 }
 
 template <typename VALUETYPE>
@@ -217,10 +215,11 @@ void DeepPot::compute(ENERGYTYPE& dener,
                       const std::vector<VALUETYPE>& fparam_,
                       const std::vector<VALUETYPE>& aparam_,
                       const std::vector<double>& charge_spin) {
-  std::vector<ENERGYTYPE> dener_;
-  dp->computew(dener_, dforce_, dvirial, datom_energy_, datom_virial_, dcoord_,
-               datype_, dbox, fparam_, aparam_, charge_spin, true);
-  dener = dener_[0];
+  check_scalar_energy(dcoord_.size(), datype_.size(), dbox.size());
+  std::vector<ENERGYTYPE> energies;
+  compute(energies, dforce_, dvirial, datom_energy_, datom_virial_, dcoord_,
+          datype_, dbox, fparam_, aparam_, charge_spin);
+  dener = energies.front();
 }
 template <typename VALUETYPE>
 void DeepPot::compute(std::vector<ENERGYTYPE>& dener,
@@ -301,11 +300,11 @@ void DeepPot::compute(ENERGYTYPE& dener,
                       const std::vector<VALUETYPE>& fparam_,
                       const std::vector<VALUETYPE>& aparam__,
                       const std::vector<double>& charge_spin) {
-  std::vector<ENERGYTYPE> dener_;
-  dp->computew(dener_, dforce_, dvirial, datom_energy_, datom_virial_, dcoord_,
-               datype_, dbox, nghost, lmp_list, ago, fparam_, aparam__,
-               charge_spin, true);
-  dener = dener_[0];
+  check_scalar_energy(dcoord_.size(), datype_.size(), dbox.size());
+  std::vector<ENERGYTYPE> energies;
+  compute(energies, dforce_, dvirial, datom_energy_, datom_virial_, dcoord_,
+          datype_, dbox, nghost, lmp_list, ago, fparam_, aparam__, charge_spin);
+  dener = energies.front();
 }
 template <typename VALUETYPE>
 void DeepPot::compute(std::vector<ENERGYTYPE>& dener,
@@ -399,12 +398,11 @@ void DeepPot::compute_mixed_type(ENERGYTYPE& dener,
                                  const std::vector<VALUETYPE>& fparam_,
                                  const std::vector<VALUETYPE>& aparam_,
                                  const std::vector<double>& charge_spin) {
-  std::vector<ENERGYTYPE> dener_;
-  std::vector<VALUETYPE> datom_energy_, datom_virial_;
-  dp->computew_mixed_type(dener_, dforce_, dvirial, datom_energy_,
-                          datom_virial_, nframes, dcoord_, datype_, dbox,
-                          fparam_, aparam_, charge_spin, false);
-  dener = dener_[0];
+  check_scalar_energy(dcoord_.size(), datype_.size(), dbox.size(), nframes);
+  std::vector<ENERGYTYPE> energies;
+  compute_mixed_type(energies, dforce_, dvirial, nframes, dcoord_, datype_,
+                     dbox, fparam_, aparam_, charge_spin);
+  dener = energies.front();
 }
 template <typename VALUETYPE>
 void DeepPot::compute_mixed_type(std::vector<ENERGYTYPE>& dener,
@@ -484,11 +482,12 @@ void DeepPot::compute_mixed_type(ENERGYTYPE& dener,
                                  const std::vector<VALUETYPE>& fparam_,
                                  const std::vector<VALUETYPE>& aparam_,
                                  const std::vector<double>& charge_spin) {
-  std::vector<ENERGYTYPE> dener_;
-  dp->computew_mixed_type(dener_, dforce_, dvirial, datom_energy_,
-                          datom_virial_, nframes, dcoord_, datype_, dbox,
-                          fparam_, aparam_, charge_spin, true);
-  dener = dener_[0];
+  check_scalar_energy(dcoord_.size(), datype_.size(), dbox.size(), nframes);
+  std::vector<ENERGYTYPE> energies;
+  compute_mixed_type(energies, dforce_, dvirial, datom_energy_, datom_virial_,
+                     nframes, dcoord_, datype_, dbox, fparam_, aparam_,
+                     charge_spin);
+  dener = energies.front();
 }
 template <typename VALUETYPE>
 void DeepPot::compute_mixed_type(std::vector<ENERGYTYPE>& dener,

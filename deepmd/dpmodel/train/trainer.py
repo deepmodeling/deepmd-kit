@@ -44,6 +44,9 @@ from typing import (
 
 import numpy as np
 
+from deepmd.data.progress import (
+    preserve_training_data_progress,
+)
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
@@ -51,15 +54,19 @@ from deepmd.loggers.training import (
     format_training_message,
     format_training_message_per_task,
 )
+from deepmd.utils import random as dp_random
 
+from .metrics import (
+    TrainingMetricAccumulator,
+)
 from .timing import (
     DisplayInterval,
     TrainingTimer,
 )
 
 if TYPE_CHECKING:
-    from .metrics import (
-        TrainingMetricAccumulator,
+    from deepmd.dpmodel.loss.loss import (
+        Loss,
     )
 
 DEFAULT_TASK_KEY = "Default"
@@ -180,6 +187,7 @@ class TrainerConfig:
     display_in_training: bool = True
     timing_in_training: bool = True
     restart_training: bool = False
+    disp_avg: bool = False
 
     @classmethod
     def from_training_params(
@@ -200,6 +208,7 @@ class TrainerConfig:
             start_step=int(start_step),
             disp_file=str(training_params.get("disp_file", "lcurve.out")),
             disp_freq=int(training_params.get("disp_freq", 1000)),
+            disp_avg=bool(training_params.get("disp_avg", False)),
             save_ckpt=str(training_params.get("save_ckpt", "model.ckpt")),
             save_freq=int(training_params.get("save_freq", 1000)),
             max_ckpt_keep=int(training_params.get("max_ckpt_keep", 5)),
@@ -295,6 +304,20 @@ class TrainingTaskCollection:
         """Whether more than one task is present."""
         return len(self._tasks) > 1
 
+    @property
+    def shared_training_data(self) -> dict[str, Any]:
+        """Training cursors also used as validation sources by any task."""
+        validation = {
+            id(task.validation_data)
+            for task in self
+            if task.validation_data is not None
+        }
+        return {
+            task.key: task.training_data
+            for task in self
+            if id(task.training_data) in validation
+        }
+
     def __len__(self) -> int:
         return len(self._tasks)
 
@@ -312,10 +335,8 @@ class TrainingTaskCollection:
         """Select a task according to the configured probabilities."""
         if len(self._keys) == 1:
             return self._tasks[self._keys[0]]
-        chooser = choice or np.random.choice
-        index = int(
-            chooser(np.arange(len(self._keys), dtype=np.int_), p=self._probabilities)
-        )
+        chooser = choice or dp_random.choice
+        index = int(chooser(len(self._keys), p=self._probabilities))
         return self._tasks[self._keys[index]]
 
     def _normalize_probabilities(
@@ -350,18 +371,26 @@ class TrainingTaskCollection:
 
 @dataclass
 class TrainStepResult:
-    """Backend payload returned from one optimizer step.
+    """Outcome of one training batch.
 
-    Averaged display consumes ``train_results`` as detached scalar metrics.
-    These may remain backend arrays until they are converted for display.
-    A rejected update consumes its batch but contributes no training metrics.
+    The zero-based step counts consumed batches. A rejected update advances
+    this clock but contributes no training metrics. The detached scalar
+    ``train_results`` describe the forward pass before the parameter update.
+    Interval averaging uses ``labels`` for per-metric availability. Neither
+    requires a host read until display.
     """
 
     task_key: str
     step: int
-    payload: Any = None
     train_results: Mapping[str, Any] | None = None
     step_applied: bool = True
+    labels: Mapping[str, Any] | None = None
+
+    def display_metrics(self) -> Mapping[str, Any]:
+        """Return detached metrics when the current batch needs reporting."""
+        if self.train_results is None:
+            raise RuntimeError("train_step did not return the metrics for display.")
+        return self.train_results
 
 
 class LearningCurveWriter:
@@ -583,24 +612,31 @@ class LearningCurveWriter:
 class AbstractTrainer(ABC):
     """Backend-independent trainer driver.
 
-    Backend trainers implement one optimizer step, metric evaluation, learning
-    rate lookup, and checkpoint persistence.  This base class handles the
-    common training loop around those hooks. Backends opt into interval
-    averaging by supplying a ``metric_accumulator`` and detached
-    ``TrainStepResult.train_results``; display then uses those values instead
-    of calling ``evaluate_training``.
+    Backend trainers supply the task losses, one optimizer step, validation,
+    learning rate lookup, and checkpoint persistence. Display observes training
+    through the step result and evaluates validation on the resulting model.
     """
+
+    losses: Mapping[str, Loss]
 
     def __init__(
         self,
         trainer_config: TrainerConfig,
         *,
         rank_context: RankContext | None = None,
-        metric_accumulator: TrainingMetricAccumulator | None = None,
     ) -> None:
         self.trainer_config = trainer_config
         self.rank_context = rank_context or RankContext()
-        self.metric_accumulator = metric_accumulator
+        self.metric_accumulator: TrainingMetricAccumulator | None = None
+        if (
+            self.rank_context.is_chief
+            and trainer_config.display_in_training
+            and trainer_config.disp_avg
+        ):
+            self.metric_accumulator = TrainingMetricAccumulator(
+                {key: loss.training_metric_names for key, loss in self.losses.items()},
+                {key: loss.metric_labels for key, loss in self.losses.items()},
+            )
         self.lcurve_writer = LearningCurveWriter()
 
     def run(self, tasks: TrainingTaskCollection) -> None:
@@ -609,7 +645,7 @@ class AbstractTrainer(ABC):
             tasks.keys,
             symm_virial_tasks=[
                 key
-                for key, loss in getattr(self, "losses", {}).items()
+                for key, loss in self.losses.items()
                 if getattr(loss, "symm_virial", False)
             ],
         )
@@ -637,11 +673,11 @@ class AbstractTrainer(ABC):
                 task = self.select_task(tasks)
                 step_result = self.train_step(task, step)
                 if step_result.step_applied and self.metric_accumulator is not None:
-                    if step_result.train_results is None:
-                        raise RuntimeError(
-                            "Averaged display requires train_step to return metrics."
-                        )
-                    self.metric_accumulator.add(task.key, step_result.train_results)
+                    self.metric_accumulator.add(
+                        task.key,
+                        step_result.display_metrics(),
+                        labels=step_result.labels,
+                    )
                 display_step = step + 1
 
                 if self._should_display(display_step):
@@ -662,6 +698,8 @@ class AbstractTrainer(ABC):
                     if self.metric_accumulator is not None:
                         self.metric_accumulator.reset()
 
+                # Release batch storage before validation or the next forward.
+                del step_result
                 self.run_full_validation(
                     step=step,
                     display_step=display_step,
@@ -714,13 +752,14 @@ class AbstractTrainer(ABC):
         train, valid = self.collect_display_results(
             tasks, active_task=task, step=step, step_result=result
         )
-        unsampled = []
         if self.metric_accumulator is not None:
             unsampled = [
                 key for key in tasks.keys if not self.metric_accumulator.count(key)
             ]
-        elif not result.step_applied:
-            unsampled = [task.key]
+        else:
+            unsampled = [
+                key for key in tasks.keys if key != task.key or not result.step_applied
+            ]
         lr = self.learning_rate(step)
         self.lcurve_writer.log_results(
             step=display_step,
@@ -751,6 +790,18 @@ class AbstractTrainer(ABC):
     def on_iteration_end(self) -> None:
         """Finish the iteration after periodic validation and checkpointing."""
 
+    def _training_metrics(
+        self, task_key: str, current: TrainStepResult | None
+    ) -> LossResults:
+        """Keep the same columns for every task, including unsampled ones."""
+        if self.metric_accumulator is not None:
+            return self.metric_accumulator.average(task_key)
+        names = self.losses[task_key].training_metric_names
+        if current is None or not current.step_applied:
+            return dict.fromkeys(names, float("nan"))
+        metrics = current.display_metrics()
+        return {name: float(metrics.get(name, float("nan"))) for name in names}
+
     def collect_display_results(
         self,
         tasks: TrainingTaskCollection,
@@ -759,24 +810,19 @@ class AbstractTrainer(ABC):
         step: int,
         step_result: TrainStepResult,
     ) -> tuple[DisplayResults, DisplayResults | None]:
-        """Collect training and validation results for display."""
+        """Read training metrics without advancing another task's batch stream.
+
+        Validation advances its own cursors. If a caller shares a source
+        between training and validation, validation reads are speculative
+        on that source. Random draws never alter the next training choice.
+        """
         train_results: TaskResults = {}
         valid_results: TaskResults = {}
-        for task in tasks:
-            task_step_result = step_result if task.key == active_task.key else None
-            if self.metric_accumulator is not None:
-                metrics = self.metric_accumulator.average(task.key)
-            else:
-                metrics = self.evaluate_training(task, step, task_step_result)
-                if task_step_result is not None and not task_step_result.step_applied:
-                    # Unsampled columns keep the learning-curve schema stable.
-                    metrics = dict.fromkeys(metrics, float("nan"))
-            train_results[task.key] = metrics
-            valid_results[task.key] = self.evaluate_validation(
-                task,
-                step,
-                task_step_result,
-            )
+        with preserve_training_data_progress(tasks.shared_training_data):
+            for task in tasks:
+                current = step_result if task.key == active_task.key else None
+                train_results[task.key] = self._training_metrics(task.key, current)
+                valid_results[task.key] = self.evaluate_validation(task, step, current)
         if not tasks.is_multitask:
             return train_results[active_task.key], valid_results[active_task.key]
         return train_results, valid_results
@@ -813,15 +859,6 @@ class AbstractTrainer(ABC):
     @abstractmethod
     def train_step(self, task: TrainingTask, step: int) -> TrainStepResult:
         """Run one backend-specific optimizer step."""
-
-    @abstractmethod
-    def evaluate_training(
-        self,
-        task: TrainingTask,
-        step: int,
-        step_result: TrainStepResult | None,
-    ) -> LossResults:
-        """Evaluate training metrics for one task."""
 
     def evaluate_validation(
         self,

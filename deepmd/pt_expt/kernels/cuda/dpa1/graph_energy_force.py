@@ -2,7 +2,7 @@
 """Bindings for the end-to-end DPA1 graph-lower energy-force operator.
 
 The CUDA operator ``deepmd::dpa1_graph_energy_force`` (see
-``source/op/pt/dpa1_graph_energy_force.cu``) fuses the whole DPA1 (``se_atten``,
+``source/op/pt/dpa1/graph_energy_force.cu``) fuses the whole DPA1 (``se_atten``,
 attention-free) energy path -- descriptor, energy fitting, and the analytic
 force / virial assembly -- into one graph node. It drives the descriptor and
 fitting mega kernels and their backwards directly, computing the force from the
@@ -213,15 +213,9 @@ def _cpu(
         bias_atom_e,
         fit_act,
     )
-    owned = ownership[:, None].to(atom_e_raw.dtype)
-    energy_seed = owned
-    atom_e = atom_e_raw * owned
-    nf = n_node.shape[0]
-    frame_id = torch.repeat_interleave(
-        torch.arange(nf, dtype=torch.long, device=n_node.device), n_node
-    )
-    energy = torch.zeros(nf, 1, dtype=atom_e.dtype, device=atom_e.device)
-    energy = energy.index_add(0, frame_id, atom_e)
+    energy_seed = ownership[:, None].to(atom_e_raw.dtype)
+    atom_e = atom_e_raw * energy_seed
+    energy = torch.ops.deepmd.frame_scalar_sum(atom_e, n_node)
     d_grrg = torch.ops.deepmd.graph_fitting_backward(
         energy_seed, fit_saved, fit_ws, fit_bs, fit_resnets, w_head, fit_act
     )

@@ -28,14 +28,13 @@
 #include <c10/util/Exception.h>
 
 #include <cstdint>
-#include <map>
-#include <mutex>
 #include <type_traits>
 #include <utility>
 
-#include "../simt_gemm.cuh"
 #include "block_launch.h"
+#include "device/simt_gemm.cuh"
 #include "graph_compress.cuh"
+#include "scan_schedule.cuh"
 
 namespace deepmd_dpa4c {
 
@@ -272,19 +271,21 @@ __device__ __forceinline__ void load_floats(const float* source,
 template <int Count>
 __device__ __forceinline__ void load_floats_cached(const float* source,
                                                    float (&target)[Count]) {
-  if constexpr (Count % 4 == 0) {
+  if constexpr (Count % 2 == 0) {
 #pragma unroll
-    for (int i = 0; i < Count; i += 4) {
+    for (int i = 0; i + 4 <= Count; i += 4) {
       const float4 value = __ldg(reinterpret_cast<const float4*>(source + i));
       target[i] = value.x;
       target[i + 1] = value.y;
       target[i + 2] = value.z;
       target[i + 3] = value.w;
     }
-  } else if constexpr (Count == 2) {
-    const float2 value = __ldg(reinterpret_cast<const float2*>(source));
-    target[0] = value.x;
-    target[1] = value.y;
+    if constexpr (Count % 4 == 2) {
+      const float2 value =
+          __ldg(reinterpret_cast<const float2*>(source + Count - 2));
+      target[Count - 2] = value.x;
+      target[Count - 1] = value.y;
+    }
   } else {
 #pragma unroll
     for (int i = 0; i < Count; ++i) {
@@ -305,18 +306,6 @@ __device__ __forceinline__ void copy_async16(float* dst, const float* src) {
                "l"(src));
 #else
   *reinterpret_cast<float4*>(dst) = __ldg(reinterpret_cast<const float4*>(src));
-#endif
-}
-
-/// Copy 4 bytes from global into shared memory, asynchronously in an image
-/// compiled for compute capability 8.0 or later, as copy_async16 does.
-__device__ __forceinline__ void copy_async4(float* dst, const float* src) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  const unsigned address = static_cast<unsigned>(__cvta_generic_to_shared(dst));
-  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(address),
-               "l"(src));
-#else
-  *dst = __ldg(src);
 #endif
 }
 
@@ -1645,11 +1634,9 @@ __device__ __forceinline__ FirstBlockEnvelope first_block_envelope(
 /// destination. The node row of an edge is, in the forward, the keys of its
 /// source and, in the backward, the destination cotangents of the transport
 /// and of the denominators of the entry's node, which ``gathered``
-/// (count, Edges + 1) receives value-major. One lane per edge evaluates its
-/// geometry and requests the node row of the edge with copies of one word as
-/// soon as it reads the entry, so that the row lands while the lane evaluates
-/// the geometry; then every lane forms the fields. The panel holds the edges
-/// of the rows of ``scan`` from position ``panel_begin`` on.
+/// (count, Edges + 1) receives value-major. Each lane reads one node row in
+/// aligned vectors and transposes it into shared memory. The panel holds
+/// the edges of the rows of ``scan`` from position ``panel_begin`` on.
 template <class L, typename index_t>
 __device__ __forceinline__ void load_panel_edges(
     const BlockArguments& block,
@@ -1688,9 +1675,11 @@ __device__ __forceinline__ void load_panel_edges(
           Reverse ? block.cotangents + entry * block.cotangent_stride +
                         B::CotangentTransport
                   : block.sources + source * block.source_stride;
+      float values[Gathered];
+      load_floats_cached<Gathered>(node_row, values);
 #pragma unroll
       for (int q = 0; q < Gathered; ++q) {
-        copy_async4(gathered + q * GatherStride + e, node_row + q);
+        gathered[q * GatherStride + e] = values[q];
       }
       if constexpr (Reverse) {
         edges.node[e] = entry;
@@ -1766,8 +1755,6 @@ __device__ __forceinline__ void load_panel_edges(
       edges.basis[index][e] = basis[index];
     }
   }
-  copy_async_commit();
-  copy_async_wait_all();
   __syncthreads();
   find_panel_rows<L::Edges>(edges.row, edges.rows);
 
@@ -1963,7 +1950,9 @@ __device__ __forceinline__ void load_source_terms(
 /// transport weight of every edge, a sum over its channels, is summed over
 /// the channel tiles of the warp into the partial sum of its channel group,
 /// ``(ChannelGroups, Heads, Edges)``, which close_channel_groups completes.
-template <class L>
+/// With four edges per tile the staged-field layout buffers a column of
+/// saturated values per channel for one aligned store to the operand.
+template <class L, bool Vectorize>
 __device__ __forceinline__ void panel_amplitudes(float knee,
                                                  const float* edge_record,
                                                  int e0,
@@ -1974,6 +1963,7 @@ __device__ __forceinline__ void panel_amplitudes(float knee,
                                                  float* tau_partial) {
   using B = typename L::B;
   load_tile<L>(operand, e0, c0, phi);
+  float columns[L::TC][L::TE];
 #pragma unroll
   for (int i = 0; i < L::TE; ++i) {
     float tau[B::Heads] = {};
@@ -1981,7 +1971,11 @@ __device__ __forceinline__ void panel_amplitudes(float knee,
     for (int j = 0; j < L::TC; ++j) {
       const int c = c0 + j;
       const float saturated = soft_saturate(phi[i][j], knee);
-      operand[(B::Fields + c) * L::Stride + e0 + i] = saturated;
+      if constexpr (Vectorize) {
+        columns[j][i] = saturated;
+      } else {
+        operand[(B::Fields + c) * L::Stride + e0 + i] = saturated;
+      }
 #pragma unroll
       for (int h = 0; h < B::Heads; ++h) {
         tau[h] = fmaf(saturated,
@@ -1997,28 +1991,90 @@ __device__ __forceinline__ void panel_amplitudes(float knee,
       }
     }
   }
-}
-
-/// Stage both edge maps of a block record in shared memory: [W_F; W_phi] and
-/// [G; W_O], each (Operand, Channels) and contiguous in the edge section.
-template <class B>
-__device__ __forceinline__ void stage_edge_maps(const float* edge_record,
-                                                float* hidden,
-                                                float* logit) {
-  constexpr int Floats = B::Operand * B::P::C0;
-  for (int index = threadIdx.x * 4; index < Floats;
-       index += kBlockThreads * 4) {
-    *reinterpret_cast<float4*>(hidden + index) = __ldg(
-        reinterpret_cast<const float4*>(edge_record + B::EdgeField + index));
-    *reinterpret_cast<float4*>(logit + index) = __ldg(
-        reinterpret_cast<const float4*>(edge_record + B::EdgeGain + index));
+  if constexpr (Vectorize) {
+    static_assert(L::TE == 4);
+#pragma unroll
+    for (int j = 0; j < L::TC; ++j) {
+      const float* v = columns[j];
+      float* row = operand + (B::Fields + c0 + j) * L::Stride + e0;
+      *reinterpret_cast<float4*>(row) = make_float4(v[0], v[1], v[2], v[3]);
+    }
   }
 }
 
+/// Which rows of the two edge maps stay in shared memory across panels.
+enum class MapStorage { Streamed, Fields, Resident };
+
+/// Both maps [W_F; W_phi] and [G; W_O] contract in ascending input order.
+/// Staging just W_F and G leaves square maps of complete chunks to stream
+/// and keeps the field rows available for their cotangents in the backward.
+template <class L, MapStorage Storage>
+struct EdgeMaps {
+  using B = typename L::B;
+  static constexpr int Channels = L::Channels;
+  static constexpr bool Resident = Storage == MapStorage::Resident;
+  static constexpr bool Split = Storage == MapStorage::Fields;
+  static constexpr bool SharedFields = Resident || Split;
+  static constexpr int Prefix = Split ? B::Fields : 0;
+  static constexpr int Depth = B::Operand - Prefix;
+  static constexpr int NextBuffer = weight_chunks<Depth, Channels>() % 2;
+
+  float* const stage;
+  const float* field;
+  const float* gain;
+  const float* hidden;
+  const float* logit;
+
+  __device__ __forceinline__ EdgeMaps(const float* record, float* weights)
+      : stage(weights),
+        field(record + B::EdgeField),
+        gain(record + B::EdgeGain) {
+    if constexpr (SharedFields) {
+      constexpr int Floats = (Resident ? B::Operand : B::Fields) * Channels;
+      float* target = weights;
+      if constexpr (Split) {
+        __shared__ __align__(16) float prefixes[2 * Floats];
+        target = prefixes;
+      }
+      for (int index = threadIdx.x * 4; index < Floats;
+           index += kBlockThreads * 4) {
+        *reinterpret_cast<float4*>(target + index) =
+            __ldg(reinterpret_cast<const float4*>(field + index));
+        *reinterpret_cast<float4*>(target + Floats + index) =
+            __ldg(reinterpret_cast<const float4*>(gain + index));
+      }
+      field = target;
+      gain = target + Floats;
+    }
+    hidden = Split ? record + B::EdgeAmplitude : field;
+    logit = Split ? record + B::EdgeOutput : gain;
+  }
+
+  /// The hidden product starts at buffer zero and passes the next free
+  /// buffer to the logit. The two products stream the same number of chunks,
+  /// so the next panel always starts at buffer zero.
+  template <bool Hidden>
+  __device__ __forceinline__ void product(const float* operand,
+                                          int e0,
+                                          int c0,
+                                          float (&acc)[L::TE][L::TC],
+                                          bool filled,
+                                          const float* next = nullptr) const {
+    if constexpr (Split) {
+      panel_product<Prefix, L::Stride, Channels, L::TE, L::TC, true>(
+          operand, Hidden ? field : gain, nullptr, e0, c0, acc);
+    }
+    panel_product<Depth, L::Stride, Channels, L::TE, L::TC, Resident,
+                  Hidden ? 0 : NextBuffer>(operand + Prefix * L::Stride,
+                                           Hidden ? hidden : logit, stage, e0,
+                                           c0, acc, filled, next);
+  }
+};
+
 /// Shared memory of the forward scan: the per-edge state, the operand, the
 /// partial transport weights of the channel groups and the row sums, then
-/// both edge maps when ``Resident`` and the stage of the streamed weights
-/// otherwise.
+/// both edge maps when resident and the stage of the streamed weights
+/// otherwise. Separately staged field rows use static shared memory.
 template <class L, bool Resident>
 constexpr size_t block_forward_shared_bytes() {
   using B = typename L::B;
@@ -2033,18 +2089,19 @@ constexpr size_t block_forward_shared_bytes() {
 /// The edge scan of a further block over a block of destination rows: the
 /// moments of the first block corrected by the edges inside the cutoff of the
 /// block, the transported keys, and their denominators, in the state layout
-/// of the first block. Its products read the edge maps from shared memory when
-/// ``Resident`` and stream them otherwise, in the same order.
+/// of the first block. The products read resident rows from shared memory
+/// and stream the remaining rows in the same order.
 template <int Channels,
           int Lmax,
           bool HasModes,
           typename index_t,
-          bool Resident>
+          MapStorage Storage>
 __global__ __launch_bounds__(
     kBlockThreads,
     BlockPanel<Channels, Lmax, false>::
         MinBlocks) void block_forward_kernel(BlockArguments block) {
   using L = PanelLayout<Channels, Lmax, HasModes, false>;
+  using Maps = EdgeMaps<L, Storage>;
   using B = typename L::B;
   using R = RadialPanel<L>;
   constexpr int TE = L::TE;
@@ -2079,14 +2136,8 @@ __global__ __launch_bounds__(
   float* tau_partial = operand + B::Operand * Stride;
   auto* sums = reinterpret_cast<float (*)[Sums]>(
       tau_partial + L::ChannelGroups * B::Heads * L::Edges);
-  const float* hidden_map = edge_record + B::EdgeField;
-  const float* logit_map = edge_record + B::EdgeGain;
   float* const weights = reinterpret_cast<float*>(sums) + kBlockRows * Sums;
-  if constexpr (Resident) {
-    stage_edge_maps<B>(edge_record, weights, weights + B::Operand * Channels);
-    hidden_map = weights;
-    logit_map = weights + B::Operand * Channels;
-  }
+  const Maps maps(edge_record, weights);
   for (int index = threadIdx.x; index < kBlockRows * Sums;
        index += kBlockThreads) {
     sums[index / Sums][index % Sums] = 0.0f;
@@ -2104,8 +2155,8 @@ __global__ __launch_bounds__(
     panel_radial<L>(block, edges, operand, no_slope);
     __syncthreads();
     float phi[TE][TC];
-    panel_amplitudes<L>(amplitude_knee, edge_record, e0, c0, phi, operand, tile,
-                        tau_partial);
+    panel_amplitudes<L, Maps::Split>(amplitude_knee, edge_record, e0, c0, phi,
+                                     operand, tile, tau_partial);
     __syncthreads();
     close_channel_groups<L>(tau_partial, edges.tau[0], B::Heads);
 
@@ -2113,8 +2164,7 @@ __global__ __launch_bounds__(
     float terms[TE][TC];
     load_source_terms<L>(block, edges, B::SourceHidden, e0, c0, terms);
     float acc[TE][TC] = {};
-    panel_product<B::Operand, Stride, Channels, TE, TC, Resident>(
-        operand, hidden_map, weights, e0, c0, acc, panel != 0, logit_map);
+    maps.template product<true>(operand, e0, c0, acc, panel != 0, maps.logit);
     __syncthreads();
 #pragma unroll
     for (int i = 0; i < TE; ++i) {
@@ -2135,10 +2185,9 @@ __global__ __launch_bounds__(
         acc[i][j] = 0.0f;
       }
     }
-    panel_product<B::Operand, Stride, Channels, TE, TC, Resident,
-                  weight_chunks<B::Operand, Channels>() % 2>(
-        operand, logit_map, weights, e0, c0, acc, true,
-        panel + L::Edges < edge_end ? hidden_map : nullptr);
+    maps.template product<false>(
+        operand, e0, c0, acc, true,
+        panel + L::Edges < edge_end ? maps.hidden : nullptr);
 #pragma unroll
     for (int i = 0; i < TE; ++i) {
 #pragma unroll
@@ -2284,7 +2333,7 @@ struct BackwardPanel {
 /// then the partial sums of the channel groups and both edge maps with the
 /// transposes of their square parts when ``Resident``, and otherwise the
 /// stage of the streamed weights, which holds the partial sums between the
-/// products.
+/// products. Separately staged field rows use static shared memory.
 template <class L, bool Resident>
 constexpr size_t block_backward_shared_bytes() {
   using B = typename L::B;
@@ -2301,19 +2350,69 @@ constexpr size_t block_backward_shared_bytes() {
                    : (Stage > A::PartialFloats ? Stage : A::PartialFloats)));
 }
 
+/// The cotangent of a correction is its scalar moment cotangent plus
+/// the angular terms in increasing degree, each with a second envelope.
+/// Channels of one component are contiguous. A tile lies inside or outside
+/// every degree of width greater than one, so it loads one vector per
+/// component. The caller supplies a zero tile for an inactive edge.
+template <class L>
+__device__ __forceinline__ void delta_cotangent(const BlockArguments& block,
+                                                const PanelEdges<L>& edges,
+                                                int e,
+                                                int first,
+                                                float (&d_delta)[L::TC]) {
+  using B = typename L::B;
+  constexpr int TC = L::TC;
+  const bool active = edges.row[e] >= 0;
+  const float* cotangent =
+      block.cotangents + (active ? edges.node[e] : 0) * block.cotangent_stride;
+  const float envelope = edges.envelope[e];
+  if (active) {
+    load_floats_cached<TC>(cotangent + first, d_delta);
+#pragma unroll
+    for (int degree = 1; degree <= L::Lmax; ++degree) {
+      const int width = B::width_of(degree);
+      if (first < width) {
+        float angular[TC] = {};
+        for (int m = 0; m < 2 * degree + 1; ++m) {
+          const float* moment =
+              cotangent + moment_coordinate<B>(degree, m, first);
+          float values[TC] = {};
+          if (width == 1) {
+            values[0] = __ldg(moment);
+          } else {
+            load_floats_cached<TC>(moment, values);
+          }
+          const float harmonic = edges.basis[degree * degree + m][e];
+#pragma unroll
+          for (int j = 0; j < TC; ++j) {
+            angular[j] = fmaf(values[j], harmonic, angular[j]);
+          }
+        }
+#pragma unroll
+        for (int j = 0; j < TC; ++j) {
+          if (first + j < width) {
+            d_delta[j] = fmaf(envelope, angular[j], d_delta[j]);
+          }
+        }
+      }
+    }
+  }
+}
+
 /// The backward of a further block over a block of source rows: every entry
 /// of a row is read as the edge the row emits, the forward of the edge is
 /// recomputed from the source features of the row, and its cotangents follow
 /// from the destination cotangents of the entry's node. The row accumulates
 /// the cotangent of its source features and its share of the force and the
 /// virial; the destination share of the force lands in fixed point. Its
-/// products read the edge maps and their transposes from shared memory when
-/// ``Resident`` and stream them otherwise, in the same order.
+/// products read the resident rows from shared memory and stream the
+/// remaining rows in the same order.
 template <int Channels,
           int Lmax,
           bool HasModes,
           typename index_t,
-          bool Resident>
+          MapStorage Storage>
 __global__ __launch_bounds__(
     kBlockThreads,
     BlockPanel<Channels, Lmax, true>::
@@ -2323,6 +2422,8 @@ __global__ __launch_bounds__(
   using B = typename L::B;
   using A = BackwardPanel<L>;
   using R = RadialPanel<L>;
+  using Maps = EdgeMaps<L, Storage>;
+  constexpr bool Resident = Maps::Resident;
   constexpr int TE = L::TE;
   constexpr int TC = L::TC;
   constexpr int Stride = L::Stride;
@@ -2368,8 +2469,6 @@ __global__ __launch_bounds__(
   // The keys of the rows, the sources of every edge of the backward.
   auto* row_keys = reinterpret_cast<float (*)[B::KeyWidth]>(panel + A::Floats);
   auto* sums = reinterpret_cast<float (*)[Sums]>(row_keys + kBlockRows);
-  const float* hidden_map = edge_record + B::EdgeField;
-  const float* logit_map = edge_record + B::EdgeGain;
   const float* hidden_map_t = edge_record + B::EdgeAmplitudeT;
   const float* logit_map_t = edge_record + B::EdgeOutputT;
   // The partial sums of the channel groups, reused for every per-head sum
@@ -2387,10 +2486,9 @@ __global__ __launch_bounds__(
       __syncthreads();
     }
   };
+  const Maps maps(edge_record, weights);
   if constexpr (Resident) {
-    float* staged = weights;
-    float* staged_t = staged + 2 * B::Operand * Channels;
-    stage_edge_maps<B>(edge_record, staged, staged + B::Operand * Channels);
+    float* staged_t = weights + 2 * B::Operand * Channels;
     for (int index = threadIdx.x * 4; index < Channels * Channels;
          index += kBlockThreads * 4) {
       *reinterpret_cast<float4*>(staged_t + index) =
@@ -2400,8 +2498,6 @@ __global__ __launch_bounds__(
           __ldg(reinterpret_cast<const float4*>(edge_record + B::EdgeOutputT +
                                                 index));
     }
-    hidden_map = staged;
-    logit_map = staged + B::Operand * Channels;
     hidden_map_t = staged_t;
     logit_map_t = staged_t + Channels * Channels;
   }
@@ -2421,7 +2517,11 @@ __global__ __launch_bounds__(
             .sources[(args.node_begin + scan.row[r]) * block.source_stride + q];
   }
 
-  for (long panel_begin = 0; panel_begin < edge_end; panel_begin += Edges) {
+  // The split layout reloads the bound from shared memory to release
+  // the two registers of the 64-bit edge count during the products.
+  for (long panel_begin = 0;
+       panel_begin < (Maps::Split ? scan.edges() : edge_end);
+       panel_begin += Edges) {
     __syncthreads();
     // The destination cotangents of the transport and of the denominators of
     // every edge arrive with its geometry.
@@ -2439,12 +2539,29 @@ __global__ __launch_bounds__(
       }
       product[h][e] = value;
     }
+    // The low channels require additional moment gathers. Distribute
+    // these over the edges before the products, while the correction
+    // amplitudes have no live values. Each tile reads its own cotangent
+    // before replacing it with the amplitude for the basis gradient.
+    if constexpr (Maps::Split) {
+      for (int index = threadIdx.x; index < P::C1 / TC * Edges;
+           index += kBlockThreads) {
+        const int e = index % Edges;
+        const int c = index / Edges * TC;
+        float values[TC] = {};
+        delta_cotangent<L>(block, edges, e, c, values);
+#pragma unroll
+        for (int j = 0; j < TC; ++j) {
+          delta_low[c + j][e] = values[j];
+        }
+      }
+    }
     float slope[R::Items];
     panel_radial<L>(block, edges, operand, slope);
     __syncthreads();
     float phi[TE][TC];
-    panel_amplitudes<L>(amplitude_knee, edge_record, e0, c0, phi, operand, tile,
-                        group_partial);
+    panel_amplitudes<L, Maps::Split>(amplitude_knee, edge_record, e0, c0, phi,
+                                     operand, tile, group_partial);
     __syncthreads();
     close_channel_groups<L>(group_partial, edges.tau[0], B::Heads);
     release_stage();
@@ -2455,8 +2572,7 @@ __global__ __launch_bounds__(
     load_source_terms<L>(block, edges, B::SourceHidden, e0, c0, terms);
     float acc[TE][TC] = {};
     float activation_slope[TE][TC];
-    panel_product<B::Operand, Stride, Channels, TE, TC, Resident>(
-        operand, hidden_map, weights, e0, c0, acc, false, logit_map);
+    maps.template product<true>(operand, e0, c0, acc, false, maps.logit);
     __syncthreads();
 #pragma unroll
     for (int i = 0; i < TE; ++i) {
@@ -2476,9 +2592,7 @@ __global__ __launch_bounds__(
         acc[i][j] = 0.0f;
       }
     }
-    panel_product<B::Operand, Stride, Channels, TE, TC, Resident,
-                  weight_chunks<B::Operand, Channels>() % 2>(
-        operand, logit_map, weights, e0, c0, acc, true);
+    maps.template product<false>(operand, e0, c0, acc, true);
 #pragma unroll
     for (int i = 0; i < TE; ++i) {
 #pragma unroll
@@ -2494,46 +2608,22 @@ __global__ __launch_bounds__(
     for (int i = 0; i < TE; ++i) {
       const int e = e0 + i;
       const bool active = edges.row[e] >= 0;
-      const float* cotangent = block.cotangents + (active ? edges.node[e] : 0) *
-                                                      block.cotangent_stride;
       const float envelope = edges.envelope[e];
       const float block_envelope = edges.block_envelope[e];
-      // dE/d(delta_c) of the channels of the tile: the scalar moment and
-      // every angular moment that carries the channel, each with its harmonic
-      // and second envelope. The channels of a component are contiguous and a
-      // tile lies inside or outside a degree of two or more channels, so the
-      // tile loads as one vector per component.
       float d_delta[TC] = {};
-      if (active) {
-        load_floats_cached<TC>(cotangent + c0, d_delta);
+      if constexpr (Maps::Split) {
+        if (c0 < P::C1) {
 #pragma unroll
-        for (int degree = 1; degree <= Lmax; ++degree) {
-          const int width = B::width_of(degree);
-          if (c0 < width) {
-            float angular[TC] = {};
-            for (int m = 0; m < 2 * degree + 1; ++m) {
-              const float* moment =
-                  cotangent + moment_coordinate<B>(degree, m, c0);
-              float values[TC] = {};
-              if (width == 1) {
-                values[0] = __ldg(moment);
-              } else {
-                load_floats_cached<TC>(moment, values);
-              }
-              const float harmonic = edges.basis[degree * degree + m][e];
-#pragma unroll
-              for (int j = 0; j < TC; ++j) {
-                angular[j] = fmaf(values[j], harmonic, angular[j]);
-              }
-            }
-#pragma unroll
-            for (int j = 0; j < TC; ++j) {
-              if (c0 + j < width) {
-                d_delta[j] = fmaf(envelope, angular[j], d_delta[j]);
-              }
-            }
+          for (int j = 0; j < TC; ++j) {
+            d_delta[j] = delta_low[c0 + j][e];
           }
+        } else if (active) {
+          const float* cotangent =
+              block.cotangents + edges.node[e] * block.cotangent_stride;
+          load_floats_cached<TC>(cotangent + c0, d_delta);
         }
+      } else {
+        delta_cotangent<L>(block, edges, e, c0, d_delta);
       }
 #pragma unroll
       for (int j = 0; j < TC; ++j) {
@@ -2597,7 +2687,8 @@ __global__ __launch_bounds__(
     // The fields enter both maps, so their cotangent is the sum of the logit
     // and the hidden-layer cotangents through the field rows of [G; W_O] and
     // [W_F; W_phi], each formed while the operand holds its cotangent.
-    field_cotangent<L, Resident, false>(operand, logit_map, field_gradient[0]);
+    field_cotangent<L, Maps::SharedFields, false>(operand, maps.gain,
+                                                  field_gradient[0]);
 
     // === dsilu = dlogit W_O^T, dhid = dsilu silu'(hid) ===
 #pragma unroll
@@ -2622,7 +2713,8 @@ __global__ __launch_bounds__(
       }
     }
     __syncthreads();
-    field_cotangent<L, Resident, true>(operand, hidden_map, field_gradient[0]);
+    field_cotangent<L, Maps::SharedFields, true>(operand, maps.field,
+                                                 field_gradient[0]);
 
     // === Hidden-layer cotangent of the row ===
     add_row_sums<row_sum_parts(Channels)>(
@@ -2831,106 +2923,6 @@ __global__ __launch_bounds__(
 
 // === Launch dispatch ===
 
-inline void check_block_status(cudaError_t status, const char* what) {
-  if (status != cudaSuccess) {
-    cudaGetLastError();
-    TORCH_CHECK(false, "dpa4c: ", what,
-                " failed: ", cudaGetErrorString(status));
-  }
-}
-
-/// The blocks of an edge scan that the device keeps resident at once: those
-/// of one multiprocessor, and the multiprocessors.
-struct ScanResidency {
-  int per_multiprocessor = 0;
-  int multiprocessors = 0;
-};
-
-/// Raise the dynamic shared memory of ``kernel`` to ``bytes`` once per kernel
-/// and device, and return the residency of its blocks on the device, none
-/// where a block of the kernel cannot hold that much shared memory.
-inline ScanResidency scan_residency(void (*kernel)(BlockArguments),
-                                    size_t bytes) {
-  static std::mutex mutex;
-  // Keyed by the address of the kernel as an integer, which orders totally.
-  static std::map<std::pair<std::uintptr_t, int>, ScanResidency> residencies;
-  int device = 0;
-  check_block_status(cudaGetDevice(&device), "the device query");
-  const std::pair<std::uintptr_t, int> key{
-      reinterpret_cast<std::uintptr_t>(kernel), device};
-  const std::lock_guard<std::mutex> lock(mutex);
-  const auto known = residencies.find(key);
-  if (known != residencies.end()) {
-    return known->second;
-  }
-  ScanResidency residency;
-  check_block_status(
-      cudaDeviceGetAttribute(&residency.multiprocessors,
-                             cudaDevAttrMultiProcessorCount, device),
-      "the multiprocessor count");
-  int limit = 0;
-  check_block_status(
-      cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin,
-                             device),
-      "the shared memory limit of a block");
-  cudaFuncAttributes attributes;
-  check_block_status(cudaFuncGetAttributes(&attributes, kernel),
-                     "the attribute query of a further-block scan");
-  // The static and the dynamic shared memory of a block share its limit.
-  if (attributes.sharedSizeBytes + bytes <= static_cast<size_t>(limit)) {
-    check_block_status(cudaFuncSetAttribute(
-                           kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           static_cast<int>(bytes)),
-                       "the shared memory of a further-block scan");
-    check_block_status(
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-            &residency.per_multiprocessor, kernel, kBlockThreads, bytes),
-        "the occupancy query of a further-block scan");
-  }
-  residencies.emplace(key, residency);
-  return residency;
-}
-
-/// Tenths of the time of a full wave of an edge scan that a last wave of one
-/// block per multiprocessor takes. Fitted to the LAMMPS steps of the duo
-/// grades at 512 to 20,000 atoms with one, two and four rows per block on an
-/// RTX PRO 6000 (sm_120), against whose fastest counts the choice of
-/// scan_block_rows then loses 0.3% to 0.5% on average and 2.3% at most.
-constexpr long kLoneBlockTenths = 7;
-static_assert(kLoneBlockTenths >= 0 && kLoneBlockTenths <= 10,
-              "a last wave takes between nothing and a full wave, which keeps "
-              "the time of the waves monotone in the blocks");
-
-/// The time of the waves of an edge scan over ``nodes`` rows for one, two,
-/// ..., kBlockRows rows per block, for blocks of the residency ``residency``
-/// of ``k`` blocks per multiprocessor, in units of ``1 / (10 (k - 1))`` of a
-/// full wave, or of a tenth of a full wave for ``k = 1``. The blocks run in
-/// waves of the resident blocks of the device; the last wave spreads the
-/// remaining blocks over the multiprocessors and takes kLoneBlockTenths tenths
-/// of a full wave for one block per multiprocessor, linearly more for more,
-/// and the whole wave for ``k``.
-inline ScanWaves scan_waves(long nodes, const ScanResidency& residency) {
-  const long per_multiprocessor = residency.per_multiprocessor;
-  const long multiprocessors = residency.multiprocessors;
-  const long resident = per_multiprocessor * multiprocessors;
-  const long steps = per_multiprocessor > 1 ? per_multiprocessor - 1 : 1;
-  ScanWaves waves;
-  for (int choice = 0, rows = 1; choice < kBlockRowCounts;
-       ++choice, rows *= 2) {
-    const long blocks = (nodes + rows - 1) / rows;
-    const long rest = blocks % resident;
-    long time = 10 * steps * (blocks / resident);
-    if (rest > 0) {
-      const long last = (rest + multiprocessors - 1) / multiprocessors;
-      time += per_multiprocessor > 1 ? kLoneBlockTenths * steps +
-                                           (10 - kLoneBlockTenths) * (last - 1)
-                                     : 10;
-    }
-    waves.time[choice] = time;
-  }
-  return waves;
-}
-
 /// Dynamic shared memory up to which an edge scan is compiled with its edge
 /// maps resident: two blocks of that size, each with the row state of the
 /// scan (ScanRows) and the 1 KB that the device reserves for a block, fill the
@@ -2941,25 +2933,29 @@ inline ScanWaves scan_waves(long nodes, const ScanResidency& residency) {
 constexpr size_t kResidentSharedLimit =
     228 * 1024 / 2 - 1024 - sizeof(ScanRows);
 
-/// A compiled layout of the edge maps of an edge scan: its kernel and the
-/// dynamic shared memory of a block.
+/// An edge scan kernel, its dynamic shared allocation and its residency.
 struct ScanLayout {
   void (*kernel)(BlockArguments) = nullptr;
   size_t bytes = 0;
+  ScanResidency residency;
 };
 
-/// Launch an edge scan of panels of ``Edges`` entries over the run of
-/// ``arguments``, whose blocks hold ``ResidentBytes`` of shared memory with
-/// resident edge maps and ``StreamedBytes`` with streamed ones, with the kernel
-/// that ``kernel`` returns for each (std::true_type for the resident maps). The
-/// scan is compiled with its resident maps up to kResidentSharedLimit and with
-/// its streamed maps where these hold less shared memory; the smaller layout
-/// fits a block of every supported device. Where both are compiled, the scan
-/// runs with the resident maps if the occupancy of the device keeps at least as
-/// many of their blocks on a multiprocessor as of the streamed ones, since the
-/// staged maps spare every panel the loads of the streamed weights. Both
-/// layouts sum in one order, so the layout changes a result only through the
-/// rows of a block, which follow from the residency.
+template <MapStorage Storage>
+using MapTag = std::integral_constant<MapStorage, Storage>;
+
+/// Launch the layout that keeps the most blocks on a multiprocessor. On
+/// equal occupancy prefer staging more of the maps to spare repeated loads
+/// across panels. All layouts preserve the contraction order. Their residency
+/// determines how many rows each block scans.
+///
+/// The full maps are compiled up to kResidentSharedLimit. A streamed layout
+/// is useful when it reduces the dynamic allocation. On four-edge tiles
+/// without radial modes the field prefixes can also stay resident at a cost
+/// of up to one float per thread per map. The occupancy query counts this
+/// static allocation along with the streamed layout's dynamic allocation.
+/// The field rows stay resident only if the compiler also holds the
+/// register count and local memory within the fully streamed budgets.
+/// A higher local allocation can add spills even at equal occupancy.
 ///
 /// The blocks choose their rows from the entries of the graph of the scan over
 /// the rows of the whole system, which the device alone holds
@@ -2969,7 +2965,7 @@ struct ScanLayout {
 /// follows from the system and the device alone, so every run of a tiled
 /// system takes the same count, and runs of a multiple of kBlockRows rows group
 /// the rows as the whole system does.
-template <int Edges, size_t ResidentBytes, size_t StreamedBytes, class Kernel>
+template <class L, size_t ResidentBytes, size_t StreamedBytes, class Kernel>
 void launch_panel_scan(Kernel kernel,
                        const BlockArguments& arguments,
                        cudaStream_t stream) {
@@ -2980,29 +2976,43 @@ void launch_panel_scan(Kernel kernel,
   static_assert(
       (HasStreamed ? StreamedBytes : ResidentBytes) <= kPanelSharedLimit,
       "the smaller layout of a scan fits every supported device");
+  const auto layout_for = [&](auto storage, size_t bytes) {
+    const auto function = kernel(storage);
+    return ScanLayout{function, bytes,
+                      scan_residency(function, kBlockThreads, bytes)};
+  };
   ScanLayout layout;
-  ScanResidency residency;
   if constexpr (HasResident) {
-    layout = {kernel(std::true_type{}), ResidentBytes};
-    residency = scan_residency(layout.kernel, layout.bytes);
+    layout = layout_for(MapTag<MapStorage::Resident>{}, ResidentBytes);
   }
   if constexpr (HasStreamed) {
-    const ScanLayout streamed{kernel(std::false_type{}), StreamedBytes};
-    const ScanResidency other = scan_residency(streamed.kernel, streamed.bytes);
-    if (!HasResident ||
-        other.per_multiprocessor > residency.per_multiprocessor) {
+    auto streamed = layout_for(MapTag<MapStorage::Streamed>{}, StreamedBytes);
+    if constexpr (L::TE == 4 && !L::HasModes &&
+                  L::B::Fields * L::Channels <= kBlockThreads) {
+      const auto fields =
+          layout_for(MapTag<MapStorage::Fields>{}, StreamedBytes);
+      const auto& budget = streamed.residency;
+      const auto& usage = fields.residency;
+      if (usage.per_multiprocessor >= budget.per_multiprocessor &&
+          usage.registers <= budget.registers &&
+          usage.local_bytes <= budget.local_bytes) {
+        streamed = fields;
+      }
+    }
+    if (!HasResident || streamed.residency.per_multiprocessor >
+                            layout.residency.per_multiprocessor) {
       layout = streamed;
-      residency = other;
     }
   }
+  const auto& residency = layout.residency;
   TORCH_CHECK(residency.per_multiprocessor > 0,
               "dpa4c: the device keeps no block of a further-block scan of ",
               layout.bytes, " bytes of shared memory resident");
   const long nodes = arguments.edges.system_node_count;
   BlockArguments launched = arguments;
   launched.waves = scan_waves(nodes, residency);
-  const int rows = scan_block_rows<Edges>(launched.waves, nodes,
-                                          arguments.edges.edge_count, 1);
+  const int rows = scan_block_rows<L::Edges>(launched.waves, nodes,
+                                             arguments.edges.edge_count, 1);
   launched.grid_rows = rows;
   const int blocks =
       static_cast<int>((arguments.edges.node_count + rows - 1) / rows);
@@ -3017,20 +3027,20 @@ void launch_block_scan(BlockStage stage,
                        cudaStream_t stream) {
   if (stage == BlockStage::Forward) {
     using L = PanelLayout<Channels, Lmax, HasModes, false>;
-    launch_panel_scan<L::Edges, block_forward_shared_bytes<L, true>(),
+    launch_panel_scan<L, block_forward_shared_bytes<L, true>(),
                       block_forward_shared_bytes<L, false>()>(
-        [](auto resident) {
+        [](auto storage) {
           return block_forward_kernel<Channels, Lmax, HasModes, index_t,
-                                      decltype(resident)::value>;
+                                      decltype(storage)::value>;
         },
         arguments, stream);
   } else {
     using L = PanelLayout<Channels, Lmax, HasModes, true>;
-    launch_panel_scan<L::Edges, block_backward_shared_bytes<L, true>(),
+    launch_panel_scan<L, block_backward_shared_bytes<L, true>(),
                       block_backward_shared_bytes<L, false>()>(
-        [](auto resident) {
+        [](auto storage) {
           return block_backward_kernel<Channels, Lmax, HasModes, index_t,
-                                       decltype(resident)::value>;
+                                       decltype(storage)::value>;
         },
         arguments, stream);
   }

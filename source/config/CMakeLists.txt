@@ -1,33 +1,39 @@
-# config
-
-# cmake will treat true, false, on, off, 1, 0 as booleans we hope an easy way to
-# check it
-if(ENABLE_TENSORFLOW)
-  set(ENABLE_TENSORFLOW 1)
-else()
-  set(ENABLE_TENSORFLOW 0)
+# Record only the backends delivered to Python, independently of the SDK.
+if(NOT ENABLE_TENSORFLOW)
+  set(TensorFlow_INCLUDE_DIRS "")
+  set(TensorFlow_LIBRARY_PATH "")
+  set(TENSORFLOW_VERSION "")
 endif()
-
-if(ENABLE_PYTORCH)
-  set(ENABLE_PYTORCH 1)
-else()
-  set(ENABLE_PYTORCH 0)
+if(NOT ENABLE_PYTORCH)
+  set(TORCH_INCLUDE_DIRS "")
+  set(PyTorch_LIBRARY_PATH "")
+  set(Torch_VERSION "")
+  set(OP_CXX_ABI_PT "")
 endif()
-
-if(ENABLE_PADDLE)
-  set(ENABLE_PADDLE 1)
-else()
-  set(ENABLE_PADDLE 0)
+if(NOT ENABLE_PADDLE)
+  set(PADDLE_VERSION "")
+  set(PADDLE_INFERENCE_DIR "")
 endif()
-
 if(USE_CUDA_TOOLKIT)
   set(DEEPMD_CUDA_VERSION "${CUDAToolkit_VERSION}")
-else()
-  set(DEEPMD_CUDA_VERSION "")
 endif()
-
-configure_file("run_config.ini" "${CMAKE_CURRENT_BINARY_DIR}/run_config.ini"
-               @ONLY)
-
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/run_config.ini __init__.py
-        DESTINATION deepmd/lib)
+if(NOT SKBUILD)
+  set(DEEPMD_PYTHON_PREFIX "${CMAKE_INSTALL_PREFIX}")
+endif()
+foreach(backend IN ITEMS TENSORFLOW PYTORCH)
+  if(ENABLE_${backend})
+    set(ENABLE_${backend} 1)
+  else()
+    set(ENABLE_${backend} 0)
+  endif()
+endforeach()
+foreach(field IN
+        ITEMS TensorFlow_INCLUDE_DIRS TensorFlow_LIBRARY_PATH
+              TORCH_INCLUDE_DIRS PyTorch_LIBRARY_PATH PADDLE_INFERENCE_DIR)
+  deepmd_delivery_paths(${field} ${${field}})
+endforeach()
+configure_file(run_config.ini run_config.ini @ONLY)
+install(
+  FILES "${CMAKE_CURRENT_BINARY_DIR}/run_config.ini" __init__.py
+  DESTINATION deepmd/lib
+  COMPONENT python)

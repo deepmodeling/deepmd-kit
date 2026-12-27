@@ -12,10 +12,10 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
-from deepmd.dpmodel.utils import (
+from deepmd.dpmodel.nn.network import (
     NetworkCollection,
 )
-from deepmd.dpmodel.utils.type_embed import (
+from deepmd.dpmodel.nn.type_embed import (
     TypeEmbedNet,
 )
 from deepmd.utils.version import (

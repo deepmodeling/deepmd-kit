@@ -93,12 +93,16 @@ def septic_step(t: Array, xp: Any) -> Array:
     return xp.where(interior, val, xp.where(high, xp.ones_like(t), xp.zeros_like(t)))
 
 
-def hill6(x: Array, scale: float) -> Array:
-    """Evaluate the smooth Hill-6 gate ``(x / scale)^6 / (1 + (x / scale)^6)``."""
+def hill6(x: Array, scale: float, *, complement: bool = False) -> Array:
+    """Evaluate the Hill-6 gate or its complement without subtractive cancellation.
+
+    For ``u = x / scale``, the gate and its complement have numerators
+    ``u^6`` and ``1`` over the common denominator ``1 + u^6``.
+    """
     u = x * (1.0 / scale)
     u2 = u * u
     u6 = u2 * u2 * u2
-    return u6 / (1.0 + u6)
+    return (1.0 if complement else u6) / (1.0 + u6)
 
 
 def rms_norm(value: Array, eps: float = 1.0e-6) -> Array:

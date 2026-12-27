@@ -15,13 +15,15 @@ from deepmd.dpmodel.fitting import (
 from deepmd.dpmodel.model.ener_model import (
     EnergyModel,
 )
-from deepmd.dpmodel.utils import (
+from deepmd.dpmodel.neighbor.nlist import (
     build_multiple_neighbor_list,
     build_neighbor_list,
     extend_coord_with_ghosts,
     get_multiple_nlist_key,
-    inter2phys,
     nlist_distinguish_types,
+)
+from deepmd.dpmodel.neighbor.region import (
+    inter2phys,
 )
 
 

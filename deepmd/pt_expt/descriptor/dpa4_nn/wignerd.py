@@ -3,9 +3,8 @@
 
 The dpmodel :class:`WignerDCalculator` is array-API only and evaluates the
 degree ``l >= 2`` monomial design matrices through the dense power-table chain.
-This wrapper injects the reference pt inference fast path around the two
-monomial hot paths -- the shared ``l >= 3`` kernel and the ``l = 2`` degree-4
-contraction -- mirroring ``deepmd.pt.model.descriptor.sezm_nn.wignerd``.
+The accelerated path covers the shared ``l >= 3`` kernel and the
+``l = 2`` degree-4 contraction.
 
 The monomial operator is supplied by the selected Triton or cuTile inference
 backend. It runs only during inference (``not self.training``) on CUDA; training
@@ -43,7 +42,7 @@ from deepmd.pt_expt.kernels.utils import (
     triton_infer_level,
     use_cutile_infer,
 )
-from deepmd.pt_expt.utils.amp import (
+from deepmd.pt_expt.runtime.precision import (
     supports_block_kernels,
 )
 

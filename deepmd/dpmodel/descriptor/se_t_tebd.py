@@ -10,6 +10,13 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.config.type_map import (
+    get_index_between_two_maps,
+    map_pair_exclude_types,
+)
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.dpmodel import (
     PRECISION_DICT,
     NativeOP,
@@ -22,35 +29,33 @@ from deepmd.dpmodel.common import (
     cast_precision,
     to_numpy_array,
 )
-from deepmd.dpmodel.utils import (
-    EmbeddingNet,
+from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
-    NetworkCollection,
+)
+from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
-from deepmd.dpmodel.utils.env_mat_stat import (
-    EnvMatStatSe,
-)
-from deepmd.dpmodel.utils.seed import (
-    child_seed,
-)
-from deepmd.dpmodel.utils.type_embed import (
-    TypeEmbedNet,
-    remap_atype_to_padding,
-    take_type_embedding,
-)
-from deepmd.dpmodel.utils.update_sel import (
+from deepmd.dpmodel.neighbor.update_sel import (
     UpdateSel,
 )
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
+from deepmd.dpmodel.nn.network import (
+    EmbeddingNet,
+    NetworkCollection,
 )
-from deepmd.utils.env_mat_stat import (
+from deepmd.dpmodel.nn.seed import (
+    child_seed,
+)
+from deepmd.dpmodel.nn.type_embed import (
+    TypeEmbedNet,
+    remap_atype_to_padding,
+    remap_type_rows,
+    take_type_embedding,
+)
+from deepmd.dpmodel.stats.env_mat import (
+    EnvMatStatSe,
+)
+from deepmd.dpmodel.stats.environment import (
     StatItem,
-)
-from deepmd.utils.finetune import (
-    get_index_between_two_maps,
-    map_pair_exclude_types,
 )
 from deepmd.utils.path import (
     DPPath,
@@ -354,8 +359,8 @@ class DescrptSeTTebd(NativeOP, BaseDescriptor):
                 if model_with_new_type_stat is not None
                 else None,
             )
-        obj["davg"] = obj["davg"][remap_index]
-        obj["dstd"] = obj["dstd"][remap_index]
+        obj["davg"] = remap_type_rows(obj["davg"], remap_index)
+        obj["dstd"] = remap_type_rows(obj["dstd"], remap_index)
 
     @cast_precision
     def call(

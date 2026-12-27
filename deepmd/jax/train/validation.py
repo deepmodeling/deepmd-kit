@@ -15,6 +15,10 @@ import numpy as np
 from deepmd.dpmodel.train.validation import (
     FullValidatorBase,
 )
+from deepmd.evaluation.metrics import (
+    ENERGY_FULL_VALIDATION_PROFILE,
+    SPIN_FULL_VALIDATION_PROFILE,
+)
 from deepmd.jax.env import (
     jax,
     jnp,
@@ -28,10 +32,6 @@ from deepmd.jax.utils.graph_batch import (
 )
 from deepmd.jax.utils.precision import (
     MatmulPrecisionPolicy,
-)
-from deepmd.utils.eval_metrics import (
-    ENERGY_FULL_VALIDATION_PROFILE,
-    SPIN_FULL_VALIDATION_PROFILE,
 )
 
 if TYPE_CHECKING:
@@ -53,7 +53,7 @@ class JAXFullValidator(FullValidatorBase):
         num_steps: int,
         rank: int,
         restart_training: bool,
-        symm_virial: bool = False,
+        loss: Any = None,
         checkpoint_dir: Any = None,
         full_val_file: Any = None,
         best_checkpoint_prefix: str = "best.ckpt",
@@ -69,7 +69,7 @@ class JAXFullValidator(FullValidatorBase):
             num_steps=num_steps,
             rank=rank,
             restart_training=restart_training,
-            symm_virial=symm_virial,
+            loss=loss,
             checkpoint_dir=checkpoint_dir,
             full_val_file=full_val_file,
             best_checkpoint_prefix=best_checkpoint_prefix,
@@ -89,12 +89,11 @@ class JAXFullValidator(FullValidatorBase):
         )
 
         precision = self.matmul_precision
-        evaluation_model = nnx.clone(self.model)
-        evaluation_model.eval()
-        graph, _ = nnx.split(evaluation_model)
+        graph, _ = nnx.split(self.model)
 
         def evaluate(state: Any, inputs: dict[str, Any]) -> dict[str, Any]:
             model = nnx.merge(graph, state)
+            model.eval()
             with precision.applied(training=False):
                 return _evaluate_inputs(model, inputs)
 
@@ -107,27 +106,6 @@ class JAXFullValidator(FullValidatorBase):
 
         return evaluate_model
 
-    def evaluate_all_systems(self) -> dict[str, float]:
-        """Evaluate every validation system and aggregate metrics."""
-        self.model.eval()
-        return super().evaluate_all_systems()
-
-    def propagate_error(self, error_message: str | None) -> str | None:
-        """Broadcast rank-0 full-validation failures to all JAX processes."""
-        if jax.process_count() <= 1:
-            return error_message
-        from jax.experimental import (
-            multihost_utils,
-        )
-
-        has_error = multihost_utils.broadcast_one_to_all(
-            np.asarray(error_message is not None, dtype=np.bool_),
-            is_source=self.rank == 0,
-        )
-        if not bool(np.asarray(has_error).item()):
-            return None
-        return error_message or "Full validation failed on rank 0; see rank-0 logs."
-
     def _predict_outputs(
         self,
         *,
@@ -138,11 +116,17 @@ class JAXFullValidator(FullValidatorBase):
         aparam: np.ndarray | None,
         spin: np.ndarray | None = None,
         charge_spin: np.ndarray | None = None,
+        include_atom_energy: bool = False,
         include_virial: bool,
         natoms: int,
         nframes: int,
     ) -> dict[str, np.ndarray]:
-        """Predict energy, force, and virial for the full validation batch."""
+        """Collect frame outputs or the atomic contributions for weighted energy."""
+        widths = self._prediction_widths(
+            natoms,
+            include_atom_energy=include_atom_energy,
+            include_virial=include_virial,
+        )
 
         def predict_batch(
             coord_batch: np.ndarray,
@@ -153,10 +137,6 @@ class JAXFullValidator(FullValidatorBase):
             spin_batch: np.ndarray | None,
             charge_spin_batch: np.ndarray | None,
         ) -> dict[str, np.ndarray]:
-            from deepmd.jax.train.trainer import (
-                convert_numpy_data_to_jax_data,
-            )
-
             if self.model.uses_full_neighbor_list():
                 _, inputs = prepare_graph_batch(
                     {
@@ -174,12 +154,13 @@ class JAXFullValidator(FullValidatorBase):
                     bucket_subdivisions=1,
                 )
                 batch_output = self._evaluate_batch(
-                    self.model, convert_numpy_data_to_jax_data(inputs)
+                    self.model, jax.tree.map(jnp.asarray, inputs)
                 )
                 batch_frames = atom_types_batch.shape[0]
                 physical = atom_types_batch.reshape(-1) >= 0
-                for key in ("force", "force_mag", "mask_mag"):
-                    if key not in batch_output:
+                for key in widths:
+                    if key in ("energy", "virial"):
+                        batch_output[key] = batch_output[key][:batch_frames]
                         continue
                     compact = np.asarray(batch_output[key])
                     restored = np.zeros(
@@ -187,8 +168,6 @@ class JAXFullValidator(FullValidatorBase):
                     )
                     restored[physical] = compact[: np.count_nonzero(physical)]
                     batch_output[key] = restored.reshape(batch_frames, natoms, -1)
-                batch_output["energy"] = batch_output["energy"][:batch_frames]
-                batch_output["virial"] = batch_output["virial"][:batch_frames]
             else:
                 batch_output = self._predict_dense_batch(
                     coord_batch,
@@ -200,16 +179,10 @@ class JAXFullValidator(FullValidatorBase):
                     charge_spin_batch,
                     natoms,
                 )
-            prediction = {
-                "energy": np.asarray(batch_output["energy"]).reshape(-1, 1),
-                "force": np.asarray(batch_output["force"]).reshape(-1, natoms * 3),
+            return {
+                key: np.asarray(batch_output[key]).reshape(-1, width)
+                for key, width in widths.items()
             }
-            if include_virial:
-                prediction["virial"] = np.asarray(batch_output["virial"]).reshape(-1, 9)
-            if self.profile.needs_spin:
-                prediction["force_mag"] = np.asarray(batch_output["force_mag"])
-                prediction["mask_mag"] = np.asarray(batch_output["mask_mag"])
-            return prediction
 
         return self.auto_batch_size.execute_all(
             predict_batch,

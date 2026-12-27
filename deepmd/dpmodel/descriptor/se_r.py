@@ -10,6 +10,9 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.dpmodel import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
@@ -24,30 +27,33 @@ from deepmd.dpmodel.common import (
     to_numpy_array,
     to_numpy_dtype,
 )
-from deepmd.dpmodel.utils import (
-    EmbeddingNet,
-    EnvMat,
-    NetworkCollection,
-    PairExcludeMask,
+from deepmd.dpmodel.compression.tables import (
+    DPTabulate,
+)
+from deepmd.dpmodel.compression.tabulate import (
     tabulate_fusion,
 )
-from deepmd.dpmodel.utils.env_mat_stat import (
-    EnvMatStatSe,
+from deepmd.dpmodel.neighbor.env_mat import (
+    EnvMat,
 )
-from deepmd.dpmodel.utils.seed import (
-    child_seed,
+from deepmd.dpmodel.neighbor.exclusions import (
+    PairExcludeMask,
 )
-from deepmd.dpmodel.utils.update_sel import (
+from deepmd.dpmodel.neighbor.update_sel import (
     UpdateSel,
 )
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
+from deepmd.dpmodel.nn.network import (
+    EmbeddingNet,
+    NetworkCollection,
+)
+from deepmd.dpmodel.nn.seed import (
+    child_seed,
+)
+from deepmd.dpmodel.stats.env_mat import (
+    EnvMatStatSe,
 )
 from deepmd.utils.path import (
     DPPath,
-)
-from deepmd.utils.tabulate_math import (
-    DPTabulate,
 )
 from deepmd.utils.version import (
     check_version_compatibility,

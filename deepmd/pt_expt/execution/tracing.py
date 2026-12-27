@@ -14,11 +14,22 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.model.base_model import (
+    model_output_kind,
+)
+from deepmd.dpmodel.model.expert_merge import (
+    branch_local_parameters,
+)
+from deepmd.dpmodel.neighbor.contact_clamp import ContactClamp as ContactClampDP
+from deepmd.dpmodel.neighbor.graph import (
     flatten_topologies,
     unflatten_topologies,
 )
-from deepmd.pt.utils.compile_compat import (
+from deepmd.pt_expt.execution.capabilities import (
+    check_graph_trace_torch_version,
+    check_mesh_compile_torch_version,
+)
+from deepmd.pt_expt.execution.compat import (
     build_make_fx_decompositions,
     forbidden_dims_from_model,
     next_safe_prime,
@@ -32,7 +43,10 @@ from deepmd.pt_expt.execution.graph import (
     GraphInputs,
     evaluate_nlist,
 )
-from deepmd.pt_expt.utils.env import (
+from deepmd.pt_expt.execution.samples import (
+    build_graph_sample,
+)
+from deepmd.pt_expt.runtime.env import (
     GLOBAL_PT_FLOAT_PRECISION,
 )
 
@@ -43,6 +57,138 @@ class TaskBuffer(NamedTuple):
     path: str
     owner: torch.nn.Module
     name: str
+
+
+def model_structure_key(model: torch.nn.Module) -> tuple[Any, ...]:
+    """Identify energy branches that can share the same compiled lower.
+
+    FX captures parameter objects, the spin masks and cutoff schedule,
+    the reference convention, and analytical terms. Contact edges and
+    fitting and atomic biases enter as live inputs. A composition that is
+    not a plain sum of one learned model and an analytical potential keeps
+    its own graph, since its weights and type mappings affect the trace.
+    """
+    atomic = getattr(model, "atomic_model", None)
+    if atomic is None or model_output_kind(model) != "ener":
+        return (id(model),)
+    parts = atomic.fused_decomposition()
+    if parts is None or parts[0] is None:
+        return (id(model),)
+    learned, pair = parts
+    desc, fitting = learned.descriptor, learned.fitting_net
+
+    # Exclusions can change both the input masks and kernel selection.
+    # Compressed descriptors can read a snapshot of their contact tables.
+    if (
+        atomic.atom_exclude_types
+        or atomic.pair_exclude_types
+        or getattr(desc, "exclude_types", None)
+        or getattr(fitting, "exclude_types", None)
+        or getattr(desc, "compress", False)
+    ):
+        return (id(model),)
+
+    composition = ()
+    if learned is not atomic:
+        if pair is None:
+            return (id(model),)
+        composition = (
+            tuple(type(child) for child in atomic.models),
+            pair.mode,
+            pair.precision,
+            pair.truncation,
+            tuple(pair.type_map),
+        )
+    block_cutoffs = tuple(
+        (name, tuple(module.block_rcut))
+        for name, module in desc.named_modules()
+        if hasattr(module, "block_rcut")
+    )
+    contact_clamps = tuple(
+        (name, module.inner, module.support, tuple(module.type_map))
+        for name, module in desc.named_modules()
+        if isinstance(module, ContactClampDP)
+    )
+    reference_conditions = tuple(
+        (name, tuple(condition.flatten().tolist()))
+        for name, condition in learned.vacuum_conditions().items()
+    )
+    # Hybrid descriptors aggregate the outer radius and selection widths.
+    # Their children still trace each of their own switching functions.
+    neighborhoods = tuple(
+        (
+            type(leaf),
+            leaf.get_rcut(),
+            leaf.get_rcut_smth(),
+            tuple(leaf.get_sel()),
+            getattr(leaf, "use_amp", False),
+            getattr(leaf, "use_amp_infer", False),
+        )
+        for leaf in desc.iter_leaf_descriptors()
+    )
+    return (
+        model.has_spin(),
+        tuple(getattr(desc, "use_spin", None) or ()),
+        type(desc),
+        neighborhoods,
+        type(fitting),
+        tuple(map(id, desc.parameters())) or (id(desc),),
+        tuple(map(id, fitting.parameters())) or (id(fitting),),
+        fitting.vacuum_ref,
+        fitting.needs_vacuum_descriptor(),
+        reference_conditions,
+        id(learned.long_range),
+        type(model),
+        composition,
+        block_cutoffs,
+        contact_clamps,
+        tuple(map(id, branch_local_parameters(model))),
+    )
+
+
+# A bias adjustment can replace a tensor even in a single-task model. A
+# composition can carry statistics on both the parent and its learned child.
+_TASK_BUFFER_NAMES = frozenset(
+    {
+        "out_bias",
+        "out_std",
+        "bias_atom_e",
+        "case_embd",
+        "vacuum_charge_spin",
+        "vacuum_spin",
+        "reference_charge_spin",
+    }
+)
+
+
+def branch_buffer_paths(models: tuple[torch.nn.Module, ...]) -> frozenset[str]:
+    """Find buffers that are not aliases across the candidate branches."""
+    if len(models) < 2:
+        return frozenset()
+    bindings = [dict(model.named_buffers(remove_duplicate=False)) for model in models]
+    return frozenset(
+        name
+        for name in set().union(*bindings)
+        if any(branch.get(name) is not bindings[0].get(name) for branch in bindings[1:])
+    )
+
+
+def task_buffers(
+    model: torch.nn.Module,
+    branch_paths: frozenset[str] = frozenset(),
+) -> tuple[TaskBuffer, ...]:
+    """Bind replaceable and branch-local tensors to their original module slots."""
+    result = []
+    for path, module in model.named_modules():
+        for name, _ in module.named_buffers(recurse=False, remove_duplicate=False):
+            qualified = f"{path}.{name}" if path else name
+            if (
+                name in _TASK_BUFFER_NAMES
+                or qualified in branch_paths
+                or (isinstance(module, ContactClampDP) and name in ("edges", "start"))
+            ):
+                result.append(TaskBuffer(qualified, module, name))
+    return tuple(result)
 
 
 def task_buffer_values(buffers: tuple[TaskBuffer, ...]) -> tuple[torch.Tensor, ...]:
@@ -78,6 +224,7 @@ def compile_nlist(
     charge_spin: torch.Tensor | None = None,
     task_buffers: tuple[TaskBuffer, ...] = (),
     hessian_width: int | None = None,
+    request: frozenset[str] | None = None,
     do_atomic_virial: bool = False,
 ) -> torch.nn.Module:
     """Trace and compile the extended-coordinate lower with dynamic batch axes.
@@ -100,6 +247,8 @@ def compile_nlist(
         equivalent tasks to share the same graph.
     hessian_width
         Local atom slots per frame for a Cartesian Hessian.
+    request
+        Public fields selected before tracing the requested derivatives.
     do_atomic_virial
         Whether the lower also returns the per-atom virial.
 
@@ -144,6 +293,7 @@ def compile_nlist(
                 charge_spin,
                 ext_spin=extended_spin,
                 hessian_width=hessian_width,
+                request=request,
                 do_atomic_virial=do_atomic_virial,
             )
 
@@ -189,30 +339,18 @@ def compile_graph(
     num_probes: int = 0,
     compute_hessian: bool = False,
     do_atomic_virial: bool = False,
-    force_only: bool = False,
+    topology_names: tuple[str, ...] | None = None,
     mesh_regime: str | None = None,
+    request: frozenset[str] | None = None,
+    dtype: torch.dtype = GLOBAL_PT_FLOAT_PRECISION,
 ) -> torch.nn.Module:
     """Trace and compile a graph lower with dynamic frame, node and edge axes.
 
-    The GRAPH analogue of :func:`compile_nlist`.  Builds a small synthetic
-    NeighborGraph with prime-controlled ``nf`` / ``N`` / ``E`` axes (so make_fx's
-    duck-shape unification keeps the three dynamic dims as distinct symbols),
-    traces ``model.forward_common_lower_graph`` with ``edge_vec`` as the autograd
-    leaf, and translates the internal fitting keys to the public energy-model
-    keys (``atom_energy`` / ``energy`` / ``force`` / ``virial``).  The compiled
-    callable accepts the positional graph tensors plus the promoted task buffers
-    and returns those public keys on the FLAT node axis (``N == sum(n_node)``);
-    the caller restores them to ``(nf, nloc, *)``.
-
-    Native-spin models additionally carry the per-node moment as a second
-    autograd leaf. Their compiled lower returns ``force_mag`` and ``mask_mag``
-    through the same model-owned translation used by eager execution.
-
-    A model declaring topologies (``atomic_model.required_topologies()``)
-    receives the fields of each, laid out by :func:`flatten_topologies`, as
-    further inputs ahead of the task buffers; their dynamic axes, the pairs,
-    the wave numbers or the axes of the mesh, are symbols distinct from the
-    other three.
+    The traced function receives the flat graph fields in GraphInputs order,
+    then the topology fields, optional derivative directions and task buffers.
+    The displacements and any native-spin moments are autograd leaves. The
+    model translates the resulting derivatives to the same public outputs as
+    eager execution, retaining the flat node axis.
 
     Parameters
     ----------
@@ -230,10 +368,14 @@ def compile_graph(
         Number of projected second derivatives to trace.
     compute_hessian
         Whether to vectorize the traced pullback over the Cartesian basis.
+    request
+        Public fields selected before tracing the requested derivatives.
     do_atomic_virial
         Whether the lower also returns the per-atom virial.
-    force_only
-        Displaced evaluations need only forces and their parameter pullbacks.
+    dtype
+        Geometry precision of the batch used for this trace.
+    topology_names
+        Topologies in the order supplied by the batch. Defaults to the model declaration.
     mesh_regime
         PME mesh regime (``"contact"``, ``"full_fft"``, ``"spectral"``, or
         ``None``) selecting the synthetic mesh sample.
@@ -242,85 +384,43 @@ def compile_graph(
         make_fx,
     )
 
-    task_buf_vals_trace = task_buffer_values(task_buffers)
-    # Symbolic tracing merges equal sample sizes. Choose independent
-    # dimensions for frame reductions, node features and edge scatters.
-    forbidden = forbidden_dims_from_model(model, task_buf_vals_trace)
-    if num_probes:
-        forbidden.add(num_probes)
-    if charge_spin is not None and charge_spin.shape[-1] > 1:
-        forbidden.add(int(charge_spin.shape[-1]))
-
-    trace_nf = next_safe_prime(5, forbidden)
-    # nloc such that N = trace_nf * nloc is collision-free (and != trace_nf).
-    trace_nloc = 7
-    while (trace_nf * trace_nloc) in (forbidden | {trace_nf}):
-        trace_nloc += 1
-    trace_nodes = trace_nf * trace_nloc
-
-    from deepmd.pt_expt.utils.serialization import (
-        build_synthetic_graph_inputs,
-        build_synthetic_topologies,
-        check_graph_trace_torch_version,
-        check_mesh_compile_torch_version,
-        count_synthetic_graph_edges,
-    )
-
-    check_graph_trace_torch_version(model)
-
-    # The full graph may exceed a descriptor's selection width. The
-    # sample uses its actual edge count plus at least two guard edges.
-    # FX keeps the real model parameters on their original device.
     trace_device = next(model.parameters()).device
+    check_graph_trace_torch_version(model)
     check_mesh_compile_torch_version(model, trace_device)
-    e_real = count_synthetic_graph_edges(
+    task_buf_vals_trace = task_buffer_values(task_buffers)
+    if topology_names is None:
+        topology_names = tuple(model.atomic_model.required_topologies())
+    probe_count = 1 if compute_hessian else num_probes
+    sample = build_graph_sample(
         model,
-        nframes=trace_nf,
-        nloc=trace_nloc,
-        dtype=GLOBAL_PT_FLOAT_PRECISION,
+        dtype=dtype,
         device=trace_device,
-    )
-    e_max = next_safe_prime(e_real + 2, forbidden | {trace_nf, trace_nodes})
-    sample = build_synthetic_graph_inputs(
-        model,
-        e_max=e_max,
-        nframes=trace_nf,
-        nloc=trace_nloc,
-        dtype=GLOBAL_PT_FLOAT_PRECISION,
-        device=trace_device,
+        canonicalize=False,
         want_fparam=fparam is not None,
         want_aparam=aparam is not None,
         want_charge_spin=charge_spin is not None,
         want_spin=spin is not None,
-        canonicalize=False,
-    )
-    # The synthetic export schema places spin before the three frame
-    # conditions. GraphInputs places it last.
-    if spin is not None:
-        sample = (*sample[:-4], *sample[-3:], sample[-4])
-    else:
-        sample = (*sample, None)
-    inputs = GraphInputs(*sample)
-    # The dynamic axes of the topologies take sample lengths distinct from the
-    # other three and from the CSR offsets.
-    s_topologies = build_synthetic_topologies(
-        model,
-        trace_nodes,
-        next_safe_prime(
-            e_max + 2, forbidden | {trace_nf, trace_nodes, trace_nodes + 1, e_max}
-        ),
-        dtype=GLOBAL_PT_FLOAT_PRECISION,
-        device=trace_device,
-        nframes=trace_nf,
-        forbidden=forbidden | {e_max},
+        topology_names=topology_names,
+        task_buffers=task_buf_vals_trace,
+        num_probes=probe_count,
         mesh_regime=mesh_regime,
     )
-    topology_names = tuple(s_topologies)
-    s_topology_vals = flatten_topologies(s_topologies)
-    n_topology_vals = len(s_topology_vals)
-    probe_count = 1 if compute_hessian else num_probes
+    # Casting decisions in the model are part of the FX program. Optional
+    # fields can have a different precision from the edge displacements.
+    inputs = sample.inputs
+    for name, source in (
+        ("fparam", fparam),
+        ("aparam", aparam),
+        ("charge_spin", charge_spin),
+        ("spin", spin),
+    ):
+        value = getattr(inputs, name)
+        if value is not None and source is not None and value.dtype != source.dtype:
+            inputs = inputs._replace(**{name: value.to(dtype=source.dtype)})
+    topology_values = flatten_topologies(sample.topologies)
+    direction_arg = len(inputs) + len(topology_values)
     sample_directions = (
-        (inputs.edge_vec.new_ones((trace_nodes, 3, probe_count)),)
+        (inputs.edge_vec.new_ones((inputs.atype.shape[0], 3, probe_count)),)
         if probe_count
         else ()
     )
@@ -329,16 +429,17 @@ def compile_graph(
         *values: torch.Tensor | None,
     ) -> dict[str, torch.Tensor] | tuple[dict[str, torch.Tensor], torch.Tensor]:
         graph = GraphInputs(*values[: len(inputs)])
-        extra = values[len(inputs) :]
-        topologies = unflatten_topologies(topology_names, extra[:n_topology_vals])
-        probes = extra[n_topology_vals] if probe_count else None
-        task_buf_vals = extra[n_topology_vals + len(sample_directions) :]
+        topologies = unflatten_topologies(
+            topology_names, values[len(inputs) : direction_arg]
+        )
+        probes = values[direction_arg] if probe_count else None
+        task_buf_vals = values[direction_arg + len(sample_directions) :]
         with _trace_task_buffers(task_buffers, task_buf_vals):
             result = graph.evaluate(
                 model,
                 topologies,
                 probes,
-                force_only=force_only,
+                request=request,
                 do_atomic_virial=do_atomic_virial,
             )
             if compute_hessian:
@@ -351,16 +452,19 @@ def compile_graph(
         tracing_mode="symbolic",
         _allow_non_fake_inputs=True,
         decomposition_table=graph_decompositions(compute_hessian=compute_hessian),
-    )(*inputs, *s_topology_vals, *sample_directions, *task_buf_vals_trace)
+    )(*inputs, *topology_values, *sample_directions, *task_buf_vals_trace)
 
-    # The per-frame virial reduction scatters E edges into the (nf, 3, 3) virial
-    # via an atomic_add; inductor's CPU vectorizer asserts on that scatter's
-    # scalar index (``index.is_vec``).  Disable CPU SIMD for the graph lower so
-    # the scatter is emitted scalar — numerically this only removes a
-    # reduction-order source, keeping eager==compiled within fp64 tolerance.
+    # Dynamic edge-to-frame reductions use scalar indices that Inductor's
+    # CPU vectorizer cannot lower as a vector scatter.
+    options = {"cpp.simdlen": 0}
+    if compute_hessian and trace_device.type == "cpu":
+        # With a fixed single thread, CPU Inductor can fuse the read of a
+        # batched scatter result with its zero fill, before the accumulation.
+        # Dynamic threading keeps scatter-add as an ordered ATen reduction.
+        options["cpp.dynamic_threads"] = True
     return compile_lower(
         traced_lower,
         compile_opts,
-        extra_options={"cpp.simdlen": 0},
-        direction_arg=len(inputs) + n_topology_vals if compute_hessian else None,
+        extra_options=options,
+        direction_arg=direction_arg if compute_hessian else None,
     )

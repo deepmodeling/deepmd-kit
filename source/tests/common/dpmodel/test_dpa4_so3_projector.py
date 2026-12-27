@@ -86,7 +86,7 @@ def test_kmax_zero_zonal() -> None:
         WignerDCalculator,
         build_edge_quaternion,
     )
-    from deepmd.dpmodel.utils.lebedev import (
+    from deepmd.dpmodel.math.lebedev import (
         load_lebedev_rule,
     )
 

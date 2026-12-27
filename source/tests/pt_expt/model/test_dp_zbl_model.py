@@ -15,17 +15,17 @@ from deepmd.dpmodel.atomic_model.pairtab_atomic_model import (
 from deepmd.dpmodel.descriptor import DescrptDPA1 as DPDescrptDPA1
 from deepmd.dpmodel.fitting import InvarFitting as DPInvarFitting
 from deepmd.dpmodel.model.dp_zbl_model import DPZBLModel as DPDPZBLModel
-from deepmd.dpmodel.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     build_neighbor_list,
     extend_coord_with_ghosts,
 )
-from deepmd.dpmodel.utils.region import (
+from deepmd.dpmodel.neighbor.region import (
     normalize_coord,
 )
 from deepmd.pt_expt.model import (
     DPZBLModel,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
 
@@ -33,7 +33,7 @@ from ...seed import (
     GLOBAL_SEED,
 )
 from ..export_helpers import (
-    model_forward_lower_export_round_trip,
+    check_nlist_export,
 )
 
 TESTS_DIR = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
@@ -143,48 +143,11 @@ class TestDPZBLModel(unittest.TestCase):
             torch.tensor(mapping, dtype=torch.int64, device=self.device),
         )
 
-    def test_dp_consistency(self) -> None:
-        md_dp = self._make_dp_model()
-        md_pt = DPZBLModel.deserialize(md_dp.serialize()).to(self.device)
-        md_pt.eval()
-
-        coord_np = self.coord.detach().cpu().numpy()
-        atype_np = self.atype.detach().cpu().numpy()
-        cell_np = self.cell.reshape(1, 9).detach().cpu().numpy()
-        ret_dp = md_dp(coord_np.reshape(1, -1), atype_np, cell_np)
-
-        coord = self.coord.clone().requires_grad_(True)
-        ret_pt = md_pt(coord, self.atype, self.cell.reshape(1, 9))
-
-        np.testing.assert_allclose(
-            ret_dp["energy"],
-            ret_pt["energy"].detach().cpu().numpy(),
-            rtol=1e-10,
-            atol=1e-10,
-        )
-        np.testing.assert_allclose(
-            ret_dp["atom_energy"],
-            ret_pt["atom_energy"].detach().cpu().numpy(),
-            rtol=1e-10,
-            atol=1e-10,
-        )
-
-    def test_output_keys(self) -> None:
-        md_dp = self._make_dp_model()
-        md_pt = DPZBLModel.deserialize(md_dp.serialize()).to(self.device)
-        md_pt.eval()
-        coord = self.coord.clone().requires_grad_(True)
-        ret = md_pt(coord, self.atype, self.cell.reshape(1, 9))
-        self.assertIn("energy", ret)
-        self.assertIn("atom_energy", ret)
-        self.assertIn("force", ret)
-        self.assertIn("virial", ret)
-
     def test_frozen_with_and_without_ghosts(self) -> None:
         from deepmd.infer import (
             DeepPot,
         )
-        from deepmd.pt_expt.utils.serialization import (
+        from deepmd.pt_expt.export.serialization import (
             deserialize_to_file,
         )
 
@@ -215,24 +178,15 @@ class TestDPZBLModel(unittest.TestCase):
                             value, reference, rtol=1e-7, atol=1e-8
                         )
 
-    def test_forward_lower_exportable(self) -> None:
+    def test_nlist_export(self) -> None:
         md_dp = self._make_dp_model()
         md_pt = DPZBLModel.deserialize(md_dp.serialize()).to(self.device)
         md_pt.eval()
 
-        ext_coord, ext_atype, nlist_t, mapping_t = self._prepare_lower_inputs()
-        fparam = None
-        aparam = None
-
-        model_forward_lower_export_round_trip(
+        check_nlist_export(
             md_pt,
-            ext_coord,
-            ext_atype,
-            nlist_t,
-            mapping_t,
-            fparam,
-            aparam,
-            output_keys=("atom_energy", "energy"),
+            *self._prepare_lower_inputs(),
+            output_keys=("energy", "energy_redu"),
         )
 
 

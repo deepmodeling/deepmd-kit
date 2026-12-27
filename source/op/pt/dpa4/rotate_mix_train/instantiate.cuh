@@ -7,7 +7,7 @@
 
 #include <c10/util/BFloat16.h>
 
-#include "../sezm_types.cuh"
+#include "dpa4/sezm_types.cuh"
 #include "kernels.cuh"
 
 #ifndef DPA4_RMT_L

@@ -14,6 +14,13 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.config.type_map import (
+    get_index_between_two_maps,
+    map_pair_exclude_types,
+)
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.dpmodel import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
@@ -30,49 +37,47 @@ from deepmd.dpmodel.common import (
     to_numpy_array,
     to_numpy_dtype,
 )
-from deepmd.dpmodel.utils import (
-    EmbeddingNet,
-    EnvMat,
-    NetworkCollection,
-    PairExcludeMask,
+from deepmd.dpmodel.compression.tables import (
+    DPTabulate,
+)
+from deepmd.dpmodel.compression.tabulate import (
     tabulate_fusion,
 )
-from deepmd.dpmodel.utils.env_mat_stat import (
-    EnvMatStatSe,
-)
-from deepmd.dpmodel.utils.network import (
-    LayerNorm,
-    NativeLayer,
-)
-from deepmd.dpmodel.utils.safe_gradient import (
+from deepmd.dpmodel.math.safe_gradient import (
     safe_for_vector_norm,
 )
-from deepmd.dpmodel.utils.seed import (
-    child_seed,
+from deepmd.dpmodel.neighbor.env_mat import (
+    EnvMat,
 )
-from deepmd.dpmodel.utils.type_embed import (
-    TypeEmbedNet,
-    remap_atype_to_padding,
-    take_type_embedding,
+from deepmd.dpmodel.neighbor.exclusions import (
+    PairExcludeMask,
 )
-from deepmd.dpmodel.utils.update_sel import (
+from deepmd.dpmodel.neighbor.update_sel import (
     UpdateSel,
 )
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
+from deepmd.dpmodel.nn.network import (
+    EmbeddingNet,
+    LayerNorm,
+    NativeLayer,
+    NetworkCollection,
 )
-from deepmd.utils.env_mat_stat import (
+from deepmd.dpmodel.nn.seed import (
+    child_seed,
+)
+from deepmd.dpmodel.nn.type_embed import (
+    TypeEmbedNet,
+    remap_atype_to_padding,
+    remap_type_rows,
+    take_type_embedding,
+)
+from deepmd.dpmodel.stats.env_mat import (
+    EnvMatStatSe,
+)
+from deepmd.dpmodel.stats.environment import (
     StatItem,
-)
-from deepmd.utils.finetune import (
-    get_index_between_two_maps,
-    map_pair_exclude_types,
 )
 from deepmd.utils.path import (
     DPPath,
-)
-from deepmd.utils.tabulate_math import (
-    DPTabulate,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
@@ -582,7 +587,7 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
         The graph-native lower (``call_graph``) covers the factorizable path
         and transformer attention (``attn_layer >= 0``) with concat or strip
         type embedding. ``exclude_types`` is applied through
-        :func:`~deepmd.dpmodel.utils.neighbor_graph.apply_pair_exclusion`.
+        :func:`~deepmd.dpmodel.neighbor.graph.apply_pair_exclusion`.
         Geo-compressed strip models
         (``geo_compress=True``, ``attn_layer == 0``) are also graph-eligible;
         tebd-only compression and compressed descriptors with descriptor-level
@@ -726,8 +731,8 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
                 if model_with_new_type_stat is not None
                 else None,
             )
-        obj["davg"] = obj["davg"][remap_index]
-        obj["dstd"] = obj["dstd"][remap_index]
+        obj["davg"] = remap_type_rows(obj["davg"], remap_index)
+        obj["dstd"] = remap_type_rows(obj["dstd"], remap_index)
 
     @cast_precision
     def call(
@@ -844,7 +849,7 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
         sw
             The smooth switch function. shape: nf x nloc x nnei x 1
         """
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             graph_from_dense_quartet,
         )
 
@@ -987,7 +992,7 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
         Parameters
         ----------
         graph
-            A :class:`~deepmd.dpmodel.utils.neighbor_graph.NeighborGraph`.
+            A :class:`~deepmd.dpmodel.neighbor.graph.NeighborGraph`.
         atype
             (N,) flat LOCAL atom types where ``N = sum(n_node)``.
         type_embedding
@@ -2002,7 +2007,7 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         Parameters
         ----------
         graph
-            A :class:`~deepmd.dpmodel.utils.neighbor_graph.NeighborGraph` whose
+            A :class:`~deepmd.dpmodel.neighbor.graph.NeighborGraph` whose
             ``edge_index = [src, dst]`` (src = neighbor local owner, dst = center),
             ``edge_vec = r_src - r_dst`` and ``edge_mask`` marks real edges.
         atype
@@ -2031,7 +2036,7 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         - ``tebd_input_mode`` in {"concat", "strip"};
         - ``exclude_types`` is applied graph-natively via ``apply_pair_exclusion``.
         """
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             apply_pair_exclusion,
             edge_env_mat,
             segment_sum,
@@ -2248,7 +2253,7 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         sw_e : (E, 1) smooth switch, zeroed on padding edges.
         static_nnei : shape-static layout ``nnei`` or ``None`` (compact eager).
         """
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             center_edge_pairs,
         )
 
@@ -2294,7 +2299,7 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         (weight ``exp(-attnw_shift)``), exactly like the dense branch, which
         replaces the ``-inf`` masking by the switch weighting.
         """
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             segment_softmax,
             segment_sum,
         )

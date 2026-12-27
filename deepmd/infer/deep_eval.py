@@ -46,8 +46,14 @@ from deepmd.dpmodel.output_def import (
     OutputVariableCategory,
     OutputVariableDef,
 )
-from deepmd.utils.batch_size import (
+from deepmd.env import (
+    GLOBAL_NP_FLOAT_PRECISION,
+)
+from deepmd.infer.batch_size import (
     AutoBatchSize,
+)
+from deepmd.pretrained.registry import (
+    resolve_model_source,
 )
 from deepmd.utils.bibliography import (
     log_citations,
@@ -59,24 +65,51 @@ if TYPE_CHECKING:
 _LoadedT = TypeVar("_LoadedT")
 
 
-def freeze_single_artifact(
+def load_single_model(
     source: Any,
-    freezer: Callable[[Any, str], list[str]],
-    loader: Callable[[str], _LoadedT],
+    loader: Callable[..., _LoadedT],
+    select_freezer: Callable[[_LoadedT], Callable[[str], list[str]] | None],
     *,
+    head: str | int | None,
+    freeze: bool,
+    interface: str,
+    hint: str,
+    logger: logging.Logger,
     owner: Callable[[_LoadedT], object] | None = None,
-    publish_path: Path | None = None,
-    prefix: str = ".dp-freeze-",
+    source_path: Path | None = None,
     report_citations: bool = True,
 ) -> _LoadedT:
-    """Export a single-domain artifact into a private directory and optionally publish a copy.
+    """Load one model head and optionally publish its single-domain export.
 
-    When ``publish_path`` is provided, the temporary directory is created beside
-    it so atomic replacement stays on the same filesystem. The loaded object
-    retains its private inode until ``owner(loaded)`` (or ``loaded`` itself) is
-    garbage-collected; any failure removes the temporary directory and leaves an
-    existing ``publish_path`` intact. Device rebinds omit the citation report.
+    The eager load determines the resolved head and export capability. Each
+    frozen evaluator owns a private file until its final reference expires.
+    The published copy is replaced atomically only after a successful load.
+    A portable source can supply its original path alongside live weights.
     """
+    loaded = loader(source, head=head)
+    if isinstance(source, str) and not source.endswith(".pt"):
+        return loaded
+    freezer = select_freezer(loaded)
+    if freezer is None:
+        return loaded
+    if not freeze:
+        if isinstance(source, str):
+            warn_unfrozen_checkpoint(logger, interface, hint)
+        return loaded
+
+    loaded.close()
+    del loaded
+    if isinstance(source, str):
+        source_path = Path(source).resolve()
+    suffix = interface.lower()
+    publish_path = None
+    prefix = f".dp-{suffix}-"
+    if source_path is not None:
+        publish_path = source_path.with_name(f"{source_path.stem}-{suffix}_single.pt2")
+        prefix = f".{source_path.stem}-{suffix}-"
+        logger.info(
+            "Freezing %s checkpoint %s to %s", interface, source_path, publish_path
+        )
     with ExitStack() as cleanup:
         if publish_path is not None:
             temporary = TemporaryDirectory(prefix=prefix, dir=publish_path.parent)
@@ -86,11 +119,11 @@ def freeze_single_artifact(
             name = "model.pt2"
         cleanup.callback(temporary.cleanup)
         private = Path(temporary.name) / name
-        keys = freezer(source, str(private))
+        keys = freezer(str(private))
         loaded = loader(str(private))
         if publish_path is not None:
-            # A separate inode keeps later writes to the public artifact
-            # from changing the file reopened by evaluator serialization.
+            # A separate inode protects the evaluator's private archive
+            # from later writes to the published file.
             publication = Path(temporary.name) / "publish.pt2"
             copyfile(private, publication)
             publication.replace(publish_path)
@@ -219,12 +252,15 @@ class _InputLayout:
         if natoms == 0:
             if coords.size:
                 raise ValueError("Nonempty coordinates require atom types")
-            return 0, coords.shape[0]
-        frames, remainder = divmod(coords.size, 3 * natoms)
-        if remainder:
-            raise ValueError(
-                f"Cannot reshape {coords.size} coordinates for {natoms} atoms"
-            )
+            frames = coords.shape[0]
+        else:
+            frames, remainder = divmod(coords.size, 3 * natoms)
+            if remainder:
+                raise ValueError(
+                    f"Cannot reshape {coords.size} coordinates for {natoms} atoms"
+                )
+        if frames == 0:
+            raise ValueError("Inference requires at least one frame, got 0")
         return natoms, frames
 
     @staticmethod
@@ -255,6 +291,11 @@ class DeepEvalBackend(_InputLayout, ABC):
     **kwargs : dict
         Keyword arguments.
     """
+
+    # A backend that binds output tensors during construction must receive
+    # the concrete wrapper's schema in its constructor.
+    _supports_late_output_def: ClassVar[bool] = False
+    _checkpoint_path: str | None = None
 
     _OUTDEF_DP2BACKEND: ClassVar[dict] = {
         "energy": "atom_energy",
@@ -340,6 +381,54 @@ class DeepEvalBackend(_InputLayout, ABC):
         else:
             raise RuntimeError("unknown category")
 
+    # Exact names take precedence for properties named "polar".
+    _RAW_ALIASES: ClassVar[dict[str, str]] = {
+        "polar": "polarizability",
+        "polar_redu": "polarizability_redu",
+    }
+
+    @staticmethod
+    def _output_array(value: Any) -> np.ndarray:
+        """Materialize one requested prediction as a host array."""
+        return np.asarray(value)
+
+    def _collect_outputs(
+        self,
+        result: dict,
+        request_defs: list[OutputVariableDef],
+        keys: tuple[str | None, ...] | None,
+        nframes: int,
+        natoms: int,
+    ) -> tuple[np.ndarray, ...]:
+        """Return requested model outputs with the public frame and atom axes."""
+        outputs = []
+        for i, d in enumerate(request_defs):
+            key = d.name if keys is None else keys[i]
+            if keys is None and key not in result:
+                key = self._RAW_ALIASES.get(d.name)
+            shape = self._get_output_shape(d, nframes, natoms)
+            value = result.get(key)
+            if value is not None:
+                value = self._output_array(value)
+                # Tensor derivatives have shape (frame, atom, *components,
+                # Cartesian). DeepTensor exposes components before atoms.
+                if (
+                    value.ndim > 3
+                    and value.shape[-2] != 1
+                    and d.category
+                    in (
+                        OutputVariableCategory.DERV_R,
+                        OutputVariableCategory.DERV_C,
+                    )
+                ):
+                    value = np.moveaxis(value, 1, -2)
+            outputs.append(
+                np.full(np.abs(shape), np.nan, dtype=GLOBAL_NP_FLOAT_PRECISION)
+                if value is None
+                else value.reshape(shape)
+            )
+        return tuple(outputs)
+
     def _batch_inputs(
         self,
         coords: np.ndarray,
@@ -418,9 +507,28 @@ class DeepEvalBackend(_InputLayout, ABC):
 
     def __new__(cls, model_file: str, *args: object, **kwargs: object) -> Self:
         if cls is DeepEvalBackend:
-            backend = Backend.detect_backend_by_model(model_file)
-            return super().__new__(backend().deep_eval)
+            checkpoint = None
+            if str(model_file).endswith(".pt"):
+                from deepmd.pt_expt.checkpoint import (
+                    CheckpointPath,
+                )
+
+                checkpoint = CheckpointPath(model_file)
+            backend = Backend.detect_backend_by_model(checkpoint or model_file)
+            evaluator = super().__new__(backend().deep_eval)
+            evaluator._checkpoint_path = checkpoint
+            return evaluator
         return super().__new__(cls)
+
+    def _take_checkpoint(self, model_file: str) -> dict[str, Any]:
+        """Transfer the probed model state to a PyTorch evaluator exactly once."""
+        from deepmd.pt_expt.checkpoint import (
+            CheckpointPath,
+        )
+
+        source = self._checkpoint_path or model_file
+        self._checkpoint_path = None
+        return CheckpointPath.load(source)
 
     @abstractmethod
     def eval(
@@ -685,32 +793,7 @@ class DeepEvalBackend(_InputLayout, ABC):
     @property
     @abstractmethod
     def model_type(self) -> type["DeepEval"]:
-        """The evaluator of the model type.
-
-        Each backend implements the dispatch on its own module so it can import
-        the concrete ``Deep*`` wrapper classes at the top level. Those wrappers
-        import ``DeepEval`` from this module, so a dispatch here would form an
-        import cycle (flagged by CodeQL). :meth:`_get_property_var_name` is
-        provided for the shared property branch.
-        """
-
-    @staticmethod
-    def _get_property_var_name(model: Any) -> str | None:
-        """Return the property variable name of ``model``, or ``None``.
-
-        Used by every backend's ``model_type`` to detect a property model.
-        Live dpmodel-family models always expose ``get_var_name`` (the base
-        class's concrete default returns ``None`` for non-property models);
-        ``get_var_name`` is only absent on frozen pt legacy models, and only
-        present-but-unimplemented -- raising ``NotImplementedError`` -- on
-        jax/tf2 artifacts, so probe defensively.
-        """
-        if not hasattr(model, "get_var_name"):
-            return None
-        try:
-            return model.get_var_name()
-        except NotImplementedError:
-            return None
+        """The evaluator of the model type."""
 
     @abstractmethod
     def get_sel_type(self) -> list[int]:
@@ -806,6 +889,16 @@ class DeepEvalBackend(_InputLayout, ABC):
             The model module implemented by the deep learning framework.
         """
 
+    def graph_freezer(
+        self, freeze_requested: bool
+    ) -> Callable[[str], list[str]] | None:
+        """Return a single-domain exporter for the selected head, if supported.
+
+        When only probing eligibility, the caller does not invoke the exporter.
+        A requested export must retain its weights after the evaluator closes.
+        """
+        return None
+
     def serialize(self) -> dict[str, Any]:
         """Serialize the loaded model as a model tree.
 
@@ -887,19 +980,21 @@ class FeatureEvaluator(DeepEvalBackend):
         **kwargs: Any,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return descriptors, atomic features and their per-frame sums."""
-        self._check_embedding(charge_spin)
         if dtype not in ("fp32", "fp64", "native"):
             raise ValueError("dtype must be one of 'fp32', 'fp64', or 'native'.")
         coords, cells, atom_types, fparam, aparam, nf, na = self._batch_inputs(
             coords, cells, atom_types, fparam, aparam
         )
+        charge_spin = self._prepare_embedding(nf, charge_spin)
         return self._eval_func(self._eval_embedding, nf, na)(
             coords, cells, atom_types, fparam, aparam, charge_spin, dtype
         )
 
     @abstractmethod
-    def _check_embedding(self, charge_spin: np.ndarray | None) -> None:
-        """Validate model support and conditions before splitting the request."""
+    def _prepare_embedding(
+        self, nframes: int, charge_spin: np.ndarray | None
+    ) -> np.ndarray | None:
+        """Check model support and return the conditions to split across batches."""
 
     @abstractmethod
     def _eval_embedding(
@@ -981,16 +1076,26 @@ class DeepEval(_InputLayout, ABC):
         Keyword arguments.
     """
 
+    _detected_backend: DeepEvalBackend | None = None
+
     def __new__(cls, model_file: str, *args: object, **kwargs: object) -> Self:
+        source = resolve_model_source(str(model_file))
         if cls is DeepEval:
             deep_eval = DeepEvalBackend(
-                model_file,
+                source,
                 ModelOutputDef(FittingOutputDef([])),
                 *args,
                 **kwargs,
             )
-            return super().__new__(deep_eval.model_type)
-        return super().__new__(cls)
+            wrapper = super().__new__(deep_eval.model_type)
+            if deep_eval._supports_late_output_def:
+                wrapper._detected_backend = deep_eval
+            else:
+                deep_eval.close()
+        else:
+            wrapper = super().__new__(cls)
+        wrapper.model_file = source
+        return wrapper
 
     def __init__(
         self,
@@ -1000,15 +1105,19 @@ class DeepEval(_InputLayout, ABC):
         neighbor_list: Optional["ase.neighborlist.NewPrimitiveNeighborList"] = None,
         **kwargs: Any,
     ) -> None:
-        self.model_file = model_file
-        self.deep_eval = DeepEvalBackend(
-            model_file,
-            self.output_def,
-            *args,
-            auto_batch_size=auto_batch_size,
-            neighbor_list=neighbor_list,
-            **kwargs,
-        )
+        if self._detected_backend is None:
+            self.deep_eval = DeepEvalBackend(
+                self.model_file,
+                self.output_def,
+                *args,
+                auto_batch_size=auto_batch_size,
+                neighbor_list=neighbor_list,
+                **kwargs,
+            )
+        else:
+            self.deep_eval = self._detected_backend
+            self._detected_backend = None
+            self.deep_eval.output_def = self.output_def
         if self.deep_eval.get_has_spin():
             self.deep_eval.output_def = getattr(
                 self, "output_def_mag", self.deep_eval.output_def

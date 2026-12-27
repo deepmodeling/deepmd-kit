@@ -30,7 +30,7 @@ from deepmd.pt_expt.common import (
 from deepmd.pt_expt.model import (
     EnergyModel,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
 
@@ -225,21 +225,24 @@ class TestHessianModel:
     ],
 )
 def test_projected_hessian_training(preset: str) -> None:
-    """The combined energy and its parameter derivatives agree with a full Hessian."""
-    from deepmd.pt_expt.loss import (
+    """Joint supervision preserves the center and the projected Hessian gradients."""
+    from deepmd.config.presets import (
+        expand_model_preset,
+    )
+    from deepmd.dpmodel.loss import (
         EnergyLoss,
     )
     from deepmd.pt_expt.model import (
         get_model,
     )
-    from deepmd.pt_expt.train.wrapper import (
-        ModelWrapper,
-    )
-    from deepmd.pt_expt.utils.graph_builder import (
+    from deepmd.pt_expt.neighbor.graph_builder import (
         build_neighbor_graph_for_method,
     )
-    from deepmd.utils.model_preset import (
-        expand_model_preset,
+    from deepmd.pt_expt.train.graph import (
+        forward_hessian_objective,
+    )
+    from deepmd.pt_expt.train.wrapper import (
+        ModelWrapper,
     )
 
     params = expand_model_preset(
@@ -336,9 +339,37 @@ def test_projected_hessian_training(preset: str) -> None:
             hvp=options,
         )
         wrapper = ModelWrapper(model, objective).train()
-        output, loss, metrics = wrapper(coord, atype, label=labels | data, cur_lr=1.0)
+        batch_labels = labels | data
+        loss, metrics, _ = wrapper(coord, atype, label=batch_labels, cur_lr=1.0)
         assert loss.isfinite() and metrics[metric] > 0
         assert {"rmse_e", "rmse_f", "rmse_v"} <= metrics.keys()
+        nprobes = 1 if options is None else probes.shape[-1]
+        torch.testing.assert_close(
+            metrics[metric],
+            expected.norm() / (coord.numel() * nprobes**0.5),
+            atol=0.0,
+            rtol=tol,
+        )
+        inputs = {
+            "coord": coord,
+            "atype": atype,
+            "n_node": None,
+            "do_atomic_virial": False,
+        }
+        with wrapper.matmul_precision.projected(objective.hessian_method):
+            output = forward_hessian_objective(
+                model,
+                inputs,
+                batch_labels,
+                objective.hvp,
+                request=objective.required_outputs,
+            )
+            if objective.hessian_method == "finite_difference":
+                center = model(coord, atype)
+                for field in ("energy", "force", "virial"):
+                    torch.testing.assert_close(
+                        output[field], center[field], rtol=1e-10, atol=1e-12
+                    )
         for actual, reference in (
             (output[key], expected),
             (gradients(output[key]), expected_gradient),

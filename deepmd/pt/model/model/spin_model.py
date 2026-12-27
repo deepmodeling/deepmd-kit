@@ -12,8 +12,18 @@ from typing import (
 
 import torch
 
+from deepmd.config.output_bias import (
+    normalize_preset_out_bias,
+    remap_preset_out_bias,
+)
 from deepmd.dpmodel import (
     ModelOutputDef,
+)
+from deepmd.dpmodel.spin import (
+    Spin,
+)
+from deepmd.dpmodel.stats.output import (
+    get_redu_stat_scanner,
 )
 from deepmd.pt.model.atomic_model import (
     DPAtomicModel,
@@ -21,24 +31,14 @@ from deepmd.pt.model.atomic_model import (
 from deepmd.pt.model.descriptor.sezm import (
     DescrptSeZM,
 )
-from deepmd.pt.utils.spin import (
+from deepmd.pt_expt.neighbor.virtual import (
     concat_switch_virtual,
 )
-from deepmd.pt.utils.utils import (
+from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
-)
-from deepmd.utils.out_stat import (
-    get_redu_stat_scanner,
 )
 from deepmd.utils.path import (
     DPPath,
-)
-from deepmd.utils.preset_out_bias import (
-    normalize_preset_out_bias,
-    remap_preset_out_bias,
-)
-from deepmd.utils.spin import (
-    Spin,
 )
 
 from .make_model import (
@@ -108,7 +108,7 @@ def _lookup_type_values(values: torch.Tensor, atype: torch.Tensor) -> torch.Tens
     ``index.Tensor`` shim even for a CPU ``.pt2`` package. ``index_select``
     keeps the exported spin graph device stable.
 
-    Padding slots carry ``atype == -1``: ``deepmd/utils/data.py`` appends it as
+    Padding slots carry ``atype == -1``: ``deepmd/data/reader.py`` appends it as
     the virtual-atom padding for mixed-type systems, and batched extended
     regions are padded to a uniform ``nall``. Those are placeholders, not
     Python-style indices from the end of the type table, so they get zero

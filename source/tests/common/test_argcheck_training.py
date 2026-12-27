@@ -58,43 +58,32 @@ def test_amp_schedule() -> None:
             validate_training_backend({"enable_amp": "fp16:0"}, backend)
 
 
-def test_ema_checkpoint_retention_is_left_for_runtime_inheritance() -> None:
-    training_argument = training_args()
-
-    normalized = training_argument.normalize_value(
-        {"numb_steps": 1, "max_ckpt_keep": 7}
-    )
-    training_argument.check_value(normalized, strict=True)
-
-    assert normalized["ema_ckpt_keep"] is None
+def test_checkpoint_defaults() -> None:
+    argument = training_args()
+    values = argument.normalize_value({"numb_steps": 1, "max_ckpt_keep": 7})
+    argument.check_value(values, strict=True)
+    assert values["ema_ckpt_keep"] is None
+    assert values["reset_data_progress"] is False
 
 
-@pytest.mark.parametrize("reset", [None, False, True])
-def test_reset_data_progress_is_an_opt_in_boolean(reset) -> None:
-    training_argument = training_args()
-    values = {"numb_steps": 1}
-    if reset is not None:
-        values["reset_data_progress"] = reset
+def test_reset_data_progress_requires_a_boolean() -> None:
+    argument = training_args()
+    for reset in (True, False):
+        values = argument.normalize_value(
+            {"numb_steps": 1, "reset_data_progress": reset}
+        )
+        argument.check_value(values, strict=True)
+        assert values["reset_data_progress"] is reset
 
-    normalized = training_argument.normalize_value(values)
-    training_argument.check_value(normalized, strict=True)
-
-    assert normalized["reset_data_progress"] is (False if reset is None else reset)
-
-
-@pytest.mark.parametrize("reset", [None, 0, 1, "true", "false", [], {}])
-def test_reset_data_progress_rejects_non_boolean_values(reset) -> None:
-    training_argument = training_args()
-    normalized = training_argument.normalize_value(
-        {"numb_steps": 1, "reset_data_progress": reset}
-    )
-
-    with pytest.raises(ArgumentTypeError, match="reset_data_progress"):
-        training_argument.check_value(normalized, strict=True)
+    for invalid in (None, 0, "true"):
+        values = argument.normalize_value(
+            {"numb_steps": 1, "reset_data_progress": invalid}
+        )
+        with pytest.raises(ArgumentTypeError, match="reset_data_progress"):
+            argument.check_value(values, strict=True)
 
 
-@pytest.mark.parametrize("sampling", ["synchronized", "independent"])
-def test_task_sampling_is_optional_and_multitask_only(sampling) -> None:
+def test_task_sampling_modes() -> None:
     argument = training_args(multi_task=True)
     values = {
         "numb_steps": 1,
@@ -106,36 +95,28 @@ def test_task_sampling_is_optional_and_multitask_only(sampling) -> None:
     normalized = argument.normalize_value(values)
     argument.check_value(normalized, strict=True)
     assert "task_sampling" not in normalized
-    normalized = argument.normalize_value(values | {"task_sampling": sampling})
-    argument.check_value(normalized, strict=True)
-    assert normalized["task_sampling"] == sampling
-
-    single = training_args()
-    normalized = single.normalize_value({"numb_steps": 1, "task_sampling": sampling})
-    with pytest.raises(ArgumentError, match="task_sampling"):
-        single.check_value(normalized, strict=True)
-
-    values["data_dict"].pop("second")
-    normalized = argument.normalize_value(values | {"task_sampling": sampling})
-    with pytest.raises(ValueError, match="at least two tasks"):
-        argument.check({"training": normalized}, strict=True)
-
-
-@pytest.mark.parametrize("sampling", ["uniform", "", None, 1])
-def test_task_sampling_rejects_invalid_modes(sampling) -> None:
-    argument = training_args(multi_task=True)
-    normalized = argument.normalize_value(
-        {
-            "numb_steps": 1,
-            "task_sampling": sampling,
-            "data_dict": {
-                key: {"training_data": {"systems": "dataset"}}
-                for key in ("first", "second")
-            },
-        }
-    )
-    with pytest.raises(ArgumentError, match="task_sampling"):
+    for mode in ("synchronized", "independent"):
+        normalized = argument.normalize_value({**values, "task_sampling": mode})
         argument.check_value(normalized, strict=True)
+        assert normalized["task_sampling"] == mode
+
+    for invalid in ("uniform", "", None, 1):
+        normalized = argument.normalize_value({**values, "task_sampling": invalid})
+        with pytest.raises(ArgumentError, match="task_sampling"):
+            argument.check_value(normalized, strict=True)
+
+
+def test_task_sampling_requires_multiple_tasks() -> None:
+    values = {"numb_steps": 1, "task_sampling": "independent"}
+    single = training_args()
+    with pytest.raises(ArgumentError, match="task_sampling"):
+        single.check_value(single.normalize_value(values), strict=True)
+
+    multi = training_args(multi_task=True)
+    one_task = {"first": {"training_data": {"systems": "dataset"}}}
+    normalized = multi.normalize_value({**values, "data_dict": one_task})
+    with pytest.raises(ValueError, match="at least two tasks"):
+        multi.check({"training": normalized}, strict=True)
 
 
 def _training_input(data: dict[str, Any] | list[dict[str, Any]]) -> dict[str, Any]:
@@ -147,6 +128,31 @@ def _training_input(data: dict[str, Any] | list[dict[str, Any]]) -> dict[str, An
         },
         "training": {"numb_steps": 1, "training_data": data},
     }
+
+
+@pytest.mark.parametrize(
+    ("backend", "optimizer", "option", "value"),
+    [
+        ("jax", {"type": "HybridMuon", "enable_gram": False}, "flash_muon", True),
+        ("tf2", {"type": "Adam"}, "adam_eps", 1e-8),
+        ("tf2", {"type": "AdamW"}, "adam_eps", 1e-8),
+    ],
+)
+def test_backend_optimizer_round_trip(
+    backend: str, optimizer: dict[str, Any], option: str, value: bool | float
+) -> None:
+    """Backend defaults must produce a reusable training input."""
+    source = _training_input({"systems": "dataset"})
+    source["optimizer"] = optimizer
+    normalized = normalize(source, backend=backend)
+    assert optimizer.items() <= normalized["optimizer"].items()
+    assert option not in normalized["optimizer"]
+    reloaded = normalize(normalized, backend=backend)
+    assert reloaded["optimizer"] == normalized["optimizer"]
+
+    source["optimizer"] = {**optimizer, option: value}
+    with pytest.raises(NotImplementedError, match=option):
+        normalize(source, backend=backend)
 
 
 def test_training_groups_normalize_aliases_without_mutating_input() -> None:

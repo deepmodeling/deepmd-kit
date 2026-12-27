@@ -27,11 +27,12 @@ from functools import (
 )
 from typing import (
     Any,
+    NamedTuple,
 )
 
 import torch
 
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     frame_id_from_n_node,
     unordered_pair_index,
 )
@@ -47,6 +48,7 @@ __all__ = [
     "MAX_CHANNELS",
     "MAX_GAUSSIANS",
     "MAX_ORDER",
+    "interaction_arguments",
     "kernel_eligible",
     "kernel_operator_arguments",
     "latent_charge_sum",
@@ -69,9 +71,6 @@ def op_available() -> bool:
     The CPU kernel is the reference of this module, which is registered here
     so that the answer does not depend on earlier calls.
     """
-    # Importing the module loads the operator library.
-    import deepmd.pt.cxx_op  # noqa: F401
-
     ensure_registered()
     return operator_available("latent_charge_sum")
 
@@ -81,6 +80,48 @@ def kernel_eligible(kernel: Any) -> bool:
     if isinstance(kernel, LESKernel):
         return True
     return isinstance(kernel, SOGKernel) and kernel.amplitude.numel() <= MAX_GAUSSIANS
+
+
+class InteractionArguments(NamedTuple):
+    """Physical inputs shared by operators coupled to a node readout."""
+
+    coord: torch.Tensor
+    box: torch.Tensor | None
+    total_charge: torch.Tensor
+    coefficient: torch.Tensor
+    kernel: int
+    channel: int
+    order: int
+    spacing: float
+    prefactor: float
+
+
+def interaction_arguments(
+    module: Any,
+    coord: torch.Tensor,
+    box: torch.Tensor | None,
+    charge_spin: torch.Tensor | None,
+    frames: int,
+) -> InteractionArguments:
+    """Bind a radial interaction to the live frame and electronic state."""
+    from deepmd.dpmodel.long_range.kernel import (
+        COULOMB_CONSTANT,
+    )
+
+    coord = coord.to(torch.float64).contiguous()
+    total, channel = module.operator_constraint(frames, coord, charge_spin)
+    kernel, coefficient = kernel_operator_arguments(module.kernel)
+    return InteractionArguments(
+        coord,
+        box if module.periodic else None,
+        total,
+        coefficient.to(coord.device),
+        kernel,
+        channel,
+        module.pme_order,
+        module.mesh_spacing() if module.periodic else 1.0,
+        COULOMB_CONSTANT,
+    )
 
 
 def kernel_operator_arguments(kernel: Any) -> tuple[int, torch.Tensor]:
@@ -107,12 +148,27 @@ def kernel_operator_arguments(kernel: Any) -> tuple[int, torch.Tensor]:
         raise ValueError(
             f"the long-range operator does not evaluate {type(kernel).__name__}"
         )
+    code, parameters = kernel_parameters(kernel)
+    return code, kernel_coefficients(*parameters).detach()
+
+
+def kernel_parameters(
+    kernel: LESKernel | SOGKernel,
+) -> tuple[int, tuple[torch.Tensor, ...]]:
+    """Return live parameters in the order of the radial coefficient map."""
     if isinstance(kernel, LESKernel):
-        coefficient = torch.exp(kernel.log_alpha.to(torch.float64)).reshape(1)
-        return _LES, coefficient.detach().contiguous()
-    rate = (0.5 / math.log(2.0)) * torch.exp(-2.0 * kernel.log_width.to(torch.float64))
-    coefficient = torch.cat((kernel.amplitude.to(torch.float64), rate))
-    return _SOG, coefficient.detach().contiguous()
+        return _LES, (kernel.log_alpha,)
+    return _SOG, (kernel.amplitude, kernel.log_width)
+
+
+def kernel_coefficients(
+    scale: torch.Tensor, log_width: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Map the learned parameters to the common FP64 field coefficients."""
+    if log_width is None:
+        return torch.exp(scale.double()).reshape(1)
+    rate = (0.5 / math.log(2.0)) * torch.exp(-2.0 * log_width.double())
+    return torch.cat((scale.double(), rate))
 
 
 def _kernel_and_slope(
@@ -155,8 +211,9 @@ def _charges_of_frames(
     real = torch.arange(n, dtype=torch.int64, device=charge.device) < torch.sum(
         n_node_per_frame
     )
-    weight = (node_mask & real).to(torch.float64)
-    q = charge.to(torch.float64) * weight[:, None]
+    valid = node_mask & real
+    weight = valid.to(torch.float64)
+    q = torch.where(valid[:, None], charge.to(torch.float64), 0.0)
     count = weight.new_zeros(frame_count).index_add(0, frame, weight)
     count = torch.clamp(count, min=1.0)
     if channel >= 0:
@@ -234,9 +291,14 @@ def _mesh_reference(
     from deepmd.dpmodel.long_range.reciprocal import (
         mesh_energy,
     )
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         build_mesh_grid,
     )
+
+    def leaf(value: torch.Tensor) -> torch.Tensor:
+        # An inference tensor needs ordinary storage before it can track gradients.
+        value = value.clone() if value.is_inference() else value.detach()
+        return value.requires_grad_(True)
 
     interaction = _interaction_kernel(coefficient, kernel)
     potential = torch.zeros_like(q)
@@ -245,9 +307,9 @@ def _mesh_reference(
     begin = 0
     for f, length in enumerate(n_node_per_frame.tolist()):
         end = begin + length
-        frame_q = q[begin:end].detach().requires_grad_(True)
-        frame_coord = coord[begin:end].detach().requires_grad_(True)
-        with torch.enable_grad():
+        with torch.inference_mode(False), torch.enable_grad():
+            frame_q = leaf(q[begin:end])
+            frame_coord = leaf(coord[begin:end])
             mesh = build_mesh_grid(box[f].reshape(1, 3, 3), spacing, frame_coord)
             mesh.strain.requires_grad_(True)
             frame_id = torch.zeros(length, dtype=torch.int64, device=coord.device)
@@ -268,6 +330,20 @@ def _mesh_reference(
             atom_virial[begin:end] = moment + rest * frame_weight[:, None, None]
         begin = end
     return potential, force, atom_virial.reshape(-1, 9)
+
+
+def _zero_outputs(
+    coord: torch.Tensor, charge: torch.Tensor, frame_count: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Allocate the operator outputs for empty systems and fake dispatch."""
+    n = coord.shape[0]
+    return (
+        coord.new_zeros(n, 1),
+        torch.zeros_like(charge),
+        charge.new_zeros(n, 3),
+        charge.new_zeros(n, 9),
+        charge.new_zeros(frame_count, 9),
+    )
 
 
 def _reference(
@@ -292,19 +368,20 @@ def _reference(
             "a communicator of several ranks requires the CUDA kernel"
         )
     frame_count = n_node_per_frame.shape[0]
-    q, weight, frame, count = _charges_of_frames(
-        charge, node_mask, n_node_per_frame, total_charge, channel
+    periodic = (
+        0 if box is None else int(torch.count_nonzero(torch.any(box != 0.0, dim=-1)))
     )
-    has_cell = (
-        torch.zeros(frame_count, dtype=torch.bool, device="cpu")
-        if box is None
-        else torch.any(box != 0.0, dim=-1)
-    )
-    if bool(torch.any(has_cell)) != bool(torch.all(has_cell)):
+    if periodic not in (0, frame_count):
         raise ValueError(
             "latent_charge_sum: every frame of a call is periodic, or none is"
         )
-    if bool(torch.any(has_cell)):
+    if frame_count == 0 or coord.shape[0] == 0:
+        return _zero_outputs(coord, charge, frame_count)
+    q, weight, frame, count = _charges_of_frames(
+        charge, node_mask, n_node_per_frame, total_charge, channel
+    )
+    coord = torch.where(weight[:, None] != 0, coord, 0.0)
+    if periodic:
         potential, force, atom_virial = _mesh_reference(
             coord,
             q,
@@ -352,14 +429,7 @@ def _fake(
     order: int,
     spacing: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    n = coord.shape[0]
-    return (
-        coord.new_empty(n, 1),
-        torch.empty_like(charge),
-        charge.new_empty(n, 3),
-        charge.new_empty(n, 9),
-        charge.new_empty(n_node_per_frame.shape[0], 9),
-    )
+    return _zero_outputs(coord, charge, n_node_per_frame.shape[0])
 
 
 @cache

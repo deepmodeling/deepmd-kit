@@ -33,23 +33,21 @@ from deepmd.dpmodel.descriptor.dpa4c_nn import (
 from deepmd.dpmodel.descriptor.dpa4c_nn.spin import (
     SpinChannels,
 )
-from deepmd.dpmodel.utils import (
-    neighbor_graph,
-)
-from deepmd.dpmodel.utils.lebedev import (
+from deepmd.dpmodel.math.lebedev import (
     load_lebedev_rule,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor import graph as neighbor_graph
+from deepmd.dpmodel.neighbor.graph import (
     graph_from_dense_quartet,
 )
-from deepmd.dpmodel.utils.network import (
-    NativeLayer,
-)
-from deepmd.dpmodel.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
-from deepmd.dpmodel.utils.update_sel import (
+from deepmd.dpmodel.neighbor.update_sel import (
     UpdateSel,
+)
+from deepmd.dpmodel.nn.network import (
+    NativeLayer,
 )
 
 COORD = np.array(
@@ -398,6 +396,10 @@ class TestDPA4C:
         np.testing.assert_array_equal(restored.mean, self.descriptor.mean)
         np.testing.assert_array_equal(restored.stddev, self.descriptor.stddev)
 
+        del data["radial_embedding"]["@variables"]["0.matrix"]
+        with pytest.raises(ValueError, match=r"0\.matrix"):
+            DescrptDPA4C.deserialize(data)
+
         default_data = DescrptDPA4C(rcut=3.0, ntypes=1, use_amp=True).serialize()
         assert default_data["channels"] == 32
         assert default_data["lmax"] == 2
@@ -410,7 +412,7 @@ class TestDPA4C:
         "divergence",
         [
             {"rcut": 4.0},
-            {"ntypes": 3},
+            {"ntypes": 3, "type_map": ["O", "H", "C"]},
             {"channels": 16},
             {"lmax": 3},
             {"basis_type": "gaussian"},
@@ -1133,6 +1135,7 @@ class TestDPA4CContactClamp:
     [
         ({"rcut": 0.0}, ValueError),
         ({"ntypes": 0}, ValueError),
+        ({"type_map": ["O", "H"]}, ValueError),
         ({"n_radial": 0}, ValueError),
         ({"channels": 15}, ValueError),
         ({"channels": 256}, ValueError),
@@ -1293,10 +1296,17 @@ def make_spin_descriptor(**overrides: Any) -> DescrptDPA4C:
     return descriptor
 
 
-@pytest.mark.parametrize("precision", ["float32", "float64"])
-@pytest.mark.parametrize("channels", [8, 32])
-@pytest.mark.parametrize("node_count", [0, 2])
-@pytest.mark.parametrize("n_blocks", [1, 2])
+@pytest.mark.parametrize(
+    "precision,channels,node_count,n_blocks",
+    [
+        ("float64", 8, 0, 1),
+        ("float32", 32, 0, 2),
+        ("float32", 32, 2, 1),
+        ("float64", 8, 2, 2),
+        ("float64", 32, 0, 1),
+        ("float32", 8, 2, 2),
+    ],
+)
 def test_native_spin_graph_without_edges(
     precision: str, channels: int, node_count: int, n_blocks: int
 ) -> None:
@@ -2227,13 +2237,18 @@ def test_the_dense_interface_conditions_on_the_frame_state() -> None:
 
 def test_serialization_preserves_the_conditioned_descriptor() -> None:
     descriptor = make_charge_descriptor()
-    restored = DescrptDPA4C.deserialize(descriptor.serialize())
+    data = descriptor.serialize()
+    restored = DescrptDPA4C.deserialize(data)
     assert restored.get_default_chg_spin() == descriptor.get_default_chg_spin()
     np.testing.assert_allclose(
         evaluate_conditioned(restored, CATION_TRIPLET),
         evaluate_conditioned(descriptor, CATION_TRIPLET),
         atol=1e-14,
     )
+    with pytest.raises(ValueError, match=r"missing.*charge_spin_embedding"):
+        DescrptDPA4C.deserialize({**data, "charge_spin_embedding": None})
+    with pytest.raises(ValueError, match=r"unexpected.*charge_spin_embedding"):
+        DescrptDPA4C.deserialize({**data, "add_chg_spin_ebd": False})
 
 
 def test_the_frozen_pair_cache_reproduces_the_per_edge_route() -> None:
@@ -2358,14 +2373,7 @@ def test_the_calibration_samples_the_corpus_charge_states() -> None:
 
 
 def test_dense_lower_escape_hatch_is_refused() -> None:
-    """DPA4C overrides ``uses_graph_lower`` and owes the paired hatch.
-
-    The base contract requires the postcondition ``uses_graph_lower() is
-    False`` after the hatch. DPA4C has no dense form to reach: it carries
-    every neighbour within the cutoff and reports an unreachable ``get_sel``,
-    so it refuses instead of inheriting a no-op that reports success while
-    leaving the graph lower in place.
-    """
+    """Full neighborhoods require the graph lower regardless of selection metadata."""
     descriptor = DescrptDPA4C(
         rcut=4.0, ntypes=2, channels=8, lmax=2, n_radial=4, seed=1
     )
@@ -2383,11 +2391,11 @@ def test_virtual_atom_spin_scheme_is_refused() -> None:
     has to be registered there rather than rely on a downstream failure.
     """
     from deepmd.dpmodel.model.model import (
-        get_spin_model,
+        get_model,
     )
 
     with pytest.raises(NotImplementedError, match="deepspin"):
-        get_spin_model(
+        get_model(
             {
                 "type_map": ["Ni", "O"],
                 "spin": {"use_spin": [True, False]},

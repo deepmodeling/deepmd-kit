@@ -15,7 +15,7 @@ from deepmd.dpmodel.fitting import (
 from deepmd.dpmodel.model.spin_model import (
     SpinModel,
 )
-from deepmd.utils.spin import (
+from deepmd.dpmodel.spin import (
     Spin,
 )
 

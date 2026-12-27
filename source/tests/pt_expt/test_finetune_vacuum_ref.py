@@ -16,13 +16,16 @@ import torch
 from deepmd.pt_expt.model.get_model import (
     get_model,
 )
-from deepmd.pt_expt.train.wrapper import (
-    ModelWrapper,
+from deepmd.pt_expt.model.state import (
+    ModelState,
 )
-from deepmd.pt_expt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     DEVICE,
 )
-from deepmd.pt_expt.utils.finetune import (
+from deepmd.pt_expt.train.checkpoint import (
+    TrainingSource,
+)
+from deepmd.pt_expt.train.finetune import (
     get_finetune_rules,
 )
 from deepmd.utils.argcheck import (
@@ -90,14 +93,15 @@ class TestFinetuneVacuumReference(unittest.TestCase):
         params = model_config({"energy": {"O": -3.0, "H": 0.5}})
         model = get_model(deepcopy(params)).to(DEVICE)
         torch.save(
-            {"model": ModelWrapper(model, model_params=params).state_dict()},
+            {"model": ModelState(model, model_params=params).state_dict()},
             self.pretrained,
         )
+        self.source = TrainingSource.load(finetune_model=str(self.pretrained))
         self.pretrained_reference = np.array([[0.0, 1.0], [0.0, 1.0]])
 
     def finetuned(self, target: dict, change_model_params: bool = True):
         config, _ = get_finetune_rules(
-            str(self.pretrained), target, change_model_params=change_model_params
+            self.source, target, change_model_params=change_model_params
         )
         return get_model(config)
 

@@ -10,7 +10,6 @@
 // and one per width for the others.
 
 #include <ATen/cuda/CUDAContext.h>
-#include <ATen/cuda/CUDAEvent.h>
 #include <ATen/ops/_assert_async.h>
 #include <ATen/record_function.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -29,22 +28,26 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
-#include "../border_exchange.h"
-#include "../canonical_index.h"
-#include "../communicator.h"
-#include "../cuda_device_profile.h"
-#include "../graph_ops.h"
-#include "../halo_plan.h"
-#include "../long_range/charge_sum.h"
-#include "../long_range/domain_exchange.h"
-#include "../node_type_summary.h"
 #include "block_launch.h"
+#include "comm/border_exchange.h"
+#include "comm/communicator.h"
+#include "comm/halo_plan.h"
+#include "device/cuda_device_profile.h"
+#include "fitting/fitting_runs.h"
+#include "graph/canonical_index.h"
+#include "graph/canonical_pair.h"
+#include "graph/edge_force_virial.h"
+#include "graph/node_type_summary.h"
 #include "graph_compress.cuh"
 #include "graph_compress_launch.h"
 #include "local_node_extent.h"
+#include "long_range/charge_readout.h"
+#include "long_range/domain_exchange.h"
+#include "long_range/readout_tiles.h"
 
 #ifndef DEEPMD_ENABLE_DPA4_ALL_SHAPES
 #define DEEPMD_ENABLE_DPA4_ALL_SHAPES 0
@@ -52,6 +55,11 @@
 
 namespace {
 
+namespace lr = deepmd::long_range;
+using deepmd::FittingNetwork;
+using deepmd::FittingRuns;
+using deepmd::take_transposed_weights;
+using deepmd::long_range::ReadoutTiles;
 using deepmd_dpa4c::Arguments;
 using deepmd_dpa4c::BlockArguments;
 using deepmd_dpa4c::BlockStage;
@@ -634,6 +642,19 @@ Arguments build_arguments(const Payload& payload,
   return arguments;
 }
 
+void check_pair_table(const torch::Tensor& table,
+                      const torch::Device& device,
+                      long types) {
+  TORCH_CHECK(table.is_cuda() && table.device() == device &&
+                  table.is_contiguous() &&
+                  table.scalar_type() == torch::kFloat32 &&
+                  table.sizes() ==
+                      torch::IntArrayRef({types * types, deepmd::kPairRow}),
+              "dpa4c_graph_compress: pair_table must be a contiguous fp32 "
+              "CUDA tensor on the device of edge_vec with shape "
+              "(type_count^2, 16)");
+}
+
 /// Attach the analytical pair potential to one backward launch.
 ///
 /// \param arguments Launch bundle of the run.
@@ -648,20 +669,32 @@ void attach_pair_term(Arguments& arguments,
                       const torch::Device& device,
                       const double* pair_seed,
                       double* pair_energy) {
-  const long pairs =
-      static_cast<long>(arguments.type_count) * arguments.type_count;
-  TORCH_CHECK(
-      pair_table.is_cuda() && pair_table.device() == device &&
-          pair_table.is_contiguous() &&
-          pair_table.scalar_type() == torch::kFloat32 &&
-          pair_table.sizes() == torch::IntArrayRef({pairs, deepmd::kPairRow}),
-      "dpa4c_graph_compress: pair_table must be a contiguous fp32 "
-      "CUDA tensor on the device of edge_vec with shape "
-      "(type_count^2, 16)");
+  check_pair_table(pair_table, device, arguments.type_count);
   arguments.pair_table = pair_table.data_ptr<float>();
   arguments.pair_seed = pair_seed;
   arguments.pair_energy = pair_energy;
   arguments.bridged = true;
+}
+
+void add_pair_energy(const Payload& payload,
+                     const torch::Tensor& vectors,
+                     const torch::Tensor& table,
+                     const torch::Tensor& mask,
+                     const torch::Tensor& energy,
+                     long owned,
+                     cudaStream_t stream) {
+  if (!table.numel()) {
+    return;
+  }
+  const long types = payload.type_embedding.size(0);
+  check_pair_table(table, vectors.device(), types);
+  deepmd::add_pair_energy(
+      stream, owned, payload.destination_row_ptr.data_ptr<long>(),
+      payload.edge_index.data_ptr(),
+      index_kind_of(payload.edge_index) == IndexKind::Bits32,
+      vectors.data_ptr<float>(), payload.atype.data_ptr<long>(), types,
+      mask.data_ptr<int>(), table.data_ptr<float>(), nullptr,
+      energy.data_ptr<double>());
 }
 
 /// Words that one scan of the node types of a canonical system writes,
@@ -1223,6 +1256,16 @@ constexpr int kEpilogueThreads = 64;
 constexpr long kEpilogueBlocks = 512;
 
 using Extent = deepmd::LocalNodeExtent;
+using Derivative = FittingRuns::Derivative;
+
+// A program without a source transpose can return a frame virial only.
+// This also applies to a direct invocation without a bound session.
+Extent::Tally frame_tally(const torch::Tensor& n_local, bool source_rows) {
+  const auto request = Extent::tally(n_local.data_ptr());
+  return !source_rows && request == Extent::Tally::Atomic
+             ? Extent::Tally::Global
+             : request;
+}
 
 /// Words of one evaluation, allocated cleared: those of the scan of the node
 /// types, which the prologue performs, and the arrivals counted by the
@@ -1279,7 +1322,9 @@ __global__ void energy_force_prologue_kernel(
     }
 #pragma unroll
     for (int word = 0; word < kForceWords; ++word) {
-      force[node * kForceWords + word] = 0ull;
+      if (force) {
+        force[node * kForceWords + word] = 0ull;
+      }
       if (spin_force != nullptr) {
         spin_force[node * kForceWords + word] = 0ull;
       }
@@ -1310,11 +1355,18 @@ constexpr int kEpilogueTotals = 10;
 // single-precision rate, spreads over kEpilogueTotals times as many warps.
 // The warps of a total also write the per-node results that pair with it.
 //
-// A long-range module adds its node energies, its forces at fixed charges and
-// its per-node virials, ``extra_energy``, ``extra_force`` and
-// ``extra_virial``, onto those of the descriptor and the fitting; all three
-// are null for a model without one.
-__global__ void __launch_bounds__(kEpilogueThreads* kEpilogueTotals)
+// The long-range energy and explicit derivatives occupy the owned prefix.
+// Halo rows receive only the descriptor forces and source virials.
+template <class Real>
+struct ExplicitTerms {
+  long count;
+  const double* energy;
+  const Real* force;
+  const double* frame_virial;
+};
+
+template <class Real, int Totals>
+__global__ void __launch_bounds__(kEpilogueThreads* Totals)
     energy_force_epilogue_kernel(
         long node_count,
         const long* __restrict__ n_node,
@@ -1324,13 +1376,10 @@ __global__ void __launch_bounds__(kEpilogueThreads* kEpilogueTotals)
         const double* __restrict__ raw_energy,
         const double* __restrict__ seed,
         const float* __restrict__ node_virial,
-        const double* __restrict__ extra_energy,
-        const float* __restrict__ extra_force,
-        const float* __restrict__ extra_virial,
+        ExplicitTerms<Real> extra,
         double* __restrict__ force,
         double* __restrict__ force_mag,
         double* __restrict__ atom_energy,
-        float* __restrict__ atom_virial_zero,
         double* __restrict__ partial,
         EvaluationWords* __restrict__ words,
         double* __restrict__ energy,
@@ -1348,15 +1397,18 @@ __global__ void __launch_bounds__(kEpilogueThreads* kEpilogueTotals)
   for (long node = blockIdx.x * static_cast<long>(kEpilogueThreads) + logical;
        node < node_count;
        node += static_cast<long>(kEpilogueThreads) * gridDim.x) {
-    if (total == 0) {
+    if (Totals == 1 || total == 0) {
       // A node whose force contributions left the range of the fixed-point
       // totals reports its energy as not a number, which marks the forces of
       // its frame.
-      double value = force_fixed[node * kForceWords + kForceRangeWord] != 0
-                         ? CUDART_NAN
-                         : raw_energy[node] * seed[node];
-      if (extra_energy != nullptr) {
-        value += extra_energy[node];
+      double value = raw_energy[node] * seed[node];
+      if constexpr (Totals > 1) {
+        if (force_fixed[node * kForceWords + kForceRangeWord] != 0) {
+          value = CUDART_NAN;
+        }
+      }
+      if (node < extra.count) {
+        value += extra.energy[node];
       }
       atom_energy[node] = value;
       if (node < frame_end) {
@@ -1367,8 +1419,8 @@ __global__ void __launch_bounds__(kEpilogueThreads* kEpilogueTotals)
     if (component < 3) {
       double value =
           fixed_point_value(force_fixed[node * kForceWords + component]);
-      if (extra_force != nullptr) {
-        value += static_cast<double>(extra_force[node * 3 + component]);
+      if (node < extra.count) {
+        value += static_cast<double>(extra.force[node * 3 + component]);
       }
       force[node * 3 + component] = value;
       if (force_mag != nullptr) {
@@ -1379,19 +1431,13 @@ __global__ void __launch_bounds__(kEpilogueThreads* kEpilogueTotals)
               fixed_point_value(spin_fixed[node * kForceWords + component]));
       }
     }
-    if (atom_virial_zero != nullptr) {
-      atom_virial_zero[node * 9 + component] = 0.0f;
-    }
     if (node < frame_end) {
       sum += static_cast<double>(node_virial[node * 9 + component]);
-      if (extra_virial != nullptr) {
-        sum += static_cast<double>(extra_virial[node * 9 + component]);
-      }
     }
   }
 
   // === Block totals in a fixed order ===
-  __shared__ double warp_totals[kWarps][kEpilogueTotals];
+  __shared__ double warp_totals[kWarps][Totals];
   __shared__ bool last_block;
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) {
@@ -1401,12 +1447,12 @@ __global__ void __launch_bounds__(kEpilogueThreads* kEpilogueTotals)
     warp_totals[warp][total] = sum;
   }
   __syncthreads();
-  if (threadIdx.x < kEpilogueTotals) {
+  if (threadIdx.x < Totals) {
     double value = 0.0;
     for (int w = 0; w < kWarps; ++w) {
       value += warp_totals[w][threadIdx.x];
     }
-    partial[blockIdx.x * kEpilogueTotals + threadIdx.x] = value;
+    partial[blockIdx.x * Totals + threadIdx.x] = value;
   }
   // === The last block to arrive folds the block totals ===
   __threadfence();
@@ -1420,18 +1466,21 @@ __global__ void __launch_bounds__(kEpilogueThreads* kEpilogueTotals)
   }
   __threadfence();
   // Warp k of the block folds total k.
-  __shared__ double totals[kEpilogueTotals];
+  __shared__ double totals[Totals];
   const int fold = threadIdx.x / 32;
-  if (fold < kEpilogueTotals) {
+  if (fold < Totals) {
     double value = 0.0;
     for (int block = lane; block < static_cast<int>(gridDim.x); block += 32) {
-      value += __ldcg(partial + block * kEpilogueTotals + fold);
+      value += __ldcg(partial + block * Totals + fold);
     }
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
       value += __shfl_down_sync(0xffffffffu, value, offset);
     }
     if (lane == 0) {
+      if (fold && extra.frame_virial) {
+        value += extra.frame_virial[fold - 1];
+      }
       totals[fold] = value;
       if (fold == 0) {
         energy[0] = value;
@@ -1439,6 +1488,9 @@ __global__ void __launch_bounds__(kEpilogueThreads* kEpilogueTotals)
         virial[fold - 1] = value;
       }
     }
+  }
+  if constexpr (Totals == 1) {
+    return;
   }
   __syncthreads();
   // A fixed-point force word cannot hold a non-finite value. A non-finite
@@ -1449,7 +1501,7 @@ __global__ void __launch_bounds__(kEpilogueThreads* kEpilogueTotals)
   // as in the multi-frame path.
   bool finite = true;
 #pragma unroll
-  for (int index = 0; index < kEpilogueTotals; ++index) {
+  for (int index = 0; index < Totals; ++index) {
     finite = finite && isfinite(totals[index]);
   }
   if (!finite) {
@@ -1465,9 +1517,8 @@ __global__ void __launch_bounds__(kEpilogueThreads* kEpilogueTotals)
 }
 
 // Per-node results of a batch of several frames; the frame totals follow
-// from the segment reductions of the caller. ``extra_energy`` and
-// ``extra_force`` are the contributions of a long-range module, as in
-// energy_force_epilogue_kernel.
+// from the segment reductions of the caller.
+template <class Real>
 __global__ void energy_force_nodes_kernel(
     long node_count,
     const unsigned long long* __restrict__ force_fixed,
@@ -1475,20 +1526,18 @@ __global__ void energy_force_nodes_kernel(
     const float* __restrict__ spin_gradient,
     const double* __restrict__ raw_energy,
     const double* __restrict__ seed,
-    const double* __restrict__ extra_energy,
-    const float* __restrict__ extra_force,
+    ExplicitTerms<Real> extra,
     double* __restrict__ force,
     double* __restrict__ force_mag,
-    double* __restrict__ atom_energy,
-    float* __restrict__ atom_virial_zero) {
+    double* __restrict__ atom_energy) {
   for (long node = blockIdx.x * static_cast<long>(blockDim.x) + threadIdx.x;
        node < node_count; node += static_cast<long>(blockDim.x) * gridDim.x) {
 #pragma unroll
     for (int component = 0; component < 3; ++component) {
       double value =
           fixed_point_value(force_fixed[node * kForceWords + component]);
-      if (extra_force != nullptr) {
-        value += static_cast<double>(extra_force[node * 3 + component]);
+      if (node < extra.count) {
+        value += static_cast<double>(extra.force[node * 3 + component]);
       }
       force[node * 3 + component] = value;
       if (force_mag != nullptr) {
@@ -1500,16 +1549,10 @@ __global__ void energy_force_nodes_kernel(
     double value = force_fixed[node * kForceWords + kForceRangeWord] != 0
                        ? CUDART_NAN
                        : raw_energy[node] * seed[node];
-    if (extra_energy != nullptr) {
-      value += extra_energy[node];
+    if (node < extra.count) {
+      value += extra.energy[node];
     }
     atom_energy[node] = value;
-    if (atom_virial_zero != nullptr) {
-#pragma unroll
-      for (int component = 0; component < 9; ++component) {
-        atom_virial_zero[node * 9 + component] = 0.0f;
-      }
-    }
   }
 }
 
@@ -1547,183 +1590,6 @@ void mark_broken_frames(const torch::Tensor& energy,
   }
 }
 
-// The canonical weight list supplies one forward matrix per hidden layer.
-// An immutable fitting appends the packed, padded backward weight sheets.
-std::optional<torch::Tensor> take_transposed_weights(
-    std::vector<torch::Tensor>& weights, size_t layers) {
-  if (weights.size() == layers) {
-    return std::nullopt;
-  }
-  TORCH_CHECK(weights.size() == layers + 1 && weights.back().dim() == 1,
-              "expected one fitting matrix per layer and an optional flat "
-              "transpose, got ",
-              weights.size(), " tensors for ", layers, " layers");
-  auto transposed = std::move(weights.back());
-  weights.pop_back();
-  return transposed;
-}
-
-// A fitting network of the fused energy-force operators -- the energy fitting
-// or the charge network of a long-range module: its layer plan, weights,
-// head, per-type bias and activation.
-struct FittingNetwork {
-  const FittingLayerPlan& plan;
-  const std::vector<torch::Tensor>& ws;
-  const std::optional<torch::Tensor>& wt;
-  const std::vector<torch::Tensor>& bs;
-  const std::vector<int64_t>& resnets;
-  const torch::Tensor& w_head;
-  const torch::Tensor& b_head;
-  const torch::Tensor& bias_atom_e;
-  int64_t act;
-};
-
-// The fitting routes of the runs of ``run`` nodes into which a fused operator
-// splits its node axis, and the buffers they need. The full runs and the tail
-// run each take the route of their own size; an absent table, like an empty
-// one, leaves both to the rules. A route of the fused network needs the
-// transposed weights, and its kernel writes the pre-activations of a run and
-// the sheet through which the CTAs of a cluster exchange their columns into
-// the pre-activation buffer; the per-layer kernels need the activation
-// ping-pong, sized for the largest run that takes them, and the
-// pre-activations of a run between their forward and their backward. With
-// ``deferred``, every run of the per-layer kernels keeps its pre-activations
-// at its own place on the node axis, so that its backward may follow the
-// forward of other runs and other work of the operator; the buffer then holds
-// every node, as the descriptor of the long-range operator does.
-class FittingRuns {
- public:
-  FittingRuns(cudaStream_t stream,
-              const FittingNetwork& fitting,
-              long run,
-              long node_count,
-              std::optional<std::vector<int64_t>> table,
-              const torch::TensorOptions& f32,
-              bool deferred = false)
-      : fitting_(fitting),
-        plan_(fitting_chunk_plan(
-            fitting.plan,
-            fitting.ws,
-            node_count,
-            run,
-            std::move(table).value_or(std::vector<int64_t>{}))) {
-    if (plan_.needs_transpose) {
-      if (fitting.wt) {
-        transposed_ = *fitting.wt;
-        transposed_ptr_ = fitting_validate_transposed_weights(
-            transposed_, fitting.ws, "dpa4c fitting");
-        TORCH_CHECK(
-            transposed_ptr_ != nullptr,
-            "dpa4c fitting: packed fitting transpose must not be empty");
-      } else {
-        // An eager fitting may change its weights between evaluations.
-        const long elements = fitting_fused_transposed_floats(fitting.ws);
-        transposed_ = torch::empty({elements}, f32);
-        transposed_ptr_ = transposed_.data_ptr<float>();
-        fitting_fused_transpose(stream, fitting.plan, fitting.ws,
-                                transposed_.data_ptr<float>());
-      }
-    }
-    if (plan_.per_layer_nodes > 0) {
-      const int slots = fitting.plan.n_layer > 1 ? 2 : 1;
-      scratch_ = torch::empty(
-          {slots, plan_.per_layer_nodes, fitting.plan.width_max}, f32);
-      slot_[0] = scratch_[0].data_ptr<float>();
-      slot_[1] = slots > 1 ? scratch_[1].data_ptr<float>() : slot_[0];
-    }
-    // The kept pre-activations of the run from node ``begin`` start at
-    // ``begin * saved_width``, a 16-byte boundary, since every hidden width is
-    // a multiple of four (check_weights of graph_fitting.cu).
-    kept_ = deferred && plan_.per_layer_nodes > 0;
-    saved_ = torch::empty(
-        {(kept_ ? node_count : run) * fitting.plan.saved_width()}, f32);
-  }
-
-  // The outputs ``output`` of the ``count`` nodes of the run from node
-  // ``begin``, whose descriptor rows are ``x``, and the cotangent ``d_x`` of
-  // those rows from the output cotangent ``seed``; ``d_x`` may take the place
-  // of ``x``.
-  void output_and_cotangent(cudaStream_t stream,
-                            long begin,
-                            long count,
-                            const float* x,
-                            float* d_x,
-                            long width,
-                            const long* node_type,
-                            const double* seed,
-                            double* output,
-                            long input_stride = -1) const {
-    forward(stream, begin, count, x, d_x, width, node_type, seed, output,
-            input_stride);
-    backward(stream, begin, count, seed, d_x, input_stride);
-  }
-
-  // The outputs of a run as in output_and_cotangent, and on a route of the
-  // fused network its cotangent as well, which that network forms in the same
-  // pass; a run of the per-layer kernels saves its pre-activations for
-  // backward().
-  void forward(cudaStream_t stream,
-               long begin,
-               long count,
-               const float* x,
-               float* d_x,
-               long width,
-               const long* node_type,
-               const double* seed,
-               double* output,
-               long input_stride = -1) const {
-    const FittingNetwork& fitting = fitting_;
-    const int64_t route = plan_.route_for(count);
-    if (route != kFittingPerLayer) {
-      fitting_energy_gradient_range(
-          stream, fitting.plan, x, width, node_type, fitting.ws, fitting.bs,
-          fitting.resnets, fitting.w_head, fitting.b_head, fitting.bias_atom_e,
-          fitting.act, transposed_ptr_, seed, count, saved(begin), output, d_x,
-          route, input_stride);
-      return;
-    }
-    fitting_forward_range(stream, fitting.plan, x, width, node_type, fitting.ws,
-                          fitting.bs, fitting.resnets, fitting.w_head,
-                          fitting.b_head, fitting.bias_atom_e, fitting.act,
-                          count, saved(begin), slot_, output, input_stride);
-  }
-
-  // The cotangent ``d_x`` of a run of the per-layer kernels from ``seed``,
-  // after its forward(); nothing for a run of the fused network, whose
-  // forward() has formed it. Without ``deferred`` it follows the forward of
-  // its own run.
-  void backward(cudaStream_t stream,
-                long begin,
-                long count,
-                const double* seed,
-                float* d_x,
-                long input_stride = -1) const {
-    if (plan_.route_for(count) != kFittingPerLayer) {
-      return;
-    }
-    const FittingNetwork& fitting = fitting_;
-    fitting_backward_range(
-        stream, fitting.plan, seed, saved(begin), fitting.ws, fitting.bs,
-        fitting.resnets, fitting.w_head, fitting.act, count, slot_[0],
-        fitting.plan.n_layer > 1 ? slot_[1] : nullptr, d_x, input_stride);
-  }
-
- private:
-  float* saved(long begin) const {
-    return saved_.data_ptr<float>() +
-           (kept_ ? begin * fitting_.plan.saved_width() : 0);
-  }
-
-  const FittingNetwork& fitting_;
-  FittingChunkPlan plan_;
-  bool kept_ = false;
-  torch::Tensor transposed_;
-  const float* transposed_ptr_ = nullptr;
-  torch::Tensor scratch_;
-  torch::Tensor saved_;
-  float* slot_[2] = {nullptr, nullptr};
-};
-
 // The state of a fused energy-force evaluation that its epilogue reads.
 struct EpilogueInputs {
   const torch::Tensor& n_node;
@@ -1752,34 +1618,29 @@ struct SourceVirialTerms {
   const torch::Tensor& order;
 };
 
-// The terms of a long-range module: node energies (N, 1) float64, forces at
-// fixed charges (N, 3) and per-node virials (N, 9) float32.
-struct LongRangeTerms {
-  const torch::Tensor& energy;
-  const torch::Tensor& force;
-  const torch::Tensor& atom_virial;
-};
-
 // The node results and the frame totals of a fused energy-force evaluation
 // (energy_force_epilogue_kernel for a single frame, energy_force_nodes_kernel
 // and segment reductions for several), and the per-atom virial
 // ``atom_virial_output``, which is zero without ``source_virial``. ``spin`` is
 // null for a model without spin and ``long_range`` for a model without a
 // long-range module.
+template <class Real = float>
 void finish_energy_force(cudaStream_t stream,
                          long node_count,
                          int blocks,
                          const EpilogueInputs& step,
                          const SpinTerms* spin,
                          const SourceVirialTerms* source_virial,
-                         const LongRangeTerms* long_range,
+                         const lr::InteractionTerms* long_range,
                          torch::Tensor& energy,
                          torch::Tensor& atom_energy,
                          torch::Tensor& force,
                          torch::Tensor& virial,
                          torch::Tensor& atom_virial_output) {
-  const auto* force_words = reinterpret_cast<const unsigned long long*>(
-      step.force_fixed.data_ptr<int64_t>());
+  const auto* force_words = step.force_fixed.numel()
+                                ? reinterpret_cast<const unsigned long long*>(
+                                      step.force_fixed.data_ptr<int64_t>())
+                                : nullptr;
   const auto* spin_words = spin != nullptr
                                ? reinterpret_cast<const unsigned long long*>(
                                      spin->fixed.data_ptr<int64_t>())
@@ -1788,50 +1649,73 @@ void finish_energy_force(cudaStream_t stream,
       spin != nullptr ? spin->gradient.data_ptr<float>() : nullptr;
   double* force_mag =
       spin != nullptr ? spin->force_mag.data_ptr<double>() : nullptr;
-  const double* extra_energy =
-      long_range != nullptr ? long_range->energy.data_ptr<double>() : nullptr;
-  const float* extra_force =
-      long_range != nullptr ? long_range->force.data_ptr<float>() : nullptr;
-  float* atom_virial_zero = source_virial || atom_virial_output.stride(0) == 0
-                                ? nullptr
-                                : atom_virial_output.data_ptr<float>();
-  if (step.n_node.size(0) == 1) {
-    auto partial = torch::empty({blocks, kEpilogueTotals},
-                                energy.options().dtype(torch::kFloat64));
-    energy_force_epilogue_kernel<<<blocks, kEpilogueThreads * kEpilogueTotals,
-                                   0, stream>>>(
-        node_count, step.n_node.data_ptr<long>(), force_words, spin_words,
-        spin_gradient, step.raw_energy.data_ptr<double>(),
-        step.seed.data_ptr<double>(), step.node_virial.data_ptr<float>(),
-        extra_energy, extra_force,
-        long_range != nullptr ? long_range->atom_virial.data_ptr<float>()
-                              : nullptr,
-        force.data_ptr<double>(), force_mag, atom_energy.data_ptr<double>(),
-        atom_virial_zero, partial.data_ptr<double>(), step.evaluation_words,
-        energy.data_ptr<double>(), virial.data_ptr<double>());
+  ExplicitTerms<Real> extra{};
+  if (long_range) {
+    extra.count = long_range->atom_energy.size(0);
+    extra.energy = long_range->atom_energy.data_ptr<double>();
+    if (long_range->force.defined()) {
+      extra.force = long_range->force.data_ptr<Real>();
+    }
+    if (long_range->frame_virial.defined()) {
+      extra.frame_virial = long_range->frame_virial.data_ptr<double>();
+    }
+  }
+  const auto frames = step.n_node.size(0);
+  if (frames == 1) {
+    energy = torch::empty({1, 1}, atom_energy.options());
+    virial = torch::empty({1, 3, 3}, atom_energy.options());
+    const auto launch = [&](auto totals) {
+      constexpr int count = decltype(totals)::value;
+      auto partial = torch::empty({blocks, count}, energy.options());
+      energy_force_epilogue_kernel<Real, count>
+          <<<blocks, kEpilogueThreads * count, 0, stream>>>(
+              node_count, step.n_node.data_ptr<long>(), force_words, spin_words,
+              spin_gradient, step.raw_energy.data_ptr<double>(),
+              step.seed.data_ptr<double>(), step.node_virial.data_ptr<float>(),
+              extra, force.data_ptr<double>(), force_mag,
+              atom_energy.data_ptr<double>(), partial.data_ptr<double>(),
+              step.evaluation_words, energy.data_ptr<double>(),
+              virial.data_ptr<double>());
+    };
+    if (force_words) {
+      launch(std::integral_constant<int, kEpilogueTotals>{});
+    } else {
+      launch(std::integral_constant<int, 1>{});
+    }
     DPA4C_CHECK_LAUNCH("dpa4c energy-force epilogue");
   } else {
+    if (!force_words) {
+      auto values = atom_energy.view({node_count});
+      at::mul_out(values, step.raw_energy, step.seed);
+      virial = torch::empty({frames, 3, 3}, atom_energy.options());
+      if (long_range) {
+        atom_energy.narrow(0, 0, extra.count).add_(long_range->atom_energy);
+      }
+      energy = frame_energy_virial(atom_energy, {}, step.frame_row_ptr).first;
+      return;
+    }
     energy_force_nodes_kernel<<<blocks, kEpilogueThreads, 0, stream>>>(
         node_count, force_words, spin_words, spin_gradient,
-        step.raw_energy.data_ptr<double>(), step.seed.data_ptr<double>(),
-        extra_energy, extra_force, force.data_ptr<double>(), force_mag,
-        atom_energy.data_ptr<double>(), atom_virial_zero);
+        step.raw_energy.data_ptr<double>(), step.seed.data_ptr<double>(), extra,
+        force.data_ptr<double>(), force_mag, atom_energy.data_ptr<double>());
     DPA4C_CHECK_LAUNCH("dpa4c energy-force nodes");
-    energy.copy_(frame_scalar_sum(atom_energy, step.n_node));
-    if (long_range != nullptr) {
-      step.node_virial.add_(long_range->atom_virial);
+    auto totals =
+        frame_energy_virial(atom_energy, step.node_virial, step.frame_row_ptr);
+    energy = std::move(totals.first);
+    virial = totals.second.view({-1, 3, 3});
+    if (extra.frame_virial) {
+      virial.view({-1, 9}).add_(long_range->frame_virial);
     }
-    virial.copy_(frame_virial_sum(step.node_virial, step.n_node));
     mark_broken_frames(energy, virial, step.frame_row_ptr, node_count, force,
                        spin != nullptr ? &spin->force_mag : nullptr);
   }
   if (source_virial != nullptr) {
-    atom_virial_output.copy_(canonical_source_virial(
-        source_virial->edge_gradient, source_virial->edge_vec,
-        source_virial->row_ptr, source_virial->order, node_count));
-    if (long_range != nullptr) {
-      atom_virial_output.add_(
-          long_range->atom_virial.reshape({node_count, 3, 3}));
+    canonical_source_virial(source_virial->edge_gradient,
+                            source_virial->edge_vec, source_virial->row_ptr,
+                            source_virial->order, atom_virial_output);
+    if (long_range && long_range->atom_virial.defined()) {
+      atom_virial_output.narrow(0, 0, extra.count)
+          .add_(long_range->atom_virial.reshape({extra.count, 3, 3}));
     }
   }
 }
@@ -1839,7 +1723,6 @@ void finish_energy_force(cudaStream_t stream,
 // === Further message-passing blocks ===
 
 using deepmd::HaloPlan;
-using deepmd::side_stream;
 
 /// The validated border plan of an energy-force evaluation. The send list,
 /// the swaps and the communicator come together, for a descriptor of further
@@ -1856,7 +1739,13 @@ HaloPlan halo_plan(const char* op,
                     static_cast<int>(swaps.has_value()) +
                     static_cast<int>(communicator.has_value());
   if (given == 0) {
-    return {torch::Tensor(), torch::Tensor(), torch::Tensor(), node_count};
+    // A one-block descriptor evaluates only owned centers. Ghost rows
+    // remain available as sources and receive their force and virial.
+    const long owned =
+        block_count == 0 && frame_count == 1
+            ? deepmd::LocalNodeExtent::lookup(n_local.data_ptr(), node_count)
+            : node_count;
+    return {torch::Tensor(), torch::Tensor(), torch::Tensor(), owned};
   }
   TORCH_CHECK(given == 3, op,
               ": the send list, the swaps and the communicator of a border "
@@ -2287,13 +2176,16 @@ class BlockScans {
            long b,
            long begin,
            const torch::Tensor& exchanged,
-           const Launch& launch) const {
+           const Launch& launch,
+           bool refresh = true) const {
     if (begin != 0) {
       launch(stage, block);
       return;
     }
     if (!split_.rows && dynamic_.empty()) {
-      halo_.exchange(exchanged);
+      if (refresh) {
+        halo_.exchange(exchanged);
+      }
       launch(stage, block);
       return;
     }
@@ -2302,11 +2194,14 @@ class BlockScans {
         split_.rows ? split_.rows : dynamic_[b].rows.data_ptr<int>();
     part.scan_row_count =
         split_.counts ? split_.counts : dynamic_[b].counts.data_ptr<int>();
-    // The forward reads source features and the reverse scan reads
-    // destination cotangents. Both refresh rows from their owners.
-    halo_.begin({{{exchanged.data_ptr<float>(), exchanged.size(1)}}}, false);
-    launch(stage, part);
-    halo_.end();
+    // Replay uses the same row groups and the already refreshed sources.
+    // Its tile count is rank-local and cannot initiate another exchange.
+    if (refresh) {
+      halo_.exchange({{{exchanged.data_ptr<float>(), exchanged.size(1)}}},
+                     false, [&] { launch(stage, part); });
+    } else {
+      launch(stage, part);
+    }
     if (split_.known && !split_.border) {
       return;
     }
@@ -2323,19 +2218,34 @@ class BlockScans {
   std::vector<DynamicRows> dynamic_;
 };
 
-/// What the descriptor of the last block feeds. ``run(begin, count, rows)``
-/// replaces the descriptor of the ``count`` owned rows from ``begin``, held at
-/// ``rows``, by its cotangent: the energy fitting reads the descriptor of a run
-/// alone, so every run completes as soon as its readout is done. ``all()``,
-/// when set, replaces the descriptor of every owned row at once instead, after
-/// the readout of the last run: the energy of a long-range module couples the
-/// charges of all nodes, so no cotangent exists before every charge does, and
-/// the moments and the transport of the last block are kept for every node
-/// until then. The descriptor is then a node buffer, whose run rows the launch
-/// of each run addresses.
+// A local energy fitting can retire a descriptor tile in place. A head
+// that borrows the original features receives a separate gradient tile.
+struct EnergyFitting {
+  const FittingRuns& runs;
+  cudaStream_t stream;
+  const Dimensions& widths;
+  const long* types;
+  const double* seed;
+  double* energy;
+
+  void operator()(long begin,
+                  long count,
+                  const float* rows,
+                  float* gradient) const {
+    runs.output_and_cotangent(stream, begin, count, rows,
+                              seed ? gradient : nullptr, widths.output_width,
+                              types + begin, seed ? seed + begin : nullptr,
+                              energy + begin, widths.output_stride);
+  }
+};
+
+// A resident head consumes all owner rows in one call. A tiled head
+// projects each run before its solve and accepts the scalar and Cartesian
+// cotangents at different stages of the descriptor pullback.
 struct BlockHead {
-  std::function<void(long, long, float*)> run;
+  const EnergyFitting& run;
   std::function<void()> all;
+  bool gradients;
 };
 
 /// What the further blocks of a descriptor share with the run loop of the
@@ -2421,6 +2331,7 @@ torch::Tensor evaluate_further_blocks(const BlockPass& pass,
   const auto f32 = pass.descriptor.options();
   float* const state = pass.state.data_ptr<float>();
   const bool deferred = static_cast<bool>(pass.head.all);
+  const bool gradients = pass.head.gradients;
 
   const BlockScans scans(pass);
   const auto launch = [&](BlockStage stage, const BlockArguments& block) {
@@ -2432,7 +2343,7 @@ torch::Tensor evaluate_further_blocks(const BlockPass& pass,
   // the transport of every such block, which the backward reads again; under
   // a deferred head those of the last block as well, which its readout VJP
   // and its destination cotangents read after the head.
-  const long kept = deferred ? block_count : block_count - 1;
+  const long kept = block_count - 1 + (deferred && gradients);
   auto first_state = torch::empty({node_count, state_stride}, f32);
   auto states = torch::empty({kept, node_count, state_stride}, f32);
   auto transports = torch::empty({kept, node_count, sizes.transport}, f32);
@@ -2441,17 +2352,19 @@ torch::Tensor evaluate_further_blocks(const BlockPass& pass,
   auto divisors = torch::empty({node_count, 2}, f32);
   // Adjacent attention blocks alternate read and write buffers. A single
   // attention block consumes its cotangents without a preceding writer.
-  auto cotangents = torch::empty(
-      {std::min<long>(block_count, 2), node_count, sizes.cotangent}, f32);
-  auto center_gradient = torch::empty({node_count, kBlockHeads}, f32);
-  auto carried = torch::empty({node_count, state_stride}, f32);
-  auto block_virial = torch::zeros({node_count, 9}, f32);
-  // === Run buffers ===
-  auto transport = torch::empty({run, sizes.transport}, f32);
-  auto source_gradient = torch::empty({run, sizes.source}, f32);
-  auto keys_gradient = torch::empty({run, state_stride}, f32);
-  auto map_cotangent = torch::empty({run, sizes.node}, f32);
-  auto onsite = pass.has_spin ? torch::empty({run, 3}, f32) : torch::Tensor();
+  torch::Tensor cotangents, center_gradient, carried, onsite;
+  if (gradients) {
+    cotangents = torch::empty(
+        {std::min<long>(block_count, 2), node_count, sizes.cotangent}, f32);
+    center_gradient = torch::empty({node_count, kBlockHeads}, f32);
+    carried = torch::empty({node_count, state_stride}, f32);
+    if (pass.has_spin) {
+      onsite = torch::empty({run, 3}, f32);
+    }
+  }
+  auto transport = kept < block_count
+                       ? torch::empty({run, sizes.transport}, f32)
+                       : torch::Tensor();
 
   const auto rows = [](const torch::Tensor& buffer, long begin) {
     return buffer.data_ptr<float>() + begin * buffer.size(-1);
@@ -2475,9 +2388,11 @@ torch::Tensor evaluate_further_blocks(const BlockPass& pass,
     block.sources = sources[b].data_ptr<float>();
     block.centers = centers[b].data_ptr<float>();
     block.divisors = divisors.data_ptr<float>();
-    block.cotangents = cotangents[b % 2].data_ptr<float>();
-    block.carried = carried.data_ptr<float>();
-    block.center_gradient = rows(center_gradient, edges.node_begin);
+    if (gradients) {
+      block.cotangents = cotangents[b % 2].data_ptr<float>();
+      block.carried = carried.data_ptr<float>();
+      block.center_gradient = rows(center_gradient, edges.node_begin);
+    }
     return block;
   };
   // Every readout VJP of a run adds the on-site magnetic gradient of its
@@ -2500,10 +2415,9 @@ torch::Tensor evaluate_further_blocks(const BlockPass& pass,
   const auto further_run = [&](long b, long begin, long count) {
     Arguments edges = scans.edges(b, first_arguments(begin, count));
     BlockArguments block = block_arguments(edges, b);
-    const bool buffered = b + 1 == block_count && !deferred;
-    block.state_out = buffered ? state : rows(states[b], begin);
+    block.state_out = b < kept ? rows(states[b], begin) : state;
     block.transport =
-        buffered ? transport.data_ptr<float>() : rows(transports[b], begin);
+        b < kept ? rows(transports[b], begin) : transport.data_ptr<float>();
     return std::make_pair(edges, block);
   };
   // The readout VJP of the last block over a run, from the cotangent that the
@@ -2552,11 +2466,16 @@ torch::Tensor evaluate_further_blocks(const BlockPass& pass,
         continue;
       }
       // The cotangent replaces the descriptor, which the run no longer needs.
-      pass.head.run(begin, count, edges.descriptor);
-      finish_last_run(edges, block, begin, count);
+      pass.head.run(begin, count, edges.descriptor, edges.descriptor);
+      if (gradients) {
+        finish_last_run(edges, block, begin, count);
+      }
     }
     if (last && deferred) {
       pass.head.all();
+      if (!gradients) {
+        return {};
+      }
       for (long begin = 0; begin < owned; begin += run) {
         const long count = std::min(run, owned - begin);
         auto [edges, block] = further_run(b, begin, count);
@@ -2567,7 +2486,14 @@ torch::Tensor evaluate_further_blocks(const BlockPass& pass,
     }
   }
 
+  if (!gradients) {
+    return {};
+  }
   // === Backward: the further blocks in reverse, then the first block ===
+  auto block_virial = torch::zeros({node_count, 9}, f32);
+  auto source_gradient = torch::empty({run, sizes.source}, f32);
+  auto keys_gradient = torch::empty({run, state_stride}, f32);
+  auto map_cotangent = torch::empty({run, sizes.node}, f32);
   for (long b = block_count - 1; b >= 0; --b) {
     const torch::Tensor input = b == 0 ? first_state : states[b - 1];
     scans.exchange_without_runs(cotangents[b % 2]);
@@ -2718,7 +2644,7 @@ dpa4c_canonical_compress_energy_force(
     std::optional<std::vector<double>> block_rcut,
     std::optional<std::vector<torch::Tensor>> split_tensors) {
   check_split_tensors(split_tensors);
-  const bool atom_virial = deepmd::check_canonical_inputs(
+  const bool source_rows = deepmd::check_canonical_inputs(
       "dpa4c_canonical_compress_energy_force", edge_vec, source,
       destination_row_ptr, source_row_ptr, source_order, n_node, n_local,
       atype);
@@ -2736,13 +2662,7 @@ dpa4c_canonical_compress_energy_force(
   const HaloPlan halo =
       halo_plan("dpa4c_canonical_compress_energy_force", halo_send, halo_swaps,
                 communicator, node_count, frame_count, block_count, n_local);
-  // A node set with halo rows evaluates its owned rows: the halo rows carry
-  // no edges, and every feature of theirs that an edge reads arrives from the
-  // rank that owns them.
-  const long owned =
-      block_count == 0 && frame_count == 1
-          ? deepmd::LocalNodeExtent::lookup(n_local.data_ptr(), halo.owned)
-          : halo.owned;
+  const long owned = halo.owned;
   const auto f32 = edge_vec.options().dtype(torch::kFloat32);
   const auto f64 = edge_vec.options().dtype(torch::kFloat64);
   const auto i64 = edge_vec.options().dtype(torch::kInt64);
@@ -2751,17 +2671,17 @@ dpa4c_canonical_compress_energy_force(
 
   // Every output receives its own allocation, so that no two of the seven
   // unannotated results share storage.
-  auto energy = torch::empty({frame_count, 1}, f64);
+  torch::Tensor energy, virial;
   auto atom_energy = torch::empty({node_count, 1}, f64);
   auto force = torch::empty({node_count, 3}, f64);
-  auto virial = torch::empty({frame_count, 3, 3}, f64);
   // A pointer-output caller that omits the atomic tally never reads this
   // result. Preserve its declared dimensions without a dense zero buffer.
-  const auto tally = Extent::virial(n_local.data_ptr());
+  const auto tally = frame_tally(n_local, source_rows);
+  const bool gradients = Extent::forces(tally);
+  const bool atom_virial = tally == Extent::Tally::Atomic;
   auto atom_virial_output =
-      atom_virial || tally == Extent::Virial::Atomic
-          ? torch::empty({node_count, 3, 3}, f32)
-          : torch::zeros({}, f32).expand({node_count, 3, 3});
+      atom_virial ? torch::empty({node_count, 3, 3}, f32)
+                  : torch::zeros({}, f32).expand({node_count, 3, 3});
   auto force_mag =
       has_spin ? torch::empty({node_count, 3}, f64) : torch::empty({0}, f32);
   auto mask =
@@ -2774,15 +2694,17 @@ dpa4c_canonical_compress_energy_force(
   auto raw_energy = node_buffer(clear_rows, {node_count}, f64);
   auto seed = torch::empty({node_count}, f64);
   auto node_type = torch::empty({node_count}, i64);
-  auto force_fixed = torch::empty({node_count, kForceWords}, i64);
-  auto node_virial = node_buffer(clear_rows, {node_count, 9}, f32);
+  const auto reverse_rows = gradients ? node_count : 0;
+  auto force_fixed = torch::empty({reverse_rows, kForceWords}, i64);
+  auto node_virial = node_buffer(clear_rows, {reverse_rows, 9}, f32);
   // The on-site magnetic gradient is node local, so a run writes only its own
   // rows. The neighbour part belongs to source nodes that other runs own and
   // accumulates in fixed point like the force.
-  auto spin_gradient = has_spin ? node_buffer(clear_rows, {node_count, 3}, f32)
-                                : torch::Tensor();
-  auto spin_fixed =
-      has_spin ? torch::empty({node_count, kForceWords}, i64) : torch::Tensor();
+  auto spin_gradient = has_spin
+                           ? node_buffer(clear_rows, {reverse_rows, 3}, f32)
+                           : torch::Tensor();
+  auto spin_fixed = has_spin ? torch::empty({reverse_rows, kForceWords}, i64)
+                             : torch::Tensor();
   auto edge_gradient =
       atom_virial ? torch::empty_like(edge_vec_float) : torch::Tensor();
   if (atom_virial && owned == 0) {
@@ -2795,8 +2717,8 @@ dpa4c_canonical_compress_energy_force(
   auto* evaluation_words =
       reinterpret_cast<EvaluationWords*>(words.data_ptr<int>());
   if (node_count == 0) {
-    energy.zero_();
-    virial.zero_();
+    energy = torch::zeros({frame_count, 1}, f64);
+    virial = torch::zeros({frame_count, 3, 3}, f64);
     return {energy,    atom_energy, force, virial, atom_virial_output,
             force_mag, mask};
   }
@@ -2827,7 +2749,8 @@ dpa4c_canonical_compress_energy_force(
   const FittingNetwork fitting{plan,   ws,     wt,          bs, resnets,
                                w_head, b_head, bias_atom_e, act};
   const FittingRuns runs(stream, fitting, run, owned, std::move(fitting_routes),
-                         f32);
+                         f32,
+                         gradients ? Derivative::Immediate : Derivative::None);
 
   auto empty_index = torch::empty({0}, source.options());
   auto empty_mask = torch::empty({0}, edge_vec.options().dtype(torch::kBool));
@@ -2893,17 +2816,17 @@ dpa4c_canonical_compress_energy_force(
     }
   };
 
+  const EnergyFitting energy_fitting{
+      runs,
+      stream,
+      widths,
+      node_type.data_ptr<long>(),
+      gradients ? seed.data_ptr<double>() : nullptr,
+      raw_energy.data_ptr<double>()};
   torch::Tensor block_virial;
   if (block_count > 0) {
     const EdgeGraph graph{destination_row_ptr, source, edge_vec_float};
-    // The energy fitting of each run, whose cotangent replaces the descriptor.
-    const auto energy_fitting = [&](long begin, long count, float* rows) {
-      runs.output_and_cotangent(
-          stream, begin, count, rows, rows, widths.output_width,
-          node_type.data_ptr<long>() + begin, seed.data_ptr<double>() + begin,
-          raw_energy.data_ptr<double>() + begin, widths.output_stride);
-    };
-    const BlockHead head{energy_fitting, nullptr};
+    const BlockHead head{energy_fitting, nullptr, gradients};
     const BlockPass pass{
         "dpa4c_canonical_compress_energy_force",
         further.records,
@@ -2933,12 +2856,10 @@ dpa4c_canonical_compress_energy_force(
           c10::ArrayRef<c10::IValue>({arguments.node_count}));
       dispatch(channels, false, arguments, stream);
 
-      // The cotangent replaces the descriptor, which the run no longer needs.
-      runs.output_and_cotangent(
-          stream, begin, count, descriptor.data_ptr<float>(),
-          descriptor.data_ptr<float>(), widths.output_width,
-          node_type.data_ptr<long>() + begin, seed.data_ptr<double>() + begin,
-          raw_energy.data_ptr<double>() + begin, widths.output_stride);
+      energy_fitting(begin, count, arguments.descriptor, arguments.descriptor);
+      if (!gradients) {
+        continue;
+      }
 
       arguments.descriptor_gradient = descriptor.data_ptr<float>();
       arguments.state = state.data_ptr<float>();
@@ -2946,6 +2867,11 @@ dpa4c_canonical_compress_energy_force(
       attach_force(arguments, begin, count);
       dispatch(channels, true, arguments, stream);
     }
+  }
+
+  if (!gradients) {
+    add_pair_energy(payload, edge_vec_float, pair_table, mask, raw_energy,
+                    owned, stream);
   }
 
   // The further blocks attribute the virial of every edge to the node that
@@ -2970,129 +2896,93 @@ dpa4c_canonical_compress_energy_force(
           force_mag, mask};
 }
 
-// Energy, force and virial of one compressed inference step of a model with a
-// latent-charge long-range module.
-//
-// The module reads charges that its network predicts from the descriptor of
-// every node, and the energy of the charges depends on all of them, so the
-// descriptor backward cannot start before every charge is known. The
-// operator evaluates the descriptor of every node with its moment state, and
-// the charges from the descriptor; then the long range of the charges at
-// fixed charges with its derivative with respect to them
-// (deepmd::latent_charge_sum); then the energy fitting with its cotangent, to
-// which the Jacobian row of every charge with respect to the descriptor of
-// its node, the cotangent of a unit seed, scaled by that derivative adds the
-// cotangent of the charge network; and one descriptor backward from the sum.
-// As in dpa4c_canonical_compress_energy_force, the two networks evaluate the
-// node axis in runs of ``tile`` nodes, and each takes the fused network or
-// the per-layer kernels by a fitting-route table of its own
-// (``fitting_routes`` and ``charge_fitting_routes``). A run of the fused
-// charge network forms its Jacobian rows in the pass of its charges, and a
-// run of the per-layer kernels after the energy fitting, from the
-// pre-activations that it keeps for every node; on a V100 at 512 atoms that
-// order shortens the LAMMPS step by 3.3% against forming them before the
-// long range. The Jacobian rows take the width of the descriptor for every
-// node. The edge backward adds every force onto the
-// fixed-point totals as in dpa4c_canonical_compress_energy_force, and the
-// epilogue adds the energies, the forces at fixed charges and the per-node
-// virials of the long range.
-//
-// A descriptor of several message-passing blocks (``blocks`` and
-// ``block_rcut`` as in dpa4c_canonical_compress_energy_force) evaluates its
-// blocks through evaluate_further_blocks, whose last block feeds the charges,
-// the long range and the cotangent of the descriptor as one deferred head
-// over the owned nodes; the backward of the blocks then assembles the force.
-// A node set of one domain of a decomposed frame refreshes its halo rows
-// through the border plan of ``halo_send`` and ``halo_swaps``, whose messages
-// travel on the communicator of the long range, and evaluates its owned nodes
-// alone, as that operator does.
-//
-// The charge network has one channel and the layout of an eligible energy
-// fitting; its per-type bias is ``charge_bias``. ``coord``, ``total_charge``,
-// ``box``, ``coefficient``, ``communicator``, ``kernel``, ``channel``,
-// ``prefactor``, ``order`` and ``spacing`` are those of
-// deepmd::latent_charge_sum, whose charged nodes are the owned real nodes of
-// the frames. The per-atom virial and the source CSR follow
-// dpa4c_canonical_compress_energy_force, and the descriptor carries no spin
-// condition. When ``pair_table`` is not empty, the edge backward of every run
-// also evaluates the analytical pair potential of a bridged model, whose
-// energy joins the node energy and whose slope joins the edge gradient
-// exactly as in dpa4c_canonical_compress_energy_force.
+namespace {
+
+using Tensor = torch::Tensor;
+using Routes = std::optional<std::vector<int64_t>>;
+
+// The field geometry and local fitting routes follow the projection
+// weights in the operator schema.
+struct FieldInputs {
+  Tensor coord, total_charge;
+  std::optional<Tensor> box;
+  Tensor coefficient, communicator;
+  int64_t kernel, channel;
+  double prefactor;
+  int64_t order;
+  double spacing;
+  Routes fitting_routes;
+};
+
+struct ChargeInputs {
+  lr::ChargeHead weights;
+  FieldInputs field;
+  Routes routes;
+};
+
+// All owned projections precede one field solve. The energy fitting and
+// the field projection share one descriptor pullback.
+template <class Head, class... Parameters>
 std::tuple<torch::Tensor,
            torch::Tensor,
            torch::Tensor,
            torch::Tensor,
            torch::Tensor,
            torch::Tensor>
-dpa4c_canonical_compress_long_range_energy_force(
-    torch::Tensor edge_vec,
-    torch::Tensor source,
-    torch::Tensor destination_row_ptr,
-    torch::Tensor source_row_ptr,
-    torch::Tensor source_order,
-    torch::Tensor n_node,
-    torch::Tensor n_local,
-    torch::Tensor atype,
-    torch::Tensor table,
-    torch::Tensor basis_table,
-    torch::Tensor basis_matrix,
-    torch::Tensor pair_film,
-    torch::Tensor pair_mixing,
-    torch::Tensor type_embedding,
-    torch::Tensor readout_matrices,
-    torch::Tensor coupling_meta,
-    torch::Tensor coupling_entry,
-    torch::Tensor coupling_value,
-    torch::Tensor output_mean,
-    torch::Tensor output_inv_std,
-    torch::Tensor spin,
-    torch::Tensor spin_pair,
-    torch::Tensor spin_type,
-    torch::Tensor contact_edges,
-    int64_t lmax,
-    double table_stride,
-    double table_max,
-    double rcut,
-    double eps,
-    double degree_floor,
-    double contact_inner,
-    std::vector<torch::Tensor> ws,
-    std::vector<torch::Tensor> bs,
-    std::vector<int64_t> resnets,
-    torch::Tensor w_head,
-    torch::Tensor b_head,
-    torch::Tensor bias_atom_e,
-    int64_t act,
-    int64_t tile,
-    std::vector<torch::Tensor> charge_ws,
-    std::vector<torch::Tensor> charge_bs,
-    std::vector<int64_t> charge_resnets,
-    torch::Tensor charge_w_head,
-    torch::Tensor charge_b_head,
-    torch::Tensor charge_bias,
-    int64_t charge_act,
-    torch::Tensor coord,
-    torch::Tensor total_charge,
-    std::optional<torch::Tensor> box,
-    torch::Tensor coefficient,
-    torch::Tensor communicator,
-    int64_t kernel,
-    int64_t channel,
-    double prefactor,
-    int64_t order,
-    double spacing,
-    std::optional<std::vector<int64_t>> fitting_routes,
-    std::optional<std::vector<int64_t>> charge_fitting_routes,
-    std::optional<torch::Tensor> blocks,
-    std::optional<torch::Tensor> halo_send,
-    std::optional<torch::Tensor> halo_swaps,
-    std::optional<std::vector<double>> block_rcut,
-    std::optional<torch::Tensor> pair_table,
-    std::optional<std::vector<torch::Tensor>> split_tensors) {
+coupled_energy_force(torch::Tensor edge_vec,
+                     torch::Tensor source,
+                     torch::Tensor destination_row_ptr,
+                     torch::Tensor source_row_ptr,
+                     torch::Tensor source_order,
+                     torch::Tensor n_node,
+                     torch::Tensor n_local,
+                     torch::Tensor atype,
+                     torch::Tensor table,
+                     torch::Tensor basis_table,
+                     torch::Tensor basis_matrix,
+                     torch::Tensor pair_film,
+                     torch::Tensor pair_mixing,
+                     torch::Tensor type_embedding,
+                     torch::Tensor readout_matrices,
+                     torch::Tensor coupling_meta,
+                     torch::Tensor coupling_entry,
+                     torch::Tensor coupling_value,
+                     torch::Tensor output_mean,
+                     torch::Tensor output_inv_std,
+                     torch::Tensor spin,
+                     torch::Tensor spin_pair,
+                     torch::Tensor spin_type,
+                     torch::Tensor contact_edges,
+                     int64_t lmax,
+                     double table_stride,
+                     double table_max,
+                     double rcut,
+                     double eps,
+                     double degree_floor,
+                     double contact_inner,
+                     std::vector<torch::Tensor> ws,
+                     std::vector<torch::Tensor> bs,
+                     std::vector<int64_t> resnets,
+                     torch::Tensor w_head,
+                     torch::Tensor b_head,
+                     torch::Tensor bias_atom_e,
+                     int64_t act,
+                     int64_t tile,
+                     Parameters... parameters,
+                     std::optional<torch::Tensor> blocks,
+                     std::optional<torch::Tensor> halo_send,
+                     std::optional<torch::Tensor> halo_swaps,
+                     std::optional<std::vector<double>> block_rcut,
+                     std::optional<torch::Tensor> pair_table,
+                     std::optional<std::vector<torch::Tensor>> split_tensors) {
   check_split_tensors(split_tensors);
   constexpr const char* kOp =
       "dpa4c_canonical_compress_long_range_energy_force";
-  const bool atom_virial = deepmd::check_canonical_inputs(
+  Head projection{std::move(parameters)...};
+  auto& field = projection.field;
+  const auto& coord = field.coord;
+  const auto& communicator = field.communicator;
+  const bool source_rows = deepmd::check_canonical_inputs(
       kOp, edge_vec, source, destination_row_ptr, source_row_ptr, source_order,
       n_node, n_local, atype);
   const c10::cuda::CUDAGuard device_guard(edge_vec.device());
@@ -3118,7 +3008,12 @@ dpa4c_canonical_compress_long_range_energy_force(
       halo_send.has_value() ? std::optional<torch::Tensor>(communicator)
                             : std::nullopt,
       node_count, frame_count, block_count, n_local);
-  const long owned = halo.owned;
+  // A partition used only for force return has no incoming feature
+  // packets. Its prepared domain still identifies the owned prefix.
+  const long local = deepmd::long_range::domain_rows(communicator);
+  const long owned = local < 0 ? halo.owned : local;
+  TORCH_CHECK(owned <= node_count && (!block_count || owned == halo.owned),
+              "Inconsistent long-range ownership and border plan");
   const auto f32 = edge_vec.options().dtype(torch::kFloat32);
   const auto f64 = edge_vec.options().dtype(torch::kFloat64);
   const auto i64 = edge_vec.options().dtype(torch::kInt64);
@@ -3127,34 +3022,33 @@ dpa4c_canonical_compress_long_range_energy_force(
 
   // Every output receives its own allocation, so that no two of the six
   // unannotated results share storage.
-  auto energy = torch::empty({frame_count, 1}, f64);
+  torch::Tensor energy, virial;
   auto atom_energy = torch::empty({node_count, 1}, f64);
   auto force = torch::empty({node_count, 3}, f64);
-  auto virial = torch::empty({frame_count, 3, 3}, f64);
   // A pointer-output caller that omits the atomic tally never reads this
   // result. Preserve its declared dimensions without a dense zero buffer.
-  const auto tally = Extent::virial(n_local.data_ptr());
+  const auto tally = frame_tally(n_local, source_rows);
+  const bool gradients = Extent::forces(tally);
+  const bool atom_virial = tally == Extent::Tally::Atomic;
   auto atom_virial_output =
-      atom_virial || tally == Extent::Virial::Atomic
-          ? torch::empty({node_count, 3, 3}, f32)
-          : torch::zeros({}, f32).expand({node_count, 3, 3});
+      atom_virial ? torch::empty({node_count, 3, 3}, f32)
+                  : torch::zeros({}, f32).expand({node_count, 3, 3});
   auto mask =
       torch::empty({node_count}, edge_vec.options().dtype(torch::kInt32));
-  if (node_count == 0) {
-    energy.zero_();
-    virial.zero_();
-    return {energy, atom_energy, force, virial, atom_virial_output, mask};
-  }
 
-  auto raw_energy = node_buffer(block_count, {node_count}, f64);
+  const bool clear_rows = block_count > 0 || owned < node_count;
+  auto raw_energy = node_buffer(clear_rows, {node_count}, f64);
   auto seed = torch::empty({node_count}, f64);
-  auto charged =
-      torch::empty({node_count}, edge_vec.options().dtype(torch::kBool));
+  auto charged = torch::empty({node_count}, f32.dtype(torch::kBool));
   auto node_type = torch::empty({node_count}, i64);
-  auto force_fixed = torch::empty({node_count, kForceWords}, i64);
-  auto node_virial = node_buffer(block_count, {node_count, 9}, f32);
+  const auto reverse_rows = gradients ? node_count : 0;
+  auto force_fixed = torch::empty({reverse_rows, kForceWords}, i64);
+  auto node_virial = node_buffer(clear_rows, {reverse_rows, 9}, f32);
   auto edge_gradient =
       atom_virial ? torch::empty_like(edge_vec_float) : torch::Tensor();
+  if (atom_virial && !owned) {
+    edge_gradient.zero_();
+  }
   const int epilogue = epilogue_blocks(node_count);
   auto words =
       torch::zeros({static_cast<long>(sizeof(EvaluationWords) / sizeof(int))},
@@ -3163,42 +3057,36 @@ dpa4c_canonical_compress_long_range_energy_force(
       reinterpret_cast<EvaluationWords*>(words.data_ptr<int>());
   const torch::Tensor frame_row_ptr =
       frame_count > 1 ? frame_row_pointer(n_node) : torch::Tensor();
-  energy_force_prologue_kernel<<<epilogue, kEpilogueThreads, 0, stream>>>(
-      node_count, frame_count, n_local.data_ptr<long>(),
-      frame_count > 1 ? frame_row_ptr.data_ptr<long>() : nullptr,
-      atype.data_ptr<long>(), node_type.data_ptr<long>(),
-      seed.data_ptr<double>(), mask.data_ptr<int>(), charged.data_ptr<bool>(),
-      reinterpret_cast<unsigned long long*>(force_fixed.data_ptr<int64_t>()),
-      nullptr, evaluation_words);
-  DPA4C_CHECK_LAUNCH("dpa4c long-range energy-force prologue");
+  auto& charge_bias = projection.weights.bias;
+  TORCH_CHECK(
+      charge_bias.dim() == 1 && charge_bias.size(0) == bias_atom_e.size(0), kOp,
+      ": the charge network must have one bias per type");
+  if (node_count) {
+    energy_force_prologue_kernel<<<epilogue, kEpilogueThreads, 0, stream>>>(
+        node_count, frame_count, n_local.data_ptr<long>(),
+        frame_count > 1 ? frame_row_ptr.data_ptr<long>() : nullptr,
+        atype.data_ptr<long>(), node_type.data_ptr<long>(),
+        seed.data_ptr<double>(), mask.data_ptr<int>(), charged.data_ptr<bool>(),
+        reinterpret_cast<unsigned long long*>(force_fixed.data_ptr<int64_t>()),
+        nullptr, evaluation_words);
+    DPA4C_CHECK_LAUNCH("dpa4c long-range energy-force prologue");
+  }
 
   const auto wt = take_transposed_weights(ws, bs.size());
-  const auto charge_wt = take_transposed_weights(charge_ws, charge_bs.size());
   const FittingLayerPlan plan = fitting_layer_plan(ws);
-  const FittingLayerPlan charge_plan = fitting_layer_plan(charge_ws);
-  TORCH_CHECK(plan.n_layer > 0 && ws[0].size(0) == widths.output_width &&
-                  charge_plan.n_layer > 0 &&
-                  charge_ws[0].size(0) == widths.output_width,
-              kOp,
-              ": the first weights of the energy fitting and of the charge "
-              "network must match the descriptor width");
-  TORCH_CHECK(charge_w_head.numel() == charge_ws.back().size(1) &&
-                  charge_bias.dim() == 1 &&
-                  charge_bias.size(0) == bias_atom_e.size(0),
-              kOp,
-              ": the charge network must have a scalar head and one bias per "
-              "type, as the energy fitting has");
+  TORCH_CHECK(plan.n_layer > 0 && ws[0].size(0) == widths.output_width, kOp,
+              ": energy fitting input must match the descriptor width");
 
-  // The descriptor of every node, and the moment state of every node or, with
+  // The descriptor and the moment state of the owners or, with
   // further blocks, which keep their moments themselves, the moment gradient
   // of a run.
   const long run = tile > 0 ? std::max<long>(1, std::min<long>(tile, owned))
                             : std::max<long>(1, owned);
   const long width = widths.output_width;
   const long stride = widths.output_stride;
-  auto descriptor = torch::empty({node_count, stride}, f32);
-  auto state = torch::empty(
-      {block_count > 0 ? run : node_count, widths.state_stride}, f32);
+  auto descriptor = torch::empty({owned, stride}, f32);
+  auto state =
+      torch::empty({block_count > 0 ? run : owned, widths.state_stride}, f32);
   auto empty_index = torch::empty({0}, source.options());
   auto empty_mask = torch::empty({0}, edge_vec.options().dtype(torch::kBool));
   const Payload payload{source,
@@ -3231,121 +3119,38 @@ dpa4c_canonical_compress_long_range_energy_force(
                         degree_floor,
                         contact_inner};
 
-  // === Steps 2 to 4. Charges, long range and cotangent of the descriptor ===
-  // Over the owned nodes, whose descriptor rows the first step has filled.
-  deepmd::long_range::ChargeSumOutputs long_range;
-  const auto form_cotangent = [&] {
-    // === Step 2. Charges of the nodes and their descriptor Jacobian ===
-    // The charge of a node is a function of the descriptor of that node
-    // alone, so the cotangent of its descriptor through the charge network
-    // is the derivative of the energy with respect to the charge times the
-    // Jacobian row of the charge, the input cotangent of a unit seed. A run
-    // of the fused network forms the charges and those rows in one pass,
-    // before the long range forms the derivative and the energy fitting
-    // overwrites the descriptor; a run of the per-layer kernels forms its
-    // charges here and its rows from their saved pre-activations after the
-    // energy fitting.
-    const auto charge_bias_double =
-        charge_bias.to(torch::kFloat64).contiguous();
-    const FittingNetwork charge_fitting{
-        charge_plan,   charge_ws,          charge_wt,
-        charge_bs,     charge_resnets,     charge_w_head,
-        charge_b_head, charge_bias_double, charge_act};
-    const FittingRuns charge_runs(stream, charge_fitting, run, owned,
-                                  std::move(charge_fitting_routes), f32, true);
-    const auto unit_seed = torch::ones({run}, f64);
-    // The long range reads the charge of every node, a halo row included.
-    auto raw_charge = node_buffer(block_count, {node_count}, f64);
-    auto charge_jacobian = torch::empty({node_count, stride}, f32);
-    for (long begin = 0; begin < owned; begin += run) {
-      const long count = std::min(run, owned - begin);
-      charge_runs.forward(
-          stream, begin, count, descriptor.data_ptr<float>() + begin * stride,
-          charge_jacobian.data_ptr<float>() + begin * stride, width,
-          node_type.data_ptr<long>() + begin, unit_seed.data_ptr<double>(),
-          raw_charge.data_ptr<double>() + begin, stride);
-    }
+  const FittingNetwork fitting{plan,   ws,     wt,          bs, resnets,
+                               w_head, b_head, bias_atom_e, act};
+  const FittingRuns runs(stream, fitting, run, owned,
+                         std::move(field.fitting_routes), f32,
+                         gradients ? Derivative::Immediate : Derivative::None);
+  const EnergyFitting energy_fitting{
+      runs,
+      stream,
+      widths,
+      node_type.data_ptr<long>(),
+      gradients ? seed.data_ptr<double>() : nullptr,
+      raw_energy.data_ptr<double>()};
 
-    // === Step 3. Long range of the charges ===
-    // The per-node virials of the charged nodes sum to the virial of each
-    // frame, which the frame totals form with those of the descriptor.
-    const auto sum_long_range = [&] {
-      long_range = deepmd::long_range::latent_charge_sum(
-          coord, raw_charge.to(torch::kFloat32).unsqueeze(1), charged, n_node,
-          total_charge, box, coefficient, communicator, kernel, channel,
-          prefactor, order, spacing);
+  const lr::FrameInputs frame{owned,        node_type, charged,       coord,
+                              field.box,    n_node,    frame_row_ptr, n_local,
+                              communicator, stream,    tally};
+  const lr::DescriptorLayout layout{width, stride, run};
+  const lr::ChargeInteraction interaction{
+      field.total_charge, field.coefficient, field.kernel,   field.channel,
+      field.order,        field.spacing,     field.prefactor};
+  lr::InteractionTerms terms;
+  const auto finish_head = [&] {
+    const auto apply = [&](const lr::FeatureReadout& response) {
+      ReadoutTiles(&response, owned, run, gradients)
+          .evaluate_frame(energy_fitting, descriptor.data_ptr<float>(), stride);
     };
-    // Across ranks the sum waits on the host for the device before each of
-    // its exchanges, and the device idles while the host exchanges and
-    // launches what follows. The energy fitting and the Jacobian rows read no
-    // part of the sum, so there they are enqueued first and the sum runs on
-    // the side stream, whose waits cover the charges alone; the device then
-    // evaluates the fitting while the host exchanges. The fitting occupies
-    // every multiprocessor, and the high priority of the side stream lets the
-    // kernels that prepare an exchange take the first multiprocessors that a
-    // wave of the fitting frees.
-    const bool across_ranks =
-        deepmd::long_range::domain_count(communicator) > 1;
-    if (!across_ranks) {
-      sum_long_range();
-    }
-
-    // === Step 4. Cotangent of the descriptor ===
-    // The cotangent of the energy fitting replaces the descriptor run by run;
-    // the runs of the per-layer kernels of the charge network then form their
-    // Jacobian rows, and the rows, scaled by the derivative of the energy
-    // with respect to the charges, add the cotangent of the charge network.
-    at::cuda::CUDAEvent charges_ready;
-    if (across_ranks) {
-      charges_ready.record(stream);
-    }
-    const FittingNetwork fitting{plan,   ws,     wt,          bs, resnets,
-                                 w_head, b_head, bias_atom_e, act};
-    const FittingRuns runs(stream, fitting, run, owned,
-                           std::move(fitting_routes), f32);
-    for (long begin = 0; begin < owned; begin += run) {
-      const long count = std::min(run, owned - begin);
-      float* const run_descriptor =
-          descriptor.data_ptr<float>() + begin * stride;
-      runs.output_and_cotangent(
-          stream, begin, count, run_descriptor, run_descriptor, width,
-          node_type.data_ptr<long>() + begin, seed.data_ptr<double>() + begin,
-          raw_energy.data_ptr<double>() + begin, stride);
-    }
-    for (long begin = 0; begin < owned; begin += run) {
-      const long count = std::min(run, owned - begin);
-      charge_runs.backward(stream, begin, count, unit_seed.data_ptr<double>(),
-                           charge_jacobian.data_ptr<float>() + begin * stride,
-                           stride);
-    }
-    if (across_ranks) {
-      const c10::cuda::CUDAStream side = side_stream(descriptor.get_device());
-      charges_ready.block(side);
-      {
-        const c10::cuda::CUDAStreamGuard guard(side);
-        sum_long_range();
-      }
-      // The outputs of the sum are read on the current stream, so their
-      // memory is reused only after that stream has read them.
-      for (const torch::Tensor& output :
-           {std::get<0>(long_range), std::get<1>(long_range),
-            std::get<2>(long_range), std::get<3>(long_range),
-            std::get<4>(long_range)}) {
-        output.record_stream(stream);
-      }
-      at::cuda::CUDAEvent summed;
-      summed.record(side);
-      summed.block(stream);
-    }
-    const torch::Tensor& charge_gradient = std::get<1>(long_range);
-    descriptor.narrow(0, 0, owned)
-        .addcmul_(charge_jacobian.narrow(0, 0, owned),
-                  charge_gradient.narrow(0, 0, owned));
+    projection.weights.evaluate(frame, layout, interaction, terms,
+                                std::move(projection.routes), apply);
   };
 
   torch::Tensor block_virial;
   if (block_count > 0) {
-    // === Steps 1 and 5 over the blocks ===
     const auto first_arguments = [&](long begin, long count) {
       return first_block_run(payload, edge_vec_float, channels, widths, owned,
                              begin, count,
@@ -3367,7 +3172,7 @@ dpa4c_canonical_compress_long_range_energy_force(
       }
     };
     const EdgeGraph graph{destination_row_ptr, source, edge_vec_float};
-    const BlockHead head{nullptr, form_cotangent};
+    const BlockHead head{energy_fitting, finish_head, gradients};
     const torch::Tensor no_spin_gradient;
     const BlockPass pass{
         kOp,
@@ -3389,34 +3194,48 @@ dpa4c_canonical_compress_long_range_energy_force(
         reinterpret_cast<unsigned long long*>(force_fixed.data_ptr<int64_t>()),
         stream};
     block_virial = evaluate_further_blocks(pass, first_arguments, attach_force);
+  } else if (!owned) {
+    finish_head();
   } else {
-    // === Step 1. Descriptor and moment state of every node ===
     Arguments arguments =
-        first_block_run(payload, edge_vec_float, channels, widths, node_count,
-                        0, node_count, descriptor.data_ptr<float>(),
+        first_block_run(payload, edge_vec_float, channels, widths, owned, 0,
+                        owned, descriptor.data_ptr<float>(),
                         state.data_ptr<float>(), evaluation_words);
     dispatch(channels, false, arguments, stream);
 
-    form_cotangent();
+    finish_head();
 
-    // === Step 5. Descriptor backward and force assembly ===
-    arguments.descriptor_gradient = descriptor.data_ptr<float>();
-    arguments.state = state.data_ptr<float>();
-    arguments.moment_gradient = state.data_ptr<float>();
-    arguments.force =
-        reinterpret_cast<unsigned long long*>(force_fixed.data_ptr<int64_t>());
-    arguments.node_virial = node_virial.data_ptr<float>();
-    arguments.edge_gradient =
-        atom_virial ? edge_gradient.data_ptr<float>() : nullptr;
-    arguments.clear_padding = true;
-    if (pair_table.has_value() && pair_table->numel() != 0) {
-      attach_pair_term(arguments, *pair_table, edge_vec.device(),
-                       seed.data_ptr<double>(), raw_energy.data_ptr<double>());
+    if (gradients) {
+      arguments.descriptor_gradient = descriptor.data_ptr<float>();
+      arguments.state = state.data_ptr<float>();
+      arguments.moment_gradient = state.data_ptr<float>();
+      arguments.force = reinterpret_cast<unsigned long long*>(
+          force_fixed.data_ptr<int64_t>());
+      arguments.node_virial = node_virial.data_ptr<float>();
+      arguments.edge_gradient =
+          atom_virial ? edge_gradient.data_ptr<float>() : nullptr;
+      arguments.clear_padding = true;
+      if (pair_table.has_value() && pair_table->numel() != 0) {
+        attach_pair_term(arguments, *pair_table, edge_vec.device(),
+                         seed.data_ptr<double>(),
+                         raw_energy.data_ptr<double>());
+      }
+      dispatch(channels, true, arguments, stream);
     }
-    dispatch(channels, true, arguments, stream);
   }
 
-  // === Step 6. Node results and frame totals ===
+  // An empty rank still participates in the field and border exchanges.
+  if (node_count == 0) {
+    energy = torch::zeros({frame_count, 1}, f64);
+    virial = torch::zeros({frame_count, 3, 3}, f64);
+    return {energy, atom_energy, force, virial, atom_virial_output, mask};
+  }
+
+  if (!gradients && pair_table) {
+    add_pair_energy(payload, edge_vec_float, *pair_table, mask, raw_energy,
+                    owned, stream);
+  }
+
   // The further blocks attribute the virial of every edge to the node that
   // emits it, its source, which is how the per-atom virial attributes it, so
   // the frame virial and the per-atom virial take it as it is.
@@ -3427,12 +3246,9 @@ dpa4c_canonical_compress_long_range_energy_force(
                             seed,   node_virial,   evaluation_words};
   const SourceVirialTerms source_terms{edge_gradient, edge_vec_float,
                                        source_row_ptr, source_order};
-  const LongRangeTerms long_range_terms{std::get<0>(long_range),
-                                        std::get<2>(long_range),
-                                        std::get<3>(long_range)};
   finish_energy_force(stream, node_count, epilogue, step, nullptr,
-                      atom_virial ? &source_terms : nullptr, &long_range_terms,
-                      energy, atom_energy, force, virial, atom_virial_output);
+                      atom_virial ? &source_terms : nullptr, &terms, energy,
+                      atom_energy, force, virial, atom_virial_output);
   if (block_virial.defined() && atom_virial) {
     atom_virial_output.add_(block_virial.reshape({node_count, 3, 3}));
   }
@@ -3457,6 +3273,13 @@ TORCH_LIBRARY_FRAGMENT(deepmd, library) {
                &dpa4c_canonical_compress_backward_inplace);
   library.impl("dpa4c_canonical_compress_energy_force", torch::kCUDA,
                &dpa4c_canonical_compress_energy_force);
-  library.impl("dpa4c_canonical_compress_long_range_energy_force", torch::kCUDA,
-               &dpa4c_canonical_compress_long_range_energy_force);
+  library.impl(
+      "dpa4c_canonical_compress_long_range_energy_force", torch::kCUDA,
+      &coupled_energy_force<ChargeInputs, std::vector<Tensor>,
+                            std::vector<Tensor>, std::vector<int64_t>, Tensor,
+                            Tensor, Tensor, int64_t, Tensor, Tensor,
+                            std::optional<Tensor>, Tensor, Tensor, int64_t,
+                            int64_t, double, int64_t, double, Routes, Routes>);
 }
+
+}  // namespace

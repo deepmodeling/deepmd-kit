@@ -3,7 +3,7 @@
 import torch
 
 from deepmd.dpmodel.descriptor.dpa3 import DescrptDPA3 as DescrptDPA3DP
-from deepmd.dpmodel.utils.env_mat_stat import (
+from deepmd.dpmodel.stats.env_mat import (
     merge_env_stat,
 )
 from deepmd.pt_expt.common import (
@@ -12,7 +12,7 @@ from deepmd.pt_expt.common import (
 from deepmd.pt_expt.descriptor.base_descriptor import (
     BaseDescriptor,
 )
-from deepmd.pt_expt.utils.update_sel import (
+from deepmd.pt_expt.neighbor.selection import (
     UpdateSel,
 )
 

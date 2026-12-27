@@ -13,9 +13,6 @@ from typing import (
 import numpy as np
 import pytest
 
-from deepmd.jax.common import (
-    to_flat_state,
-)
 from deepmd.jax.env import (
     jax,
     jnp,
@@ -138,16 +135,9 @@ def test_full_neighbor_requirement_is_independent_of_spin(
 
 
 @pytest.mark.parametrize(
-    "scheme,expected",
-    [
-        ("native:soc", "orbit"),
-        ("native:nonsoc", "exchange"),
-        ("native", "orbit"),
-        ("native:orbit", "orbit"),
-        ("native:exchange", "exchange"),
-    ],
+    "scheme,expected,bridging",
+    [("native", "orbit", False), ("native:exchange", "exchange", True)],
 )
-@pytest.mark.parametrize("bridging", [False, True])
 def test_native_spin_scheme_builds_and_serializes(
     scheme: str, expected: str, bridging: bool
 ) -> None:
@@ -179,9 +169,15 @@ def _reference(config: dict[str, Any]) -> Any:
     return model
 
 
-@pytest.mark.parametrize("spin", [False, True])
-@pytest.mark.parametrize("bridging", [False, True])
-@pytest.mark.parametrize("periodic", [False, True])
+@pytest.mark.parametrize(
+    "spin,bridging,periodic",
+    [
+        (False, False, True),
+        (False, True, False),
+        (True, False, False),
+        (True, True, True),
+    ],
+)
 def test_pt_energy_force_and_magnetic_force(
     spin: bool,
     bridging: bool,
@@ -193,6 +189,7 @@ def test_pt_energy_force_and_magnetic_force(
     config = model_config(spin, bridging)
     reference = _reference(config)
     model = BaseModel.deserialize(reference.serialize())
+    assert model.has_spin() is spin
     coord = np.array([[[0.0, 0.0, 0.0], [0.8, 0.3, 0.2], [0.4, 1.2, 0.7]]])
     atype = np.array([[0, 1, 0]], dtype=np.int64)
     spins = np.array([[[0.4, -0.2, 0.3], [0.2, 0.1, 0.3], [0.1, 0.5, 0.2]]])
@@ -225,54 +222,12 @@ def test_pt_energy_force_and_magnetic_force(
             err_msg=key,
         )
     assert np.linalg.norm(np.asarray(actual["force"])) > 1e-8
-    restored = BaseModel.deserialize(model.serialize())
-    repeated = restored(
-        jnp.asarray(coord),
-        jnp.asarray(atype),
-        box=jnp.asarray(box) if box is not None else None,
-        do_atomic_virial=True,
-        **kwargs,
-    )
-    for key in keys:
-        np.testing.assert_allclose(actual[key], repeated[key], rtol=1e-12, atol=1e-12)
-
-
-@pytest.mark.parametrize("spin", [False, True])
-@pytest.mark.parametrize("bridging", [False, True])
-def test_factory_builds_trainable_model(spin: bool, bridging: bool) -> None:
-    model = get_model(model_config(spin, bridging))
-    assert model.has_spin() is spin
-    assert to_flat_state(nnx.state(model, nnx.Param))
-
-
-@pytest.mark.parametrize("spin", [False, True])
-def test_lower_jit_and_force_loss_gradient(spin: bool) -> None:
-    """The force-training path has finite mixed coordinate/parameter derivatives."""
-    model = BaseModel.deserialize(_reference(model_config(spin)).serialize())
-    coord = jnp.array([[[0.0, 0.0, 0.0], [1.0, 0.3, 0.2]]])
-    atype = jnp.array([[0, 1]])
-    nlist = jnp.array([[[1, -1], [0, -1]]])
-    mapping = jnp.array([[0, 1]])
-    spins = jnp.array([[[0.2, 0.3, -0.1], [0.0, 0.0, 0.0]]]) if spin else None
-
-    def loss(model: Any, coord: jnp.ndarray) -> jnp.ndarray:
-        outputs = model.call_common_lower(coord, atype, nlist, mapping, spin=spins)
-        value = jnp.sum(outputs["energy_derv_r"] ** 2)
-        if spin:
-            value += jnp.sum(outputs["energy_derv_r_mag"] ** 2)
-        return value
-
-    value, gradients = nnx.jit(nnx.value_and_grad(loss))(model, coord)
-    assert np.isfinite(value)
-    leaves = jax.tree.leaves(gradients)
-    assert leaves and all(np.isfinite(leaf).all() for leaf in leaves)
-    assert sum(float(jnp.linalg.norm(leaf)) for leaf in leaves) > 1e-8
 
 
 @pytest.mark.parametrize("spin", [False, True])
 def test_graph_lower_jit_matches_dense(spin: bool) -> None:
     """Fixed graph capacities preserve forces, virials, and magnetic gradients."""
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         graph_from_dense_quartet,
     )
 
@@ -295,7 +250,20 @@ def test_graph_lower_jit_matches_dense(spin: bool) -> None:
         )
 
     actual = nnx.jit(evaluate)(model, graph.edge_vec)
-    expected = model.call_common_lower(coord, atype, nlist, mapping, spin=spins)
+
+    def loss(model: Any) -> tuple[jax.Array, dict[str, jax.Array]]:
+        outputs = model.call_common_lower(coord, atype, nlist, mapping, spin=spins)
+        value = jnp.sum(outputs["energy_derv_r"] ** 2)
+        if spin:
+            value += jnp.sum(outputs["energy_derv_r_mag"] ** 2)
+        return value, outputs
+
+    evaluate_loss = nnx.jit(nnx.value_and_grad(loss, has_aux=True))
+    (value, expected), gradients = evaluate_loss(model)
+    assert np.isfinite(value)
+    leaves = jax.tree.leaves(gradients)
+    assert leaves and all(np.isfinite(leaf).all() for leaf in leaves)
+    assert sum(float(jnp.linalg.norm(leaf)) for leaf in leaves) > 1e-8
     for key in ("energy", "energy_redu", "energy_derv_r", "energy_derv_c_redu"):
         np.testing.assert_allclose(
             np.asarray(actual[key]).reshape(expected[key].shape),

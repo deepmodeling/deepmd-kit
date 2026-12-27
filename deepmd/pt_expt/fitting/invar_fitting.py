@@ -14,10 +14,10 @@ from deepmd.pt_expt.common import (
 from deepmd.pt_expt.fitting.base_fitting import (
     BaseFitting,
 )
-from deepmd.pt_expt.utils.expert_route import (  # noqa: F401
+from deepmd.pt_expt.nn.expert_route import (  # noqa: F401
     ConditionRouter,
 )
-from deepmd.pt_expt.utils.network import (
+from deepmd.pt_expt.nn.network import (
     NativeLayer,
 )
 

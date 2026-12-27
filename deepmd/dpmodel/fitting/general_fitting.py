@@ -12,6 +12,13 @@ from typing import (
 import array_api_compat
 import numpy as np
 
+from deepmd.config.type_map import (
+    get_index_between_two_maps,
+    map_atom_exclude_types,
+)
+from deepmd.data.stat_file import (
+    load_required_items,
+)
 from deepmd.dpmodel import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
@@ -24,41 +31,37 @@ from deepmd.dpmodel.common import (
     get_xp_precision,
     to_numpy_array,
 )
-from deepmd.dpmodel.output_def import (
-    OutputVariableDef,
-)
-from deepmd.dpmodel.utils import (
+from deepmd.dpmodel.neighbor.exclusions import (
     AtomExcludeMask,
-    FittingNet,
-    NetworkCollection,
 )
-from deepmd.dpmodel.utils.expert_route import (
+from deepmd.dpmodel.nn.expert_route import (
     ExpertComponent,
     ExpertCondition,
     UnitRoute,
     element_slots,
 )
-from deepmd.dpmodel.utils.network import (
+from deepmd.dpmodel.nn.network import (
     ExpertFittingNet,
+    FittingNet,
+    NetworkCollection,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
+)
+from deepmd.dpmodel.nn.type_embed import (
+    remap_type_rows,
+)
+from deepmd.dpmodel.output_def import (
+    OutputVariableDef,
+)
+from deepmd.dpmodel.stats.environment import (
+    StatItem,
 )
 from deepmd.env import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
-from deepmd.utils.env_mat_stat import (
-    StatItem,
-)
-from deepmd.utils.finetune import (
-    get_index_between_two_maps,
-    map_atom_exclude_types,
-)
 from deepmd.utils.path import (
     DPPath,
-)
-from deepmd.utils.stat_file import (
-    load_required_items,
 )
 
 from .base_fitting import (
@@ -132,10 +135,10 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         this value will be used as the default value for the frame parameter in the fitting net.
     moe: dict, optional
         Mixture of experts (MoE) of the fitting network (see
-        :class:`~deepmd.dpmodel.utils.expert_linear.ExpertWeights`), as
+        :class:`~deepmd.dpmodel.nn.expert_linear.ExpertWeights`), as
         ``{"n_experts": K, "element": ..., "mat_prob": p, "router":
         {...}}`` with the defaults of
-        :func:`~deepmd.dpmodel.utils.expert_route.normalize_moe`. Every layer
+        :func:`~deepmd.dpmodel.nn.expert_route.normalize_moe`. Every layer
         computes the atom ``i`` with the weight
         ``W + V_task + U_element(i) + sum_k c_k A_k``: the shared weight, the
         increment of the task of the model, the increment of the element of
@@ -701,7 +704,7 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
                 device=array_api_compat.device(self.bias_atom_e),
             )
             self.bias_atom_e = xp.concat([self.bias_atom_e, extend_bias_atom_e], axis=0)
-        self.bias_atom_e = self.bias_atom_e[remap_index]
+        self.bias_atom_e = remap_type_rows(self.bias_atom_e, remap_index)
         # the stored references belong to the old type map
         self.vacuum_table = None
 

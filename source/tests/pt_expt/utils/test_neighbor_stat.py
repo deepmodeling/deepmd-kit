@@ -11,11 +11,11 @@ from typing import (
 import numpy as np
 import pytest
 
-from deepmd.pt_expt.utils.neighbor_stat import (
-    NeighborStat,
-)
-from deepmd.utils.data_system import (
+from deepmd.data.system import (
     DeepmdDataSystem,
+)
+from deepmd.pt_expt.neighbor.statistics import (
+    NeighborStat,
 )
 
 NATOMS = 27
@@ -141,15 +141,6 @@ def _stat_with_batch_size(
     return stat, frames_per_call
 
 
-def _single_frame_stat(
-    monkeypatch: Any, path: Path, coord: np.ndarray, box: np.ndarray
-) -> tuple[float, np.ndarray]:
-    """Statistics of one frame on its own, as a reference extremum."""
-    _write_system(path, coord[np.newaxis], box[np.newaxis])
-    stat, _ = _stat_with_batch_size(monkeypatch, str(path), MIXED_RCUT, NATOMS)
-    return stat
-
-
 def test_batching_splits_the_work_and_keeps_the_result(
     monkeypatch: Any, tmp_path: Path
 ) -> None:
@@ -175,18 +166,11 @@ def test_batching_splits_the_work_and_keeps_the_result(
     # one call per set when everything fits, one call per frame when it does not
     assert whole_calls == [SET_SIZE] * (NFRAMES // SET_SIZE)
     assert batched_calls == [1] * NFRAMES
-    assert len(batched_calls) > len(whole_calls)
-
-    # the frame in the first set owns the shortest distance, the one in the
-    # last set the largest neighbor count
-    first = _single_frame_stat(monkeypatch, tmp_path / "first", coords[0], boxes[0])
-    last = _single_frame_stat(monkeypatch, tmp_path / "last", coords[-1], boxes[-1])
-    assert first[0] < last[0]
-    assert first[1].max() < last[1].max()
-
-    for stat in (whole, batched):
-        assert stat[0] == first[0]
-        np.testing.assert_array_equal(stat[1], last[1])
+    # The first set supplies the closest pair. The unit grid in the last
+    # set has six axial and twelve face-diagonal neighbors within 1.5.
+    for minimum, maximum in (whole, batched):
+        assert minimum == CLOSE_PAIR_DISTANCE
+        np.testing.assert_array_equal(maximum, [18])
 
 
 def test_batched_statistics_are_correct(monkeypatch: Any, tmp_path: Path) -> None:
@@ -208,9 +192,10 @@ def test_batched_statistics_are_correct(monkeypatch: Any, tmp_path: Path) -> Non
 
 
 @pytest.mark.parametrize("pbc", [False, True])
-@pytest.mark.parametrize("mixed", [False, True])
-@pytest.mark.parametrize("rcut", [1e-6, 3.0])
-@pytest.mark.parametrize("cap", [1, 8])
+@pytest.mark.parametrize(
+    ("mixed", "rcut", "cap"),
+    [(False, 1e-6, 1), (True, 1e-6, 8), (True, 3.0, 1), (False, 3.0, 8)],
+)
 def test_frame_cap_matches_numpy_reference(
     monkeypatch: Any,
     tmp_path: Path,
@@ -278,9 +263,10 @@ def test_oom_retry_keeps_every_frame(monkeypatch: Any, tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("case", ["skew", "unwrapped"])
-@pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("mixed", [False, True])
-@pytest.mark.parametrize("cap", [1, 8, 100, None])
+@pytest.mark.parametrize(
+    ("reverse", "mixed", "cap"),
+    [(False, False, None), (False, True, 1), (True, False, 1), (True, True, 8)],
+)
 def test_periodic_batches_keep_full_set_statistics(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

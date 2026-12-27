@@ -14,7 +14,23 @@ from typing import (
 import numpy as np
 import torch
 
+from deepmd.config.branches import (
+    get_model_dict,
+    resolve_checkpoint_head,
+)
+from deepmd.config.bridging import (
+    is_bridged_sezm_config,
+)
 from deepmd.dpmodel.common import PRECISION_DICT as NP_PRECISION_DICT
+from deepmd.dpmodel.elements.configuration import (
+    sort_element_type,
+)
+from deepmd.dpmodel.model.base_model import (
+    get_property_var_name,
+)
+from deepmd.infer.batch_size import (
+    RetrySignal,
+)
 from deepmd.infer.deep_density import (
     DeepDensity,
 )
@@ -45,6 +61,7 @@ from deepmd.infer.deep_wfc import (
     DeepWFC,
 )
 from deepmd.pt.model.model import (
+    SeZMModel,
     SeZMNativeSpinModel,
     get_model,
 )
@@ -57,42 +74,34 @@ from deepmd.pt.model.network.network import (
 from deepmd.pt.train.wrapper import (
     ModelWrapper,
 )
-from deepmd.pt.utils import (
-    env,
+from deepmd.pt.utils.utils import (
+    to_numpy_array,
 )
-from deepmd.pt.utils.auto_batch_size import (
+from deepmd.pt_expt.checkpoint import (
+    detect_pt_checkpoint_backend,
+    select_checkpoint_head,
+)
+from deepmd.pt_expt.infer.auto_batch_size import (
     AutoBatchSize,
 )
-from deepmd.pt.utils.env import (
-    DEVICE,
+from deepmd.pt_expt.kernels.utils import (
+    kernel_target,
+)
+from deepmd.pt_expt.neighbor.auto_neighbor_list import (
+    make_neighbor_list,
+)
+from deepmd.pt_expt.neighbor.vesin_search import (
+    VesinNeighborSearch,
+)
+from deepmd.pt_expt.runtime import (
+    env,
+)
+from deepmd.pt_expt.runtime.env import (
     GLOBAL_PT_FLOAT_PRECISION,
     RESERVED_PRECISION_DICT,
 )
-from deepmd.pt.utils.utils import (
-    to_numpy_array,
+from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
-)
-from deepmd.pt_expt.utils.auto_neighbor_list import (
-    make_neighbor_list,
-)
-from deepmd.pt_expt.utils.vesin_search import (
-    VesinNeighborSearch,
-)
-from deepmd.utils.batch_size import (
-    RetrySignal,
-)
-from deepmd.utils.bridging import (
-    is_bridged_sezm_config,
-)
-from deepmd.utils.econf_embd import (
-    sort_element_type,
-)
-from deepmd.utils.model_branch_dict import (
-    get_model_dict,
-)
-from deepmd.utils.pt_checkpoint import (
-    normalize_pt_model_params,
-    select_checkpoint_head,
 )
 
 if TYPE_CHECKING:
@@ -152,8 +161,8 @@ class DeepEval(FeatureEvaluator):
         If True, automatic batch size will be used. If int, it will be used
         as the initial batch size.
     neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
-        The ASE neighbor list class to produce the neighbor list. If None, the
-        neighbor list will be built natively in the model.
+        External neighbor lists are unsupported for SeZM/DPA4. Use
+        ``neighbor_graph_method`` to select its full-neighborhood search.
     nlist_backend : str, default: "auto"
         Extended-coordinate neighbor search: ``"auto"``, ``"native"``,
         ``"vesin"``, or ``"nv"``. Auto prefers Vesin for a single frame and
@@ -166,6 +175,9 @@ class DeepEval(FeatureEvaluator):
     **kwargs : dict
         Keyword arguments.
     """
+
+    # Only evaluation uses the requested output schema.
+    _supports_late_output_def = True
 
     def __init__(
         self,
@@ -189,55 +201,30 @@ class DeepEval(FeatureEvaluator):
         # data modifier, populated only for frozen .pth models that carry one
         self.modifier = None
         if str(self.model_path).endswith(".pt"):
-            state_dict = torch.load(
-                model_file, map_location=env.DEVICE, weights_only=True
+            state_dict = self._take_checkpoint(model_file)
+            if detect_pt_checkpoint_backend(state_dict) == "pt-expt":
+                raise ValueError(
+                    "Checkpoint uses the PT-expt parameter dialect. "
+                    "Load it with `dp --pt-expt`."
+                )
+            state_dict, self.model_def_script, head = select_checkpoint_head(
+                state_dict, head
             )
-            if "model" in state_dict:
-                state_dict = state_dict["model"]
-            self.input_param = normalize_pt_model_params(
-                state_dict["_extra_state"]["model_params"]
-            )
-            self.model_def_script = self.input_param
-            self.multi_task = "model_dict" in self.input_param
-            if self.multi_task:
-                model_alias_dict, model_branch_dict = get_model_dict(
-                    self.input_param["model_dict"]
-                )
-                model_keys = list(self.input_param["model_dict"].keys())
-                if head is None and "Default" in model_alias_dict:
-                    head = "Default"
-                    log.info(
-                        f"Using default head {model_alias_dict[head]} for multitask model."
-                    )
-                if isinstance(head, int):
-                    head = model_keys[0]
-                assert head is not None, (
-                    f"Head must be set for multitask model! Available heads are: {model_keys}, "
-                    f"use `dp --pt show your_model.pt model-branch` to show detail information."
-                )
-                if head not in model_alias_dict:
-                    # preprocess with potentially case-insensitive input
-                    head_lower = head.lower()
-                    for mk in model_alias_dict:
-                        if mk.lower() == head_lower:
-                            # mapped the first matched head
-                            head = mk
-                            break
-                # replace with alias
-                assert head in model_alias_dict, (
-                    f"No head or alias named {head} in model! Available heads are: {model_keys},"
-                    f"use `dp --pt show your_model.pt model-branch` to show detail information."
-                )
-                head = model_alias_dict[head]
-
-                state_dict = select_checkpoint_head(state_dict, head)
-                self.input_param = state_dict["_extra_state"]["model_params"]
-            model = get_model(self.input_param).to(DEVICE)
-            disable_jit = no_jit or _is_sezm_model_params(self.input_param)
+            self.multi_task = head is not None
+            self.input_param = state_dict["_extra_state"]["model_params"]
+            with kernel_target(env.DEVICE):
+                model = get_model(self.input_param).to(env.DEVICE)
+            graph_lower = model.export_lower_input_kind() == "graph"
+            disable_jit = no_jit or graph_lower
             if not self.input_param.get("hessian_mode") and not disable_jit:
                 model = torch.jit.script(model)
             self.dp = ModelWrapper(model)
             missing, unexpected = self.dp.load_state_dict(state_dict, strict=False)
+            if isinstance(model, SeZMModel) and model.get_active_mode() == "dens":
+                raise ValueError(
+                    "SeZM/DPA4 denoising inference truncates neighbors to sel. "
+                    "Use an energy checkpoint for full-neighborhood inference."
+                )
             if missing:
                 if isinstance(model, SeZMNativeSpinModel):
                     missing_weights = set(missing).intersection(
@@ -260,6 +247,7 @@ class DeepEval(FeatureEvaluator):
                     unexpected,
                 )
         elif str(self.model_path).endswith(".pth"):
+            resolve_checkpoint_head(None, head)
             extra_files = {"data_modifier.pth": ""}
             model = torch.jit.load(
                 model_file, map_location=env.DEVICE, _extra_files=extra_files
@@ -280,6 +268,7 @@ class DeepEval(FeatureEvaluator):
                 self.model_def_script = json.loads(model_def_script)
             else:
                 self.model_def_script = {}
+            graph_lower = _is_sezm_model_params(self.model_def_script)
         else:
             raise ValueError("Unknown model file format!")
         self.dp.eval()
@@ -301,9 +290,12 @@ class DeepEval(FeatureEvaluator):
             self._has_spin = self._has_spin()
         selected_model_params = getattr(self, "input_param", self.model_def_script)
         self._has_hessian = selected_model_params.get("hessian_mode", False)
-        self._uses_edge_schema = (
-            _is_sezm_model_params(selected_model_params) and not self._has_spin
-        )
+        if graph_lower and self.neighbor_list is not None:
+            raise ValueError(
+                "neighbor_list cannot be used with a SeZM/DPA4 graph model. "
+                "Use neighbor_graph_method to select its neighbor search."
+            )
+        self._uses_edge_schema = graph_lower and not self._has_spin
         self._setup_nlist_backend(nlist_backend)
 
     def _setup_nlist_backend(self, nlist_backend: str) -> None:
@@ -341,7 +333,7 @@ class DeepEval(FeatureEvaluator):
                 method = nlist_backend
             configure(
                 make_neighbor_list(
-                    method, DEVICE, return_mode="edges", search=self._vesin_search
+                    method, env.DEVICE, return_mode="edges", search=self._vesin_search
                 )
             )
             return
@@ -367,7 +359,7 @@ class DeepEval(FeatureEvaluator):
             # ModelWrapper.forward (which applies the data modifier); fall back
             # to the native path so the modifier is still applied.
             unsupported = "models with a data modifier"
-        elif "energy" not in inner.model_output_type():
+        elif self.model_type is not DeepPot:
             # _eval_lower_strategy reconstructs the backend output from the
             # forward_common_lower / communicate keys via _OUTDEF_DP2BACKEND,
             # which matches the model's own translation only for the energy
@@ -389,7 +381,7 @@ class DeepEval(FeatureEvaluator):
                     "explicitly supplied ASE neighbor_list; pass only one."
                 )
         self._nlist_builder = (
-            make_neighbor_list(nlist_backend, DEVICE, search=self._vesin_search)
+            make_neighbor_list(nlist_backend, env.DEVICE, search=self._vesin_search)
             if unsupported is None and not ase_provided
             else None
         )
@@ -450,8 +442,11 @@ class DeepEval(FeatureEvaluator):
 
     @property
     def model_type(self) -> type[DeepEvalWrapper]:
-        """The the evaluator of the model type."""
-        model_output_type = self.dp.model["Default"].model_output_type()
+        """Select a property by its fitting metadata before fixed output names."""
+        model = self.dp.model["Default"]
+        if get_property_var_name(model) is not None:
+            return DeepProperty
+        model_output_type = model.model_output_type()
         if "energy" in model_output_type:
             return DeepPot
         elif "dos" in model_output_type:
@@ -466,15 +461,8 @@ class DeepEval(FeatureEvaluator):
             return DeepWFC
         elif "population" in model_output_type:
             return DeepPopulation
-        elif "density" in model_output_type and self._model_has_grid(
-            self.dp.model["Default"]
-        ):
-            # key on the grid capability rather than the output name, so a
-            # property fitting with property_name "density" still dispatches
-            # to DeepProperty below
+        elif "density" in model_output_type and self._model_has_grid(model):
             return DeepDensity
-        elif self.get_var_name() in model_output_type:
-            return DeepProperty
         else:
             raise RuntimeError("Unknown model type")
 
@@ -650,7 +638,7 @@ class DeepEval(FeatureEvaluator):
         request_defs: list[OutputVariableDef],
         charge_spin: np.ndarray | None,
     ) -> tuple[np.ndarray, ...]:
-        model = self.dp.to(DEVICE)
+        model = self.dp.to(env.DEVICE)
         prec = NP_PRECISION_DICT[RESERVED_PRECISION_DICT[GLOBAL_PT_FLOAT_PRECISION]]
 
         nframes = coords.shape[0]
@@ -663,15 +651,15 @@ class DeepEval(FeatureEvaluator):
         coord_input = torch.tensor(
             coords.reshape([nframes, natoms, 3]).astype(prec),
             dtype=GLOBAL_PT_FLOAT_PRECISION,
-            device=DEVICE,
+            device=env.DEVICE,
         )
         type_input = torch.tensor(
             atom_types.astype(NP_PRECISION_DICT[RESERVED_PRECISION_DICT[torch.long]]),
             dtype=torch.long,
-            device=DEVICE,
+            device=env.DEVICE,
         )
         box_input = self._vesin_search.upload_cells(
-            cells, DEVICE, GLOBAL_PT_FLOAT_PRECISION
+            cells, env.DEVICE, GLOBAL_PT_FLOAT_PRECISION
         )
         if fparam is not None:
             fparam_input = to_torch_tensor(
@@ -812,7 +800,7 @@ class DeepEval(FeatureEvaluator):
         request_defs: list[OutputVariableDef],
         charge_spin: np.ndarray | None,
     ) -> tuple[np.ndarray, ...]:
-        model = self.dp.to(DEVICE)
+        model = self.dp.to(env.DEVICE)
 
         nframes = coords.shape[0]
         if len(atom_types.shape) == 1:
@@ -824,19 +812,19 @@ class DeepEval(FeatureEvaluator):
         coord_input = torch.tensor(
             coords.reshape([nframes, natoms, 3]),
             dtype=GLOBAL_PT_FLOAT_PRECISION,
-            device=DEVICE,
+            device=env.DEVICE,
         )
-        type_input = torch.tensor(atom_types, dtype=torch.long, device=DEVICE)
+        type_input = torch.tensor(atom_types, dtype=torch.long, device=env.DEVICE)
         spin_input = torch.tensor(
             spins.reshape([nframes, natoms, 3]),
             dtype=GLOBAL_PT_FLOAT_PRECISION,
-            device=DEVICE,
+            device=env.DEVICE,
         )
         if cells is not None:
             box_input = torch.tensor(
                 cells.reshape([nframes, 3, 3]),
                 dtype=GLOBAL_PT_FLOAT_PRECISION,
-                device=DEVICE,
+                device=env.DEVICE,
             )
         else:
             box_input = None
@@ -902,7 +890,7 @@ class DeepEval(FeatureEvaluator):
         request_defs: list[OutputVariableDef],
         charge_spin: np.ndarray | None,
     ) -> tuple[np.ndarray, ...]:
-        model = self.dp.to(DEVICE)
+        model = self.dp.to(env.DEVICE)
 
         nframes = coords.shape[0]
         if len(atom_types.shape) == 1:
@@ -914,20 +902,20 @@ class DeepEval(FeatureEvaluator):
         coord_input = torch.tensor(
             coords.reshape([nframes, natoms, 3]),
             dtype=GLOBAL_PT_FLOAT_PRECISION,
-            device=DEVICE,
+            device=env.DEVICE,
         )
-        type_input = torch.tensor(atom_types, dtype=torch.long, device=DEVICE)
+        type_input = torch.tensor(atom_types, dtype=torch.long, device=env.DEVICE)
         grid_input = torch.tensor(
             grid.reshape([nframes, -1, 3]),
             dtype=GLOBAL_PT_FLOAT_PRECISION,
-            device=DEVICE,
+            device=env.DEVICE,
         )
         ngrid = grid_input.shape[1]
         if cells is not None:
             box_input = torch.tensor(
                 cells.reshape([nframes, 3, 3]),
                 dtype=GLOBAL_PT_FLOAT_PRECISION,
-                device=DEVICE,
+                device=env.DEVICE,
             )
         else:
             box_input = None
@@ -996,7 +984,7 @@ class DeepEval(FeatureEvaluator):
                 getattr(mm, "original_name", type(mm).__name__)
                 == TypeEmbedNetConsistent.__name__
             ):
-                out.append(mm(DEVICE))
+                out.append(mm(env.DEVICE))
         if not out:
             raise KeyError("The model has no type embedding networks.")
         typeebd = torch.cat(out, dim=1)
@@ -1005,6 +993,24 @@ class DeepEval(FeatureEvaluator):
     def get_model_def_script(self) -> dict:
         """Get model definition script."""
         return self.model_def_script
+
+    def graph_freezer(
+        self, freeze_requested: bool
+    ) -> Callable[[str], list[str]] | None:
+        """Export the loaded SeZM branch through its portable model record."""
+        model = self.get_model()
+        if not isinstance(model, SeZMModel):
+            return None
+
+        from deepmd.pt.utils.serialization import (
+            serialize_model,
+        )
+        from deepmd.pt_expt.infer.loader import (
+            GraphFreezer,
+        )
+
+        record = serialize_model(model, self.input_param) if freeze_requested else {}
+        return GraphFreezer(env.DEVICE, record, compress=False)
 
     def serialize(self) -> dict[str, Any]:
         model = self.dp.model["Default"]
@@ -1075,7 +1081,9 @@ class DeepEval(FeatureEvaluator):
         """
         return self.dp.model["Default"]
 
-    def _check_embedding(self, charge_spin: np.ndarray | None) -> None:
+    def _prepare_embedding(
+        self, nframes: int, charge_spin: np.ndarray | None
+    ) -> np.ndarray | None:
         if self._has_spin:
             raise NotImplementedError(
                 "eval_embedding is not supported for spin models in the PyTorch backend."
@@ -1085,6 +1093,7 @@ class DeepEval(FeatureEvaluator):
                 "eval_embedding requires a model frozen with forward_embedding "
                 "support. Please re-freeze the model with a newer DeePMD-kit version."
             )
+        return charge_spin
 
     def _eval_feature(
         self,
@@ -1169,7 +1178,7 @@ class DeepEval(FeatureEvaluator):
         charge_spin: np.ndarray | None,
         dtype: str,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        self.dp.to(DEVICE)
+        self.dp.to(env.DEVICE)
         # A data modifier augments physical outputs after the model forward in
         # ModelWrapper. It does not define or transform descriptor/fitting
         # features, so embeddings are intentionally taken from the neural model.
@@ -1186,18 +1195,18 @@ class DeepEval(FeatureEvaluator):
         coord_input = torch.tensor(
             coords.reshape([nframes, natoms, 3]).astype(prec),
             dtype=GLOBAL_PT_FLOAT_PRECISION,
-            device=DEVICE,
+            device=env.DEVICE,
         )
         type_input = torch.tensor(
             atom_types.astype(NP_PRECISION_DICT[RESERVED_PRECISION_DICT[torch.long]]),
             dtype=torch.long,
-            device=DEVICE,
+            device=env.DEVICE,
         )
         box_input = (
             torch.tensor(
                 cells.reshape([nframes, 3, 3]).astype(prec),
                 dtype=GLOBAL_PT_FLOAT_PRECISION,
-                device=DEVICE,
+                device=env.DEVICE,
             )
             if cells is not None
             else None

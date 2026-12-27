@@ -16,17 +16,20 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
 )
 
+from deepmd.config.presets import (
+    get_model_preset,
+)
 from deepmd.dpmodel.descriptor.dpa4 import DescrptDPA4 as DPDescrptDPA4
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
 from deepmd.pt_expt.descriptor.dpa4 import (
     DescrptDPA4,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt_expt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     PRECISION_DICT,
 )
 
@@ -66,6 +69,35 @@ def active_descriptor(nt, sel, rcut, **overrides) -> DescrptDPA4:
     """
     data = make_descriptor(nt, sel, rcut, **overrides).serialize()
     return DescrptDPA4.deserialize(jitter_zero_arrays(data, np.random.default_rng(29)))
+
+
+def preset_descriptor_options(preset: str, **overrides: object) -> dict:
+    """Use a preset without model-level contact scaling or frame conditions."""
+    options = get_model_preset(preset)["descriptor"]
+    for key in (
+        "type",
+        "add_chg_spin_ebd",
+        "default_chg_spin",
+        "use_element_prior",
+    ):
+        options.pop(key, None)
+    options.update(basis_type="gaussian/fix", n_radial=8, **overrides)
+    return options
+
+
+def descriptor_cluster(
+    seed: int, n_atoms: int, nsel: int, rcut: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """A two-element cluster with every neighbor within the cutoff."""
+    rng = np.random.default_rng(seed)
+    coord = rng.uniform(0.0, 3.2, size=(n_atoms, 3))
+    atype = rng.integers(0, 2, size=n_atoms)
+    dist = np.linalg.norm(coord[:, None] - coord[None], axis=-1)
+    nlist = np.full((n_atoms, nsel), -1, dtype=np.int64)
+    for i in range(n_atoms):
+        order = [j for j in np.argsort(dist[i]) if j != i and dist[i, j] < rcut]
+        nlist[i, : len(order)] = order
+    return coord.reshape(1, -1), atype.reshape(1, -1), nlist.reshape(1, n_atoms, nsel)
 
 
 # Descriptor options of DPA4.5, alone and combined with the configurations
@@ -534,10 +566,8 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
         )
 
     def test_trainable_parameters(self) -> None:
-        # `promote_trainable_tree` must promote every weight that is a
-        # trainable nn.Parameter in the reference pt SeZM implementation
-        # (full 1:1 gradient parity is proven in
-        # source/tests/pt/model/test_dpa4_ptexpt_grad_parity.py)
+        # `promote_trainable_tree` promotes every learned weight to a trainable
+        # nn.Parameter while keeping structural constants as buffers.
         dd0 = make_descriptor(self.nt, self.sel_mix, self.rcut, use_env_seed=True).to(
             self.device
         )

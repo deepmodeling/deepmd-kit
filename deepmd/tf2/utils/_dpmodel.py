@@ -3,16 +3,16 @@ from typing import (
     Any,
 )
 
-from deepmd.dpmodel.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     build_neighbor_list as dpmodel_build_neighbor_list,
 )
-from deepmd.dpmodel.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     extend_coord_with_ghosts as dpmodel_extend_coord_with_ghosts,
 )
-from deepmd.dpmodel.utils.nlist import format_nlist as dpmodel_format_nlist
-from deepmd.dpmodel.utils.region import inter2phys as dpmodel_inter2phys
-from deepmd.dpmodel.utils.region import normalize_coord as dpmodel_normalize_coord
-from deepmd.dpmodel.utils.region import to_face_distance as dpmodel_to_face_distance
+from deepmd.dpmodel.neighbor.nlist import format_nlist as dpmodel_format_nlist
+from deepmd.dpmodel.neighbor.region import inter2phys as dpmodel_inter2phys
+from deepmd.dpmodel.neighbor.region import normalize_coord as dpmodel_normalize_coord
+from deepmd.dpmodel.neighbor.region import to_face_distance as dpmodel_to_face_distance
 from deepmd.tf2.common import (
     to_tensorflow_array,
     to_tf_tensor,

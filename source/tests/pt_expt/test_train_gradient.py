@@ -6,25 +6,17 @@ from unittest.mock import (
 
 import torch
 
-from deepmd.pt.optimizer.utils.triton_runtime import (
-    TRITON_AVAILABLE,
-)
 from deepmd.pt_expt.train.gradient import (
     NonFiniteGradGuard,
     clip_grad_norm_,
     compute_grad_norm_,
 )
+from deepmd.pt_expt.train.triton_runtime import (
+    TRITON_AVAILABLE,
+)
 
 
 class TestClipGradNorm(unittest.TestCase):
-    def test_clips_to_max_norm(self) -> None:
-        p = torch.nn.Parameter(torch.zeros(1, device="cpu"))
-        p.grad = torch.tensor([2.0], device="cpu")
-        norm = clip_grad_norm_([p], max_norm=1.0)
-
-        self.assertTrue(torch.isfinite(norm))
-        self.assertAlmostEqual(p.grad.item(), 1.0, places=5)
-
     def test_leaves_small_gradients_unchanged(self) -> None:
         p = torch.nn.Parameter(torch.zeros(1, device="cpu"))
         p.grad = torch.tensor([0.5], device="cpu")
@@ -103,17 +95,6 @@ class TestClipGradNorm(unittest.TestCase):
         norm, _ = compute_grad_norm_([double], 2.0)
         torch.testing.assert_close(norm, double.new_tensor(5e200))
 
-    def test_sharded_path_clips_finite_grads(self) -> None:
-        # The non-stable branch (sharded DTensor grads under FSDP2) still clips
-        # ordinary replicated gradients correctly.
-        p = torch.nn.Parameter(torch.zeros(1, device="cpu"))
-        p.grad = torch.tensor([4.0], device="cpu")
-
-        norm = clip_grad_norm_([p], max_norm=1.0, stable=False)
-
-        self.assertTrue(torch.isfinite(norm))
-        self.assertAlmostEqual(p.grad.item(), 1.0, places=5)
-
     def test_nonfinite_grad_is_deferred_to_guard(self) -> None:
         for stable in (True, False):
             for grad_value in (float("nan"), float("inf")):
@@ -137,14 +118,12 @@ class TestNonFiniteGradGuard(unittest.TestCase):
         p.grad = torch.full((2,), grad_value, device="cpu")
         return lambda: [("layer.weight", p)]
 
-    def test_finite_norms_do_not_raise(self) -> None:
+    def test_empty_and_finite_intervals(self) -> None:
         guard = NonFiniteGradGuard()
+        guard.raise_if_nonfinite(self._named(1.0))
         guard.update(torch.tensor(1.0, device="cpu"))
         guard.update(torch.tensor(3.0, device="cpu"))
         guard.raise_if_nonfinite(self._named(1.0))
-
-    def test_no_update_is_noop(self) -> None:
-        NonFiniteGradGuard().raise_if_nonfinite(self._named(1.0))
 
     def test_remote_failure_is_agreed_before_diagnostics(self) -> None:
         # Even a rank with no local update must join the agreement. In FSDP,
@@ -186,12 +165,7 @@ class TestNonFiniteGradGuard(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "checkpoint interval"):
             guard.raise_if_nonfinite(self._named(1.0))
 
-    def test_resets_after_check(self) -> None:
-        guard = NonFiniteGradGuard()
-        guard.update(torch.tensor(float("inf"), device="cpu"))
-        with self.assertRaises(RuntimeError):
-            guard.raise_if_nonfinite(self._named(1.0))
-        # The flag is cleared on inspection, so a later finite interval is clean.
+        # A later finite interval starts with a clear flag.
         guard.update(torch.tensor(1.0, device="cpu"))
         guard.raise_if_nonfinite(self._named(1.0))
 

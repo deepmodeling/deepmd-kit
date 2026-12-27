@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import unittest
 
-from deepmd.utils.compat import (
+from deepmd.config.compat import (
     convert_optimizer_v31_to_v32,
 )
 

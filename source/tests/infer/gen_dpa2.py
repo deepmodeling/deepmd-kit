@@ -39,7 +39,7 @@ def _eval_nlist_reference(dp, coord, box, atype):
 
 def _export_nlist_reference(path, data):
     """Export the single-rank oracle without unused per-atom virial backward passes."""
-    from deepmd.pt_expt.utils.serialization import (
+    from deepmd.pt_expt.export.serialization import (
         deserialize_to_file,
     )
 
@@ -129,7 +129,7 @@ def main():
     from deepmd.pt.utils.serialization import (
         deserialize_to_file as pt_deserialize_to_file,
     )
-    from deepmd.pt_expt.utils.serialization import (
+    from deepmd.pt_expt.export.serialization import (
         deserialize_to_file as pt_expt_deserialize_to_file,
     )
 

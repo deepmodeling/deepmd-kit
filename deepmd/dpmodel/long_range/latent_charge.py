@@ -14,7 +14,6 @@ from deepmd.dpmodel.array_api import (
     Array,
 )
 from deepmd.dpmodel.common import (
-    GLOBAL_NP_FLOAT_PRECISION,
     NativeOP,
     get_xp_precision,
     to_numpy_array,
@@ -22,7 +21,7 @@ from deepmd.dpmodel.common import (
 from deepmd.dpmodel.fitting.latent_charge import (
     LatentChargeFitting,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     ALL_PAIRS,
     K_GRID,
     PME_MESH,
@@ -30,7 +29,7 @@ from deepmd.dpmodel.utils.neighbor_graph import (
     k_grid_bounds_of_cells,
     segment_sum,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.utils.path import (
@@ -86,7 +85,7 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
     with the energy fitting; padding and atoms owned by another rank carry no
     charge. For a non-periodic batch the energy is the direct sum over the
     pairs of atoms of each frame listed by the
-    :data:`~deepmd.dpmodel.utils.neighbor_graph.ALL_PAIRS` topology, each
+    :data:`~deepmd.dpmodel.neighbor.graph.ALL_PAIRS` topology, each
     unordered pair once; for a periodic batch (with ``periodic=True``) it is
     the lattice sum of the kernel over the images of the cell, evaluated in
     reciprocal space (see :mod:`~deepmd.dpmodel.long_range.reciprocal`),
@@ -127,7 +126,7 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
     periodic
         Whether the module serves periodic systems: it then declares a
         reciprocal-space topology beside
-        :data:`~deepmd.dpmodel.utils.neighbor_graph.ALL_PAIRS` and evaluates
+        :data:`~deepmd.dpmodel.neighbor.graph.ALL_PAIRS` and evaluates
         a batch by its cells. Non-periodic batches keep working.
     kspace_tolerance
         The relative weight of the slowest-decaying kernel mode at the
@@ -477,9 +476,9 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
         charge_spin
             The condition ``[charge, spin multiplicity]``.
         """
-        self.charge_state = np.asarray(
-            charge_spin, dtype=GLOBAL_NP_FLOAT_PRECISION
-        ).reshape(1, 2)
+        # The total charge enters the frame reduction in double precision.
+        # The descriptor keeps its own activation-precision conditioning.
+        self.charge_state = np.asarray(charge_spin, dtype=np.float64).reshape(1, 2)
 
     def charge_state_constants(self) -> list[Array]:
         return [] if self.charge_state is None else [self.charge_state]
@@ -510,9 +509,8 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
         n = descriptor.shape[0]
         pairs = topologies[ALL_PAIRS]
         frame_id = frame_id_from_n_node(n_node, n_total=n)
-        network_dtype = get_xp_precision(xp, self.charge_net.precision)
         charge = self._initial_charge(
-            xp.astype(descriptor, network_dtype, copy=False),
+            self._charge_descriptor(descriptor),
             atype,
             node_mask,
             frame_id,
@@ -524,7 +522,7 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
         )
         energy = self._pair_branch(charge, pairs, n)
         operator = self._reciprocal_operator(
-            topologies, frame_id, channels=charge.shape[1]
+            topologies, frame_id, channels=charge.shape[1], node_mask=node_mask
         )
         if operator is not None:
             charge_64 = xp.astype(charge, xp.float64, copy=False)
@@ -539,6 +537,7 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
         *,
         channels: int = 1,
         dipoles: bool = False,
+        node_mask: Array | None = None,
     ) -> Any:
         """Prepare the declared reciprocal operator when periodicity is enabled."""
         if not self.periodic:
@@ -552,7 +551,14 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
             channels=channels,
             dipoles=dipoles,
             full_fft=self._full_fft,
+            node_mask=node_mask,
         )
+
+    def _charge_descriptor(self, descriptor: Array) -> Array:
+        """Cast invariant features to the precision of the charge network."""
+        xp = array_api_compat.array_namespace(descriptor)
+        dtype = get_xp_precision(xp, self.charge_net.precision)
+        return xp.astype(descriptor, dtype, copy=False)
 
     def _initial_charge(
         self,
@@ -591,8 +597,7 @@ class LatentChargeLongRange(NativeOP, BaseLongRange):
     def _pair_branch(self, charge: Array, pairs: Any, n: int) -> Array:
         """Direct pair sum over the non-periodic frames, per atom."""
         xp = array_api_compat.array_namespace(charge)
-        src = pairs.index[0]
-        dst = pairs.index[1]
+        src, dst = pairs.index[0, ...], pairs.index[1, ...]
         pair_charge = xp.sum(
             xp.take(charge, src, axis=0) * xp.take(charge, dst, axis=0), axis=-1
         )

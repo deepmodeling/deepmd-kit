@@ -30,10 +30,10 @@ from typing import (
 import torch
 import torch.distributed as dist
 
-from deepmd.pt.optimizer.utils.gradient_norm import (
+from deepmd.pt_expt.train.gradient_norm import (
     cuda_norm,
 )
-from deepmd.pt.optimizer.utils.triton_runtime import (
+from deepmd.pt_expt.train.triton_runtime import (
     TRITON_AVAILABLE,
     dense_cuda,
 )
@@ -147,7 +147,7 @@ class NonFiniteGradGuard:
     """
 
     def __init__(self) -> None:
-        self._nonfinite: torch.Tensor | None = None
+        self._peak_norm: torch.Tensor | None = None
 
     def update(self, total_norm: torch.Tensor) -> None:
         """
@@ -158,10 +158,29 @@ class NonFiniteGradGuard:
         total_norm : torch.Tensor
             The gradient norm returned by :func:`clip_grad_norm_`.
         """
-        nonfinite = ~torch.isfinite(total_norm)
-        if self._nonfinite is not None:
-            nonfinite |= self._nonfinite.to(nonfinite.device)
-        self._nonfinite = nonfinite
+        # Maximum propagates NaNs and cannot turn an infinite magnitude
+        # finite. Only a checkpoint needs the finiteness test.
+        peak = total_norm.detach().abs()
+        if self._peak_norm is not None:
+            peak = torch.maximum(self._peak_norm.to(peak.device), peak)
+        self._peak_norm = peak
+
+    @torch.no_grad()
+    def check_local(self, parameters: Iterable[torch.nn.Parameter]) -> None:
+        """Accumulate the largest local magnitude without clipping or communication."""
+        gradients = []
+        for param in parameters:
+            grad = param.grad
+            if grad is None:
+                continue
+            if hasattr(grad, "to_local"):
+                grad = grad.to_local()
+            if grad.numel():
+                gradients.append(grad)
+        if gradients:
+            self.update(
+                torch.stack(torch._foreach_norm(gradients, float("inf"))).amax()
+            )
 
     def raise_if_nonfinite(
         self,
@@ -188,14 +207,16 @@ class NonFiniteGradGuard:
         RuntimeError
             If a non-finite gradient norm was recorded.
         """
-        diverged = self._nonfinite is not None and bool(self._nonfinite)
+        diverged = self._peak_norm is not None and not bool(
+            torch.isfinite(self._peak_norm)
+        )
         if synchronize:
             # Agree before diagnostics too: inspecting sharded gradients can
             # itself require collectives, so all ranks must take that path.
             gathered = [False] * dist.get_world_size()
             dist.all_gather_object(gathered, diverged)
             diverged = any(gathered)
-        self._nonfinite = None
+        self._peak_norm = None
         if diverged:
             raise_nonfinite_gradient_norm(named_parameters())
 

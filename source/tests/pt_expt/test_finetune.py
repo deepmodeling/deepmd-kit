@@ -1,16 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Tests for ``dp finetune`` in the pt_expt backend.
-
-Part A: Model-level tests (FinetuneTest mixin)
-  - test_finetune_change_out_bias
-  - test_finetune_change_type
-
-Part B: CLI end-to-end tests (TestFinetuneCLI)
-  - test_finetune_cli
-  - test_finetune_from_pte
-  - test_finetune_from_pt2
-  - test_finetune_random_fitting
-"""
+"""Model transfer and fine-tuning from checkpoints and exported artifacts."""
 
 import json
 import os
@@ -24,11 +13,26 @@ from copy import (
 import numpy as np
 import torch
 
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
+from deepmd.data.paths import (
+    process_systems,
+)
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
-from deepmd.dpmodel.utils.contact_clamp import (
+from deepmd.dpmodel.neighbor.contact_clamp import (
     ContactClamp,
+)
+from deepmd.dpmodel.stats.samples import (
+    make_stat_input,
 )
 from deepmd.pt_expt.entrypoints.main import (
     get_trainer,
@@ -36,30 +40,25 @@ from deepmd.pt_expt.entrypoints.main import (
 from deepmd.pt_expt.model import (
     get_model,
 )
-from deepmd.pt_expt.train.wrapper import (
-    ModelWrapper,
+from deepmd.pt_expt.model.state import (
+    ModelState,
 )
-from deepmd.pt_expt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     DEVICE,
 )
-from deepmd.pt_expt.utils.finetune import (
-    get_finetune_rules,
+from deepmd.pt_expt.train.checkpoint import (
+    TrainingSource,
 )
-from deepmd.pt_expt.utils.stat import (
-    make_stat_input,
+from deepmd.pt_expt.train.finetune import (
+    get_finetune_rules,
+    transfer_finetune_weights,
 )
 from deepmd.utils.argcheck import (
     normalize,
 )
-from deepmd.utils.compat import (
-    update_deepmd_input,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
-    process_systems,
+
+from .model.test_graph_export_with_comm import (
+    DPA2_CONFIG,
 )
 
 EXAMPLE_DIR = os.path.join(
@@ -177,9 +176,11 @@ def _make_config(data_dir: str, model_params: dict, numb_steps: int = 1) -> dict
     return config
 
 
-# ---------------------------------------------------------------------------
-# Part A: Model-level tests
-# ---------------------------------------------------------------------------
+def _example_data_dir() -> str:
+    data_dir = os.path.join(EXAMPLE_DIR, "data")
+    if not os.path.isdir(data_dir):
+        raise unittest.SkipTest(f"Example data not found: {data_dir}")
+    return data_dir
 
 
 class FinetuneTest:
@@ -301,231 +302,19 @@ class FinetuneTest:
 
         np.testing.assert_almost_equal(finetune_shift, ground_truth_shift, decimal=10)
 
-    def test_finetune_change_type(self) -> None:
-        """Train with type_map A -> load with type_map B -> verify consistency.
-
-        Tests that change_type_map + selective weight copy correctly remaps
-        weights so predictions are identical for the same atoms regardless
-        of type map ordering.  Uses direct weight loading (bypassing Trainer
-        bias adjustment) to isolate the remapping logic, then verifies the
-        full Trainer finetune path (with bias adjustment) also works.
-        """
-        if not self.mixed_types:
-            return
-
-        from deepmd.utils.finetune import (
-            get_index_between_two_maps,
-        )
-
-        config = deepcopy(self.config)
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config)
-
-        data_type_map = config["model"]["type_map"]
-
-        for old_type_map, new_type_map in [
-            [["H", "X1", "X2", "O", "B"], ["O", "H", "B"]],
-            [["O", "H", "B"], ["H", "X1", "X2", "O", "B"]],
-        ]:
-            old_type_map_index = np.array(
-                [old_type_map.index(i) for i in data_type_map], dtype=np.int32
-            )
-            new_type_map_index = np.array(
-                [new_type_map.index(i) for i in data_type_map], dtype=np.int32
-            )
-
-            tmpdir = tempfile.mkdtemp(prefix="pt_expt_ft_type_")
-            old_cwd = os.getcwd()
-            os.chdir(tmpdir)
-            try:
-                # Train pretrained model with old type map
-                config_old = deepcopy(config)
-                config_old["model"]["type_map"] = old_type_map
-                trainer = get_trainer(config_old)
-                trainer.run()
-                finetune_ckpt = (
-                    config_old["training"].get("save_ckpt", "model.ckpt") + ".pt"
-                )
-
-                # Load pretrained checkpoint
-                state_dict = torch.load(
-                    finetune_ckpt, map_location=DEVICE, weights_only=True
-                )
-                if "model" in state_dict:
-                    state_dict = state_dict["model"]
-
-                # Build model_old: same type_map, direct weight load
-                model_old = get_model(
-                    deepcopy(state_dict["_extra_state"]["model_params"])
-                ).to(DEVICE)
-                wrapper_old = ModelWrapper(model_old)
-                wrapper_old.load_state_dict(state_dict)
-
-                # Build model_new: change_type_map + selective weight copy
-                pretrained_model = get_model(
-                    deepcopy(state_dict["_extra_state"]["model_params"])
-                ).to(DEVICE)
-                pretrained_wrapper = ModelWrapper(pretrained_model)
-                pretrained_wrapper.load_state_dict(state_dict)
-
-                config_new = deepcopy(config)
-                config_new["model"]["type_map"] = new_type_map
-                config_new = normalize(config_new)
-                model_new = get_model(config_new["model"]).to(DEVICE)
-                wrapper_new = ModelWrapper(model_new)
-
-                _, has_new_type = get_index_between_two_maps(old_type_map, new_type_map)
-                model_with_new_type_stat = (
-                    wrapper_new.model["Default"] if has_new_type else None
-                )
-                pretrained_wrapper.model["Default"].change_type_map(
-                    new_type_map,
-                    model_with_new_type_stat=model_with_new_type_stat,
-                )
-
-                pre_state = pretrained_wrapper.state_dict()
-                tgt_state = wrapper_new.state_dict()
-                new_state = {}
-                for key in tgt_state:
-                    if key == "_extra_state":
-                        new_state[key] = tgt_state[key]
-                    elif key in pre_state:
-                        new_state[key] = pre_state[key]
-                    else:
-                        new_state[key] = tgt_state[key]
-                wrapper_new.load_state_dict(new_state)
-
-                # Get sample data for comparison
-                data_systems = process_systems(
-                    config["training"]["training_data"]["systems"]
-                )
-                data = DeepmdDataSystem(
-                    systems=data_systems,
-                    batch_size=1,
-                    test_size=1,
-                    type_map=data_type_map,
-                    trn_all_set=True,
-                )
-                data.add_data_requirements(energy_data_requirement)
-                sampled = make_stat_input(data, nbatches=1)
-
-                ntest = 1
-                # The two type-map-remapped DPA1 models are mixed_types, so each
-                # routes through the carry-all graph path. Its ``segment_sum``
-                # lowers to ``torch.index_add``: bit-exact on CPU, but the two
-                # models' different edge orderings accumulate via CUDA atomicAdd
-                # in different (non-deterministic) orders, giving ~1e-7 diffs.
-                prec = 1e-10 if DEVICE.type == "cpu" else 1e-5
-                box = torch.tensor(
-                    sampled[0]["box"][:ntest], dtype=torch.float64, device=DEVICE
-                )
-                atype_raw = torch.tensor(
-                    sampled[0]["atype"][:ntest], dtype=torch.int64, device=DEVICE
-                )
-
-                old_index = torch.tensor(
-                    old_type_map_index, dtype=torch.int64, device=DEVICE
-                )
-                new_index = torch.tensor(
-                    new_type_map_index, dtype=torch.int64, device=DEVICE
-                )
-
-                model_old.eval()
-                model_new.eval()
-
-                coord_old = torch.tensor(
-                    sampled[0]["coord"][:ntest],
-                    dtype=torch.float64,
-                    device=DEVICE,
-                ).requires_grad_(True)
-                result_old = model_old(coord_old, old_index[atype_raw], box=box)
-                coord_new = torch.tensor(
-                    sampled[0]["coord"][:ntest],
-                    dtype=torch.float64,
-                    device=DEVICE,
-                ).requires_grad_(True)
-                result_new = model_new(coord_new, new_index[atype_raw], box=box)
-
-                for key in ["energy", "force", "virial"]:
-                    torch.testing.assert_close(
-                        result_old[key],
-                        result_new[key],
-                        rtol=prec,
-                        atol=prec,
-                    )
-
-                # Now verify full Trainer finetune path (with bias adjustment)
-                config_old_ft = deepcopy(config)
-                config_old_ft["model"]["type_map"] = old_type_map
-                config_old_ft["model"], finetune_links_old = get_finetune_rules(
-                    finetune_ckpt, config_old_ft["model"]
-                )
-                trainer_old = get_trainer(
-                    config_old_ft,
-                    finetune_model=finetune_ckpt,
-                    finetune_links=finetune_links_old,
-                )
-
-                config_new_ft = deepcopy(config)
-                config_new_ft["model"]["type_map"] = new_type_map
-                config_new_ft["model"], finetune_links_new = get_finetune_rules(
-                    finetune_ckpt, config_new_ft["model"]
-                )
-                trainer_new = get_trainer(
-                    config_new_ft,
-                    finetune_model=finetune_ckpt,
-                    finetune_links=finetune_links_new,
-                )
-
-                trainer_old.model.eval()
-                trainer_new.model.eval()
-
-                coord_old2 = torch.tensor(
-                    sampled[0]["coord"][:ntest],
-                    dtype=torch.float64,
-                    device=DEVICE,
-                ).requires_grad_(True)
-                result_old2 = trainer_old.model(
-                    coord_old2, old_index[atype_raw], box=box
-                )
-                coord_new2 = torch.tensor(
-                    sampled[0]["coord"][:ntest],
-                    dtype=torch.float64,
-                    device=DEVICE,
-                ).requires_grad_(True)
-                result_new2 = trainer_new.model(
-                    coord_new2, new_index[atype_raw], box=box
-                )
-
-                for key in ["energy", "force", "virial"]:
-                    torch.testing.assert_close(
-                        result_old2[key],
-                        result_new2[key],
-                        rtol=prec,
-                        atol=prec,
-                    )
-            finally:
-                os.chdir(old_cwd)
-                shutil.rmtree(tmpdir, ignore_errors=True)
-
 
 class TestEnergyModelSeA(FinetuneTest, unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        data_dir = os.path.join(EXAMPLE_DIR, "data")
-        if not os.path.isdir(data_dir):
-            raise unittest.SkipTest(f"Example data not found: {data_dir}")
+        data_dir = _example_data_dir()
         cls.data_dir = data_dir
         cls.config = _make_config(data_dir, model_se_e2_a)
-        cls.mixed_types = False
 
 
 class TestEnergyModelDPA1(FinetuneTest, unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        data_dir = os.path.join(EXAMPLE_DIR, "data")
-        if not os.path.isdir(data_dir):
-            raise unittest.SkipTest(f"Example data not found: {data_dir}")
+        data_dir = _example_data_dir()
         cls._tmpdir = tempfile.mkdtemp(prefix="pt_expt_ft_dpa1_data_")
         _subsample_data(
             os.path.join(data_dir, "data_0"),
@@ -533,35 +322,113 @@ class TestEnergyModelDPA1(FinetuneTest, unittest.TestCase):
         )
         cls.data_dir = cls._tmpdir
         cls.config = _make_config(cls._tmpdir, model_dpa1)
-        cls.mixed_types = True
 
     @classmethod
     def tearDownClass(cls) -> None:
         shutil.rmtree(cls._tmpdir, ignore_errors=True)
 
+    def test_finetune_change_type(self) -> None:
+        """Independent tasks preserve predictions when remapping one source head."""
+        data_types = self.config["model"]["type_map"]
+        systems = process_systems(self.config["training"]["training_data"]["systems"])
+        data = DeepmdDataSystem(
+            systems=systems,
+            batch_size=1,
+            test_size=1,
+            type_map=data_types,
+            trn_all_set=True,
+        )
+        data.add_data_requirements(energy_data_requirement)
+        frame = make_stat_input(data, nbatches=1)[0]
+        box = torch.tensor(frame["box"][:1], dtype=torch.float64, device=DEVICE)
+        coords = torch.tensor(frame["coord"][:1], dtype=torch.float64, device=DEVICE)
+        types = torch.tensor(frame["atype"][:1], dtype=torch.int64, device=DEVICE)
 
-# ---------------------------------------------------------------------------
-# Part B: CLI end-to-end tests
-# ---------------------------------------------------------------------------
+        def predict(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+            indices = torch.tensor(
+                [model.get_type_map().index(name) for name in data_types], device=DEVICE
+            )
+            model.eval()
+            return model(coords.clone().requires_grad_(True), indices[types], box=box)
+
+        # The graph path uses unordered atomic additions on CUDA.
+        tol = 1e-10 if DEVICE.type == "cpu" else 1e-5
+        workdir = tempfile.TemporaryDirectory(prefix="pt_expt_ft_type_")
+        self.addCleanup(workdir.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(workdir.name)
+        config = deepcopy(self.config)
+        config["model"]["type_map"] = ["O", "H", "B"]
+        trainer = get_trainer(normalize(update_deepmd_input(config, warning=False)))
+        trainer.run()
+        reference = predict(trainer.model)
+        source = TrainingSource.load(finetune_model="model.ckpt.pt")
+
+        # All branches draw from the same checkpoint. In particular, a type
+        # dropped from one branch must still be available in the next.
+        maps = {
+            "original": ["O", "H", "B"],
+            "permuted": ["H", "O", "B"],
+            "subset": ["H", "O"],
+            "extended": ["H", "X1", "X2", "O", "B"],
+        }
+        ft = deepcopy(self.config)
+        training = ft["training"]
+        dataset = {
+            key: training.pop(key) for key in ("training_data", "validation_data")
+        }
+        loss = ft.pop("loss")
+        model_params = ft.pop("model")
+        training["data_dict"] = {key: deepcopy(dataset) for key in maps}
+        training["model_prob"] = dict.fromkeys(maps, 1 / len(maps))
+        ft["loss_dict"] = {key: deepcopy(loss) for key in maps}
+        branches = {
+            key: {**model_params, "type_map": names, "finetune_head": "Default"}
+            for key, names in maps.items()
+        }
+        ft["model"], links = get_finetune_rules(source, {"model_dict": branches})
+        ft = normalize(update_deepmd_input(ft, warning=False), multi_task=True)
+        targets = get_trainer(ft, source=source, finetune_links=links).models
+        adjusted = predict(targets["original"])
+        for key, target in targets.items():
+            with self.subTest(task=key):
+                self.assertEqual(target.get_type_map(), maps[key])
+                # A direct type change preserves the energy. Fine-tuning
+                # adjusts only its per-element constant for the target data.
+                direct = get_model(deepcopy(source.model_params)).to(DEVICE)
+                ModelState(direct).load_state_dict(source.model_state)
+                direct.change_type_map(maps[key], model_with_new_type_stat=target)
+                raw = predict(direct)
+                result = predict(target)
+                for field in ("energy", "force", "virial"):
+                    torch.testing.assert_close(
+                        raw[field], reference[field], rtol=tol, atol=tol
+                    )
+                    expected = adjusted if field == "energy" else reference
+                    torch.testing.assert_close(
+                        result[field], expected[field], rtol=tol, atol=tol
+                    )
 
 
 class TestFinetuneCLI(unittest.TestCase):
-    """End-to-end tests for the ``dp --pt-expt train --finetune`` CLI path."""
+    """Fine-tune checkpoints and exports of the same source model."""
 
     @classmethod
     def setUpClass(cls) -> None:
-        data_dir = os.path.join(EXAMPLE_DIR, "data")
-        if not os.path.isdir(data_dir):
-            raise unittest.SkipTest(f"Example data not found: {data_dir}")
-        cls.data_dir = data_dir
-
-    def _train_pretrained(self, config: dict, tmpdir: str) -> str:
-        """Train a 1-step model and return checkpoint path."""
-        trainer = get_trainer(config)
-        trainer.run()
-        ckpt = os.path.join(tmpdir, "model.ckpt.pt")
-        self.assertTrue(os.path.exists(ckpt), "Pretrained checkpoint not found")
-        return ckpt
+        cls.data_dir = _example_data_dir()
+        workdir = tempfile.TemporaryDirectory(prefix="pt_expt_ft_source_")
+        cls.addClassCleanup(workdir.cleanup)
+        previous = os.getcwd()
+        os.chdir(workdir.name)
+        try:
+            config = _make_config(cls.data_dir, model_se_e2_a)
+            config = normalize(update_deepmd_input(config, warning=False))
+            trainer = get_trainer(config)
+            trainer.run()
+            cls.checkpoint = os.path.join(workdir.name, "model.ckpt.pt")
+            assert os.path.isfile(cls.checkpoint), "Pretrained checkpoint not found"
+        finally:
+            os.chdir(previous)
 
     def _assert_inherited_weights_match(
         self,
@@ -613,18 +480,12 @@ class TestFinetuneCLI(unittest.TestCase):
         old_cwd = os.getcwd()
         os.chdir(tmpdir)
         try:
-            config = normalize(
-                update_deepmd_input(
-                    _make_config(self.data_dir, model_se_e2_a), warning=False
-                )
-            )
-            checkpoint = self._train_pretrained(config, tmpdir)
+            checkpoint = self.checkpoint
             pretrained = torch.load(checkpoint, map_location=DEVICE, weights_only=True)
             pretrained = pretrained["model"] if "model" in pretrained else pretrained
-            artifact = os.path.join(tmpdir, "pretrained" + suffix)
-            if suffix == ".pt":
-                shutil.copy2(checkpoint, artifact)
-            else:
+            artifact = checkpoint
+            if suffix != ".pt":
+                artifact = os.path.join(tmpdir, "pretrained" + suffix)
                 freeze(model=checkpoint, output=artifact)
             self.assertTrue(os.path.exists(artifact))
 
@@ -655,6 +516,9 @@ class TestFinetuneCLI(unittest.TestCase):
             config["learning_rate"]["stop_lr"] = 1e-30
         with open("finetune_input.json", "w") as handle:
             json.dump(config, handle)
+        if not use_pretrain_script and artifact.endswith((".pte", ".pt2")):
+            with self.assertRaisesRegex(ValueError, "restart"):
+                main(["train", "finetune_input.json", "--restart", artifact])
         flags = ["train", "finetune_input.json", "--finetune", artifact]
         if use_pretrain_script:
             flags.append("--use-pretrain-script")
@@ -678,7 +542,7 @@ class TestFinetuneCLI(unittest.TestCase):
                 model = get_model(model_state["_extra_state"]["model_params"]).to(
                     DEVICE
                 )
-                wrapper = ModelWrapper(model)
+                wrapper = ModelState(model)
                 wrapper.load_state_dict(model_state)
                 biases.append(tuple(model.get_out_bias().shape))
             self.assertEqual(*biases)
@@ -695,24 +559,84 @@ class TestFinetuneCLI(unittest.TestCase):
         """Fine-tune a .pt2 artifact under both configuration policies."""
         self._check_finetune_artifact(".pt2")
 
+    def test_finetune_shared_random_fitting(self) -> None:
+        """Fresh tasks share trained weights and receive unoccupied case codes."""
+        from deepmd.pt_expt.train.multi_task import (
+            preprocess_shared_params,
+        )
+        from deepmd.pt_expt.train.training import (
+            Trainer,
+        )
+
+        from .test_multitask import (
+            _make_multitask_config,
+        )
+
+        workdir = tempfile.TemporaryDirectory(prefix="pt_expt_ft_shared_")
+        self.addCleanup(workdir.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(workdir.name)
+        config = _make_multitask_config(model_se_e2_a["descriptor"], share_fitting=True)
+        config["model"]["shared_dict"]["my_fitting"]["dim_case_embd"] = 3
+        config["model"]["model_dict"]["model_1"]["finetune_head"] = "RANDOM"
+
+        def finetune(checkpoint: str) -> Trainer:
+            target = deepcopy(config)
+            target["model"], shared = preprocess_shared_params(target["model"])
+            source = TrainingSource.load(finetune_model=checkpoint)
+            target["model"], rules = get_finetune_rules(source, target["model"])
+            trainer = get_trainer(
+                normalize(update_deepmd_input(target, warning=False), multi_task=True),
+                source=source,
+                finetune_links=rules,
+                shared_links=shared,
+            )
+            self.addCleanup(trainer._close_data_systems)
+            return trainer
+
+        # The initial pair selects RANDOM explicitly and implicitly.
+        initial = finetune(self.checkpoint)
+        left, right = [model.get_fitting_net() for model in initial.models.values()]
+        self.assertIs(left.nets, right.nets)
+        eye = torch.eye(3, dtype=left.case_embd.dtype, device=DEVICE)
+        codes = torch.stack([left.case_embd, right.case_embd])
+        torch.testing.assert_close(codes, eye[:2])
+        initial.run()
+
+        # Only model_2 inherits its network and code. The implicit RANDOM task
+        # sorts before the owner and takes the first available column.
+        training = config["training"]
+        for tasks in (
+            config["model"]["model_dict"],
+            config["loss_dict"],
+            training["model_prob"],
+            training["data_dict"],
+        ):
+            tasks["model_0"] = deepcopy(tasks["model_2"])
+        training["data_dict"]["model_0"]["stat_file"] = "./stat_files/model_0"
+        trainer = finetune("model.ckpt.pt")
+        fittings = [model.get_fitting_net() for model in trainer.models.values()]
+        for fitting in fittings[1:]:
+            self.assertIs(fitting.nets, fittings[0].nets)
+        torch.testing.assert_close(
+            fittings[0].nets.state_dict(), right.nets.state_dict()
+        )
+        codes = torch.stack([fit.case_embd for fit in fittings])
+        torch.testing.assert_close(codes, eye[[2, 1, 0]])
+
     def test_finetune_random_fitting(self) -> None:
         """Finetune with --model-branch RANDOM -> descriptor from pretrained, fitting random."""
         tmpdir = tempfile.mkdtemp(prefix="pt_expt_ft_random_")
         old_cwd = os.getcwd()
         os.chdir(tmpdir)
         try:
-            # Phase 1: train pretrained model
-            config = _make_config(self.data_dir, model_se_e2_a, numb_steps=1)
-            config = update_deepmd_input(config, warning=False)
-            config = normalize(config)
-            ckpt_path = self._train_pretrained(config, tmpdir)
-
-            # Phase 2: finetune with RANDOM (random fitting)
+            ckpt_path = self.checkpoint
             ft_config = _make_config(self.data_dir, model_se_e2_a, numb_steps=1)
             ft_config = update_deepmd_input(ft_config, warning=False)
             ft_config = normalize(ft_config)
+            source = TrainingSource.load(finetune_model=ckpt_path)
             ft_config["model"], finetune_links = get_finetune_rules(
-                ckpt_path,
+                source,
                 ft_config["model"],
                 model_branch="RANDOM",
             )
@@ -722,7 +646,7 @@ class TestFinetuneCLI(unittest.TestCase):
 
             trainer_ft = get_trainer(
                 ft_config,
-                finetune_model=ckpt_path,
+                source=source,
                 finetune_links=finetune_links,
             )
 
@@ -735,7 +659,7 @@ class TestFinetuneCLI(unittest.TestCase):
             pretrained_model = get_model(
                 pretrained_state["_extra_state"]["model_params"]
             ).to(DEVICE)
-            pretrained_wrapper = ModelWrapper(pretrained_model)
+            pretrained_wrapper = ModelState(pretrained_model)
             pretrained_wrapper.load_state_dict(pretrained_state)
 
             # Descriptor weights should match; fitting should NOT
@@ -747,6 +671,58 @@ class TestFinetuneCLI(unittest.TestCase):
         finally:
             os.chdir(old_cwd)
             shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+class TestFinetuneComposition(unittest.TestCase):
+    """Transfer weights across compatible changes in model composition."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.data_dir = _example_data_dir()
+
+    def _train_pretrained(self, config: dict, tmpdir: str) -> str:
+        trainer = get_trainer(config)
+        trainer.run()
+        ckpt = os.path.join(tmpdir, "model.ckpt.pt")
+        self.assertTrue(os.path.exists(ckpt), "Pretrained checkpoint not found")
+        return ckpt
+
+    def test_finetune_permuted_child(self) -> None:
+        """Keep the parent's bias order and the learned child's local type order."""
+        plain = deepcopy(DPA2_CONFIG)
+        plain["descriptor"]["seed"] = 1
+        plain["descriptor"]["repinit"]["set_davg_zero"] = False
+        composed = {
+            "type": "linear_ener",
+            "type_map": ["O", "H"],
+            "models": [{**plain, "type_map": ["H", "O"]}],
+        }
+        model = get_model(plain).to(DEVICE).eval()
+        model.atomic_model.descriptor.repinit["davg"][1, :, 0] = 0.75
+        bias = model.atomic_model.out_bias
+        bias[0, :, 0] = bias.new_tensor([3.0, 5.0])
+        coords = bias.new_tensor([[[0, 0, 0], [1, 0, 0], [0, 1, 0]]])
+        types = torch.tensor([[0, 1, 1]], device=DEVICE)
+        reference = model(coords.clone().requires_grad_(), types)
+
+        # Cross both model boundaries and change a child's order in place.
+        params = plain
+        for target in (composed, {**composed, "models": [plain]}, plain):
+            source = TrainingSource(
+                path="",
+                mode="finetune",
+                model_params=params,
+                model_state=ModelState(model, model_params=params).state_dict(),
+            )
+            params, rules = get_finetune_rules(
+                source, target, change_model_params=False
+            )
+            model = get_model(params).to(DEVICE).eval()
+            transfer_finetune_weights(source, model, params, rules["Default"])
+            torch.testing.assert_close(model.atomic_model.out_bias, bias)
+            result = model(coords.clone().requires_grad_(), types)
+            for key in ("energy", "force", "virial"):
+                torch.testing.assert_close(result[key], reference[key])
 
     def _finetune_across_bridging(
         self,
@@ -798,12 +774,13 @@ class TestFinetuneCLI(unittest.TestCase):
                     _make_config(self.data_dir, target, numb_steps=1), warning=False
                 )
             )
+            source = TrainingSource.load(finetune_model=ckpt_path)
             ft_config["model"], finetune_links = get_finetune_rules(
-                ckpt_path, ft_config["model"], model_branch=model_branch
+                source, ft_config["model"], model_branch=model_branch
             )
             trainer_ft = get_trainer(
                 ft_config,
-                finetune_model=ckpt_path,
+                source=source,
                 finetune_links=finetune_links,
             )
 
@@ -908,12 +885,13 @@ class TestFinetuneCLI(unittest.TestCase):
                     _make_config(self.data_dir, target, numb_steps=1), warning=False
                 )
             )
+            source = TrainingSource.load(finetune_model=ckpt_path)
             ft_config["model"], finetune_links = get_finetune_rules(
-                ckpt_path, ft_config["model"]
+                source, ft_config["model"]
             )
             trainer_ft = get_trainer(
                 ft_config,
-                finetune_model=ckpt_path,
+                source=source,
                 finetune_links=finetune_links,
             )
             pretrained_state = torch.load(

@@ -23,6 +23,37 @@ from deepmd.dpmodel.output_def import (
 )
 
 
+def reduce_dense_output(
+    values: Array,
+    definition: OutputVariableDef,
+    mask: Array | None,
+) -> Array:
+    """Reduce dense atomic values with shape (nf, nloc, *shape) per frame.
+
+    The caller selects the accumulation precision. Intensive outputs use
+    the same valid atoms for the sum and the count. An empty selection has
+    a zero sum and a unit divisor, including in reverse-mode differentiation.
+    """
+    xp = array_api_compat.array_namespace(values)
+    atom_axis = -(len(definition.shape) + 1)
+    if not definition.intensive:
+        return xp.sum(values, axis=atom_axis)
+    if mask is None:
+        count = xp.full(
+            (),
+            values.shape[atom_axis],
+            dtype=values.dtype,
+            device=array_api_compat.device(values),
+        )
+    else:
+        valid = xp.astype(mask, xp.bool, copy=False)
+        valid = xp.reshape(valid, tuple(valid.shape) + (1,) * len(definition.shape))
+        values = xp.where(valid, values, 0.0)
+        count = xp.sum(xp.astype(valid, values.dtype), axis=atom_axis)
+    total = xp.sum(values, axis=atom_axis)
+    return total / xp.maximum(count, xp.ones_like(count))
+
+
 def fit_output_to_model_output(
     fit_ret: dict[str, Array],
     fit_output_def: FittingOutputDef,
@@ -44,22 +75,10 @@ def fit_output_to_model_output(
     model_ret = dict(fit_ret.items())
     for kk, vv in fit_ret.items():
         vdef = fit_output_def[kk]
-        shap = vdef.shape
-        atom_axis = -(len(shap) + 1)
         if vdef.reducible:
-            kk_redu = get_reduce_name(kk)
-            # cast to energy prec before reduction
-            if vdef.intensive:
-                if mask is not None:
-                    model_ret[kk_redu] = xp.sum(
-                        xp.astype(vv, energy_dtype), axis=atom_axis
-                    ) / xp.sum(xp.astype(mask, energy_dtype), axis=-1, keepdims=True)
-                else:
-                    model_ret[kk_redu] = xp.mean(
-                        xp.astype(vv, energy_dtype), axis=atom_axis
-                    )
-            else:
-                model_ret[kk_redu] = xp.sum(xp.astype(vv, energy_dtype), axis=atom_axis)
+            model_ret[get_reduce_name(kk)] = reduce_dense_output(
+                xp.astype(vv, energy_dtype, copy=False), vdef, mask
+            )
             if vdef.r_differentiable:
                 kk_derv_r, kk_derv_c = get_deriv_name(kk)
                 # name-holders
@@ -96,7 +115,7 @@ def get_leading_dims(
 def communicate_extended_output(
     model_ret: dict[str, Array],
     model_output_def: ModelOutputDef,
-    mapping: Array,  # nf x nloc
+    mapping: Array,  # nf x nall
     do_atomic_virial: bool = False,
 ) -> dict[str, Array]:
     """Transform the output of the model network defined on
@@ -115,13 +134,13 @@ def communicate_extended_output(
             kk_redu = get_reduce_name(kk)
             new_ret[kk_redu] = model_ret[kk_redu]
             kk_derv_r, kk_derv_c = get_deriv_name(kk)
-            mldims = list(mapping.shape)
+            mldims = list(mapping_.shape)
             vldims = get_leading_dims(vv, vdef)
             if vdef.r_differentiable:
-                if model_ret[kk_derv_r] is not None:
+                if model_ret.get(kk_derv_r) is not None:
                     derv_r_ext_dims = list(vdef.shape) + [3]  # noqa:RUF005
                     mapping = xp.reshape(
-                        mapping, tuple(mldims + [1] * len(derv_r_ext_dims))
+                        mapping_, tuple(mldims + [1] * len(derv_r_ext_dims))
                     )
                     mapping = xp.tile(mapping, [1] * len(mldims) + derv_r_ext_dims)
                     force = xp.zeros(
@@ -154,7 +173,7 @@ def communicate_extended_output(
                     new_ret[kk_derv_r] = None
                 if vdef.r_hessian:
                     kk_hess = get_hessian_name(kk)
-                    if model_ret[kk_hess] is not None:
+                    if model_ret.get(kk_hess) is not None:
                         # [nf, *def, nall, 3, nall, 3]
                         hess_ = model_ret[kk_hess]
                         def_ndim = len(vdef.shape)
@@ -238,11 +257,13 @@ def communicate_extended_output(
                         new_ret[kk_hess] = None
             if vdef.c_differentiable:
                 assert vdef.r_differentiable
-                if model_ret[kk_derv_c] is not None:
+                if model_ret.get(kk_derv_c) is not None:
                     derv_c_ext_dims = list(vdef.shape) + [9]  # noqa:RUF005
-                    mapping = xp.tile(
-                        mapping, [1] * (len(mldims) + len(vdef.shape)) + [3]
+                    # A virial-only request has no force mapping to reuse.
+                    mapping = xp.reshape(
+                        mapping_, tuple(mldims + [1] * len(derv_c_ext_dims))
                     )
+                    mapping = xp.tile(mapping, [1] * len(mldims) + derv_c_ext_dims)
                     virial = xp.zeros(
                         vldims + derv_c_ext_dims,
                         dtype=vv.dtype,

@@ -38,6 +38,11 @@ from torch import (
     Tensor,
 )
 
+from deepmd.pt_expt.kernels.so2 import (
+    mixing_stack_supported,
+    uniform_mixer,
+)
+
 from ..common import (
     CUTILE_AVAILABLE,
     next_pow2,
@@ -50,8 +55,11 @@ from .so2_rotate_mix import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.pt.model.descriptor.sezm_nn.edge_cache import (
-        EdgeFeatureCache,
+    from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
+        EdgeCache,
+    )
+    from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
+        SO2Convolution,
     )
 
 __all__ = ["make_cutile_value_path"]
@@ -106,7 +114,7 @@ class CuTileValuePath:
         )
 
     def __call__(
-        self, x: Tensor, edge_cache: EdgeFeatureCache, radial_feat: Tensor
+        self, x: Tensor, edge_cache: EdgeCache, radial_feat: Tensor
     ) -> tuple[Tensor, Tensor]:
         """Return the local features and the projected radial features."""
         conv = self._conv
@@ -137,7 +145,7 @@ class CuTileValuePath:
         )
 
 
-def _is_supported(conv) -> bool:
+def _is_supported(conv: SO2Convolution) -> bool:
     """Return whether ``conv`` matches the configuration the cuTile path serves.
 
     The block layout is decided before any submodule is inspected. A convolution
@@ -154,40 +162,19 @@ def _is_supported(conv) -> bool:
         or not conv.needs_local_frame
         or focus_dim != next_pow2(focus_dim)
         or conv.node_wise_grid_product is not None
-        or conv.use_so2_attn_res
-        or conv.layer_scale
         or (conv.focus_compete and conv.n_focus > 1)
         # The rotate-mix operator gathers only the source rows.
         or getattr(conv, "two_source_message", False)
     ):
         return False
     mixer = conv.radial_degree_mixer
-    if mixer is None or mixer.mode != "degree_channel" or mixer.rank != 1:
-        return False
-    linears = conv.so2_linears
-    if linears[0].weight_m0.dtype is not torch.float32:
-        return False
-    if any(type(norm).__name__ != "Identity" for norm in conv.so2_inter_norms):
-        return False
-    if any(linear.bias0 is not None for linear in linears):
-        return False
-    if any(
-        linear.in_channels != focus_dim or linear.out_channels != focus_dim
-        for linear in linears
-    ):
-        return False
-    non_linears = conv.non_linearities
-    if any(
-        type(non_linears[layer]).__name__ != "GatedActivation"
-        or (
-            getattr(non_linears[layer].scalar_act, "activation", None)
-            or getattr(non_linears[layer], "activation_function", None)
-        )
-        != "silu"
-        for layer in range(conv.mixing_layers - 1)
-    ):
-        return False
-    return type(non_linears[conv.mixing_layers - 1]).__name__ == "Identity"
+    return (
+        mixer is not None
+        and uniform_mixer(mixer)
+        and mixer.rank == 1
+        and conv.so2_linears[0].weight_m0.dtype is torch.float32
+        and mixing_stack_supported(conv)
+    )
 
 
 def make_cutile_value_path(conv) -> CuTileValuePath | None:

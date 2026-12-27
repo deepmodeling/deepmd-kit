@@ -1,48 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Single-rank LAMMPS ``pair_style deepspin`` on the native-spin DPA4
-NeighborGraph (graph-schema) ``.pt2`` (Task 8's ``deeppot_dpa4_spin_graph.pt2``).
+"""Native-spin graph inference with and without ZBL bridging."""
 
-Unlike the virtual-atom ``spin_ener`` scheme exercised by
-``test_lammps_spin_pt2.py``, native-spin DPA4 has NO dense/nlist lower at
-all -- spin rides the NeighborGraph lower exclusively (see
-``deepmd/pt_expt/model/dpa4_native_spin_model.py``'s module docstring and
-``source/tests/infer/gen_dpa4_spin.py``). Its graph lower carries the halo
-exchange of the further message-passing blocks in its main program, so
-multi-rank LAMMPS drives a real domain-decomposed run through
-``NativeSpinPTExpt`` with ``pair_style deepspin`` and ``dpa4spin`` alike:
-per-block ghost FEATURE refresh through the border plan, ghost SPINS via the
-LAMMPS ``sp`` forward-comm (see ``source/api_cc/src/NativeSpinPTExpt.cc``).
-
-Reference (energy / force / force_mag / virial) values are computed LIVE at
-test-setup time via ``deepmd.infer.DeepPot.eval`` on
-``deeppot_dpa4_spin_graph.pt2`` for the fixed 4-atom NiO system reused from
-``test_lammps_spin_pt2.py`` (box 13x13x13, same coordinates/type ordering: 2
-spin-active Ni + 2 non-magnetic O) -- i.e. exactly the Task 7 graph-spin
-Python eval path, driven here through LAMMPS instead.
-
-The reference is deliberately NOT hardcoded (a previous revision hardcoded
-it and went stale within ~1e-6 the moment master's ``dpa4_nn``
-physical-null-mass-attention change shifted DPA4 numerics -- exactly the
-fragility flagged in the Task 10 review). Nor is it read from a sidecar
-``.expected`` file produced by ``source/tests/infer/gen_dpa4_spin.py``:
-that script's own PBC eval uses a DIFFERENT 6-atom (3 Ni + 3 O) system in a
-6x6x6 box (see its module docstring / ``_COORDS`` / ``_CELL`` / ``_SPINS``),
-and that box's edge length (6.0) exactly equals DPA4's ghost cutoff
-(rcut(4.0)+skin(2.0)=6.0) -- not a safe geometry to reuse for a LAMMPS
-periodic run. Instead, ``dpa4_spin_harness.compute_expected`` loads the archive and
-evaluates it, at test-setup time, on THIS module's own fixed geometry --
-mirroring ``test_lammps_model_devi_pt2.py``'s ``_compute_expected`` pattern
-(subprocess-isolated, so importing ``deepmd``'s Python package does not
-share a process with the LAMMPS plugin's own loaded ``libdeepmd_op_pt.so``).
-This keeps the reference correct-by-construction: it always reflects
-whatever the current archive produces, so a real DPA4 numerics shift is
-caught by comparing against the *previous* run's output changing (reviewed
-in the PR), not by a silently-stale hardcoded array.
-"""
-
-import importlib.util
-import os
-import shutil
 from pathlib import (
     Path,
 )
@@ -50,179 +8,79 @@ from pathlib import (
 import numpy as np
 import pytest
 from dpa4_spin_harness import (
-    BOX,
-    COORD,
-    SPIN,
-    TYPE_NIO,
-    assert_mpi_matches_single_rank,
-    check_single_rank_energy_force,
-    check_single_rank_virial,
-    compute_expected,
-    make_lammps,
-    run_mpi_spin_runner,
+    check_mpi,
+    check_single_rank,
+)
+from expected_ref import (
+    read_expected_ref,
+)
+from lammps_test_utils import (
+    require_backend,
+    requires_mpi,
 )
 from write_lmp_data import (
     write_lmp_data_spin,
 )
 
-pb_file = (
-    Path(__file__).parent.parent.parent
-    / "tests"
-    / "infer"
-    / "deeppot_dpa4_spin_graph.pt2"
+
+@pytest.fixture(
+    scope="module", params=["deeppot_dpa4_spin_graph", "deeppot_dpa4_spin_zbl_graph"]
 )
-data_file = Path(__file__).parent / "data_dpa4_spin_graph_pt2.lmp"
-# Wide-box, 3-way x-split variant for the OWNED-EMPTY-rank MPI corner
-# (``processors 3 1 1``), adapted from ``test_lammps_dpa4_graph_pt2.py``'s
-# ``data_file_empty_rank`` construction to this file's 4-atom spin system
-# (issue #5906 Task 12b) -- with one load-bearing difference.  A rank that
-# owns ZERO local atoms but still holds ghosts (``nloc == 0 &&
-# nall_real > 0``) runs the graph lower on its ghost nodes with no edges and
-# takes part in the halo exchange of every further block; a GENUINELY empty
-# rank (zero owned AND zero ghost) skips the model, which its peers survive
-# because every swap with it carries zero rows and posts no message.  The
-# genuinely-empty construction of the energy twin therefore cannot exercise
-# a rank whose model runs without owned atoms.  This fixture shifts the Ni
-# pair to x ~= 26.8/26.1, within DPA4's ghost cutoff
-# (rcut(4.0)+skin(2.0)=6.0) of the x=30 slab boundary of a [0, 90] box.
-# With 3 even x-slabs of width 30: rank 0 owns [0, 30) (all 4 atoms), rank
-# 1 ([30, 60)) owns NOTHING but receives ghosts of the two Ni atoms (3.2 and
-# 3.9 from its lower boundary), and rank 2 ([60, 90)) owns nothing but
-# receives periodic ghosts of the x < 6 O atoms (x=3.51 and x=4.27, wrapped
-# around the box's x=90/x=0 seam) -- BOTH atom-less ranks carry ghosts, so
-# both run the model without owned atoms.  The shifted coordinates
-# (``coord_empty_rank``) are defined below, after ``coord``.
-data_file_empty_rank = Path(__file__).parent / "data_dpa4_spin_graph_pt2_empty_rank.lmp"
-# The MPI runner is graph-spin-specific (no aparam / no NULL-type
-# extras, unlike run_mpi_pair_deepmd_spin_dpa3_pt2.py's virtual-atom-scheme
-# runner): the native-spin DPA4 fixture takes no fparam/aparam.
-mpi_runner = Path(__file__).parent / "run_mpi_pair_deepmd_spin_graph_dpa4_pt2.py"
-
-# The shared 4-atom NiO system (dpa4_spin_harness).
-box, coord, spin, type_NiO = BOX, COORD, SPIN, TYPE_NIO
-
-# Owned-empty-rank variant of ``coord`` (see the comment above
-# ``data_file_empty_rank``): the two Ni atoms shift to x ~= 26.8/26.1 so
-# rank 1 of the ``processors 3 1 1`` split owns nothing but holds their
-# ghosts; the O atoms stay at x < 6 so rank 2 holds their periodic-seam
-# ghosts.  The Ni-Ni and O-O pair geometries are internally unchanged
-# (rigid x-shift of the Ni pair only), and in the wide [0, 90] box the two
-# pairs sit far beyond rcut(4.0) of each other with or without the shift,
-# so each pair still interacts internally and the system stays
-# non-degenerate for the anti-vacuity checks below.
-_EMPTY_RANK_NI_X_SHIFT = 14.0
-coord_empty_rank = coord.copy()
-coord_empty_rank[:2, 0] += _EMPTY_RANK_NI_X_SHIFT
-
-# Reference values, populated by ``compute_expected`` in ``setup_module`` --
-# see the module docstring for why these are computed live via a DeepPot
-# subprocess call rather than hardcoded or read from a sidecar file.
-expected: dict = {}
+def model(request: pytest.FixtureRequest) -> Path:
+    require_backend("ENABLE_PYTORCH", "PyTorch")
+    archive = Path(__file__).parents[2] / "tests" / "infer" / f"{request.param}.pt2"
+    if not archive.is_file():
+        pytest.skip(f"Missing {archive.name}")
+    return archive
 
 
-def setup_module() -> None:
-    if os.environ.get("ENABLE_PYTORCH", "1") != "1":
-        pytest.skip(
-            "Skip test because PyTorch support is not enabled.",
-        )
-    if not pb_file.exists():
-        pytest.skip("deeppot_dpa4_spin_graph.pt2 not found")
-    expected.update(compute_expected(pb_file))
-    write_lmp_data_spin(box, coord, spin, type_NiO, data_file)
-    box_empty_rank = np.array([0, 90, 0, 13, 0, 13, 0, 0, 0])
-    write_lmp_data_spin(
-        box_empty_rank, coord_empty_rank, spin, type_NiO, data_file_empty_rank
-    )
+@pytest.fixture(scope="module")
+def reference(model: Path) -> dict[str, np.ndarray]:
+    return read_expected_ref(model.with_suffix(".expected"))["lammps"]
 
 
-def teardown_module() -> None:
-    for path in (data_file, data_file_empty_rank):
-        if path.exists():
-            os.remove(path)
+@pytest.fixture(scope="module")
+def data_files(
+    model: Path,
+    reference: dict[str, np.ndarray],
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, Path]:
+    directory = tmp_path_factory.mktemp(model.stem)
+    data_file = directory / "spin.lmp"
+    variant = directory / "split.lmp"
+    box = np.zeros(9)
+    box[1:6:2] = np.diag(reference["box"].reshape(3, 3))
+    coord = reference["coord"].reshape(-1, 3).copy()
+    spin = reference["spin"].reshape(-1, 3)
+    types = reference["atype"].astype(int) + 1
+    write_lmp_data_spin(box, coord, spin, types, data_file)
+    if "zbl" in model.stem:
+        # Place the close Ni pair on opposite sides of the domain boundary.
+        coord[:, 0] = np.mod(coord[:, 0] - 5.9, box[1])
+        lo, hi = sorted(coord[:2, 0])
+        assert lo < box[1] / 2 < hi
+    else:
+        # All atoms belong to rank 0. Rank 1 receives Ni ghosts near the
+        # x=30 boundary while rank 2 receives periodic O images at x=90.
+        box[1] = 90
+        coord[:2, 0] += 14
+    write_lmp_data_spin(box, coord, spin, types, variant)
+    return data_file, variant
 
 
-@pytest.fixture
-def lammps():
-    lmp = make_lammps(data_file)
-    yield lmp
-    lmp.close()
+def test_pair_deepspin(
+    model: Path,
+    data_files: tuple[Path, Path],
+    reference: dict[str, np.ndarray],
+) -> None:
+    check_single_rank(data_files[0], model, reference)
 
 
-def test_pair_deepspin(lammps) -> None:
-    """Single-rank LAMMPS energy + force + force_mag vs the Python
-    graph-spin DeepEval reference (Task 7 path).
-    """
-    check_single_rank_energy_force(lammps, pb_file, expected)
-
-
-def test_pair_deepspin_virial(lammps) -> None:
-    """Single-rank per-atom pe/pressure/virial on the native-spin archive."""
-    check_single_rank_virial(lammps, pb_file, expected)
-
-
-def _run_mpi(data_path: Path, nprocs: int, processors: str, pair_style: str) -> dict:
-    """This module's binding of the shared runner (archive + runner fixed)."""
-    return run_mpi_spin_runner(
-        mpi_runner,
-        pb_file,
-        data_path,
-        nprocs=nprocs,
-        processors=processors,
-        extra_args=["--pair-style", pair_style],
-    )
-
-
-@pytest.mark.skipif(
-    shutil.which("mpirun") is None, reason="MPI is not installed on this system"
-)
-@pytest.mark.skipif(
-    importlib.util.find_spec("mpi4py") is None, reason="mpi4py is not installed"
-)
+@requires_mpi
 @pytest.mark.parametrize("pair_style", ["deepspin", "dpa4spin"])
-def test_pair_deepspin_mpi_matches_single_rank(pair_style: str) -> None:
-    """A 2-rank MPI run must reproduce the 1-rank result on the SAME archive.
-
-    The graph lower of the native-spin DPA4 ``.pt2`` refreshes the ghost
-    FEATURES of every further block through the border plan its main
-    program takes, while ghost SPINS arrive via the LAMMPS ``sp``
-    forward-comm.  Both the conservative force and the MAGNETIC force must
-    be rank-count invariant -- force_mag is the output that only exists on
-    this route, so comparing it is what proves the spin leaf survived the
-    exchange -- through either pair style.
-    """
-    single = _run_mpi(data_file, 1, "1 1 1", pair_style)
-    multi = _run_mpi(data_file, 2, "2 1 1", pair_style)
-    assert_mpi_matches_single_rank(single, multi)
-
-
-@pytest.mark.skipif(
-    shutil.which("mpirun") is None, reason="MPI is not installed on this system"
-)
-@pytest.mark.skipif(
-    importlib.util.find_spec("mpi4py") is None, reason="mpi4py is not installed"
-)
-@pytest.mark.parametrize("pair_style", ["deepspin", "dpa4spin"])
-def test_pair_deepspin_mpi_empty_rank_matches(pair_style: str) -> None:
-    """A rank that owns ZERO local atoms (but holds ghosts) must SUCCEED
-    (issue #5906 Task 12b).
-
-    Such a rank runs the graph lower on its ghost nodes alone: the neighbor
-    list has no rows, so the graph has no edges and the rank contributes
-    exactly zero energy, force and virial, while it still joins the halo
-    exchange that the further blocks of its peers drive.  A crash, fail-fast
-    exit or hang here would be a regression.  (A GENUINELY empty rank --
-    zero owned AND zero ghost -- skips the model instead; see the fixture
-    comment.)
-
-    ``data_file_empty_rank`` (3-way x-split, ``processors 3 1 1``) was
-    verified (see the module-level comment above the fixture) to put BOTH
-    non-first ranks in the owned-empty-with-ghosts state; the 1-rank run on
-    the SAME wide-box data file is the same-archive reference.  Energy,
-    conservative force AND magnetic force must all be rank-count invariant
-    at the file's MPI tolerances -- force_mag only exists on this route, so
-    comparing it is what proves the spin leaf survives a rank without owned
-    atoms.
-    """
-    single = _run_mpi(data_file_empty_rank, 1, "1 1 1", pair_style)
-    multi = _run_mpi(data_file_empty_rank, 3, "3 1 1", pair_style)
-    assert_mpi_matches_single_rank(single, multi)
+@pytest.mark.parametrize("split", [False, True], ids=["base", "split"])
+def test_pair_deepspin_mpi_matches_single_rank(
+    model: Path, data_files: tuple[Path, Path], pair_style: str, split: bool
+) -> None:
+    ranks = 3 if split and "zbl" not in model.stem else 2
+    check_mpi(data_files[split], model, pair_style, ranks)

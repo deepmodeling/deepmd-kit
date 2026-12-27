@@ -30,7 +30,7 @@ from deepmd.pt.loss.ener import (
 )
 from deepmd.pt.loss.ener_spin import EnergySpinLoss as TorchSpinLoss
 from deepmd.pt.loss.property import PropertyLoss as TorchPropertyLoss
-from deepmd.pt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
 
@@ -77,8 +77,11 @@ def _merged(
         for key in batches[0][position]:
             values = [batch[position][key] for batch in batches]
             if key.startswith("find_"):
-                output[key] = any(values)
-                output[f"group_{key}"] = jnp.asarray(values)
+                output[key] = jnp.asarray(
+                    np.repeat(
+                        values, [batch[0]["energy"].shape[0] for batch in batches]
+                    )
+                )
             else:
                 if key in atomic:
                     values = [value.reshape((-1, *value.shape[2:])) for value in values]

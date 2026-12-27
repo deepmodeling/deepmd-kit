@@ -8,6 +8,9 @@ from typing import (
 
 import torch
 
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
 )
@@ -16,9 +19,6 @@ from deepmd.entrypoints.convert_backend import (
 )
 from deepmd.pt.model.model.model import (
     BaseModel,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 
 

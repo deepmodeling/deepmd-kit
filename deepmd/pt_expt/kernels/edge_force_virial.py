@@ -5,12 +5,12 @@ The operator ``deepmd::edge_force_virial`` scatters the per-edge energy
 gradient ``g_e = dE/d(edge_vec)`` into per-atom force, per-atom virial
 (optional) and per-frame virial through destination/source CSR reductions,
 replacing the array-API
-:func:`~deepmd.dpmodel.utils.neighbor_graph.edge_force_virial` chain of
+:func:`~deepmd.dpmodel.neighbor.graph.edge_force_virial` chain of
 ``index_add`` / outer-product / ``segment_sum`` kernels. It is
 descriptor-agnostic: any graph-lowered model whose force path differentiates
 the energy w.r.t. ``edge_vec`` can dispatch here. The CUDA kernel is
-``source/op/pt/edge_force_virial.cu`` and the CPU kernel is
-``source/op/pt/cpu/edge_force_virial_cpu.cc``.
+``source/op/pt/graph/edge_force_virial.cu`` and the CPU kernel is
+``source/op/pt/graph/edge_force_virial_cpu.cc``.
 
 Usage and pitfalls
 ------------------
@@ -38,7 +38,7 @@ from typing import (
 
 import torch
 
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     frame_id_from_n_node,
     node_validity_mask,
 )
@@ -246,8 +246,8 @@ def edge_force_virial(
     edge_mask : torch.Tensor
         Valid-edge mask with shape (E,), bool.
     destination_order, source_order : torch.Tensor
-        Edge permutations grouped by destination/source with shape (E,), int32
-        or int64.
+        Edge permutations grouped by destination/source with shape (E,).
+        An empty destination permutation denotes destination-major storage.
     destination_row_ptr, source_row_ptr : torch.Tensor
         Destination/source CSR offsets with shape (N + 1,), int64.
     n_node_per_frame : torch.Tensor

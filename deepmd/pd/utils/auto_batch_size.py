@@ -2,7 +2,7 @@
 
 import paddle
 
-from deepmd.utils.batch_size import AutoBatchSize as AutoBatchSizeBase
+from deepmd.infer.batch_size import AutoBatchSize as AutoBatchSizeBase
 
 
 class AutoBatchSize(AutoBatchSizeBase):

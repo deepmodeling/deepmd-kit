@@ -25,7 +25,7 @@ from deepmd.dpmodel.descriptor.unimol import (
 from deepmd.dpmodel.fitting.unimol_pretrain import (
     UniMolPretrainFitting as UniMolPretrainFittingDP,
 )
-from deepmd.pt_expt.loss.unimol import (
+from deepmd.dpmodel.loss.unimol import (
     UniMolLoss,
 )
 from deepmd.pt_expt.model import (
@@ -297,7 +297,7 @@ class TestUniMolPtExpt(unittest.TestCase):
         """
         coord, atype, nlist = self.inputs()
         # A padded row is marked by a negative type, which is how a mixed-size
-        # batch reaches the model (deepmd/dpmodel/utils/lmdb_data.py). Padding
+        # batch reaches the model (deepmd/data/lmdb/reader.py). Padding
         # it with type 0 instead would make the short frames look full of
         # carbon, and this test would prove nothing.
         atype = atype.copy()
@@ -717,7 +717,8 @@ class TestUniMolTraining(unittest.TestCase):
     def tearDownClass(cls) -> None:
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def test_a_configuration_trains(self) -> None:
+    def test_restart_reproduces_masking_and_dropout(self) -> None:
+        """The same visits and dropout draws produce the same optimizer updates."""
         from deepmd.pt_expt.entrypoints.main import (
             get_trainer,
         )
@@ -743,94 +744,49 @@ class TestUniMolTraining(unittest.TestCase):
                 },
             },
             "learning_rate": {"type": "exp", "start_lr": 1e-3, "stop_lr": 1e-4},
-            "loss": {"type": "unimol"},
+            "loss": {"type": "unimol", "mask_prob": 0.5},
             "training": {
-                # LMDB datasets are addressed with a string, not a list.
                 "training_data": {"systems": self.data, "batch_size": 2},
+                "validation_data": {"systems": self.data, "batch_size": 2},
                 "numb_steps": 4,
                 "seed": 1,
                 "disp_freq": 10,
-                "save_freq": 100,
+                "save_freq": 2,
+                "enable_ema": True,
                 "disp_file": os.path.join(self.tmp, "lcurve.out"),
                 "save_ckpt": os.path.join(self.tmp, "model.ckpt"),
             },
         }
-        from deepmd.utils.compat import (
+        from deepmd.config.compat import (
             update_deepmd_input,
         )
 
-        trainer = get_trainer(normalize(update_deepmd_input(config, warning=False)))
+        config = normalize(update_deepmd_input(config, warning=False))
+        trainer = get_trainer(config)
         self.assertEqual(type(trainer.model).__name__, "UniMolPretrainModel")
-        # The objective installed its own corruption on the dataset.
-        frame = trainer.training_data._reader[0]
-        self.assertIn("unimol_token_target", frame)
+        # Both readers visit the same molecules with independent masks.
+        train = trainer.training_data.get_batch()
+        valid = trainer.validation_data.get_batch()
+        np.testing.assert_array_equal(
+            train["unimol_coord_target"], valid["unimol_coord_target"]
+        )
+        self.assertFalse(
+            np.array_equal(train["unimol_token_target"], valid["unimol_token_target"])
+        )
         trainer.run()
 
-    def test_the_trainer_gives_each_dataset_its_own_corruption(self) -> None:
-        """Through the trainer, not by handing the labels over myself.
-
-        The draw sequence is derived from a label the caller supplies. Passing
-        two distinct labels in a test proves nothing about production, because
-        the question is whether the *trainer* passes two -- and for a while it
-        did not: both datasets took the default, shared one generator, and a
-        validation pass advanced the corruption training was about to see.
-        """
-        from deepmd.pt_expt.entrypoints.main import (
-            get_trainer,
+        config["training"]["disp_freq"] = 1
+        resumed = get_trainer(
+            config, restart_model=os.path.join(self.tmp, "model.ckpt-2.pt")
         )
-        from deepmd.utils.compat import (
-            update_deepmd_input,
-        )
-
-        config = {
-            "model": {
-                "type_map": self.type_map,
-                "descriptor": {
-                    "type": "unimol",
-                    "encoder_layers": 1,
-                    "encoder_embed_dim": 16,
-                    "encoder_ffn_embed_dim": 32,
-                    "encoder_attention_heads": 2,
-                    "max_atoms": 16,
-                    "virtual_token_position": "origin",
-                    "seed": 1,
-                },
-                "fitting_net": {
-                    "type": "unimol_pretrain",
-                    "attention_heads": 2,
-                    "max_atoms": 16,
-                    "seed": 1,
-                },
-            },
-            "learning_rate": {"type": "exp", "start_lr": 1e-3, "stop_lr": 1e-4},
-            "loss": {"type": "unimol"},
-            "training": {
-                "training_data": {"systems": self.data, "batch_size": 2},
-                "validation_data": {"systems": self.data, "batch_size": 2},
-                "numb_steps": 1,
-                "seed": 1,
-                "disp_freq": 10,
-                "save_freq": 100,
-                "disp_file": os.path.join(self.tmp, "lcurve_streams.out"),
-                "save_ckpt": os.path.join(self.tmp, "model_streams.ckpt"),
-            },
-        }
-        trainer = get_trainer(normalize(update_deepmd_input(config, warning=False)))
-
-        def installed(dataset):
-            return dataset._reader._decode_config.frame_transform
-
-        train = installed(trainer.training_data)
-        valid = installed(trainer.validation_data)
-        self.assertIsNotNone(train)
-        self.assertIsNotNone(valid)
-        # different objects is the easy half; different draw sequences is the
-        # half that was broken
-        self.assertIsNot(train, valid)
-        self.assertNotEqual(
-            train.stream,
-            valid.stream,
-            "the trainer gave both datasets the same corruption stream",
+        resumed.run()
+        for expected, actual in zip(
+            trainer.model.parameters(), resumed.model.parameters(), strict=True
+        ):
+            torch.testing.assert_close(expected.grad, actual.grad)
+            torch.testing.assert_close(expected, actual)
+        torch.testing.assert_close(
+            trainer.model_ema.state_dict(), resumed.model_ema.state_dict()
         )
 
 

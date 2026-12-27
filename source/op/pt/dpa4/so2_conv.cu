@@ -27,7 +27,7 @@
 #include <cmath>
 #include <tuple>
 
-#include "../fp32_ridge.h"
+#include "device/fp32_ridge.h"
 #include "sezm_train_ops.cuh"
 #include "so2_conv_launch.h"
 

@@ -9,13 +9,13 @@ from deepmd.dpmodel import (
     get_deriv_name,
     get_reduce_name,
 )
-from deepmd.pt.utils import (
-    env,
-)
 from deepmd.pt_expt.kernels.utils import (
     cuda_infer_level,
     triton_infer_level,
     use_cutile_infer,
+)
+from deepmd.pt_expt.runtime import (
+    env,
 )
 
 
@@ -175,15 +175,18 @@ def fit_output_to_model_output(
         atom_axis = -(len(shap) + 1)
         if vdef.reducible:
             kk_redu = get_reduce_name(kk)
-            if vdef.intensive:
-                if mask is not None:
-                    model_ret[kk_redu] = torch.sum(
-                        vv.to(redu_prec), dim=atom_axis
-                    ) / torch.sum(mask, dim=-1, keepdim=True)
-                else:
-                    model_ret[kk_redu] = torch.mean(vv.to(redu_prec), dim=atom_axis)
+            values = vv.to(redu_prec)
+            if vdef.intensive and mask is not None:
+                valid = mask.to(torch.bool).reshape(list(mask.shape) + [1] * len(shap))
+                total = torch.sum(torch.where(valid, values, 0.0), dim=atom_axis)
+                count = torch.sum(valid, dim=atom_axis, dtype=redu_prec)
+                model_ret[kk_redu] = total / count.clamp_min(1)
+            elif vdef.intensive:
+                model_ret[kk_redu] = torch.sum(values, dim=atom_axis) / max(
+                    values.shape[atom_axis], 1
+                )
             else:
-                model_ret[kk_redu] = torch.sum(vv.to(redu_prec), dim=atom_axis)
+                model_ret[kk_redu] = torch.sum(values, dim=atom_axis)
             if vdef.r_differentiable:
                 kk_derv_r, kk_derv_c = get_deriv_name(kk)
                 dr, dc = take_deriv(

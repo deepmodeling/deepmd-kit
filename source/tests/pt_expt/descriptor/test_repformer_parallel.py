@@ -18,7 +18,7 @@ import pytest
 import torch
 
 # Trigger registration of the deepmd_export::border_op opaque wrapper.
-import deepmd.pt_expt.utils.comm  # noqa: F401  # lgtm[py/unused-import]
+import deepmd.pt_expt.execution.communication  # noqa: F401  # lgtm[py/unused-import]
 from deepmd.dpmodel.descriptor.dpa2 import (
     RepformerArgs,
     RepinitArgs,
@@ -26,10 +26,10 @@ from deepmd.dpmodel.descriptor.dpa2 import (
 from deepmd.pt_expt.descriptor.dpa2 import (
     DescrptDPA2,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt_expt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     PRECISION_DICT,
 )
 
@@ -57,7 +57,7 @@ def _build_self_comm_dict(
     """Control tensors must live on CPU because the C++ ``border_op``
     host code dereferences ``data_ptr<int>()`` directly.  Production
     builds them on CPU in
-    ``commonPTExpt.h::build_comm_tensors_positional``; on a CUDA build
+    ``haloPTExpt.h::build_comm_tensors_positional``; on a CUDA build
     a CUDA-device control tensor segfaults the host read.  See
     ``test_repflow_parallel.py::_build_self_comm_dict`` for the full
     rationale.

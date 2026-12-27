@@ -26,7 +26,7 @@ from deepmd.pt_expt.common import (
 from deepmd.pt_expt.kernels.utils import (
     cuda_infer_level,
 )
-from deepmd.pt_expt.utils.amp import (
+from deepmd.pt_expt.runtime.precision import (
     supports_block_kernels,
 )
 

@@ -35,15 +35,15 @@ from deepmd.pt_expt.kernels.utils import (
     fused_operators_enabled,
     use_amp_infer,
 )
-from deepmd.pt_expt.utils.amp import (
-    resolve_amp_mode,
-    training_dtype,
-)
-from deepmd.pt_expt.utils.canonical_graph import (
+from deepmd.pt_expt.neighbor.canonical_graph import (
     BorderPlan,
 )
-from deepmd.pt_expt.utils.update_sel import (
+from deepmd.pt_expt.neighbor.selection import (
     UpdateSel,
+)
+from deepmd.pt_expt.runtime.precision import (
+    resolve_amp_mode,
+    training_dtype,
 )
 
 #: Learned arrays that the dpmodel keeps as buffers, keyed by owning class.
@@ -238,17 +238,6 @@ class DescrptDPA4C(DescrptDPA4CDP):
         )
 
         return canonical
-
-    def require_charge_spin(
-        self,
-        charge_spin: torch.Tensor | None,
-        nf: int,
-        ref: torch.Tensor,
-    ) -> torch.Tensor | None:
-        """Resolve the snapshot state for graph and dense reference paths."""
-        return super().require_charge_spin(
-            None if self.compress else charge_spin, nf, ref
-        )
 
     def build_edge_features(
         self,
@@ -587,11 +576,11 @@ class DescrptDPA4C(DescrptDPA4CDP):
                 "This DPA4C was not built with `add_chg_spin_ebd`, so it has "
                 "no charge state to apply."
             )
+        from deepmd.config.charge_state import (
+            validate_charge_state,
+        )
         from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
             build_charge_state_artifacts,
-        )
-        from deepmd.utils.charge_state import (
-            validate_charge_state,
         )
 
         state = validate_charge_state(charge_spin)

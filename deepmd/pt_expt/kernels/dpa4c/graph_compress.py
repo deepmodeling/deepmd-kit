@@ -68,23 +68,20 @@ from typing import (
 import numpy as np
 import torch
 
+from deepmd.config.charge_state import (
+    validate_charge_state,
+)
 from deepmd.dpmodel.atomic_model.inner_potential import (
     atomic_pair_energies,
 )
 from deepmd.dpmodel.descriptor.dpa4c_nn import (
     build_angular_basis,
     build_bispectrum_layout,
-    derive_bispectrum_ranks,
-    derive_degree_channels,
-    derive_spin_channels,
     packed_l2_to_stf,
 )
 from deepmd.pt_expt.kernels.utils import (
     backend_device_type,
     operator_available,
-)
-from deepmd.utils.charge_state import (
-    validate_charge_state,
 )
 
 from .attention import (
@@ -93,7 +90,11 @@ from .attention import (
     further_block_moments,
 )
 from .profile import (
+    SUPPORTED_CHANNELS,
+    SUPPORTED_LMAX,
+    SUPPORTED_RADIAL_MODES,
     DescriptorProfile,
+    descriptor_profile,
 )
 
 if TYPE_CHECKING:
@@ -114,7 +115,6 @@ __all__ = [
     "compression_ineligibility_reason",
     "coupling_records",
     "cuda_shape_available",
-    "descriptor_profile",
     "dpa4c_graph_compress",
     "dpa4c_graph_compress_energy_force",
     "ef_op_available",
@@ -126,10 +126,6 @@ __all__ = [
     "op_available",
     "reduce_edge_spin_gradient",
 ]
-
-SUPPORTED_CHANNELS = (8, 16, 32, 64, 128)
-SUPPORTED_LMAX = (2, 3, 4)
-SUPPORTED_RADIAL_MODES = (0, 2, 4, 8)
 
 #: Compression artifacts that carry the frame charge state. They are the
 #: complete image of a charge state in a compressed snapshot: overwriting
@@ -160,11 +156,6 @@ _LOW_RANK_TOLERANCE = 1.0e-8
 # Length in Å over which the radial derivatives enter the fit of that basis,
 # so that a channel value and its change over this length weigh alike.
 _LOW_RANK_SLOPE_LENGTH = 1.0
-
-# Width of the low-rank expansion per channel count, mirroring
-# ``low_rank_basis`` on the device side; absent widths admit none.
-_LOW_RANK_BASIS = {64: 32, 128: 32}
-_NATIVE_LOW_RANK_BASIS = {128: 64}
 
 # Mode profiles a folded single-type scan carries, mirroring ``kFoldedModes``
 # on the device side. A descriptor with more modes scans unfolded and never
@@ -300,7 +291,11 @@ def mega_eligible(descriptor: Any) -> bool:
 
 def graph_layout_supported(descriptor: Any) -> bool:
     """Check whether a single reduction can evaluate the frozen tables."""
-    return mega_eligible(descriptor) and int(getattr(descriptor, "n_blocks", 1)) == 1
+    return (
+        mega_eligible(descriptor)
+        and not descriptor.has_message_passing()
+        and not descriptor.has_additive_energy()
+    )
 
 
 def graph_operator_eligible(descriptor: Any) -> bool:
@@ -348,109 +343,12 @@ def compression_ineligibility_reason(descriptor: Any) -> str | None:
             f"channels={descriptor.channels}, lmax={descriptor.lmax}, "
             f"radial_modes={descriptor.radial_modes}"
         )
-    if (
-        descriptor.charge_spin_embedding is not None
-        and descriptor.default_chg_spin is None
-    ):
+    if descriptor.has_chg_spin_ebd() and descriptor.default_chg_spin is None:
         return (
             "A charge-conditioned DPA4C snapshot requires `default_chg_spin` "
             "to supply its initial frame condition."
         )
     return None
-
-
-# === Compiled profile ===
-
-
-def descriptor_profile(
-    channels: int,
-    lmax: int,
-    has_spin: bool = False,
-    spin_mode: str = "orbit",
-    *,
-    output_width: int | None = None,
-) -> DescriptorProfile:
-    """Derive every compiled width from the structural parameters.
-
-    The widths mirror ``Profile<Channels, Lmax, SpinMode>`` on the device side,
-    so a mismatch is caught by the operator's own shape validation rather than
-    producing a silently misread buffer.
-
-    Parameters
-    ----------
-    channels
-        Scalar degree-zero width.
-    lmax
-        Maximum angular degree.
-    has_spin
-        Whether the native spin families are present.
-    spin_mode
-        Spin symmetry, either ``orbit`` or ``exchange``.
-    output_width
-        Calibration width that determines the spin symmetry when reading an
-        operator payload. The operator validates the complete layout.
-
-    Returns
-    -------
-    DescriptorProfile
-        Widths and descriptor-block offsets shared by all backends.
-    """
-    degree_channels = tuple(derive_degree_channels(int(channels), int(lmax)))
-    ranks = tuple(derive_bispectrum_ranks(degree_channels))
-    moment_width = sum(
-        (2 * degree + 1) * width for degree, width in enumerate(degree_channels)
-    )
-    gram_total = sum(width * (width + 1) // 2 for width in degree_channels[1:])
-    layout = build_bispectrum_layout(int(lmax), ranks)
-    bispectrum_dim = int(layout.probe_index.shape[0])
-    gram_base = degree_channels[0]
-    bispectrum_base = gram_base + gram_total
-    geometric_width = (
-        bispectrum_base + bispectrum_dim + ranks[0] * ranks[1] + 2 + degree_channels[0]
-    )
-
-    def _inner_spin_dim(orbit_flag: bool) -> int:
-        c_s = derive_spin_channels(degree_channels)
-        v_w = 1 + (2 if orbit_flag else 1) * c_s
-        return (
-            v_w * (v_w + 1) // 2
-            + 2
-            + (2 * degree_channels[2] if orbit_flag else 0)
-            + 2 * c_s
-        )
-
-    if has_spin and output_width is not None:
-        spin_mode = (
-            "orbit"
-            if output_width == geometric_width + _inner_spin_dim(True)
-            else "exchange"
-        )
-
-    orbit = spin_mode == "orbit"
-    if has_spin:
-        spin_channels = derive_spin_channels(degree_channels)
-        moment_width += (8 if orbit else 5) * spin_channels + 5 + 8
-        spin_dim = _inner_spin_dim(orbit)
-    else:
-        spin_channels = 0
-        spin_dim = 0
-    resolved_output_width = geometric_width + spin_dim
-    return DescriptorProfile(
-        channels=int(channels),
-        lmax=int(lmax),
-        degree_channels=degree_channels,
-        ranks=ranks,
-        moment_width=moment_width,
-        output_width=resolved_output_width,
-        gram_base=gram_base,
-        bispectrum_base=bispectrum_base,
-        spin_channels=spin_channels,
-        spin_width=spin_dim,
-        spin_mode=spin_mode,
-        basis=(_NATIVE_LOW_RANK_BASIS if has_spin else _LOW_RANK_BASIS).get(
-            int(channels), 0
-        ),
-    )
 
 
 @dataclass(frozen=True)
@@ -1099,13 +997,10 @@ def charge_state_artifacts(
         hidden_bias=None if pair_hidden_bias is None else pair_hidden_bias[0],
     )
     if type_shift is not None:
-        # The padding row keeps its zero embedding: the portable path masks
-        # the shift by atom type, so shifting it here would break the parity
-        # between the two routes on any system carrying padding or ghost
-        # nodes.
         rows = torch.arange(type_embedding.shape[0], dtype=torch.int64, device=device)
-        real = rows < descriptor.ntypes
-        type_embedding = type_embedding + type_shift[0] * real[:, None]
+        type_embedding = descriptor.build_center_type_features(
+            type_embedding, rows, type_shift
+        )
 
     empty = torch.zeros(0, dtype=torch.float32, device=device)
     return {
@@ -1362,7 +1257,7 @@ def _contact_separation(
     with :math:`S(t)=7t^5-14t^6+10t^7-\tfrac52t^8` and :math:`a` the inner
     fraction of the clamp, which freezes it at :math:`(1+a)\,e/2` at and below
     :math:`a\,e`. The polynomials are those of
-    :class:`~deepmd.dpmodel.utils.contact_clamp.ContactClamp` in the same Horner
+    :class:`~deepmd.dpmodel.neighbor.contact_clamp.ContactClamp` in the same Horner
     forms.
 
     Parameters
@@ -1995,6 +1890,26 @@ def check_split_tensors(split_tensors: list[torch.Tensor] | None = None) -> None
         raise RuntimeError("DPA4C operators do not support non-empty split_tensors")
 
 
+def _descriptor_shapes(
+    edge_vec: torch.Tensor,
+    atype: torch.Tensor,
+    type_embedding: torch.Tensor,
+    output_inv_std: torch.Tensor,
+    spin: torch.Tensor,
+    lmax: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Infer the same descriptor and saved state for both graph layouts."""
+    channels = int(type_embedding.shape[1])
+    profile = descriptor_profile(
+        channels, int(lmax), spin.ndim == 2, output_width=output_inv_std.numel()
+    )
+    nodes = atype.shape[0]
+    return (
+        edge_vec.new_empty(nodes, profile.output_width, dtype=torch.float32),
+        edge_vec.new_empty(nodes, profile.state_width, dtype=torch.float32),
+    )
+
+
 def _forward_fake(
     edge_vec: torch.Tensor,
     edge_index: torch.Tensor,
@@ -2055,25 +1970,9 @@ def _forward_fake(
         degree_floor,
         contact_inner,
     )
-    profile = descriptor_profile(
-        int(type_embedding.shape[1]),
-        int(lmax),
-        spin.ndim == 2,
-        output_width=output_inv_std.numel(),
+    return _descriptor_shapes(
+        edge_vec, atype, type_embedding, output_inv_std, spin, lmax
     )
-    descriptor = torch.empty(
-        atype.shape[0],
-        profile.output_width,
-        dtype=torch.float32,
-        device=edge_vec.device,
-    )
-    state = torch.empty(
-        atype.shape[0],
-        profile.state_width,
-        dtype=torch.float32,
-        device=edge_vec.device,
-    )
-    return descriptor, state
 
 
 #: Position of the pair table among the backward inputs that follow

@@ -26,11 +26,11 @@ from deepmd.pt.model.model import (
 from deepmd.pt.train.wrapper import (
     ModelWrapper,
 )
-from deepmd.pt.utils.nv_nlist import (
+from deepmd.pt_expt.neighbor.nv_nlist import (
     NvNeighborList,
     is_nv_available,
 )
-from deepmd.pt_expt.utils.vesin_neighbor_list import (
+from deepmd.pt_expt.neighbor.vesin_neighbor_list import (
     VesinNeighborList,
     is_vesin_torch_available,
 )

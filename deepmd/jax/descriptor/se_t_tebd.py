@@ -12,6 +12,9 @@ from deepmd.jax.common import (
 from deepmd.jax.descriptor.base_descriptor import (
     BaseDescriptor,
 )
+from deepmd.jax.utils.update_sel import (
+    UpdateSel,
+)
 
 
 @flax_module
@@ -22,4 +25,4 @@ class DescrptBlockSeTTebd(DescrptBlockSeTTebdDP):
 @BaseDescriptor.register("se_e3_tebd")
 @flax_module
 class DescrptSeTTebd(DescrptSeTTebdDP):
-    pass
+    _update_sel_cls = UpdateSel

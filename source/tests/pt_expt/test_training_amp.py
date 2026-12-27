@@ -21,22 +21,27 @@ from unittest.mock import (
 import pytest
 import torch
 
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
 from deepmd.pt.train.training import Trainer as PTTrainer
 from deepmd.pt_expt.entrypoints.main import (
     get_trainer,
 )
+from deepmd.pt_expt.runtime import (
+    env,
+)
+from deepmd.pt_expt.runtime.precision import (
+    resolve_amp_mode,
+)
 from deepmd.pt_expt.train import (
     training,
 )
-from deepmd.pt_expt.utils.amp import (
+from deepmd.pt_expt.train.amp import (
     TrainingAmpPolicy,
-    resolve_amp_mode,
 )
 from deepmd.utils.argcheck import (
     normalize,
-)
-from deepmd.utils.compat import (
-    update_deepmd_input,
 )
 
 from .test_multitask import (
@@ -60,7 +65,7 @@ def test_trainer_amp_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ValueError, match=r"training\.enable_amp.*pt backend"):
         PTTrainer(cfg, training_data=None)
 
-    monkeypatch.setattr(training, "DEVICE", torch.device("cuda"))
+    monkeypatch.setattr(env, "DEVICE", torch.device("cuda"))
     monkeypatch.setattr(
         training, "get_model", lambda _: pytest.fail("model construction")
     )

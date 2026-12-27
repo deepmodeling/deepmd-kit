@@ -12,13 +12,16 @@ from typing import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         NeighborGraph,
     )
 
 import array_api_compat
 import numpy as np
 
+from deepmd.config.output_bias import (
+    preset_assigns,
+)
 from deepmd.dpmodel.array_api import (
     Array,
     xp_asarray_nodetach,
@@ -33,30 +36,39 @@ from deepmd.dpmodel.common import (
 from deepmd.dpmodel.descriptor.base_descriptor import (
     BaseDescriptor,
 )
+from deepmd.dpmodel.elements.vacuum_reference import (
+    reference_charge_spin,
+    reference_spin,
+    resolve_vacuum_ref,
+    store_reference_charge_spin,
+)
 from deepmd.dpmodel.fitting.base_fitting import (
     BaseFitting,
+)
+from deepmd.dpmodel.fitting.dipole_fitting import (
+    DipoleFitting,
+)
+from deepmd.dpmodel.fitting.polarizability_fitting import (
+    PolarFitting,
+)
+from deepmd.dpmodel.fitting.property_fitting import (
+    PropertyFittingNet,
 )
 from deepmd.dpmodel.long_range import (
     BaseLongRange,
     check_long_range_support,
 )
-from deepmd.dpmodel.output_def import (
-    FittingOutputDef,
-)
-from deepmd.dpmodel.utils.expert_route import (
+from deepmd.dpmodel.nn.expert_route import (
     ExpertCondition,
     frame_type_counts,
     node_reference_index,
     reference_keys,
 )
+from deepmd.dpmodel.output_def import (
+    FittingOutputDef,
+)
 from deepmd.utils.path import (
     DPPath,
-)
-from deepmd.utils.vacuum_reference import (
-    reference_charge_spin,
-    reference_spin,
-    resolve_vacuum_ref,
-    store_reference_charge_spin,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
@@ -65,6 +77,12 @@ from deepmd.utils.version import (
 from .base_atomic_model import (
     BaseAtomicModel,
 )
+
+
+def check_property_name(name: str) -> None:
+    """Reserve atom validity and frame counts for model metadata."""
+    if name in {"mask", "n_node"}:
+        raise ValueError(f"property_name {name!r} is reserved for model metadata.")
 
 
 def _extend_graph_aparam(
@@ -76,7 +94,7 @@ def _extend_graph_aparam(
     """Expand frame-local atomic parameters onto a local-plus-halo node axis."""
     import array_api_compat
 
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         frame_id_from_n_node,
         node_ownership_mask,
     )
@@ -163,6 +181,9 @@ class DPAtomicModel(BaseAtomicModel):
         super().__init__(type_map, **kwargs)
         self.descriptor = descriptor
         self.fitting_net = fitting
+        if isinstance(fitting, PropertyFittingNet):
+            check_property_name(fitting.var_name)
+        self._has_energy_output = self.fitting_output_def().is_energy()
         self.fitting_net.reinit_exclude(self.atom_exclude_types)
         self._check_experts()
         self.long_range = long_range
@@ -190,6 +211,13 @@ class DPAtomicModel(BaseAtomicModel):
         if self.long_range is not None:
             self._check_long_range()
         super().init_out_stat()
+        if isinstance(fitting, DipoleFitting) and any(
+            preset_assigns(self.preset_out_bias, key) for key in self.bias_keys
+        ):
+            raise ValueError(
+                "Dipole models do not apply an output bias and cannot use "
+                "assigned preset_out_bias values."
+            )
         # === Reference of the isolated atoms ===
         # The fitting references its output only when the preset fixes the
         # bias of that output; the conditions of the reference atoms follow.
@@ -222,22 +250,20 @@ class DPAtomicModel(BaseAtomicModel):
 
     def _check_long_range(self) -> None:
         """Validate that the long-range module can join this descriptor and fitting."""
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             ALL_PAIRS,
         )
 
+        if not self._has_energy_output:
+            raise ValueError(
+                "A long-range module requires a differentiable scalar energy output."
+            )
         check_long_range_support(self.descriptor)
-        if self.requires_l1() and not self.descriptor.get_l1_channels():
-            raise ValueError("The long-range module requires degree-one node features")
+        self._required_l1_channels()
         if not self.descriptor.uses_graph_lower():
             raise NotImplementedError(
                 "a long-range module is evaluated on the NeighborGraph lower, "
                 "which this descriptor does not provide"
-            )
-        if "energy" not in self.fitting_output_def().keys():
-            raise ValueError(
-                "a long-range module adds to the energy output, which this "
-                "fitting does not have"
             )
         if self.atom_exclude_types:
             raise NotImplementedError(
@@ -264,7 +290,7 @@ class DPAtomicModel(BaseAtomicModel):
 
         A table exists for every condition the descriptor takes when the
         fitting references the isolated atoms (see
-        :mod:`deepmd.utils.vacuum_reference`). With the native spin, a type
+        :mod:`deepmd.dpmodel.elements.vacuum_reference`). With the native spin, a type
         whose spin moment the preset does not name must be named by its
         element symbol. A type whose charge/spin condition the preset does not
         name is referenced to the default condition of the model; that
@@ -360,7 +386,7 @@ class DPAtomicModel(BaseAtomicModel):
         """Delegates to the contact clamp of this model's own descriptor, if any."""
         clamp = getattr(self.descriptor, "contact_clamp", None)
         if clamp is not None:
-            from deepmd.dpmodel.utils.neighbor_graph import (
+            from deepmd.dpmodel.neighbor.graph import (
                 frame_id_from_n_node,
             )
 
@@ -381,6 +407,11 @@ class DPAtomicModel(BaseAtomicModel):
         """
         return self, None
 
+    @property
+    def requires_global_count(self) -> bool:
+        """Return the descriptor's frame normalization requirement."""
+        return self.descriptor.requires_global_count
+
     def has_long_range(self) -> bool:
         """Whether this model carries a long-range module."""
         return self.long_range is not None
@@ -388,6 +419,23 @@ class DPAtomicModel(BaseAtomicModel):
     def requires_l1(self) -> bool:
         """Whether the long-range module needs the descriptor's vector channels."""
         return self.long_range is not None and self.long_range.requires_l1()
+
+    def _required_l1_channels(self) -> int:
+        """Resolve the vector width for a live or restored descriptor."""
+        if not self.requires_l1():
+            return 0
+        channels = self.descriptor.get_l1_channels()
+        if not channels:
+            raise ValueError("The long-range module requires degree-one node features")
+        if getattr(self.descriptor, "compress", False):
+            self.check_compression_features()
+        return channels
+
+    def compression_feature_error(self) -> str | None:
+        """Check the compressed descriptor against its long-range consumer."""
+        if self.requires_l1() and not self.descriptor.supports_compressed_l1():
+            return "Descriptor compression does not provide degree-one node features."
+        return None
 
     def required_topologies(self) -> tuple[str, ...]:
         """The topologies of the long-range module."""
@@ -451,6 +499,48 @@ class DPAtomicModel(BaseAtomicModel):
         """Get the output def of the fitting net."""
         return self.fitting_net.output_def()
 
+    def get_compute_stats_distinguish_types(self) -> bool:
+        """Return whether the fitted output statistics are element-specific."""
+        fitting = self.fitting_net
+        if isinstance(fitting, PropertyFittingNet):
+            return fitting.get_distinguish_types()
+        return True
+
+    def get_intensive(self) -> bool:
+        """Return whether the supervised property is intensive."""
+        fitting = self.fitting_net
+        return isinstance(fitting, PropertyFittingNet) and fitting.intensive
+
+    def apply_out_stat(self, ret: dict[str, Array], atype: Array) -> dict[str, Array]:
+        """Restore physical units on rectangular or flat atomic outputs."""
+        fitting = self.fitting_net
+        if isinstance(fitting, DipoleFitting):
+            # A constant vector offset would break rotational equivariance.
+            return ret
+        if isinstance(fitting, PropertyFittingNet):
+            bias, std = self._fetch_out_stat(self.bias_keys)
+            index = atype if fitting.get_distinguish_types() else 0
+            for key in self.bias_keys:
+                ret[key] = ret[key] * std[key][index] + bias[key][index]
+            return ret
+        if isinstance(fitting, PolarFitting):
+            if fitting.shift_diag:
+                self._shift_polar_diagonal(ret, atype)
+            return ret
+        return super().apply_out_stat(ret, atype)
+
+    def _shift_polar_diagonal(self, ret: dict[str, Array], atype: Array) -> None:
+        """Add the isotropic projection of each type's polarizability bias."""
+        xp = array_api_compat.array_namespace(atype)
+        bias, _ = self._fetch_out_stat(self.bias_keys)
+        for key, matrix in bias.items():
+            # Only the trace component of the bias is rotation invariant.
+            # The scale has a trailing singleton axis for each atomic site.
+            trace_mean = xp.mean(xp.linalg.diagonal(matrix), axis=-1)
+            shift = trace_mean[atype][..., None] * self.fitting_net.scale[atype]
+            eye = xp.eye(3, dtype=matrix.dtype, device=array_api_compat.device(matrix))
+            ret[key] = ret[key] + shift[..., None] * eye
+
     def get_rcut(self) -> float:
         """Get the cut-off radius."""
         return self.descriptor.get_rcut()
@@ -498,8 +588,8 @@ class DPAtomicModel(BaseAtomicModel):
     ) -> None:
         """Call descriptor enable_compression().
 
-        A long-range module can use compression if it reads only invariant
-        features. The module retains its own networks. A compressed
+        Compression must preserve all features read by the long-range
+        module, whose own networks remain unchanged. A compressed
         descriptor folds the charge/spin condition into its tables, so a
         constraint that reads the total charge from the condition is folded
         to the same state, the default condition of the descriptor.
@@ -517,10 +607,7 @@ class DPAtomicModel(BaseAtomicModel):
         check_frequency
             The overflow check frequency
         """
-        if self.requires_l1():
-            raise NotImplementedError(
-                "Descriptor compression does not provide degree-one node features."
-            )
+        self.check_compression_features()
         self.descriptor.enable_compression(
             min_nbor_dist,
             table_extrapolate,
@@ -546,6 +633,9 @@ class DPAtomicModel(BaseAtomicModel):
         aparam: Array | None = None,
         comm_dict: dict | None = None,
         charge_spin: Array | None = None,
+        *,
+        embedding_output: str | None = None,
+        node_mask: Array | None = None,
     ) -> dict[str, Array]:
         """Models' atomic predictions.
 
@@ -568,6 +658,11 @@ class DPAtomicModel(BaseAtomicModel):
             non-parallel inference (default). Forwarded to the descriptor.
         charge_spin
             charge and spin parameter for descriptor. nf x 2
+        embedding_output
+            Stop at the descriptor or last hidden fitting activation, or
+            return both features and the masked sum of activations for "all".
+        node_mask
+            Sites counted in the structural feature, with shape (nf, nloc).
 
         Returns
         -------
@@ -575,6 +670,7 @@ class DPAtomicModel(BaseAtomicModel):
             the result dict, defined by the `FittingOutputDef`.
 
         """
+        self.check_nlist_lower()
         if self.long_range is not None:
             raise NotImplementedError(
                 "a long-range module is evaluated on the NeighborGraph lower "
@@ -617,13 +713,17 @@ class DPAtomicModel(BaseAtomicModel):
                     comm_dict=comm_dict,
                     charge_spin=charge_spin if self.add_chg_spin_ebd else None,
                 )
+        if embedding_output == "descriptor":
+            return {"descriptor": descriptor}
         # The vacuum descriptor of every type is handed to a fitting that
         # references its atoms; other fittings do not take the keyword.
-        vacuum_kwargs = {}
+        fitting_kwargs: dict[str, Any] = {}
         vac_site_energy = None
         if self.fitting_net.needs_vacuum_descriptor():
             vac_desc, vac_site_energy = self._vacuum_descriptor_and_energy()
-            vacuum_kwargs["vacuum_descriptor"] = vac_desc
+            fitting_kwargs["vacuum_descriptor"] = vac_desc
+        if embedding_output is not None:
+            fitting_kwargs["return_middle_output"] = True
         ret = self.fitting_net(
             descriptor,
             atype,
@@ -632,9 +732,23 @@ class DPAtomicModel(BaseAtomicModel):
             h2=h2,
             fparam=fparam,
             aparam=aparam,
-            **vacuum_kwargs,
+            **fitting_kwargs,
         )
-        if site_energy is not None and "energy" in ret:
+        if embedding_output is not None:
+            feature = ret["middle_output"]
+            if embedding_output == "atomic_feature":
+                return {"atomic_feature": feature}
+            xp = array_api_compat.array_namespace(feature)
+            assert node_mask is not None
+            return {
+                "descriptor": descriptor,
+                "atomic_feature": feature,
+                "structural_feature": xp.sum(
+                    xp.where(node_mask[..., None], feature, xp.zeros_like(feature)),
+                    axis=1,
+                ),
+            }
+        if site_energy is not None and self._has_energy_output:
             vac_e = (
                 vac_site_energy
                 if vac_site_energy is not None
@@ -733,7 +847,7 @@ class DPAtomicModel(BaseAtomicModel):
             for name, table in self.vacuum_conditions().items()
         }
         if self.uses_graph_lower() and self.descriptor.supports_graph_vacuum():
-            from deepmd.dpmodel.utils.neighbor_graph import (
+            from deepmd.dpmodel.neighbor.graph import (
                 NeighborGraph,
             )
 
@@ -757,6 +871,7 @@ class DPAtomicModel(BaseAtomicModel):
                 )
                 return features.invariant, features.site_energy
 
+        self.check_nlist_lower()
         coord = xp.zeros((ntypes, 1, 3), dtype=bias.dtype, device=device)
         atype = xp.reshape(atype, (ntypes, 1))
         nlist = xp.full(
@@ -788,7 +903,7 @@ class DPAtomicModel(BaseAtomicModel):
         conditioned as its reference atom: the charge/spin condition of
         :meth:`vacuum_conditions` when the descriptor takes it, and the spin
         vector of its reference atom when it takes the native spin (see
-        :func:`~deepmd.utils.vacuum_reference.reference_spin`).
+        :func:`~deepmd.dpmodel.elements.vacuum_reference.reference_spin`).
 
         Descriptors that opt into graph vacuum evaluation use isolated nodes,
         independently of their advertised neighbor capacity; other descriptors
@@ -906,11 +1021,10 @@ class DPAtomicModel(BaseAtomicModel):
         fitting = self.fitting_net
         if not fitting.needs_vacuum_descriptor():
             return
-        had_vacuum_ref = bool(getattr(fitting, "vacuum_ref", False))
-        has_energy = "energy" in self.fitting_output_def().keys()
+        fold_energy = self._has_energy_output and fitting.vacuum_ref
         orig_bias = (
             to_numpy_array(fitting.bias_atom_e).astype(np.float64, copy=True)
-            if had_vacuum_ref and has_energy
+            if fold_energy
             else None
         )
         vac_desc, vac_site_e = self._vacuum_descriptor_and_energy()
@@ -919,11 +1033,11 @@ class DPAtomicModel(BaseAtomicModel):
                 fitting.bias_atom_e.dtype,
                 array_api_compat.device(fitting.bias_atom_e),
             )
-            if had_vacuum_ref and has_energy
+            if fold_energy
             else None
         )
         fitting.fold_vacuum_reference(vac_desc)
-        if not (had_vacuum_ref and has_energy):
+        if not fold_energy:
             return
         if not bool(getattr(fitting, "vacuum_ref", False)):
             xp_b = array_api_compat.array_namespace(fitting.bias_atom_e)
@@ -1004,7 +1118,7 @@ class DPAtomicModel(BaseAtomicModel):
             The extended graph, node types, charge/spin conditions and spin
             vectors, each with the reference entries appended.
         """
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             append_isolated_frames,
         )
 
@@ -1069,7 +1183,7 @@ class DPAtomicModel(BaseAtomicModel):
         comm_dict: dict | None = None,
         topologies: dict[str, Any] | None = None,
         node_mask: Array | None = None,
-        return_atomic_feature: bool = False,
+        embedding_output: str | None = None,
     ) -> dict[str, Array]:
         """Graph analogue of :meth:`forward_atomic` on the flat node axis.
 
@@ -1109,21 +1223,20 @@ class DPAtomicModel(BaseAtomicModel):
             flat mask of the real, owned and not excluded nodes: they carry
             the fields of the long-range module, and an MoE descriptor
             references the types they hold in every frame.
-        return_atomic_feature
-            whether the forward stops after the fitting network and returns
-            the embeddings of the nodes instead of the fitting output; the
-            long-range module is then not evaluated.
+        embedding_output
+            Stop at the requested representation. A descriptor request needs
+            neither the fitting network nor the isolated-atom reference.
 
         Returns
         -------
         result_dict
             the result dict on the flat node axis, defined by the `FittingOutputDef`;
-            with ``return_atomic_feature``, the ``descriptor`` (N, d) and the
+            for a complete embedding request, the ``descriptor`` (N, d) and the
             ``atomic_feature`` (N, h), the activation after the last hidden
             layer of the fitting network.
 
         """
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             frame_id_from_n_node,
         )
 
@@ -1150,7 +1263,9 @@ class DPAtomicModel(BaseAtomicModel):
         # The long-range module reads the frame conditions of the real frames,
         # with the defaults the descriptor and fitting fall back on.
         n_node = graph.n_node
-        if self.long_range is not None:
+        l1_channels = 0
+        if self.long_range is not None and embedding_output is None:
+            l1_channels = self._required_l1_channels()
             # The constraint and a compressed descriptor serve one charge
             # state; compressing the atomic model folds both to it.
             if self.long_range.uses_charge_spin() and self.get_dim_chg_spin() == 0:
@@ -1170,7 +1285,10 @@ class DPAtomicModel(BaseAtomicModel):
         # under the merge-aware training (MAT) of a training forward; every
         # atom is then referenced to an isolated atom of its type in its own
         # frame.
-        vacuum_ref = self.fitting_net.needs_vacuum_descriptor()
+        vacuum_ref = (
+            embedding_output != "descriptor"
+            and self.fitting_net.needs_vacuum_descriptor()
+        )
         graph_vacuum = vacuum_ref and self.descriptor.supports_graph_vacuum()
         real_spin = spin
         descriptor_kwargs = {}
@@ -1204,7 +1322,7 @@ class DPAtomicModel(BaseAtomicModel):
             descriptor_kwargs["spin"] = spin
         if self.supports_charge_spin:
             descriptor_kwargs["charge_spin"] = charge_spin
-        if self.requires_l1():
+        if l1_channels:
             descriptor_kwargs["return_l1"] = True
         with self._descriptor_amp_context(self.descriptor):
             features = self.descriptor.call_graph(
@@ -1214,8 +1332,17 @@ class DPAtomicModel(BaseAtomicModel):
                 comm_dict=comm_dict,
                 **descriptor_kwargs,
             )
+        if embedding_output == "descriptor":
+            return {"descriptor": features.invariant}
         gg, rot_mat = features.invariant, features.rot_mat
         site_energy, l1 = features.site_energy, features.l1
+        if l1_channels:
+            expected = (atype.shape[0], 3, l1_channels)
+            if l1 is None or l1.shape != expected:
+                raise ValueError(
+                    f"Expected degree-one node features with shape {expected}, "
+                    f"got {None if l1 is None else l1.shape}."
+                )
         vacuum_kwargs = {}
         vac_site_energy = None
         if reference_index is not None or graph_vacuum:
@@ -1238,7 +1365,9 @@ class DPAtomicModel(BaseAtomicModel):
             vac_desc, vac_site_energy = self._vacuum_descriptor_and_energy()
             vacuum_kwargs["vacuum_descriptor"] = vac_desc
         # === Step 4. Fitting ===
-        middle_kwargs = {"return_middle_output": True} if return_atomic_feature else {}
+        middle_kwargs = (
+            {"return_middle_output": True} if embedding_output is not None else {}
+        )
         ret = self.fitting_net.call_graph(
             gg,
             atype,
@@ -1253,10 +1382,12 @@ class DPAtomicModel(BaseAtomicModel):
         )
         # The embeddings are the descriptor and the last hidden activation of
         # the fitting network, which the long-range module does not change.
-        if return_atomic_feature:
+        if embedding_output == "atomic_feature":
+            return {"atomic_feature": ret["middle_output"]}
+        if embedding_output is not None:
             return {"descriptor": gg, "atomic_feature": ret["middle_output"]}
         # === Step 4b. Additive descriptor site & on-site spin energies ===
-        if site_energy is not None and "energy" in ret:
+        if site_energy is not None and self._has_energy_output:
             vac_e = (
                 vac_site_energy
                 if vac_site_energy is not None
@@ -1266,7 +1397,7 @@ class DPAtomicModel(BaseAtomicModel):
         if (
             self.descriptor.has_onsite_spin_energy()
             and real_spin is not None
-            and "energy" in ret
+            and self._has_energy_output
         ):
             count = ret["energy"].shape[0]
             atype_e = atype[:count]
@@ -1336,7 +1467,7 @@ class DPAtomicModel(BaseAtomicModel):
         ExpertCondition
             The conditions of the real nodes.
         """
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             frame_id_from_n_node,
         )
 
@@ -1422,6 +1553,8 @@ class DPAtomicModel(BaseAtomicModel):
         fparam: Array | None = None,
         aparam: Array | None = None,
         charge_spin: Array | None = None,
+        *,
+        output: str = "all",
     ) -> dict[str, Array]:
         """Descriptor, atomic feature and structural feature of the nodes.
 
@@ -1444,6 +1577,9 @@ class DPAtomicModel(BaseAtomicModel):
             atomic parameter. N x nda
         charge_spin
             frame-level charge/spin conditioning.
+        output
+            The node descriptor, the last hidden fitting activation
+            (``"atomic_feature"``), or ``"all"`` including their frame sum.
 
         Returns
         -------
@@ -1451,7 +1587,7 @@ class DPAtomicModel(BaseAtomicModel):
             ``descriptor`` (N, d), ``atomic_feature`` (N, h) and
             ``structural_feature`` (nf, h).
         """
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             frame_id_from_n_node,
             segment_sum,
         )
@@ -1464,8 +1600,10 @@ class DPAtomicModel(BaseAtomicModel):
             aparam=aparam,
             charge_spin=charge_spin,
             node_mask=node_mask,
-            return_atomic_feature=True,
+            embedding_output=output,
         )
+        if output != "all":
+            return ret
         atomic_feature = ret["atomic_feature"]
         ret["structural_feature"] = segment_sum(
             xp.where(node_mask[:, None], atomic_feature, xp.zeros_like(atomic_feature)),

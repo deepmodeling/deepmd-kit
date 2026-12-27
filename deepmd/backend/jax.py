@@ -19,11 +19,11 @@ if TYPE_CHECKING:
         Namespace,
     )
 
+    from deepmd.dpmodel.neighbor.statistics import (
+        NeighborStat,
+    )
     from deepmd.infer.deep_eval import (
         DeepEvalBackend,
-    )
-    from deepmd.utils.neighbor_stat import (
-        NeighborStat,
     )
 
 
@@ -42,6 +42,8 @@ class JAXBackend(Backend):
     """The features of the backend."""
     suffixes: ClassVar[list[str]] = [".hlo", ".jax", ".savedmodel"]
     """The suffixes of the backend."""
+
+    training_suffixes: ClassVar[tuple[str, ...]] = (".jax",)
 
     def is_available(self) -> bool:
         """Check if the backend is available.

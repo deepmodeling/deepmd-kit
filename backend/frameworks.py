@@ -5,12 +5,9 @@ from __future__ import (
     annotations,
 )
 
-import importlib.util
 import os
 import re
-from functools import (
-    lru_cache,
-)
+import runpy
 from pathlib import (
     Path,
 )
@@ -36,7 +33,6 @@ if TYPE_CHECKING:
     )
 
 
-@lru_cache
 def read_tf_version(tf_path: str | Path | None) -> str:
     """Read the installed TensorFlow version from its headers or package metadata."""
     if not tf_path:
@@ -75,18 +71,15 @@ def read_tf_version(tf_path: str | Path | None) -> str:
     return f"{major}.{minor}.{patch}{suffix}"
 
 
-@lru_cache
 def read_pt_version(pt_path: str | Path | None) -> str:
     """Read the installed PyTorch version from ``torch/version.py``."""
     if not pt_path:
         return ""
     version_file = Path(pt_path) / "version.py"
-    spec = importlib.util.spec_from_file_location("torch.version", version_file)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Failed to load PyTorch version module at {version_file}.")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return str(module.__version__)
+    # A package replacement can preserve both the timestamp and file size
+    # used to validate cached bytecode. Read the source for this build.
+    version = runpy.run_path(str(version_file), run_name="torch.version")
+    return str(version["__version__"])
 
 
 def _static_optional_deps() -> dict[str, list[str]]:

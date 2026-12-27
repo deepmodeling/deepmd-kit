@@ -27,7 +27,7 @@ import torch
 if os.environ.get("DEEPMD_TEST_OP_LIBRARY"):
     torch.ops.load_library(os.environ["DEEPMD_TEST_OP_LIBRARY"])
 else:
-    importlib.import_module("deepmd.pt.cxx_op")
+    importlib.import_module("deepmd.pt_expt.runtime.cxx_op")
 
 # The isolated operator test uses the C++ activation and route-table codes
 # without importing the Python bindings.

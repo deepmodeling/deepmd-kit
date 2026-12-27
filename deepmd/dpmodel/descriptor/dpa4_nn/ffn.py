@@ -34,12 +34,12 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
-from deepmd.dpmodel.utils.expert_linear import (
+from deepmd.dpmodel.nn.expert_linear import (
     ExpertContainer,
     linear_with_experts,
     map_args,
 )
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.utils.version import (
@@ -61,6 +61,10 @@ from .so3 import (
 )
 from .utils import (
     get_promoted_dtype,
+)
+from .variables import (
+    collect_module_variables,
+    restore_module_variables,
 )
 
 if TYPE_CHECKING:
@@ -89,7 +93,7 @@ class EquivariantFFN(ExpertContainer, NativeOP):
 
     With ``experts`` every learnable map of the network (the two SO3 linear
     maps and the maps inside the nonlinearity) is an expert map (see
-    :class:`~deepmd.dpmodel.utils.expert_linear.ExpertWeights`): the route
+    :class:`~deepmd.dpmodel.nn.expert_linear.ExpertWeights`): the route
     passed to :meth:`call` gives every row the increment of the task, the
     increment of its element and the coefficients of the routed experts, so
     every condition selects a complete set of network weights. The network is
@@ -332,7 +336,7 @@ class EquivariantFFN(ExpertContainer, NativeOP):
             Input with shape (N, D, F, C) where D=(lmax+1)^2.
         route
             Route of the rows of ``x`` for this unit (see
-            :class:`~deepmd.dpmodel.utils.expert_route.UnitRoute`), with the
+            :class:`~deepmd.dpmodel.nn.expert_route.UnitRoute`), with the
             weights of :meth:`expert_maps`; required with ``experts``.
 
         Returns
@@ -562,36 +566,15 @@ class EquivariantFFN(ExpertContainer, NativeOP):
             scalar_only=scalar_only,
         )
 
-    def _sub_modules(self) -> list[tuple[str, NativeOP]]:
-        """Sub-modules with their pt module names."""
-        return [
-            ("so3_linear_1", self.so3_linear_1),
-            ("act", self.act),
-            ("so3_linear_2", self.so3_linear_2),
-        ]
+    _VARIABLE_MODULES = ("so3_linear_1", "act", "so3_linear_2")
 
     def _variables(self) -> dict[str, Any]:
         """Variables keyed by the pt ``state_dict`` key names."""
-        variables: dict[str, Any] = {}
-        for prefix, sub in self._sub_modules():
-            for key, value in sub.serialize()["@variables"].items():
-                variables[f"{prefix}.{key}"] = value
-        return variables
+        return collect_module_variables(self, self._VARIABLE_MODULES)
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
         """Load variables keyed by the pt ``state_dict`` key names."""
-        for attr, sub in self._sub_modules():
-            prefix = f"{attr}."
-            sub_variables = {
-                key[len(prefix) :]: value
-                for key, value in variables.items()
-                if key.startswith(prefix)
-            }
-            # Rebuild each sub-module via its own deserialize, reusing the freshly
-            # serialized config and injecting the loaded @variables.
-            data = sub.serialize()
-            data["@variables"] = sub_variables
-            setattr(self, attr, type(sub).deserialize(data))
+        restore_module_variables(self, variables, self._VARIABLE_MODULES)
         self._clear_folded_weights()
 
     def serialize(self) -> dict[str, Any]:

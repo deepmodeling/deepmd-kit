@@ -6,11 +6,11 @@ from abc import (
 
 import numpy as np
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
 from deepmd.tf.env import (
     tf,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
 )
 
 

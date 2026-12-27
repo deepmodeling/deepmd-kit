@@ -40,6 +40,37 @@ bool file_exists(const char* path) {
 }
 }  // namespace
 
+// The local-mapping model cannot exchange features across domains. A rank
+// with no ghosts must make the same dispatch decision as its neighbors.
+TEST(TestDeepPotPTExptCommunication, local_mapping_without_ghosts) {
+#if !defined(BUILD_PYTORCH) || !BUILD_PT_EXPT
+  GTEST_SKIP() << "PyTorch export support is disabled.";
+#endif
+  deepmd::DeepPot model("../../tests/infer/deeppot_dpa3.pt2");
+  std::vector<double> coord{1, 1, 1, 2, 2, 2, 3, 2, 3};
+  std::vector<int> types{0, 1, 1};
+  std::vector<std::vector<int>> rows{{1, 2}, {0, 2}, {0, 1}};
+  int centers[3], counts[3];
+  int* pointers[3];
+  deepmd::InputNlist list(3, centers, counts, pointers);
+  convert_nlist(list, rows);
+  double energy;
+  std::vector<double> force, virial;
+  model.compute(energy, force, virial, coord, types, {}, 0, list, 0);
+  const double reference = energy;
+  list.nprocs = 2;
+  EXPECT_THROW(
+      model.compute(energy, force, virial, coord, types, {}, 0, list, 0),
+      deepmd::deepmd_exception);
+
+  // A discarded ghost needs no owner on a single rank.
+  list.nprocs = 1;
+  coord.insert(coord.end(), {1.2, 1, 1});
+  types.push_back(-1);
+  model.compute(energy, force, virial, coord, types, {}, 1, list, 0);
+  EXPECT_NEAR(energy, reference, 1e-10);
+}
+
 // ============================================================================
 // DeepPot (non-spin) — corrupted with-comm artifact
 // ============================================================================
@@ -100,11 +131,8 @@ TEST_F(TestDeepPotPTExptWithCommLoadFailure, single_rank_compute_succeeds) {
 }
 
 TEST_F(TestDeepPotPTExptWithCommLoadFailure, multi_rank_compute_throws) {
-  // The multi-rank dispatch keys on nprocs (DeepPotPTExpt.cc): nprocs > 1
-  // forces the dispatch site to ``run_model_with_comm``, whose load-failure
-  // guard must throw rather than silently falling back to the single-rank
-  // path. The send/recv arrays remain null — the guard fires before any of
-  // them are dereferenced.
+  // The dispatch guard must reject an unavailable communication program
+  // before reading any of the null send and receive arrays.
   float rc = dp.cutoff();
   int nloc = coord.size() / 3;
   std::vector<double> coord_cpy;
@@ -161,9 +189,7 @@ class TestDeepSpinPTExptWithCommLoadFailure : public ::testing::Test {
 };
 
 TEST_F(TestDeepSpinPTExptWithCommLoadFailure, single_rank_compute_succeeds) {
-  // NoPBC + hardcoded all-pairs nlist mirrors the
-  // ``cpu_lmp_nlist`` pattern in test_deeppot_dpa_ptexpt_spin.cc:
-  // nloc == natoms == nall, no ghost atoms.
+  // The isolated cluster requires no ghosts or communication.
   const int natoms = static_cast<int>(atype.size());
   std::vector<double> empty_box;
   std::vector<std::vector<int>> nlist_data = {{1, 2, 3, 4, 5}, {0, 2, 3, 4, 5},

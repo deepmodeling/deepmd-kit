@@ -14,7 +14,7 @@
 
 #include <cstdint>
 
-#include "../pair_potential.h"
+#include "graph/pair_potential.h"
 
 namespace deepmd_dpa4c {
 
@@ -681,9 +681,8 @@ constexpr int slot_resident_warps() {
 
 /// Scalar widths that own a compiled specialization. Each width, with every
 /// degree that graph_compress.cu dispatches, owns instantiations in a shard
-/// that source/op/pt/CMakeLists.txt generates; a width or degree is added in
-/// both places, and a Linux build that misses one fails at the link of the
-/// operator library.
+/// generated from kernel_shapes.def by dpa4c/sources.cmake. Missing
+/// instantiations fail at link time on Linux.
 #define DPA4C_FOR_EACH_CHANNEL(macro) \
   macro(8) macro(16) macro(32) macro(64) macro(128)
 

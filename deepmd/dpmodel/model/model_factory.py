@@ -1,689 +1,555 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Shared model-factory dispatch for dpmodel-driven backends."""
+"""Construction of models from training configurations and backend registries."""
 
 import copy
-from collections.abc import (
-    Callable,
-    Mapping,
+from dataclasses import (
+    dataclass,
 )
 from typing import (
     Any,
 )
 
-from deepmd.utils.bridging import (
+from deepmd.config.bridging import (
+    composition_pairs_for_child,
     contact_descriptor,
+    expand_bridging_method,
     resolve_bridging_options,
+    resolve_sezm_pair_exclude_types,
     route_canonical_learned_options,
 )
-from deepmd.utils.spin import (
+from deepmd.config.model import (
+    DEFAULT_PROPERTY_NEURON,
+    DESCRIPTOR_TYPE_ALIASES,
+    FITTING_TYPE_ALIASES,
+    NEURON_ALIAS,
+)
+from deepmd.config.presets import (
+    expand_model_preset,
+)
+from deepmd.dpmodel.descriptor.base_descriptor import (
+    BaseDescriptor,
+)
+from deepmd.dpmodel.fitting.dpa4_ener import (
+    _resolve_auto_neuron,
+)
+from deepmd.dpmodel.spin import (
     Spin,
     env_protection_descriptors,
     is_native_spin_scheme,
+    normalize_spin_use_spin,
+    parse_spin_scheme,
 )
 
-ModelBuilder = Callable[[dict], Any]
+DPA4_TYPES = ("dpa4", *DESCRIPTOR_TYPE_ALIASES["dpa4"])
+DPA4_DESCRIPTOR_TYPES = (*DPA4_TYPES, "dpa4c", *DESCRIPTOR_TYPE_ALIASES["dpa4c"])
+_DPA4_FITTINGS = ("dpa4_ener", *FITTING_TYPE_ALIASES["dpa4_ener"])
 
 
-def get_model_components(
-    data: dict,
-    *,
-    descriptor_base: type,
-    fitting_base: type,
-    backend_name: str,
-) -> tuple[Any, Any, str]:
-    """Construct a backend descriptor and fitting net from model config.
+def model_type_for_fitting(fitting_type: str) -> str:
+    """Return the model registry key associated with a training fitting type."""
+    return "ener" if fitting_type == "direct_force_ener" else fitting_type
 
-    The backend registries expose the same descriptor/fitting constructor
-    contract. Keeping the parameter injection here prevents subtle differences
-    in ``type_map``, ``ntypes``, embedding width, and direct-force handling.
+
+def validate_descriptors(model: dict[str, Any]) -> None:
+    """Check descriptor constraints on the leaves of a normalized model."""
+    for child in model.get("models", ()):
+        validate_descriptors(child)
+    descriptor = model.get("descriptor")
+    if not isinstance(descriptor, dict):
+        return
+    leaves = descriptor["list"] if descriptor.get("type") == "hybrid" else (descriptor,)
+    for leaf in leaves:
+        cls = BaseDescriptor.get_plugins().get(leaf.get("type"))
+        if cls is not None:
+            cls.validate_config(leaf)
+
+
+def resolve_property_model(model: dict[str, Any]) -> dict[str, Any] | None:
+    """Resolve an invariant property head when the descriptor supplies defaults.
+
+    The property and energy tasks share the descriptor contact statistics.
+    Only the energy model adds a pair potential. Explicit fitting settings
+    take precedence over the defaults for newly constructed heads.
     """
-    data = copy.deepcopy(data)
-    if "type_embedding" in data:
-        raise ValueError(
-            f"In the {backend_name} backend, type_embedding is not at the model "
-            "level, but within the descriptor. See type embedding documentation "
-            "for details."
-        )
-    type_map = copy.deepcopy(data["type_map"])
-    descriptor_data = data["descriptor"]
-    descriptor_type = descriptor_data.pop("type")
-    descriptor_data["ntypes"] = len(type_map)
-    descriptor_data["type_map"] = copy.deepcopy(type_map)
-    descriptor = descriptor_base.get_class_by_type(descriptor_type)(**descriptor_data)
-
-    fitting_data = data.get("fitting_net", {})
-    fitting_type = fitting_data.pop("type", "ener")
-    fitting_data["ntypes"] = descriptor.get_ntypes()
-    fitting_data["type_map"] = copy.deepcopy(type_map)
-    fitting_data["mixed_types"] = descriptor.mixed_types()
-    if fitting_type in {"dipole", "polar"}:
-        fitting_data["embedding_width"] = descriptor.get_dim_emb()
-    fitting_data["dim_descrpt"] = descriptor.get_dim_out()
-    if "direct" in fitting_type:
-        fitting_data["out_dim"] = descriptor.get_dim_emb()
-        if "ener" in fitting_type:
-            fitting_data["return_energy"] = True
-    fitting = fitting_base.get_class_by_type(fitting_type)(**fitting_data)
-    return descriptor, fitting, fitting_type
-
-
-def get_long_range(
-    data: dict,
-    descriptor: Any,
-    fitting: Any,
-    *,
-    long_range_base: type | None,
-    backend_name: str,
-) -> Any | None:
-    """Construct the long-range module a model configuration adds to its fitting.
-
-    The module reads the descriptor of the model, and its networks take the
-    conditioning inputs of the energy fitting they accompany.
-
-    Parameters
-    ----------
-    data : dict
-        The model configuration, with the optional ``long_range`` section.
-    descriptor : Any
-        The descriptor of the model.
-    fitting : Any
-        The energy fitting of the model.
-    long_range_base : type or None
-        Backend long-range registry base class; ``None`` for a backend
-        without long-range modules.
-    backend_name : str
-        Backend name used in error messages.
-
-    Returns
-    -------
-    Any or None
-        The backend-native long-range module, or ``None`` when none is
-        configured.
-
-    Raises
-    ------
-    NotImplementedError
-        If a long-range module is configured for a backend without them.
-    """
-    config = data.get("long_range")
-    if config is None:
+    fitting = model.get("fitting_net")
+    descriptor = model.get("descriptor")
+    if not isinstance(fitting, dict) or fitting.get("type") != "property":
         return None
-    if long_range_base is None:
-        raise NotImplementedError(
-            f"long-range modules are not supported in the {backend_name} backend"
+    if not isinstance(descriptor, dict):
+        return None
+    model_type = str(model.get("type", "standard")).lower()
+    family = str(descriptor.get("type", model.get("type", ""))).lower()
+    if model_type in ("dpa4", "sezm") and family not in ("dpa4", "sezm"):
+        raise ValueError(f"Model type {model_type!r} requires a DPA4 descriptor.")
+    desc_cls = BaseDescriptor.get_plugins().get(family)
+    if desc_cls is None:
+        return None
+    defaults = desc_cls.property_head_defaults(descriptor)
+    if defaults is None:
+        return None
+    if model_type not in ("standard", "dpa4", "sezm"):
+        raise ValueError(
+            "A graph property requires a descriptor and a property fitting."
         )
-    config = copy.deepcopy(config)
-    long_range_cls = long_range_base.get_class_by_type(config.pop("type"))
-    return long_range_cls.from_config(
-        config,
-        descriptor,
-        fitting,
-        fitting_seed=data.get("fitting_net", {}).get("seed"),
-    )
+    method = str(model.get("bridging_method", "none")).lower()
+    if method not in ("none", "", "nlh"):
+        raise ValueError("A graph property accepts bridging_method 'nlh' or 'none'.")
+    if model.get("spin") is not None:
+        raise ValueError("A graph property does not support spin.")
+    if fitting.get("vacuum_ref") or "energy" in (model.get("preset_out_bias") or {}):
+        raise ValueError("A graph property cannot use vacuum energy or an energy bias.")
+    if fitting.get("task_dim", 1) < 1:
+        raise ValueError("A property model requires task_dim >= 1.")
+    # A normalized branch already owns all of its explicit and default
+    # settings. In particular a stored width must survive reconstruction.
+    if (
+        model_type == "standard"
+        and "type" in descriptor
+        and {"precision", "neuron", *defaults} <= fitting.keys()
+    ):
+        return None
+    head = {"precision": descriptor.get("precision", "float32"), **defaults, **fitting}
+    if NEURON_ALIAS in fitting and "neuron" not in fitting:
+        head["neuron"] = head.pop(NEURON_ALIAS)
+    head.setdefault("neuron", list(DEFAULT_PROPERTY_NEURON))
+    return {
+        **model,
+        "type": "standard",
+        "descriptor": {"type": family, **descriptor},
+        "fitting_net": head,
+    }
 
 
-def _long_range_kwargs(
-    data: dict,
-    descriptor: Any,
-    fitting: Any,
-    *,
-    long_range_base: type | None,
-    backend_name: str,
-) -> dict[str, Any]:
-    """The ``long_range`` constructor argument, absent when none is configured.
-
-    Model classes without a long-range module keep their constructor contract.
-    """
-    long_range = get_long_range(
-        data,
-        descriptor,
-        fitting,
-        long_range_base=long_range_base,
-        backend_name=backend_name,
-    )
-    return {} if long_range is None else {"long_range": long_range}
+def _has_bridging(data: dict) -> bool:
+    return str(data.get("bridging_method", "none")).lower() not in ("none", "")
 
 
-def get_standard_model(
-    data: dict,
-    *,
-    descriptor_base: type,
-    fitting_base: type,
-    model_base: type,
-    backend_name: str,
-    long_range_base: type | None = None,
-) -> Any:
-    """Construct a standard model through backend registries."""
-    descriptor, fitting, fitting_type = get_model_components(
-        data,
-        descriptor_base=descriptor_base,
-        fitting_base=fitting_base,
-        backend_name=backend_name,
-    )
-    model_type = "ener" if fitting_type == "direct_force_ener" else fitting_type
-    model_cls = model_base.get_class_by_type(model_type)
-    return model_cls(
-        descriptor=descriptor,
-        fitting=fitting,
-        type_map=data["type_map"],
-        atom_exclude_types=data.get("atom_exclude_types", []),
-        pair_exclude_types=data.get("pair_exclude_types", []),
-        preset_out_bias=data.get("preset_out_bias"),
-        **_long_range_kwargs(
-            data,
-            descriptor,
-            fitting,
-            long_range_base=long_range_base,
-            backend_name=backend_name,
-        ),
-    )
-
-
-def get_zbl_model(
-    data: dict,
-    *,
-    descriptor_base: type,
-    fitting_base: type,
-    atomic_model: type,
-    pairtab_model: type,
-    zbl_model: type,
-    backend_name: str,
-) -> Any:
-    """Construct a ZBL model from backend-native atomic model classes."""
-    if data.get("long_range") is not None:
+def validate_srtab(data: dict) -> None:
+    """Require a standalone switch for a short-range tabulated potential."""
+    if data.get("type") == "linear_ener":
+        if "use_srtab" in data or any(
+            "use_srtab" in child for child in data.get("models", ())
+        ):
+            raise NotImplementedError(
+                "`use_srtab` switching is not supported on linear_ener or its "
+                "sub-models. An additive table is a separate `pairtab` sub-model."
+            )
+    elif "use_srtab" in data and ("spin" in data or _has_bridging(data)):
         raise NotImplementedError(
-            "a long-range module is not supported with the tabulated ZBL "
-            "potential (`use_srtab`)"
+            "`use_srtab` switching cannot be combined with spin or bridging_method."
         )
-    descriptor, fitting, fitting_type = get_model_components(
-        data,
-        descriptor_base=descriptor_base,
-        fitting_base=fitting_base,
-        backend_name=backend_name,
-    )
-    if fitting_type != "ener":
-        raise ValueError(f"Unknown fitting type {fitting_type}")
-    dp_model = atomic_model(descriptor, fitting, type_map=data["type_map"])
-    pairtab = pairtab_model(
-        data["use_srtab"],
-        descriptor.get_rcut(),
-        descriptor.get_sel(),
-        type_map=data["type_map"],
-    )
-    return zbl_model(
-        dp_model,
-        pairtab,
-        data["sw_rmin"],
-        data["sw_rmax"],
-        type_map=data["type_map"],
-        smin_alpha=data.get("smin_alpha", 0.1),
-        atom_exclude_types=data.get("atom_exclude_types", []),
-        pair_exclude_types=data.get("pair_exclude_types", []),
-        preset_out_bias=data.get("preset_out_bias"),
-    )
 
 
-def get_linear_atomic_model(
-    data: dict,
-    *,
-    descriptor_base: type,
-    fitting_base: type,
-    backend_name: str,
-    atomic_model: type,
-    pairtab_model: type,
-    linear_atomic_model: type,
-    inner_potential_model: type,
-    descriptor_child_builder: "Callable[[dict], Any | None] | None" = None,
-    long_range_base: type | None = None,
-) -> Any:
-    """Build the ``LinearEnergyAtomicModel`` composition from a config.
+def _model_options(data: dict) -> dict:
+    """Return the options owned by the output model and its neighbor graph."""
+    return {
+        "type_map": data["type_map"],
+        "atom_exclude_types": data.get("atom_exclude_types", []),
+        "pair_exclude_types": data.get("pair_exclude_types", []),
+        "preset_out_bias": data.get("preset_out_bias"),
+    }
 
-    Children with a ``descriptor`` build as learned atomic models through
-    the backend registries; ``pairtab`` children build as pair-tabulation
-    atomic models; an ``inner_potential`` child builds the analytical
-    close-contact term. The composition is the ONE owner of the bridging
-    coupling: it derives the learned sibling descriptor's ``contact_clamp``
-    from the ``inner_potential`` child's ``clamp``, so the option is written
-    once in the config (issue #5948).
 
-    Parameters
-    ----------
-    data : dict
-        The ``linear_ener`` model configuration.
-    descriptor_base : type
-        Backend descriptor registry base class.
-    fitting_base : type
-        Backend fitting registry base class.
-    backend_name : str
-        Backend name used in error messages.
-    atomic_model : type
-        Backend learned atomic-model class.
-    pairtab_model : type
-        Backend pair-tabulation atomic-model class.
-    linear_atomic_model : type
-        Backend linear composition class.
-    inner_potential_model : type
-        Backend analytical inner-potential class.
-    descriptor_child_builder : callable, optional
-        Backend hook for descriptor-bearing children: called with the
-        child config (``type_map`` and the derived contact clamp already
-        injected) and returns the child atomic model, or ``None`` to fall
-        back to the generic registry build. Backends use it to route
-        family-specific model types (e.g. DPA4/SeZM) through their
-        validated builders.
-    long_range_base : type, optional
-        Backend long-range registry base class, which builds the long-range
-        module of a child; ``None`` for a backend without long-range modules.
-
-    Raises
-    ------
-    ValueError
-        If more than one ``inner_potential`` child is given, if an
-        ``inner_potential`` child has no unique learned sibling, if a
-        bridged composition does not use ``weights: "sum"``, if a child
-        carries a ``bridging_method`` flag, if a child with a long-range
-        module carries its own ``pair_exclude_types``, or if a child is of an
-        unsupported kind.
-    NotImplementedError
-        If a child with a long-range module carries ``atom_exclude_types``.
-    """
-    data = copy.deepcopy(data)
-    type_map = data["type_map"]
+def _prepare_bridge(data: dict) -> tuple[int, dict] | None:
+    """Bind the analytical window and learned options to one learned sibling."""
     children = data["models"]
-    preset_out_bias = data.get("preset_out_bias")
-    inner_indices = [
+    inner = [
         i for i, sub in enumerate(children) if sub.get("type") == "inner_potential"
     ]
-    learned_indices = [
-        i
-        for i, sub in enumerate(children)
-        if "descriptor" in sub and i not in inner_indices
-    ]
-    for i in inner_indices:
-        if "descriptor" in children[i]:
-            raise ValueError(
-                "An `inner_potential` sub-model must not carry a "
-                "`descriptor`: the analytical term has no learned "
-                "component."
-            )
-    # Consume-or-reject: this builder has no consumer for these keys, so
-    # accepting them silently would train/evaluate a different model than
-    # the config asks for. (The pt backend consumes top-level `lora` in its
-    # trainer and `shared_dict` in its own linear builder; this shared
-    # builder serves backends without either consumer.)
-    if data.get("lora") is not None:
+    if not inner:
+        return None
+    if len(inner) > 1:
+        raise ValueError(
+            "A linear_ener composition supports at most one `inner_potential` sub-model."
+        )
+    index = inner[0]
+    if "descriptor" in children[index]:
+        raise ValueError(
+            "An `inner_potential` sub-model must not carry a `descriptor`."
+        )
+    if len(children) != 2 or "descriptor" not in children[1 - index]:
+        raise ValueError(
+            "An `inner_potential` sub-model bridges exactly one learned sibling."
+        )
+    if data.get("weights", "mean") != "sum":
+        raise ValueError('A bridged linear_ener composition requires `weights: "sum"`.')
+    learned = children[1 - index]
+    if any(child["type_map"] != data["type_map"] for child in children):
+        raise ValueError(
+            "A bridged linear_ener composition requires each child's type_map "
+            "to match the composition type_map."
+        )
+    descriptor = learned["descriptor"]
+    if descriptor.get("type", "dpa4") not in DPA4_DESCRIPTOR_TYPES:
         raise NotImplementedError(
-            f"`lora` on a linear_ener composition is not supported in the "
-            f"{backend_name} backend."
+            "Analytical bridging requires a DPA4/SeZM or DPA4C descriptor."
         )
-    if data.get("shared_dict"):
-        raise NotImplementedError(
-            f"`shared_dict` is not supported for linear_ener in the "
-            f"{backend_name} backend."
-        )
-    for sub in children:
-        if str(sub.get("bridging_method", "none")).lower() not in ("none", ""):
-            raise ValueError(
-                "`bridging_method` is not supported on a linear_ener "
-                "sub-model: add an `inner_potential` sub-model to the "
-                "composition instead."
-            )
-        if sub.get("lora") is not None:
-            raise NotImplementedError(
-                "`lora` on a linear_ener sub-model is not supported in the "
-                f"{backend_name} backend."
-            )
-    if inner_indices:
-        if len(inner_indices) > 1:
-            raise ValueError(
-                "A linear_ener composition supports at most one "
-                "`inner_potential` sub-model."
-            )
-        if len(learned_indices) != 1 or len(children) != 2:
-            # A third child (e.g. pairtab) has no common execution route
-            # with the graph-only bridged pair; reject at construction
-            # like the pt builder does.
-            raise ValueError(
-                "An `inner_potential` sub-model bridges exactly one learned "
-                "sibling: expected a linear_ener composition over "
-                "[learned, inner_potential]."
-            )
-        if str(data.get("weights", "mean")) != "sum":
-            raise ValueError(
-                'A bridged linear_ener composition requires `weights: "sum"`.'
-            )
-        learned_descriptor_type = str(
-            children[learned_indices[0]]["descriptor"].get("type", "dpa4")
-        )
-        if learned_descriptor_type not in (
-            "dpa4",
-            "DPA4",
-            "sezm",
-            "SeZM",
-            "dpa4c",
-            "DPA4C",
-        ):
-            # same family restriction as the pt builder: the contact clamp
-            # below only exists on DPA4-family descriptors, so any other
-            # family would die on an obscure unknown-kwarg TypeError
-            raise NotImplementedError(
-                f"The {backend_name} backend implements `inner_potential` "
-                "bridging only for the DPA4 descriptor family (DPA4/SeZM and "
-                f"DPA4C), but got {learned_descriptor_type!r}."
-            )
-        # The composition derives the sibling descriptor's contact clamp from
-        # the inner_potential child: one source of truth for the option.
-        bridging = resolve_bridging_options(children[inner_indices[0]])
-        learned = children[learned_indices[0]]
-        learned["descriptor"] = contact_descriptor(learned["descriptor"], bridging)
-        route_canonical_learned_options(data, children[learned_indices[0]])
-        preset_out_bias = children[learned_indices[0]].get("preset_out_bias")
-
-    built: dict[int, Any] = {}
-    for i, sub in enumerate(children):
-        if i in inner_indices:
-            continue
-        if "type_map" not in sub:
-            sub["type_map"] = copy.deepcopy(type_map)
-        elif inner_indices and i == learned_indices[0] and sub["type_map"] != type_map:
-            # The analytical child always uses the composition's type_map,
-            # and the graph route rejects a non-identity remap at forward
-            # time; fail at construction like the pt builder does.
-            raise ValueError(
-                "A bridged linear_ener composition requires the learned "
-                "child's type_map to match the composition type_map."
-            )
-        if "descriptor" in sub:
-            if sub.get("long_range") is not None:
-                if sub.get("pair_exclude_types"):
-                    raise ValueError(
-                        "a linear_ener sub-model with a long-range module "
-                        "takes `pair_exclude_types` from the composition, "
-                        "whose sub-models share one neighbor graph and one "
-                        "pair topology; set it on the composition"
-                    )
-                if sub.get("atom_exclude_types"):
-                    raise NotImplementedError(
-                        "`atom_exclude_types` is not supported with a "
-                        "long-range module, which attributes each pair "
-                        "energy to both atoms of the pair"
-                    )
-            child = None
-            if descriptor_child_builder is not None:
-                child = descriptor_child_builder(sub)
-            if child is None:
-                descriptor, fitting, _ = get_model_components(
-                    sub,
-                    descriptor_base=descriptor_base,
-                    fitting_base=fitting_base,
-                    backend_name=backend_name,
-                )
-                # The composition computes the output bias, so its preset
-                # decides whether the fitting of a child references the
-                # isolated atoms.
-                child = atomic_model(
-                    descriptor,
-                    fitting,
-                    type_map=sub["type_map"],
-                    preset_out_bias=preset_out_bias,
-                    **_long_range_kwargs(
-                        sub,
-                        descriptor,
-                        fitting,
-                        long_range_base=long_range_base,
-                        backend_name=backend_name,
-                    ),
-                )
-            built[i] = child
-        else:
-            if sub.get("type") != "pairtab":
-                raise ValueError(
-                    "Sub-models in LinearEnergyModel must be a standard model, "
-                    "a pairtab model, or an inner_potential model, but got "
-                    f"type {sub.get('type')!r}."
-                )
-            built[i] = pairtab_model(
-                sub["tab_file"],
-                sub["rcut"],
-                sub["sel"],
-                type_map=copy.deepcopy(type_map),
-            )
-    for i in inner_indices:
-        learned_descriptor_obj = built[learned_indices[0]].descriptor
-        built[i] = inner_potential_model(
-            type_map=copy.deepcopy(type_map),
-            mode=children[i].get("mode", "zbl"),
-            precision=learned_descriptor_obj.precision,
-            rcut=min(
-                getattr(
-                    learned_descriptor_obj,
-                    "block_rcut",
-                    [learned_descriptor_obj.get_rcut()],
-                )
-            ),
-            sel=learned_descriptor_obj.get_sel(),
-            truncation=resolve_bridging_options(children[i])["truncation"],
-        )
-    return linear_atomic_model(
-        models=[built[i] for i in range(len(children))],
-        type_map=type_map,
-        weights=data.get("weights", "mean"),
-        # Both exclusions belong to the composition: its children share one
-        # graph, so "excluded" must cover the analytical term too.
-        atom_exclude_types=data.get("atom_exclude_types", []),
-        pair_exclude_types=data.get("pair_exclude_types", []),
-        # The composition computes the output bias, so the preset belongs to it.
-        preset_out_bias=preset_out_bias,
-    )
+    options = resolve_bridging_options(children[index])
+    learned["descriptor"] = contact_descriptor(descriptor, options)
+    route_canonical_learned_options(data, learned)
+    data["preset_out_bias"] = learned.get("preset_out_bias")
+    return index, options
 
 
-def get_spin_model(
-    data: dict,
-    *,
-    standard_model_factory: ModelBuilder,
-    spin_model: type,
-) -> Any:
-    """Construct a legacy spin model using a backend standard-model factory."""
-    data = copy.deepcopy(data)
-    data["type_map"] += [item + "_spin" for item in data["type_map"]]
-    spin = Spin(
-        use_spin=data["spin"]["use_spin"],
-        virtual_scale=data["spin"]["virtual_scale"],
-    )
-    pair_exclude_types = spin.get_pair_exclude_types(
-        exclude_types=data.get("pair_exclude_types")
-    )
-    data["pair_exclude_types"] = pair_exclude_types
-    data["descriptor"]["exclude_types"] = pair_exclude_types
-    data["atom_exclude_types"] = spin.get_atom_exclude_types(
-        exclude_types=data.get("atom_exclude_types")
-    )
-    for descriptor in env_protection_descriptors(data["descriptor"]):
-        descriptor.setdefault("env_protection", 1e-6)
-    if data["descriptor"]["type"] == "se_e2_a":
-        data["descriptor"]["sel"] += data["descriptor"]["sel"]
-    backbone_model = standard_model_factory(data)
-    return spin_model(backbone_model=backbone_model, spin=spin)
+@dataclass(frozen=True, kw_only=True)
+class BackendModelFactory:
+    """Bind a backend's registries and constructors to the composition rules.
 
-
-def get_model(
-    data: dict,
-    *,
-    base_model: type,
-    standard_model_factory: ModelBuilder,
-    spin_model_factory: ModelBuilder | None = None,
-    native_spin_model_factory: ModelBuilder | None = None,
-    zbl_model_factory: ModelBuilder | None = None,
-    model_factories: Mapping[str, ModelBuilder] | None = None,
-) -> Any:
-    """Construct a backend model using the shared model-type routing rules.
-
-    Backend modules supply the concrete constructors while this function owns
-    the routing precedence. In particular, legacy ``standard`` configurations
-    select spin before ZBL, matching the established dpmodel and PyTorch input
-    contract. Explicit model types may be handled by backend-specific factories
-    before falling back to the backend model plugin registry.
-
-    Parameters
-    ----------
-    data : dict
-        Model configuration.
-    base_model : type
-        Backend model base class providing ``get_class_by_type``.
-    standard_model_factory : callable
-        Constructor for an ordinary standard model.
-    spin_model_factory : callable, optional
-        Constructor for a legacy standard model containing ``spin``.
-    native_spin_model_factory : callable, optional
-        Constructor for a standard model using the native spin scheme.
-    zbl_model_factory : callable, optional
-        Constructor for a legacy standard model containing ``use_srtab``.
-    model_factories : mapping, optional
-        Backend-specific constructors keyed by explicit model type.
-
-    Returns
-    -------
-    Any
-        The backend-native model instance.
+    The model registry selects learned and composite output types. The atomic
+    constructors operate on live backend objects, preserving training state
+    and options that have no representation in a portable model record.
     """
-    model_type = data.get("type", "standard")
-    if model_type == "standard":
+
+    descriptor_base: type
+    fitting_base: type
+    model_base: type
+    backend_name: str
+    atomic_model: type
+    pairtab_model: type
+    zbl_model: type
+    linear_atomic_model: type | None = None
+    inner_potential_model: type | None = None
+    spin_model: type | None = None
+    long_range_base: type | None = None
+
+    def _property_config(self, data: dict) -> dict:
+        if _has_bridging(data):
+            raise ValueError("Property fitting does not support analytical bridging.")
+        return data
+
+    def get_model(self, data: dict) -> Any:
+        """Construct a model from one training configuration without modifying it."""
+        if "preset" in data:
+            data = expand_model_preset(data)
+        validate_srtab(data)
+        if data.get("lora") is not None:
+            raise NotImplementedError(
+                f"`lora` is not supported in the {self.backend_name} backend."
+            )
+        is_property = data.get("fitting_net", {}).get("type") == "property"
+        if is_property:
+            data = self._property_config(data)
+        if _has_bridging(data):
+            data = expand_bridging_method(data, add_potential=not is_property)
+        kind = data.get("type", "standard")
+        if kind == "linear_ener":
+            if "spin" in data:
+                return self._native_spin_model(data)
+            atomic = self._linear_atomic_model(data)
+            return self.model_base.get_class_by_type(kind)(atomic_model_=atomic)
+        if kind in DPA4_TYPES:
+            data = self._dpa4_config(data)
+        elif kind != "standard":
+            return self.model_base.get_class_by_type(kind).get_model(data)
         if "spin" in data:
             if is_native_spin_scheme(data["spin"].get("scheme", "deepspin")):
-                if native_spin_model_factory is None:
-                    raise NotImplementedError(
-                        "Native spin model is not implemented yet."
-                    )
-                return native_spin_model_factory(data)
-            if spin_model_factory is None:
-                raise NotImplementedError("Spin model is not implemented yet.")
-            return spin_model_factory(data)
+                return self._native_spin_model(data)
+            if kind in DPA4_TYPES:
+                raise NotImplementedError(
+                    "DPA4/SeZM spin models require a native spin scheme."
+                )
+            return self._spin_model(data)
         if "use_srtab" in data:
-            if zbl_model_factory is None:
-                raise NotImplementedError("ZBL model is not implemented yet.")
-            return zbl_model_factory(data)
-        return standard_model_factory(data)
+            return self._zbl_model(data)
+        return self._standard_model(data)
 
-    if model_factories is not None and model_type in model_factories:
-        return model_factories[model_type](data)
-    return base_model.get_class_by_type(model_type).get_model(data)
-
-
-class BackendModelFactory:
-    """Bind backend registries once and expose the shared factory operations."""
-
-    def __init__(
-        self,
-        *,
-        descriptor_base: type,
-        fitting_base: type,
-        model_base: type,
-        backend_name: str,
-        atomic_model: type,
-        pairtab_model: type,
-        zbl_model: type,
-        linear_atomic_model: type,
-        inner_potential_model: type,
-        long_range_base: type | None = None,
-    ) -> None:
-        """Store backend-native classes used by all model construction paths."""
-        self.descriptor_base = descriptor_base
-        self.fitting_base = fitting_base
-        self.model_base = model_base
-        self.backend_name = backend_name
-        self.atomic_model = atomic_model
-        self.pairtab_model = pairtab_model
-        self.zbl_model = zbl_model
-        self.inner_potential_model = inner_potential_model
-        self.linear_atomic_model = linear_atomic_model
-        self.long_range_base = long_range_base
-
-    def get_model_components(self, data: dict) -> tuple[Any, Any, str]:
-        """Construct descriptor and fitting objects for this backend."""
-        return get_model_components(
-            data,
-            descriptor_base=self.descriptor_base,
-            fitting_base=self.fitting_base,
-            backend_name=self.backend_name,
+    def _model_components(self, data: dict) -> tuple[Any, Any, str]:
+        """Bind descriptor dimensions and conditioning to the fitting network."""
+        if "type_embedding" in data:
+            raise ValueError(
+                f"In the {self.backend_name} backend, type_embedding is not at the "
+                "model level, but within the descriptor."
+            )
+        if "fitting" in data:
+            raise ValueError(
+                "Training configurations use `fitting_net`. Load a portable model "
+                "containing `fitting` with BaseModel.deserialize()."
+            )
+        type_map = data["type_map"]
+        fitting_data = copy.deepcopy(data.get("fitting_net", {}))
+        fitting_type = fitting_data.pop("type", "ener")
+        fitting_cls = self.fitting_base.get_class_by_type(fitting_type)
+        descriptor_data = copy.deepcopy(data["descriptor"])
+        descriptor_cls = self.descriptor_base.get_class_by_type(
+            descriptor_data.pop("type")
         )
+        descriptor_data.update(ntypes=len(type_map), type_map=list(type_map))
+        try:
+            descriptor = descriptor_cls(**descriptor_data)
+        except TypeError as err:
+            if "use_spin" not in descriptor_data or "use_spin" not in str(err):
+                raise
+            raise NotImplementedError(
+                "The native spin scheme requires a descriptor with native spin "
+                f"support. {data['descriptor']['type']!r} does not accept `use_spin`."
+            ) from err
 
-    def get_standard_model(self, data: dict) -> Any:
-        """Construct a standard model for this backend."""
-        return get_standard_model(
-            data,
-            descriptor_base=self.descriptor_base,
-            fitting_base=self.fitting_base,
-            model_base=self.model_base,
-            backend_name=self.backend_name,
-            long_range_base=self.long_range_base,
+        fitting_data.update(
+            ntypes=descriptor.get_ntypes(),
+            type_map=list(type_map),
+            mixed_types=descriptor.mixed_types(),
+            dim_descrpt=descriptor.get_dim_out(),
         )
+        if fitting_type in {"dipole", "polar"}:
+            fitting_data["embedding_width"] = descriptor.get_dim_emb()
+        if "direct" in fitting_type:
+            fitting_data["out_dim"] = descriptor.get_dim_emb()
+            if "ener" in fitting_type:
+                fitting_data["return_energy"] = True
+        if fitting_type == "property" and data.get("type") in DPA4_TYPES:
+            fitting_data["neuron"] = _resolve_auto_neuron(
+                fitting_data.get("neuron"),
+                dim_descrpt=fitting_data["dim_descrpt"],
+                numb_fparam=fitting_data.get("numb_fparam", 0),
+                numb_aparam=fitting_data.get("numb_aparam", 0),
+                dim_case_embd=fitting_data.get("dim_case_embd", 0),
+                case_film_embd=False,
+                use_aparam_as_mask=False,
+            )
+        fitting = fitting_cls(**fitting_data)
+        return descriptor, fitting, fitting_type
 
-    def get_long_range(self, data: dict, descriptor: Any, fitting: Any) -> Any | None:
-        """Construct the long-range module of a model config for this backend."""
-        return get_long_range(
-            data,
-            descriptor,
-            fitting,
-            long_range_base=self.long_range_base,
-            backend_name=self.backend_name,
-        )
+    def _learned_components(self, data: dict) -> tuple[dict, str]:
+        """Build the descriptor, fitting and any requested long-range contribution."""
+        config = data.get("long_range")
+        if config is not None and self.long_range_base is None:
+            raise NotImplementedError(
+                f"long-range modules are not supported in the {self.backend_name} backend"
+            )
+        descriptor, fitting, fitting_type = self._model_components(data)
+        components = {"descriptor": descriptor, "fitting": fitting}
+        if config is not None:
+            options = copy.deepcopy(config)
+            module = self.long_range_base.get_class_by_type(options.pop("type"))
+            components["long_range"] = module.from_config(
+                options,
+                descriptor,
+                fitting,
+                fitting_seed=data.get("fitting_net", {}).get("seed"),
+            )
+        return components, fitting_type
 
-    def get_linear_atomic_model(
-        self,
-        data: dict,
-        *,
-        descriptor_child_builder: "Callable[[dict], Any | None] | None" = None,
-    ) -> Any:
-        """Construct the linear atomic-model composition for this backend."""
-        return get_linear_atomic_model(
-            data,
-            descriptor_base=self.descriptor_base,
-            fitting_base=self.fitting_base,
-            backend_name=self.backend_name,
-            atomic_model=self.atomic_model,
-            pairtab_model=self.pairtab_model,
-            linear_atomic_model=self.linear_atomic_model,
-            inner_potential_model=self.inner_potential_model,
-            descriptor_child_builder=descriptor_child_builder,
-            long_range_base=self.long_range_base,
-        )
+    def _standard_model(self, data: dict) -> Any:
+        """Build a learned output model through the backend model registry."""
+        components, fitting_type = self._learned_components(data)
+        model_type = model_type_for_fitting(fitting_type)
+        model_cls = self.model_base.get_class_by_type(model_type)
+        return model_cls(**components, **_model_options(data))
 
-    def get_zbl_model(self, data: dict) -> Any:
-        """Construct a ZBL model for this backend."""
-        return get_zbl_model(
-            data,
-            descriptor_base=self.descriptor_base,
-            fitting_base=self.fitting_base,
-            atomic_model=self.atomic_model,
-            pairtab_model=self.pairtab_model,
-            zbl_model=self.zbl_model,
-            backend_name=self.backend_name,
-        )
+    def _learned_atomic_model(self, data: dict) -> Any:
+        """Construct a learned child with its own exclusions and output statistics."""
+        components, _ = self._learned_components(data)
+        return self.atomic_model(**components, **_model_options(data))
 
-    def get_model(
-        self,
-        data: dict,
-        *,
-        standard_model_factory: ModelBuilder | None = None,
-        spin_model_factory: ModelBuilder | None = None,
-        native_spin_model_factory: ModelBuilder | None = None,
-        model_factories: Mapping[str, ModelBuilder] | None = None,
-    ) -> Any:
-        """Construct a model using this backend and the shared routing rules.
-
-        Backends may override the standard builder when they need a thin
-        backend-specific wrapper, such as analytical bridging composition.
-        """
-        return get_model(
-            data,
-            base_model=self.model_base,
-            standard_model_factory=(
-                self.get_standard_model
-                if standard_model_factory is None
-                else standard_model_factory
+    def _dpa4_config(
+        self, data: dict, *, composition_pairs: list[list[int]] | None = None
+    ) -> dict:
+        """Bind the DPA4 descriptor, fitting defaults and model-wide exclusions."""
+        if "dpa4_ener" not in self.model_base.get_plugins():
+            raise NotImplementedError(
+                f"The DPA4 model type is not supported in the {self.backend_name} backend."
+            )
+        descriptor = {"type": "dpa4", **data.get("descriptor", {})}
+        fitting = {"type": "dpa4_ener", **data.get("fitting_net", {})}
+        if descriptor["type"] not in DPA4_TYPES:
+            raise ValueError(
+                "Model type 'dpa4' requires a DPA4/SeZM descriptor, but got "
+                f"descriptor type '{descriptor['type']}'."
+            )
+        if fitting["type"] not in _DPA4_FITTINGS and not (
+            fitting["type"] == "property"
+            and "dpa4_property" in self.model_base.get_plugins()
+        ):
+            raise ValueError(
+                "Model type 'dpa4' requires the DPA4/SeZM energy fitting net, but "
+                f"got fitting_net type '{fitting['type']}'."
+            )
+        return {
+            **data,
+            "descriptor": descriptor,
+            "fitting_net": fitting,
+            "pair_exclude_types": resolve_sezm_pair_exclude_types(
+                data, composition_pairs=composition_pairs
             ),
-            spin_model_factory=spin_model_factory,
-            native_spin_model_factory=native_spin_model_factory,
-            zbl_model_factory=self.get_zbl_model,
-            model_factories=model_factories,
+        }
+
+    def _zbl_model(self, data: dict) -> Any:
+        """Switch a learned energy to the configured short-range pair table."""
+        if data.get("long_range") is not None:
+            raise NotImplementedError(
+                "a long-range module is not supported with the tabulated ZBL "
+                "potential (`use_srtab`)"
+            )
+        descriptor, fitting, fitting_type = self._model_components(data)
+        if fitting_type != "ener":
+            raise ValueError(f"Unknown fitting type {fitting_type}")
+        learned = self.atomic_model(descriptor, fitting, type_map=data["type_map"])
+        pairtab = self.pairtab_model(
+            data["use_srtab"],
+            descriptor.get_rcut(),
+            descriptor.get_sel(),
+            type_map=data["type_map"],
         )
+        return self.zbl_model(
+            learned,
+            pairtab,
+            data["sw_rmin"],
+            data["sw_rmax"],
+            smin_alpha=data.get("smin_alpha", 0.1),
+            **_model_options(data),
+        )
+
+    def _build_child(self, parent: dict, child: dict) -> Any:
+        """Construct one component that is independent of its siblings."""
+        if child.get("type") == "pairtab":
+            return self.pairtab_model(
+                child["tab_file"],
+                child["rcut"],
+                child["sel"],
+                **_model_options(child),
+            )
+        if "descriptor" not in child:
+            raise ValueError(
+                "A linear_ener sub-model requires a descriptor, a pairtab model "
+                f"or an inner_potential model, but got {child.get('type')!r}."
+            )
+        if child.get("long_range") is not None:
+            if child.get("pair_exclude_types"):
+                raise ValueError(
+                    "A linear_ener sub-model with a long-range module takes "
+                    "`pair_exclude_types` from the composition."
+                )
+            if child.get("atom_exclude_types"):
+                raise NotImplementedError(
+                    "`atom_exclude_types` is not supported with a long-range module."
+                )
+        descriptor_type = child["descriptor"].get("type")
+        if child.get("type") in DPA4_TYPES or descriptor_type in DPA4_TYPES:
+            child = self._dpa4_config(
+                child, composition_pairs=composition_pairs_for_child(parent, child)
+            )
+        else:
+            # The composition fits the output statistics, so its preset
+            # determines the vacuum reference of a standard fitting.
+            child["preset_out_bias"] = parent.get("preset_out_bias")
+        return self._learned_atomic_model(child)
+
+    def _linear_atomic_model(
+        self, data: dict, *, conditioning: dict | None = None
+    ) -> Any:
+        """Compose atomic energies in input order, deriving the contact geometry once."""
+        if self.linear_atomic_model is None or self.inner_potential_model is None:
+            raise NotImplementedError(
+                f"linear_ener is not supported in the {self.backend_name} backend."
+            )
+        if data.get("shared_dict"):
+            raise NotImplementedError(
+                f"`shared_dict` is not supported for linear_ener in the "
+                f"{self.backend_name} backend."
+            )
+        if data.get("long_range") is not None:
+            raise ValueError("Set `long_range` on a learned linear_ener sub-model.")
+        data = {**data, "models": [dict(child) for child in data["models"]]}
+        for child in data["models"]:
+            child.setdefault("type_map", list(data["type_map"]))
+            if conditioning is not None and "descriptor" in child:
+                child["descriptor"] = {**child["descriptor"], **conditioning}
+            if _has_bridging(child):
+                raise ValueError(
+                    "`bridging_method` is not supported on a linear_ener sub-model. "
+                    "Add an `inner_potential` child to the composition."
+                )
+            for option in ("lora", "spin"):
+                if child.get(option) is not None:
+                    raise NotImplementedError(
+                        f"`{option}` is not supported on a linear_ener sub-model."
+                    )
+        bridge = _prepare_bridge(data)
+        # The learned sibling defines precision and cutoff for the analytical
+        # term. Construct it first even if the analytical term is listed first.
+        models = [
+            self._build_child(data, child)
+            for child in data["models"]
+            if child.get("type") != "inner_potential"
+        ]
+        if bridge is not None:
+            index, options = bridge
+            descriptor = models[0].descriptor
+            inner = self.inner_potential_model(
+                **_model_options(data["models"][index]),
+                mode=data["models"][index].get("mode", "zbl"),
+                precision=descriptor.precision,
+                rcut=min(getattr(descriptor, "block_rcut", [descriptor.get_rcut()])),
+                sel=descriptor.get_sel(),
+                truncation=options["truncation"],
+            )
+            models.insert(index, inner)
+        return self.linear_atomic_model(
+            models=models,
+            weights=data.get("weights", "mean"),
+            **_model_options(data),
+        )
+
+    def _native_spin_model(self, data: dict) -> Any:
+        """Condition each learned descriptor and wrap the resulting atomic model."""
+        if "native_spin" not in self.model_base.get_plugins():
+            raise NotImplementedError(
+                f"Native spin is not supported in the {self.backend_name} backend."
+            )
+        config = data["spin"]
+        mode = parse_spin_scheme(config.get("scheme", "deepspin"))
+        if mode is None:
+            raise NotImplementedError(
+                "Spin linear_ener models support only spin scheme 'native'."
+            )
+        use_spin = normalize_spin_use_spin(config["use_spin"], data["type_map"])
+        spin = Spin(
+            use_spin=use_spin,
+            virtual_scale=config.get("virtual_scale", 1.0)
+            if "models" in data
+            else None,
+            allow_missing_label=config.get("allow_missing_label", False),
+        )
+        conditioning = {"use_spin": use_spin, "spin_mode": mode}
+        if "models" in data:
+            atomic = self._linear_atomic_model(data, conditioning=conditioning)
+        else:
+            descriptor = {**data["descriptor"], **conditioning}
+            atomic = self._learned_atomic_model({**data, "descriptor": descriptor})
+        if not atomic.supports_native_spin():
+            raise NotImplementedError(
+                "spin scheme 'native' requires an atomic model declaring "
+                "supports_native_spin()"
+            )
+        return self.model_base.get_class_by_type("native_spin")(
+            atomic_model_=atomic, spin=spin
+        )
+
+    def _spin_model(self, data: dict) -> Any:
+        """Build a DeepSpin backbone with virtual types and pair exclusions."""
+        if self.spin_model is None:
+            raise NotImplementedError(
+                f"Spin model is not supported in the {self.backend_name} backend."
+            )
+        spin = Spin(
+            use_spin=normalize_spin_use_spin(
+                data["spin"]["use_spin"], data["type_map"]
+            ),
+            virtual_scale=data["spin"]["virtual_scale"],
+        )
+        data = copy.deepcopy(data)
+        data["type_map"] += [item + "_spin" for item in data["type_map"]]
+        pairs = spin.get_pair_exclude_types(
+            exclude_types=data.get("pair_exclude_types")
+        )
+        data["pair_exclude_types"] = pairs
+        data["descriptor"]["exclude_types"] = pairs
+        data["atom_exclude_types"] = spin.get_atom_exclude_types(
+            exclude_types=data.get("atom_exclude_types")
+        )
+        for descriptor in env_protection_descriptors(data["descriptor"]):
+            descriptor.setdefault("env_protection", 1e-6)
+        if data["descriptor"]["type"] == "se_e2_a":
+            data["descriptor"]["sel"] += data["descriptor"]["sel"]
+        backbone = self._standard_model(data)
+        return self.spin_model(backbone_model=backbone, spin=spin)

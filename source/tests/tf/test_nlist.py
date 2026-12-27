@@ -3,7 +3,7 @@ import unittest
 
 import numpy as np
 
-from deepmd.dpmodel.utils import (
+from deepmd.dpmodel.neighbor.region import (
     inter2phys,
 )
 from deepmd.env import (
