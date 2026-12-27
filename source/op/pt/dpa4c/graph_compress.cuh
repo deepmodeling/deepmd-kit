@@ -386,17 +386,24 @@ struct EdgeGeometry {
 /// direction, the length that the radial table and the envelope read, and the
 /// slope of that length.
 template <bool Bridged>
-__device__ __forceinline__ EdgeGeometry load_geometry(const Arguments& args,
-                                                      long edge,
-                                                      long source,
-                                                      int source_type,
-                                                      int center_type) {
+__device__ __forceinline__ EdgeGeometry
+load_geometry(const Arguments& args,
+              long edge,
+              long source,
+              int source_type,
+              int center_type,
+              float* displacement = nullptr) {
   EdgeGeometry geometry;
   geometry.source = source;
   geometry.source_type = source_type;
   const float x = args.edge_vec[edge * 3 + 0];
   const float y = args.edge_vec[edge * 3 + 1];
   const float z = args.edge_vec[edge * 3 + 2];
+  if (displacement != nullptr) {
+    displacement[0] = x;
+    displacement[1] = y;
+    displacement[2] = z;
+  }
   geometry.squared_distance = x * x + y * y + z * z;
   const float square = geometry.squared_distance + args.eps * args.eps;
   geometry.inverse_radius = rsqrtf(square);

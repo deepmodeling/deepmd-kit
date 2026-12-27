@@ -565,7 +565,12 @@ struct Profile {
 /// the cost of occupancy. Zero sets no budget and leaves the register count to
 /// the compiler. The comments below count one-warp blocks, which a
 /// multiprocessor holds as many of as its block limit allows.
-template <int Channels, int Lmax, bool HasModes, int SpinMode, bool Backward>
+template <int Channels,
+          int Lmax,
+          bool HasModes,
+          int SpinMode,
+          bool Backward,
+          int Split = 1>
 constexpr int edge_resident_blocks() {
 #if defined(__CUDA_ARCH__) && \
     (__CUDA_ARCH__ == 890 || (__CUDA_ARCH__ >= 1200 && __CUDA_ARCH__ < 1300))
@@ -587,6 +592,14 @@ constexpr int edge_resident_blocks() {
   // compiler's own count.
   if (SpinMode) {
     return Lmax == 2 && (!Backward || Channels >= 64) ? 24 : 0;
+  }
+  // On SM 120 the unsplit 32-channel degree-two backward scan
+  // targets 24 resident blocks per SM. This preserves the occupancy
+  // that row_split uses to select the number of warps per row.
+  // Split kernels retain their own register budgets.
+  if (__CUDA_ARCH__ == 1200 && Backward && Split == 1 && !HasModes &&
+      Lmax == 2 && Channels == 32) {
+    return 24;
   }
   return HasModes && Channels >= 64 ? 24 : 0;
 #elif defined(__CUDA_ARCH__) && \
