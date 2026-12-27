@@ -1637,18 +1637,20 @@ class FittingRuns {
                               transposed_.data_ptr<float>());
     }
     if (per_layer_nodes > 0) {
-      const int slots = fitting.plan.n_layer > 1 ? 2 : 1;
       scratch_ =
-          torch::empty({slots, per_layer_nodes, fitting.plan.width_max}, f32);
-      slot_[0] = scratch_[0].data_ptr<float>();
-      slot_[1] = slots > 1 ? scratch_[1].data_ptr<float>() : slot_[0];
+          torch::empty({per_layer_nodes,
+                        FittingScratch::width(fitting.plan, per_layer_nodes)},
+                       f32);
     }
     // The kept pre-activations of the run from node ``begin`` start at
     // ``begin * saved_width``, a 16-byte boundary, since every hidden width is
     // a multiple of four (check_weights of graph_fitting.cu).
     kept_ = deferred && per_layer_nodes > 0;
-    saved_ = torch::empty(
-        {(kept_ ? node_count : run) * fitting.plan.saved_width()}, f32);
+    const long size = kept_
+                          ? node_count * fitting.plan.saved_width()
+                          : fitting_saved_floats(fitting.plan, node_count, run,
+                                                 full_route_, tail_route_);
+    saved_ = torch::empty({size}, f32);
   }
 
   // The outputs ``output`` of the ``count`` nodes of the run from node
@@ -1694,7 +1696,7 @@ class FittingRuns {
     fitting_forward_range(stream, fitting.plan, x, width, node_type, fitting.ws,
                           fitting.bs, fitting.resnets, fitting.w_head,
                           fitting.b_head, fitting.bias_atom_e, fitting.act,
-                          count, saved(begin), slot_, output);
+                          count, saved(begin), scratch(begin, count), output);
   }
 
   // The cotangent ``d_x`` of a run of the per-layer kernels from ``seed``,
@@ -1710,10 +1712,10 @@ class FittingRuns {
       return;
     }
     const FittingNetwork& fitting = fitting_;
+    const auto work = scratch(begin, count);
     fitting_backward_range(stream, fitting.plan, seed, saved(begin), fitting.ws,
                            fitting.bs, fitting.resnets, fitting.w_head,
-                           fitting.act, count, slot_[0],
-                           fitting.plan.n_layer > 1 ? slot_[1] : nullptr, d_x);
+                           fitting.act, count, work.slot[0], work.slot[1], d_x);
   }
 
  private:
@@ -1722,8 +1724,12 @@ class FittingRuns {
   }
 
   float* saved(long begin) const {
-    return saved_.data_ptr<float>() +
-           (kept_ ? begin * fitting_.plan.saved_width() : 0);
+    float* data = saved_.data_ptr<float>();
+    return kept_ ? data + begin * fitting_.plan.saved_width() : data;
+  }
+
+  FittingScratch scratch(long begin, long count) const {
+    return {fitting_.plan, count, saved(begin), scratch_};
   }
 
   const FittingNetwork& fitting_;
@@ -1734,7 +1740,6 @@ class FittingRuns {
   torch::Tensor transposed_;
   torch::Tensor scratch_;
   torch::Tensor saved_;
-  float* slot_[2] = {nullptr, nullptr};
 };
 
 // The state of a fused energy-force evaluation that its epilogue reads.

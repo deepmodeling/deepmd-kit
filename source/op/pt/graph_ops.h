@@ -122,11 +122,25 @@ torch::Tensor graph_fitting_backward(torch::Tensor d_e,
                                      torch::Tensor w_head,
                                      int64_t act);
 
+// Workspace for a per-layer forward and its consuming backward. Select
+// the layout once for the largest per-layer run sharing the allocation.
+// A separate backward that must preserve saved state uses its own slots.
+struct FittingScratch {
+  static long width(const FittingLayerPlan& plan, long nodes);
+  FittingScratch(const FittingLayerPlan& plan,
+                 long nodes,
+                 float* saved,
+                 const torch::Tensor& buffer);
+  float* slot[2];
+  float* head;
+  int first;
+};
+
 // Evaluate the fitting network over one contiguous run of nodes. Every
 // full-width pointer is already indexed from the run's first node, so the same
 // code serves the whole node axis and a single tile of it. ``saved`` and
-// ``activation`` are sized for the run rather than for the system. The
-// kernels address the hidden rows of ``saved``, ``activation`` and, in the
+// ``scratch`` are sized for the run rather than for the system. The
+// kernels address the hidden rows of ``saved``, ``scratch`` and, in the
 // backward, ``dh`` and ``dh_next`` in aligned float4 quads, so these buffers
 // are 16-byte aligned, as every torch allocation is; ``x`` and ``d_x`` may lie
 // at any float boundary. The weights, biases and head weight are contiguous
@@ -145,7 +159,7 @@ void fitting_forward_range(cudaStream_t stream,
                            int64_t act,
                            long run_nodes,
                            float* saved,
-                           float* const activation[2],
+                           const FittingScratch& scratch,
                            double* e);
 
 // Propagate the head cotangent of one run of nodes back to the input.
@@ -205,6 +219,15 @@ int64_t fitting_route(const FittingLayerPlan& plan,
                       long run_nodes,
                       const std::vector<int64_t>& table);
 
+// Floats of saved workspace shared by the runs of a fitting network on
+// ``nodes`` nodes, in runs of ``run`` nodes and a possible shorter tail.
+// The routes are those of fitting_route, or the fused dispatch rules.
+long fitting_saved_floats(const FittingLayerPlan& plan,
+                          long nodes,
+                          long run,
+                          int64_t full_route = kFittingRules,
+                          int64_t tail_route = kFittingRules);
+
 // Floats of the transposed weights the fused fitting kernel streams in its
 // backward, and their layout from the weights: one (width, din rounded up to
 // four) row-major sheet per layer, zero past din. Both serve a network for
@@ -219,10 +242,10 @@ void fitting_fused_transpose(cudaStream_t stream,
 // Energy and input cotangent of one run of nodes in a single launch: the
 // forward, the head and the backward from the energy cotangent ``d_e``. The
 // results are bitwise those of fitting_forward_range followed by
-// fitting_backward_range. ``saved`` holds n_layer sheets of (run_nodes,
-// width): the pre-activations of every layer but the last, then the sheet
-// through which the CTAs of a cluster exchange their column slices; like
-// ``wt``, it is 16-byte aligned. ``wt`` holds the sheets that
+// fitting_backward_range. ``saved`` holds fitting_saved_floats floats for
+// the pre-activations of every layer but the last and, for a cluster, the
+// sheet through which its CTAs exchange their column slices. Like ``wt``,
+// it is 16-byte aligned when nonempty. ``wt`` holds the sheets that
 // fitting_fused_transpose writes for the same weights, and
 // fitting_fused_serves holds for the network and for a run of ``run_nodes``
 // or more, or ``route`` is a fused route that fitting_route returned for a run
