@@ -345,6 +345,9 @@ def calc_model_devi(
         )[3]
         devi_e = calc_model_devi_e(energies, real_data["energy"])
     has_real = real_atoms.any(axis=1)
+    # a relative level of 0 gives 0 / 0 for the zero forces and virials of padding
+    devi_v = np.where(has_real, devi_v, 0.0)
+    devi_f = np.where(real_atoms, devi_f, 0.0)
     max_devi_f = np.max(devi_f, axis=-1, where=real_atoms, initial=-np.inf)
     min_devi_f = np.min(devi_f, axis=-1, where=real_atoms, initial=np.inf)
     devi += [

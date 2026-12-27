@@ -3,6 +3,9 @@
 
 import tempfile
 import unittest
+from itertools import (
+    product,
+)
 from pathlib import (
     Path,
 )
@@ -52,6 +55,9 @@ class TestModelDeviVirtualAtoms(unittest.TestCase):
             [4.5, 0.0, np.sqrt(3 * 4.5**2) / 3, 5.0, 4.0, 4.5, 4.5],
             [0.0] * 7,
         ]
+        # Relative to the mean model or the labels, k=2, each real atom deviates by 0.5
+        expected_relative = np.array(expected)
+        expected_relative[:2, 3:6] = 0.5
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "system"
             set_dir = root / "set.000"
@@ -64,9 +70,9 @@ class TestModelDeviVirtualAtoms(unittest.TestCase):
             np.save(set_dir / "energy.npy", 2 * total)
             np.save(set_dir / "force.npy", 2 * coord.reshape(3, -1))
             np.save(set_dir / "virial.npy", np.outer(2 * total, np.eye(3)))
-            for real_error in (False, True):
+            for real_error, relative in product((False, True), (None, 0.0)):
                 with (
-                    self.subTest(real_error=real_error),
+                    self.subTest(real_error=real_error, relative=relative),
                     mock.patch("deepmd.infer.model_devi.DeepPot", LinearModel),
                 ):
                     devi = make_model_devi(
@@ -76,7 +82,12 @@ class TestModelDeviVirtualAtoms(unittest.TestCase):
                         frequency=1,
                         real_error=real_error,
                         atomic=True,
+                        relative=relative,
                     )[0]
-                    np.testing.assert_allclose(devi[:, 1:8], expected)
                     # --atomic keeps one column per atom, also for padding
-                    np.testing.assert_allclose(devi[:, 8:], x)
+                    if relative is None:
+                        np.testing.assert_allclose(devi[:, 1:8], expected)
+                        np.testing.assert_allclose(devi[:, 8:], x)
+                    else:
+                        np.testing.assert_allclose(devi[:, 1:8], expected_relative)
+                        np.testing.assert_allclose(devi[:, 8:], 0.5 * (types >= 0))
