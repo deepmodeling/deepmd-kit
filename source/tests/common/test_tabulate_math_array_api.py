@@ -162,3 +162,88 @@ class TestTabulateMathArrayAPI(unittest.TestCase):
             )
             np.testing.assert_allclose(to_numpy_array(dy1_strict), dy1, atol=1e-12)
             np.testing.assert_allclose(to_numpy_array(dy2_strict), dy2_1, atol=1e-12)
+
+    def test_shared_derivative_helper_matches_split_and_avoids_duplicate_matmuls(
+        self,
+    ) -> None:
+        from unittest.mock import (
+            patch,
+        )
+
+        from deepmd.dpmodel.descriptor.se_e2_a import (
+            DescrptSeA,
+        )
+
+        rng = np.random.default_rng(7)
+        length = 5
+        size = 4
+        for width in (size, 2 * size, 3 * size):
+            w = rng.normal(size=(size, width))
+            dy_in = rng.normal(size=(length, size))
+            dy2_in = rng.normal(size=(length, size))
+            ybar = rng.normal(size=(length, width))
+            act = np.tanh(ybar)
+            for idt in (None, rng.uniform(0.05, 0.25, size=(1, width))):
+                with self.subTest(width=width, has_idt=(idt is not None)):
+                    dy_ref = tm.unaggregated_dy_dx(act, w, dy_in, ybar, 1, idt=idt)
+                    dy2_ref = tm.unaggregated_dy2_dx(
+                        act, w, dy_in, dy2_in, ybar, 1, idt=idt
+                    )
+                    dy_shared, dy2_shared = tm._unaggregated_dy_and_dy2_dx(
+                        act, w, dy_in, dy2_in, ybar, 1, idt=idt
+                    )
+                    np.testing.assert_allclose(dy_shared, dy_ref, atol=1e-14)
+                    np.testing.assert_allclose(dy2_shared, dy2_ref, atol=1e-14)
+
+                    if INSTALLED_ARRAY_API_STRICT and sys.version_info >= (3, 9):
+                        idt_strict = (
+                            None if idt is None else to_array_api_strict_array(idt)
+                        )
+                        dy_s, dy2_s = tm._unaggregated_dy_and_dy2_dx(
+                            to_array_api_strict_array(act),
+                            to_array_api_strict_array(w),
+                            to_array_api_strict_array(dy_in),
+                            to_array_api_strict_array(dy2_in),
+                            to_array_api_strict_array(ybar),
+                            1,
+                            idt=idt_strict,
+                        )
+                        np.testing.assert_allclose(
+                            to_numpy_array(dy_s), dy_ref, atol=1e-14
+                        )
+                        np.testing.assert_allclose(
+                            to_numpy_array(dy2_s), dy2_ref, atol=1e-14
+                        )
+
+        # For [25, 50, 100], sharing dy @ W across first and second derivatives
+        # performs 7 matmuls total (1 in layer 0 + 3 each in layers 1 and 2)
+        # instead of 9.
+        descrpt = DescrptSeA(
+            rcut=4.0,
+            rcut_smth=3.5,
+            sel=[1, 1],
+            neuron=[25, 50, 100],
+            axis_neuron=4,
+            resnet_dt=True,
+            precision="float64",
+            seed=1234,
+        )
+        tab = tm.DPTabulate(
+            descrpt,
+            [25, 50, 100],
+            type_one_side=True,
+            exclude_types=[],
+            activation_fn="tanh",
+        )
+        xx = np.linspace(0.1, 1.0, 6, dtype=np.float64)
+        orig_matmul = np.matmul
+        matmul_calls = 0
+
+        def counting_matmul(*args: object, **kwargs: object) -> object:
+            nonlocal matmul_calls
+            matmul_calls += 1
+            return orig_matmul(*args, **kwargs)
+
+        with patch.object(np, "matmul", side_effect=counting_matmul):
+            tab._make_data(xx, 0)
+        self.assertEqual(matmul_calls, 7)

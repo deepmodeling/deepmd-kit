@@ -265,6 +265,55 @@ def unaggregated_dy2_dx(
     return dz_drou
 
 
+def _unaggregated_dy_and_dy2_dx(
+    z: Any,
+    w: Any,
+    dy_dx: Any,
+    dy2_dx: Any,
+    ybar: Any,
+    functype: int,
+    idt: Any | None = None,
+) -> tuple[Any, Any]:
+    """Compute first and second derivatives together for subsequent layers.
+
+    Shares the activation derivative ``grad(ybar, z, functype)`` and the
+    ``matmul(dy_dx, w)`` product across both outputs while applying optional
+    ``idt`` scaling before the residual skip addition.
+    """
+    xp = (
+        array_api_compat.array_namespace(z, w, dy_dx, dy2_dx, ybar)
+        if idt is None
+        else array_api_compat.array_namespace(z, w, dy_dx, dy2_dx, ybar, idt)
+    )
+    length, width = z.shape
+    size = w.shape[0]
+
+    grad_ybar_z = grad(ybar, z, functype)
+    gg = grad_grad(ybar, z, functype)
+
+    dy_dx = xp.reshape(xp.reshape(dy_dx, (-1,))[: length * size], (length, size))
+    dy2_dx = xp.reshape(xp.reshape(dy2_dx, (-1,))[: length * size], (length, size))
+
+    dy_w = xp.matmul(dy_dx, w)
+    dy2_w = xp.matmul(dy2_dx, w)
+
+    dz_drou = grad_ybar_z * dy_w
+    d2z_drou = grad_ybar_z * dy2_w + gg * dy_w * dy_w
+    if idt is not None:
+        idt_row = xp.reshape(idt, (1, width))
+        dz_drou = dz_drou * idt_row
+        d2z_drou = d2z_drou * idt_row
+
+    if width == size:
+        dz_drou = dz_drou + dy_dx
+        d2z_drou = d2z_drou + dy2_dx
+    elif width == 2 * size:
+        dz_drou = dz_drou + xp.concat((dy_dx, dy_dx), axis=1)
+        d2z_drou = d2z_drou + xp.concat((dy2_dx, dy2_dx), axis=1)
+
+    return dz_drou, d2z_drou
+
+
 # ---- DPTabulate with Array API math ----
 
 
@@ -438,15 +487,7 @@ class DPTabulate(BaseTabulate):
                     zz = scaled_act + xp.concat([yy, yy], axis=1)
                 else:
                     zz = scaled_act
-                dz = unaggregated_dy_dx(
-                    act,
-                    matrix,
-                    dy,
-                    ybar,
-                    self.functype,
-                    idt=idt,
-                )
-                dy2 = unaggregated_dy2_dx(
+                dy, dy2 = _unaggregated_dy_and_dy2_dx(
                     act,
                     matrix,
                     dy,
@@ -455,7 +496,6 @@ class DPTabulate(BaseTabulate):
                     self.functype,
                     idt=idt,
                 )
-                dy = dz
                 yy = zz
 
         vv = to_numpy_array(yy).astype(self.data_type)

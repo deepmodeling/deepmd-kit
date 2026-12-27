@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import copy
 import unittest
 from typing import (
     Any,
@@ -8,16 +7,9 @@ from typing import (
 import numpy as np
 import torch
 
-from deepmd.dpmodel.descriptor.dpa1 import DescrptDPA1 as DescrptDPA1DP
-from deepmd.dpmodel.descriptor.dpa2 import DescrptDPA2 as DescrptDPA2DP
 from deepmd.dpmodel.descriptor.dpa2 import (
     RepformerArgs,
     RepinitArgs,
-)
-from deepmd.dpmodel.descriptor.se_t_tebd import DescrptSeTTebd as DescrptSeTTebdDP
-from deepmd.dpmodel.utils.nlist import build_neighbor_list as build_neighbor_list_dp
-from deepmd.dpmodel.utils.nlist import (
-    extend_coord_with_ghosts as extend_coord_with_ghosts_dp,
 )
 from deepmd.pt.cxx_op import (
     ENABLE_CUSTOMIZED_OP,
@@ -28,6 +20,12 @@ from deepmd.pt.model.descriptor.dpa1 import (
 from deepmd.pt.model.descriptor.dpa2 import (
     DescrptDPA2,
 )
+from deepmd.pt.model.descriptor.se_a import (
+    DescrptSeA,
+)
+from deepmd.pt.model.descriptor.se_r import (
+    DescrptSeR,
+)
 from deepmd.pt.model.descriptor.se_t_tebd import (
     DescrptSeTTebd,
 )
@@ -37,6 +35,10 @@ from deepmd.pt.utils.nlist import (
     extend_coord_with_ghosts as extend_coord_with_ghosts_pt,
 )
 
+from ...common.dpmodel.test_model_compression import (
+    eval_one_sided_tabulated_embedding,
+)
+
 
 def _eval_pt_descriptor(
     pt_obj: Any,
@@ -44,34 +46,15 @@ def _eval_pt_descriptor(
     coords: np.ndarray,
     atype: np.ndarray,
     box: np.ndarray,
-) -> torch.Tensor:
-    ext_coords, ext_atype, mapping = extend_coord_with_ghosts_pt(
-        torch.from_numpy(coords).to(PT_DEVICE).reshape(1, -1, 3),
-        torch.from_numpy(atype).to(PT_DEVICE).reshape(1, -1),
-        torch.from_numpy(box).to(PT_DEVICE).reshape(1, 3, 3),
-        pt_obj.get_rcut(),
-    )
-    nlist = build_neighbor_list_pt(
-        ext_coords,
-        ext_atype,
-        int(natoms[0]),
-        pt_obj.get_rcut(),
-        pt_obj.get_sel(),
-        distinguish_types=(not pt_obj.mixed_types()),
-    )
-    result, _, _, _, _ = pt_obj(ext_coords, ext_atype, nlist, mapping=mapping)
-    return result
-
-
-def _eval_pt_descriptor_with_grad(
-    pt_obj: Any,
-    natoms: np.ndarray,
-    coords: np.ndarray,
-    atype: np.ndarray,
-    box: np.ndarray,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    *,
+    with_grad: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Evaluate a PT descriptor once, optionally returning coordinate gradients."""
     coord = (
-        torch.from_numpy(coords).to(PT_DEVICE).reshape(1, -1, 3).requires_grad_(True)
+        torch.from_numpy(coords)
+        .to(PT_DEVICE)
+        .reshape(1, -1, 3)
+        .requires_grad_(with_grad)
     )
     ext_coords, ext_atype, mapping = extend_coord_with_ghosts_pt(
         coord,
@@ -88,31 +71,10 @@ def _eval_pt_descriptor_with_grad(
         distinguish_types=(not pt_obj.mixed_types()),
     )
     result = pt_obj(ext_coords, ext_atype, nlist, mapping=mapping)[0]
+    if not with_grad:
+        return result, None
     (grad,) = torch.autograd.grad(result.sum(), coord)
     return result, grad
-
-
-def _eval_dp_descriptor(
-    dp_obj: Any,
-    coords: np.ndarray,
-    atype: np.ndarray,
-    box: np.ndarray,
-) -> np.ndarray:
-    ext_coords, ext_atype, mapping = extend_coord_with_ghosts_dp(
-        coords.reshape(1, -1, 3),
-        atype.reshape(1, -1),
-        box.reshape(1, 9),
-        dp_obj.get_rcut(),
-    )
-    nlist = build_neighbor_list_dp(
-        ext_coords,
-        ext_atype,
-        coords.size // 3,
-        dp_obj.get_rcut(),
-        dp_obj.get_sel(),
-        distinguish_types=(not dp_obj.mixed_types()),
-    )
-    return dp_obj.call(ext_coords, ext_atype, nlist, mapping=mapping)[0]
 
 
 class TestPTCompressedDescriptorResnetDt(unittest.TestCase):
@@ -150,49 +112,128 @@ class TestPTCompressedDescriptorResnetDt(unittest.TestCase):
         )
         self.natoms = np.array([6, 6, 2, 4], dtype=np.int32)
 
-    def _assert_compressed_parity(self, pt_descrpt: Any, dp_cls: Any) -> None:
-        dense_out = _eval_pt_descriptor(
-            pt_descrpt,
-            self.natoms,
-            self.coords,
-            self.atype,
-            self.box,
-        )
+    def _assert_compressed_parity(
+        self,
+        pt_descrpt: Any,
+        compress_block: Any,
+        *,
+        two_sided: bool = False,
+        precision: str = "float64",
+    ) -> None:
+        val_atol = 1e-10 if precision == "float64" else 1e-4
+        grad_atol = 1e-9 if precision == "float64" else 1e-4
+
         if ENABLE_CUSTOMIZED_OP:
-            dense_val, dense_grad = _eval_pt_descriptor_with_grad(
+            dense_val, dense_grad = _eval_pt_descriptor(
                 pt_descrpt,
                 self.natoms,
                 self.coords,
                 self.atype,
                 self.box,
+                with_grad=True,
             )
 
         pt_descrpt.enable_compression(0.5, 5, 0.001, 0.01, -1)
-        serialized = copy.deepcopy(pt_descrpt.serialize())
-        dp_compressed = dp_cls.deserialize(serialized)
-        dp_out = _eval_dp_descriptor(
-            dp_compressed,
-            self.coords,
-            self.atype,
-            self.box,
-        )
-        np.testing.assert_allclose(
-            dp_out,
-            dense_out.detach().cpu().numpy(),
-            rtol=0.0,
-            atol=1e-10,
-        )
+
+        # Verify the stored spline tables directly against the live embedding
+        # networks so the test remains non-vacuous even without custom C++ ops.
+        self.assertGreater(len(compress_block.compress_data), 0)
+        for net, table_t, info_t in zip(
+            compress_block.filter_layers.networks,
+            compress_block.compress_data,
+            compress_block.compress_info,
+            strict=True,
+        ):
+            table = table_t.detach().cpu().numpy()
+            info = info_t.detach().cpu().numpy()
+            if table.size == 0:
+                continue
+            lower, upper, tmax, stride0, stride1 = (float(info[k]) for k in range(5))
+            if two_sided:
+                # Evaluate interior fine-grid midpoints via quintic Horner so
+                # value, first-derivative, and second-derivative coefficients
+                # (c0..c5) are all exercised even without custom C++ ops.
+                n_neg_coarse = round((lower + tmax) / stride1)
+                sample_rows = np.array(
+                    [n_neg_coarse + 5, n_neg_coarse + 15, n_neg_coarse + 25],
+                    dtype=np.int64,
+                )
+                dx = 0.5 * stride0
+                xx = lower + (sample_rows - n_neg_coarse) * stride0 + dx
+                coeff = table.reshape(table.shape[0], -1, 6)[sample_rows]
+                tab_val = coeff[:, :, 0] + dx * (
+                    coeff[:, :, 1]
+                    + dx
+                    * (
+                        coeff[:, :, 2]
+                        + dx
+                        * (coeff[:, :, 3] + dx * (coeff[:, :, 4] + dx * coeff[:, :, 5]))
+                    )
+                )
+            else:
+                xx = np.linspace(
+                    lower + 0.1 * (upper - lower),
+                    upper - 0.1 * (upper - lower),
+                    7,
+                    dtype=table.dtype,
+                )
+                tab_val = eval_one_sided_tabulated_embedding(table, info, xx)
+            with torch.no_grad():
+                xx_t = torch.as_tensor(
+                    xx[:, None],
+                    dtype=table_t.dtype,
+                    device=table_t.device,
+                )
+                net_val = net(xx_t).detach().cpu().numpy()
+            np.testing.assert_allclose(tab_val, net_val, rtol=0.0, atol=val_atol)
 
         if ENABLE_CUSTOMIZED_OP:
-            comp_val, comp_grad = _eval_pt_descriptor_with_grad(
+            comp_val, comp_grad = _eval_pt_descriptor(
                 pt_descrpt,
                 self.natoms,
                 self.coords,
                 self.atype,
                 self.box,
+                with_grad=True,
             )
-            torch.testing.assert_close(comp_val, dense_val, rtol=1e-10, atol=1e-10)
-            torch.testing.assert_close(comp_grad, dense_grad, rtol=1e-9, atol=1e-9)
+            assert dense_grad is not None and comp_grad is not None
+            torch.testing.assert_close(
+                comp_val, dense_val, rtol=val_atol, atol=val_atol
+            )
+            torch.testing.assert_close(
+                comp_grad, dense_grad, rtol=grad_atol, atol=grad_atol
+            )
+
+    def test_se_e2_a_resnet_dt_compression(self) -> None:
+        for precision in ("float64", "float32"):
+            with self.subTest(precision=precision):
+                descrpt = DescrptSeA(
+                    rcut=self.rcut,
+                    rcut_smth=self.rcut_smth,
+                    sel=[10, 10],
+                    neuron=[4, 4, 8],
+                    axis_neuron=2,
+                    resnet_dt=True,
+                    precision=precision,
+                    seed=21,
+                )
+                self._assert_compressed_parity(
+                    descrpt, descrpt.sea, precision=precision
+                )
+                self.assertTrue(descrpt.compress)
+
+    def test_se_r_resnet_dt_compression(self) -> None:
+        descrpt = DescrptSeR(
+            rcut=self.rcut,
+            rcut_smth=self.rcut_smth,
+            sel=[10, 10],
+            neuron=[4, 4, 8],
+            resnet_dt=True,
+            precision="float64",
+            seed=21,
+        )
+        self._assert_compressed_parity(descrpt, descrpt)
+        self.assertTrue(descrpt.compress)
 
     def test_dpa1_resnet_dt_compression(self) -> None:
         descrpt = DescrptDPA1(
@@ -210,9 +251,8 @@ class TestPTCompressedDescriptorResnetDt(unittest.TestCase):
             precision="float64",
             seed=21,
         )
-        self._assert_compressed_parity(descrpt, DescrptDPA1DP)
+        self._assert_compressed_parity(descrpt, descrpt.se_atten)
         self.assertTrue(descrpt.se_atten.geo_compress)
-        self.assertGreater(len(descrpt.se_atten.compress_data), 0)
 
     def test_dpa2_resnet_dt_compression(self) -> None:
         repinit = RepinitArgs(
@@ -241,9 +281,8 @@ class TestPTCompressedDescriptorResnetDt(unittest.TestCase):
             precision="float64",
             seed=21,
         )
-        self._assert_compressed_parity(descrpt, DescrptDPA2DP)
+        self._assert_compressed_parity(descrpt, descrpt.repinit)
         self.assertTrue(descrpt.compress)
-        self.assertGreater(len(descrpt.repinit.compress_data), 0)
 
     def test_se_t_tebd_resnet_dt_compression(self) -> None:
         descrpt = DescrptSeTTebd(
@@ -258,7 +297,7 @@ class TestPTCompressedDescriptorResnetDt(unittest.TestCase):
             precision="float64",
             seed=21,
         )
-        self._assert_compressed_parity(descrpt, DescrptSeTTebdDP)
+        self._assert_compressed_parity(descrpt, descrpt.se_ttebd, two_sided=True)
         self.assertTrue(descrpt.se_ttebd.compress)
 
 
