@@ -163,6 +163,11 @@ class TestGraphFittingBatchInvariant(unittest.TestCase):
         )
         return energy, gradient
 
+    def _requested_bytes(self):
+        return torch.cuda.memory_stats(self.device).get(
+            "requested_bytes.all.allocated", 0
+        )
+
     def test_single_cta_workspace(self):
         """A throughput run saves only the layers below the head."""
         sms = torch.cuda.get_device_properties(self.device).multi_processor_count
@@ -173,12 +178,7 @@ class TestGraphFittingBatchInvariant(unittest.TestCase):
         if not self._uses_fused_route(tile):
             self._skip_without_fused_route()
 
-        def requested():
-            return torch.cuda.memory_stats(self.device).get(
-                "requested_bytes.all.allocated", 0
-            )
-
-        if not requested():
+        if not self._requested_bytes():
             self.skipTest("the CUDA allocator does not report requested bytes")
         # A short tail can still require an exchange sheet when the full
         # tile needs none. It must fit, without reserving a full extra sheet.
@@ -205,7 +205,7 @@ class TestGraphFittingBatchInvariant(unittest.TestCase):
                     seed, saved, weights, biases, resnets, self.head, 1
                 )
                 actual = x.clone()
-                before = requested()
+                before = self._requested_bytes()
                 energy = torch.ops.deepmd.graph_fitting_energy_gradient(
                     actual,
                     types,
@@ -219,7 +219,7 @@ class TestGraphFittingBatchInvariant(unittest.TestCase):
                     seed,
                     tile if tail else 0,
                 )
-                allocated = requested() - before
+                allocated = self._requested_bytes() - before
                 # These weights need no padding in the transpose. Count the
                 # result, transposed weights and pre-activations, excluding
                 # allocator rounding and any cached blocks.
@@ -232,49 +232,66 @@ class TestGraphFittingBatchInvariant(unittest.TestCase):
 
     def test_per_layer_workspace(self):
         """The final pre-activation can hold the second temporary slot."""
-        # For 192 columns the large tile takes over above 48 nodes per SM.
+        # A width of 188 has no fused shape and needs a partial head group.
+        # Three 64-column tiles take the large layout above 48 nodes per SM.
+        width = self.head.numel() - 4
+        head = self.head[:width]
+        ws = [w[:width, :width].contiguous() for w in self.weights]
+        bs = [b[:width] for b in self.biases]
         sms = torch.cuda.get_device_properties(self.device).multi_processor_count
-        rep = (48 * sms) // len(self.x) + 1
-        x = self.x.repeat(rep, 1)
-        types = self.types.repeat(rep)
+        tile = 48 * sms + 1
+        nodes = tile + 17
+        rep = (nodes - 1) // len(self.x) + 1
+        x = self.x.repeat(rep, 1)[:nodes]
+        types = self.types.repeat(rep)[:nodes]
         ops = torch.ops.deepmd
         for layers in (1, 2, 3, 4):
             with self.subTest(layers=layers):
-                weights = (self.weights + self.weights[-1:])[:layers]
-                biases = (self.biases + self.biases[-1:])[:layers]
+                weights = (ws + ws[-1:])[:layers]
+                biases = (bs + bs[-1:])[:layers]
+                self.assertEqual(
+                    ops.graph_fitting_route_rule(weights, tile), _PER_LAYER_ROUTE
+                )
                 args = (
                     types,
                     weights,
                     biases,
                     [1] * layers,
-                    self.head,
+                    head,
                     self.head_bias,
                     self.atomic_bias,
                     1,
                 )
-                key = "requested_bytes.all.allocated"
-                before = torch.cuda.memory_stats(self.device).get(key, 0)
+                # One partial dot per 32 columns plus at most one full-width
+                # activation. A separate backward must not modify saved.
+                scratch = (width + 31) // 32 + (width if layers > 1 else 0)
+                before = self._requested_bytes()
                 energy, saved = ops.graph_fitting(x, *args)
                 if before:
-                    requested = torch.cuda.memory_stats(self.device)[key] - before
-                    # One partial dot per 32 columns plus at most one
-                    # full-width activation per row.
-                    width = self.head.numel()
-                    scratch = width // 32 + (width if layers > 1 else 0)
                     self.assertLessEqual(
-                        requested,
+                        self._requested_bytes() - before,
                         energy.nbytes
                         + saved.nbytes
-                        + len(x) * scratch * saved.element_size(),
+                        + nodes * scratch * saved.element_size(),
                     )
                 seed = torch.ones_like(energy)
                 original = saved.clone()
                 expected = ops.graph_fitting_backward(
-                    seed, saved, weights, biases, [1] * layers, self.head, 1
+                    seed, saved, weights, biases, [1] * layers, head, 1
                 )
                 torch.testing.assert_close(saved, original, atol=0, rtol=0)
+
+                # This backward can reuse the final pre-activation after it
+                # has been read. The shorter tail shares the same allocation.
                 gradient = x.clone()
-                actual = ops.graph_fitting_energy_gradient(gradient, *args, seed, 119)
+                before = self._requested_bytes()
+                actual = ops.graph_fitting_energy_gradient(gradient, *args, seed, tile)
+                if before:
+                    self.assertLessEqual(
+                        self._requested_bytes() - before,
+                        actual.nbytes
+                        + tile * (layers * width + scratch) * saved.element_size(),
+                    )
                 torch.testing.assert_close(actual, energy, atol=0, rtol=0)
                 torch.testing.assert_close(gradient, expected, atol=0, rtol=0)
 
