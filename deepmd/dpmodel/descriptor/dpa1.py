@@ -1053,10 +1053,6 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
             raise ValueError("Compression is already enabled.")
         if self.se_atten.tebd_input_mode != "strip":
             raise RuntimeError("Type embedding compression only works in strip mode")
-        if self.se_atten.resnet_dt:
-            raise RuntimeError(
-                "Model compression error: descriptor resnet_dt must be false!"
-            )
         for tt in self.se_atten.exclude_types:
             if (tt[0] not in range(self.se_atten.ntypes)) or (
                 tt[1] not in range(self.se_atten.ntypes)

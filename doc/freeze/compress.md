@@ -157,6 +157,10 @@ Model compression, with little loss of accuracy, can greatly speed up MD inferen
 
 The model compression interface requires the version of DeePMD-kit used in the original model generation should be `2.0.0-alpha.0` or above. If one has a frozen 1.2 or 1.3 model, one can upgrade it through the `dp convert-from` interface. (eg: `dp convert-from 1.2/1.3 -i old_frozen_model.pb -o new_frozen_model.pb`)
 
+> [!WARNING]
+> **Recompressing `resnet_dt=True` descriptor models (`dpmodel`, TensorFlow 2, PyTorch-TorchScript, PyTorch-Exportable, JAX)**:
+> For affected descriptors with `resnet_dt=True` (such as `se_e2_a`, `se_r`, `se_e3`, and `se_e3_tebd`) compressed with an earlier version of DeePMD-kit, rerun the matching backend's compression command above on the original uncompressed model. Compressed spline tables are baked into the saved artifact at compression time, so upgrading DeePMD-kit and reloading an old compressed file leaves the error in place.
+
 **Acceptable descriptor type**
 
 Not any descriptor supports model compression.
