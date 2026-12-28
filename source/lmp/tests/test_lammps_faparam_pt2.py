@@ -100,9 +100,10 @@ def test_ttm_periodic_cell(
     assert lmp.numpy.extract_atom("x")[: len(coord), 0].min() == pytest.approx(-0.05)
 
     # The last cell has temperature one. Atoms outside the fix group receive zero.
+    # Keep fix ttm alive: it adds forces but no potential energy, and some
+    # LAMMPS versions leave its atom callbacks registered after unfix.
     lmp.commands_list(
         [
-            "unfix grid",
             "compute tagged moving property/atom type",
             f"{pair} aparam_from_compute tagged",
             "pair_coeff * *",
