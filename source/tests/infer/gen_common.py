@@ -5,7 +5,6 @@ import glob
 import json
 import os
 import shutil
-import sys
 import zipfile
 
 
@@ -111,20 +110,17 @@ def ensure_inductor_compiler():
     os.environ.pop("LD_PRELOAD", None)
 
 
-def load_custom_ops():
-    """Load custom op library if not already registered.
-
-    Normally ``import deepmd.pt`` loads the library from SHARED_LIB_DIR
-    (via ``cxx_op.py``).  This function is a fallback for running gen
-    scripts in environments where the .so hasn't been installed there
-    (e.g. standalone development).  It searches build directories for
-    ``libdeepmd_op_pt.so`` and loads the first one found.
-
-    Must be called AFTER importing deepmd.pt to avoid double-registration.
-    """
+def load_custom_ops() -> None:
+    """Use the Python runtime's operators before considering a standalone build."""
     import torch
 
-    if hasattr(torch.ops, "deepmd") and hasattr(torch.ops.deepmd, "border_op"):
+    from deepmd.pt_expt.runtime.cxx_op import (
+        ENABLE_CUSTOMIZED_OP,
+    )
+
+    # Standalone builds register enable_mpi even without MPI support.
+    # The Python descriptors can provide a placeholder for border_op.
+    if ENABLE_CUSTOMIZED_OP or hasattr(torch.ops.deepmd, "enable_mpi"):
         return
     # Search common build directory locations relative to this file
     search_base = os.path.realpath(os.path.dirname(__file__))
@@ -137,12 +133,8 @@ def load_custom_ops():
             search_base, "..", "..", "build*", "op", "pt", "libdeepmd_op_pt.so"
         )
     )
-    for lib in candidates:
-        try:
-            torch.ops.load_library(lib)
-        except Exception as e:
-            print(f"NOTE: custom op library not loaded ({e})", file=sys.stderr)  # noqa: T201
-        break
+    if candidates:
+        torch.ops.load_library(candidates[0])
 
 
 def print_cpp_values(label, ae, f, av):
