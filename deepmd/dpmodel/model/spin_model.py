@@ -286,6 +286,9 @@ class SpinModel(NativeOP):
             extended_atype, virtual_extended_atype, nloc
         )
         if mapping is not None:
+            # Each extended site has one owner. Bind both axes before slicing
+            # so the exported virtual sites share the atom types' symbolic sizes.
+            mapping = xp.reshape(mapping, extended_atype.shape)
             virtual_mapping = mapping + nloc
             mapping_updated = self.concat_switch_virtual(mapping, virtual_mapping, nloc)
         else:

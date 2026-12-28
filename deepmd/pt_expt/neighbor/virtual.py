@@ -15,16 +15,14 @@ def concat_switch_virtual(
     - [:, nloc + nloc: nloc + nall]: ghost real atoms.
     - [:, nloc + nall: nall + nall]: virtual atoms corresponding to ghost real atoms.
     """
-    nframes, nall = extended_tensor.shape[:2]
-    out_shape = list(extended_tensor.shape)
-    out_shape[1] *= 2
-    extended_tensor_updated = torch.zeros(
-        out_shape,
-        dtype=extended_tensor.dtype,
-        device=extended_tensor.device,
+    # The real sites define the output precision, even for higher-precision spin scales.
+    extended_tensor_virtual = extended_tensor_virtual.to(dtype=extended_tensor.dtype)
+    return torch.cat(
+        [
+            extended_tensor[:, :nloc],
+            extended_tensor_virtual[:, :nloc],
+            extended_tensor[:, nloc:],
+            extended_tensor_virtual[:, nloc:],
+        ],
+        dim=1,
     )
-    extended_tensor_updated[:, :nloc] = extended_tensor[:, :nloc]
-    extended_tensor_updated[:, nloc : nloc + nloc] = extended_tensor_virtual[:, :nloc]
-    extended_tensor_updated[:, nloc + nloc : nloc + nall] = extended_tensor[:, nloc:]
-    extended_tensor_updated[:, nloc + nall :] = extended_tensor_virtual[:, nloc:]
-    return extended_tensor_updated.view(out_shape)
