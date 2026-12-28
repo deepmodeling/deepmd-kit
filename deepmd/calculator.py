@@ -7,6 +7,9 @@ import weakref
 from contextlib import (
     ExitStack,
 )
+from copy import (
+    deepcopy,
+)
 from functools import (
     partial,
 )
@@ -215,6 +218,7 @@ class DP(Calculator):
     """
 
     name = "DP"
+    _model_info_keys = ("fparam", "aparam", "charge_spin")
     implemented_properties: ClassVar[list[str]] = [
         "energy",
         "free_energy",
@@ -306,6 +310,20 @@ class DP(Calculator):
         self._cached_types: np.ndarray | None = None
         self._cached_type_dict: dict[str, int] = {}
 
+    def check_state(self, atoms: "Atoms", tol: float = 1e-15) -> list[str]:
+        """Include DeePMD inputs that ASE does not track in its cache."""
+        changes = super().check_state(atoms, tol=tol)
+        if self.atoms is not None:
+            for key in self._model_info_keys:
+                if key in self.atoms.info or key in atoms.info:
+                    if not np.array_equal(
+                        self.atoms.info.get(key), atoms.info.get(key)
+                    ):
+                        changes.append(key)
+            if self.type_dict != self._cached_type_dict:
+                changes.append("type_dict")
+        return changes
+
     def calculate(
         self,
         atoms: Optional["Atoms"] = None,
@@ -326,6 +344,11 @@ class DP(Calculator):
         """
         if atoms is not None:
             self.atoms = atoms.copy()
+            # ASE copies the info dict shallowly. Retain the values used for
+            # inference even if a caller later edits an array in place.
+            for key in self._model_info_keys:
+                if key in atoms.info:
+                    self.atoms.info[key] = deepcopy(atoms.info[key])
 
         coord = self.atoms.get_positions().reshape([1, -1])
         if sum(self.atoms.get_pbc()) > 0:

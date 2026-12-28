@@ -105,3 +105,50 @@ def test_relax_magnetic_atoms(relax_positions: bool, fix_fe: bool) -> None:
         np.testing.assert_allclose(
             atoms.positions, 0 if relax_positions else initial_positions, atol=1e-6
         )
+
+
+@pytest.mark.parametrize("key", ["fparam", "aparam", "charge_spin"])
+def test_cached_model_inputs(key: str) -> None:
+    """Changing a model input at fixed positions invalidates all results."""
+
+    def evaluate(**kwargs):
+        value = kwargs[key]
+        energy = 0.0 if value is None else np.sum(value)
+        return np.array([[energy]]), np.full((1, 1, 3), energy), np.zeros((1, 9))
+
+    with patch("deepmd.calculator.DeepPot") as factory:
+        model = factory.return_value
+        model.has_spin = False
+        model.eval.side_effect = evaluate
+        atoms = Atoms("H", calculator=DP("unused-model", type_dict={"H": 0}))
+
+    assert atoms.get_potential_energy() == 0.0
+    atoms.info[key] = np.array([[1.0, 0.0]])
+    assert atoms.get_potential_energy() == 1.0
+    atoms.info[key][0, 1] = 2.0
+    np.testing.assert_array_equal(atoms.get_forces(), [[3.0, 3.0, 3.0]])
+    atoms.info["label"] = "unrelated metadata"
+    atoms.info[key] = atoms.info[key].copy()
+    assert atoms.get_potential_energy() == 3.0
+    assert model.eval.call_count == 3
+    atoms.info[key] = [[2.0, 2.0]]
+    assert atoms.get_potential_energy() == 4.0
+    del atoms.info[key]
+    assert atoms.get_potential_energy() == 0.0
+
+
+def test_cached_type_mapping() -> None:
+    with patch("deepmd.calculator.DeepPot") as factory:
+        model = factory.return_value
+        model.has_spin = False
+        model.eval.return_value = (
+            np.zeros((1, 1)),
+            np.zeros((1, 1, 3)),
+            np.zeros((1, 9)),
+        )
+        atoms = Atoms("H", calculator=DP("unused-model", type_dict={"H": 0}))
+
+    atoms.get_potential_energy()
+    atoms.calc.type_dict["H"] = 1
+    atoms.get_forces()
+    np.testing.assert_array_equal(model.eval.call_args.kwargs["atom_types"], [1])
