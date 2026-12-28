@@ -258,6 +258,7 @@ def calc_model_devi(
     relative: float | None = None,
     relative_v: float | None = None,
     charge_spin: np.ndarray | None = None,
+    spin: np.ndarray | None = None,
 ) -> np.ndarray:
     """Python interface to calculate model deviation.
 
@@ -296,6 +297,9 @@ def calc_model_devi(
     charge_spin : numpy.ndarray, optional
         One [charge, multiplicity] pair per frame, shape (n_frames, 2).
         Only models with charge and spin conditioning receive this input.
+    spin : numpy.ndarray, optional
+        Per-atom spin vectors, shape (n_frames, n_atoms, 3). Required by
+        spin models. Force deviations use the mechanical forces.
 
     Returns
     -------
@@ -322,6 +326,10 @@ def calc_model_devi(
         condition = {}
         if charge_spin is not None and _uses_charge_spin(dp):
             condition["charge_spin"] = charge_spin
+        if getattr(dp, "has_spin", False):
+            if spin is None:
+                raise ValueError("A spin model requires per-atom spin vectors.")
+            condition["spin"] = spin
         ret = dp.eval(
             coord,
             box,
@@ -422,6 +430,7 @@ def make_model_devi(
 
     first_dp = dp_models[0]
     conditioned = [dp for dp in dp_models if _uses_charge_spin(dp)]
+    needs_spin = any(getattr(dp, "has_spin", False) for dp in dp_models)
 
     for system in all_sys:
         # create data-system
@@ -452,6 +461,8 @@ def make_model_devi(
                 must=any(not dp.has_default_chg_spin() for dp in conditioned),
                 high_prec=False,
             )
+        if needs_spin:
+            dp_data.add("spin", 3, atomic=True, must=True, high_prec=False)
         if real_error:
             dp_data.add(
                 "energy",
@@ -517,6 +528,7 @@ def make_model_devi(
                 charge_spin=data["charge_spin"]
                 if data.get("find_charge_spin", 0.0)
                 else None,
+                spin=data.get("spin"),
                 real_data=real_data,
                 atomic=atomic,
                 relative=relative,

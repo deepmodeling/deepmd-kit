@@ -70,6 +70,10 @@ If a set omits this file, each conditioned model uses its own default.
 The file is required if any conditioned model has no default.
 The Python function `calc_model_devi` accepts the same array as the `charge_spin` keyword argument.
 
+For spin models, supply the three components of each atom's spin in `set.*/spin.npy` or pass the `spin` keyword to `calc_model_devi`.
+Per-atom spin vectors and the frame charge and multiplicity are independent inputs.
+The force columns report deviations of the mechanical forces. Magnetic force deviations are not included.
+
 ## Relative model deviation
 
 By default, the model deviation is output in absolute value. If the argument `--relative` is passed, then the relative model deviation of the force will be output, including values output by the argument `--atomic`. The relative model deviation of the force on atom $i$ is defined by
