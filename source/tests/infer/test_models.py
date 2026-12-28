@@ -341,9 +341,6 @@ class DeepPotTestMixin:
             )
 
     def test_dpdata_driver(self) -> None:
-        if self.case.dim_fparam or self.case.dim_aparam:
-            self.skipTest("fparam and aparam not supported")
-
         for ii, result in enumerate(self.case.results):
             nframes = 1
             # infer atom_numbs from atype
@@ -361,6 +358,10 @@ class DeepPotTestMixin:
                     "nopbc": result.box is None,
                 }
             )
+            if result.fparam is not None:
+                system.data["fparam"] = result.fparam[None, :]
+            if result.aparam is not None:
+                system.data["aparam"] = result.aparam[None, :, :]
             system_predicted = system.predict(self.dp, driver="dp")
             np.testing.assert_almost_equal(
                 system_predicted["forces"].ravel(),
