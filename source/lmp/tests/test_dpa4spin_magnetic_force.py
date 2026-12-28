@@ -27,6 +27,9 @@ from contextlib import (
 from pathlib import (
     Path,
 )
+from typing import (
+    TYPE_CHECKING,
+)
 
 import numpy as np
 import pytest
@@ -36,6 +39,11 @@ from lammps_test_utils import (
 from write_lmp_data import (
     write_lmp_data_spin,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Callable,
+    )
 
 HBAR_METAL = 6.5821191e-04
 _MODEL = (
@@ -319,11 +327,15 @@ def test_change_units_after_pair_style(tmp_path, kokkos):
         ),
     ],
 )
-def test_host_parameter_sources(tmp_path, options, setup, frame, atomic, steps):
-    from deepmd.infer import (
-        DeepPot,
-    )
-
+def test_host_parameter_sources(
+    tmp_path: Path,
+    reference_eval: Callable[..., tuple[np.ndarray, ...]],
+    options: str,
+    setup: list[str],
+    frame: list[float],
+    atomic: list[float],
+    steps: int,
+) -> None:
     model = _MODEL.with_name("deeppot_dpa4c_spin_lmp_params.pt2")
     lmp = shutil.which("lmp")
     if not model.is_file() or not lmp:
@@ -366,7 +378,8 @@ def test_host_parameter_sources(tmp_path, options, setup, frame, atomic, steps):
     center_x, energy = map(float, thermo.splitlines()[-1].split()[-2:])
     assert center_x == pytest.approx(16.5 + 0.1 * steps)
     forces = np.loadtxt(tmp_path / "forces", skiprows=9)[:, 1:]
-    ref = DeepPot(str(model)).eval(
+    ref = reference_eval(
+        model,
         np.array([[16.0 + 0.1 * steps, 6.0, 6.0, 17.0 + 0.1 * steps, 6.0, 6.0]]),
         np.diag([64.0, 13.0, 13.0]).reshape(1, 9),
         [0, 1],
