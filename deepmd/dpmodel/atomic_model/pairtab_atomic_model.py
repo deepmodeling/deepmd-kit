@@ -436,7 +436,12 @@ class PairTabAtomicModel(BaseAtomicModel):
         ntypes = tab_data.shape[0]
         # Flatten (ntype, ntype, nspline, 4) -> (ntype * ntype, nspline, 4)
         # and gather with 1D xp.take instead of non-standard 2D fancy indexing.
-        pair_idx = xp.reshape(i_type[:, :, xp.newaxis] * ntypes + j_type, (-1,))
+        # Widen both type arrays to int64 before flattening so narrow integer
+        # dtypes (e.g. int8 with >= 12 species where 11 * 12 = 132 > 127) do
+        # not overflow and select the wrong pair.
+        i_type_i64 = xp.astype(i_type, xp.int64)
+        j_type_i64 = xp.astype(j_type, xp.int64)
+        pair_idx = xp.reshape(i_type_i64[:, :, xp.newaxis] * ntypes + j_type_i64, (-1,))
         flat_tab = xp.reshape(tab_data, (ntypes * ntypes, tab_data.shape[2], 4))
         expanded_tab_data = xp.reshape(
             xp.take(flat_tab, pair_idx, axis=0),

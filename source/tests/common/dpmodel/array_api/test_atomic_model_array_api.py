@@ -27,8 +27,14 @@ from deepmd.dpmodel.descriptor.se_e2_a import (
 from deepmd.dpmodel.fitting.ener_fitting import (
     EnergyFittingNet,
 )
+from deepmd.dpmodel.utils.default_neighbor_list import (
+    DefaultNeighborList,
+)
 from deepmd.dpmodel.utils.exclude_mask import (
     PairExcludeMask,
+)
+from deepmd.dpmodel.utils.nlist import (
+    build_neighbor_list,
 )
 
 from .utils import (
@@ -44,6 +50,18 @@ def _write_pairtab(path: Path) -> None:
             f"{ri:.6f} {2.0 * np.exp(-1.5 * ri):.10f} "
             f"{1.5 * np.exp(-1.3 * ri):.10f} {1.0 * np.exp(-1.8 * ri):.10f}\n"
         )
+    path.write_text("".join(lines), encoding="utf-8")
+
+
+def _write_multispecies_pairtab(path: Path, ntypes: int) -> None:
+    """Write a pairwise table with distinct curves for every unordered pair."""
+    r = np.linspace(0.5, 4.5, 41)
+    ncols = ntypes * (ntypes + 1) // 2
+    scales = np.arange(1, ncols + 1, dtype=np.float64)
+    lines = [f"# r  {ncols} distinct pair columns\n"]
+    for ri in r:
+        vals = " ".join(f"{s * np.exp(-1.2 * ri):.10f}" for s in scales)
+        lines.append(f"{ri:.6f} {vals}\n")
     path.write_text("".join(lines), encoding="utf-8")
 
 
@@ -204,3 +222,149 @@ class TestAtomicModelArrayAPI(unittest.TestCase, ArrayAPITest):
             [[[1, 1, 1, 1], [1, 0, 1, 1], [1, 0, 1, 1]]], dtype=np.int32
         )
         np.testing.assert_array_equal(np.asarray(got), expected)
+
+    def test_pair_exclude_mask_virtual_first_atom_dense_nlist(self) -> None:
+        # Negative atom types denote virtual atoms. With two species (O=0, H=1)
+        # and a virtual first atom of type -3, padding lookup indices must be
+        # normalized to the reserved sentinel before gathering.
+        pm = PairExcludeMask(ntypes=2, exclude_types=[(0, 0)])
+        coords_np = np.array(
+            [
+                [
+                    [0.0, 0.0, 0.0],  # atom 0: virtual (type -3)
+                    [0.0, 0.0, 0.0],  # atom 1: O (type 0)
+                    [1.0, 0.0, 0.0],  # atom 2: O (type 0), d(1,2)=1.0
+                    [0.0, 1.2, 0.0],  # atom 3: H (type 1), d(1,3)=1.2, d(2,3)~1.562
+                ]
+            ],
+            dtype=np.float64,
+        )
+        atype_np = np.array([[-3, 0, 0, 1]], dtype=np.int64)
+
+        # Exercise the public dense neighbor-list builder directly.
+        nlist_unfiltered = build_neighbor_list(
+            coords_np,
+            atype_np,
+            nloc=4,
+            rcut=3.0,
+            sel=4,
+            distinguish_types=False,
+        )
+        nlist_dense = build_neighbor_list(
+            coords_np,
+            atype_np,
+            nloc=4,
+            rcut=3.0,
+            sel=4,
+            distinguish_types=False,
+            pair_excl=pm,
+        )
+        # Virtual atom 0 keeps all -1 padding; excluded O-O pairs (1<->2)
+        # disappear while allowed O-H neighbors (atom 3 for O, atoms 1 & 2 for H) remain.
+        expected_nlist = np.array(
+            [
+                [
+                    [-1, -1, -1, -1],  # virtual atom 0
+                    [-1, 3, -1, -1],  # O(1): O(2) excluded, H(3) kept
+                    [-1, 3, -1, -1],  # O(2): O(1) excluded, H(3) kept
+                    [1, 2, -1, -1],  # H(3): both O(1) and O(2) kept
+                ]
+            ],
+            dtype=np.int64,
+        )
+        np.testing.assert_array_equal(nlist_dense, expected_nlist)
+
+        # Also exercise DefaultNeighborList.build on the dense small-system path.
+        _, _, nlist_default, _ = DefaultNeighborList().build(
+            coords_np, atype_np, box=None, rcut=3.0, sel=[4], pair_excl=pm
+        )
+        np.testing.assert_array_equal(nlist_default, expected_nlist)
+
+        # Direct PairExcludeMask check under both NumPy and strict Array API
+        # (including int8 types and negative virtual types like -3 and -4).
+        ref_mask = pm.build_type_exclude_mask(nlist_unfiltered, atype_np)
+        got_mask = pm.build_type_exclude_mask(
+            xp.asarray(nlist_unfiltered), xp.asarray(atype_np)
+        )
+        got_mask_i8 = pm.build_type_exclude_mask(
+            xp.asarray(nlist_unfiltered),
+            xp.asarray(atype_np.astype(np.int8)),
+        )
+        self.assert_namespace_equal(got_mask, xp.asarray(nlist_unfiltered))
+        self.assert_namespace_equal(got_mask_i8, xp.asarray(nlist_unfiltered))
+        expected_mask = np.array(
+            [
+                [
+                    [1, 1, 1, 1],
+                    [0, 1, 1, 1],
+                    [0, 1, 1, 1],
+                    [1, 1, 1, 1],
+                ]
+            ],
+            dtype=np.int32,
+        )
+        np.testing.assert_array_equal(ref_mask, expected_mask)
+        np.testing.assert_array_equal(np.asarray(got_mask), expected_mask)
+        np.testing.assert_array_equal(np.asarray(got_mask_i8), expected_mask)
+
+    def test_pairtab_narrow_int_types_no_overflow(self) -> None:
+        # With 12 species, int8 types (11, 0) produce 11 * 12 + 0 = 132 which
+        # wraps to -124 (selecting pair (1, 8)) unless widened before flattening.
+        ntypes = 12
+        type_map = [f"T{i}" for i in range(ntypes)]
+        coords_np = np.array(
+            [
+                [
+                    [0.0, 0.0, 0.0],  # atom 0: type 11
+                    [1.2, 0.0, 0.0],  # atom 1: type 0 (pair (11, 0) -> idx 132)
+                    [0.0, 1.5, 0.0],  # atom 2: type 11 (pair (11, 11) -> idx 143)
+                ]
+            ],
+            dtype=np.float64,
+        )
+        atype_i64 = np.array([[11, 0, 11]], dtype=np.int64)
+        atype_i8 = atype_i64.astype(np.int8)
+        nlist_np = np.array(
+            [[[1, 2, -1], [0, -1, -1], [0, -1, -1]]],
+            dtype=np.int64,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            tab_path = Path(td) / "tab12.txt"
+            _write_multispecies_pairtab(tab_path, ntypes)
+            pt_am = PairTabAtomicModel(
+                str(tab_path), rcut=4.0, sel=3, type_map=type_map
+            )
+
+            ref_i64 = pt_am.forward_atomic(coords_np, atype_i64, nlist_np)["energy"]
+            got_np_i8 = pt_am.forward_atomic(coords_np, atype_i8, nlist_np)["energy"]
+            got_xp_i64 = pt_am.forward_atomic(
+                xp.asarray(coords_np),
+                xp.asarray(atype_i64),
+                xp.asarray(nlist_np),
+            )["energy"]
+            got_xp_i8 = pt_am.forward_atomic(
+                xp.asarray(coords_np),
+                xp.asarray(atype_i8),
+                xp.asarray(nlist_np),
+            )["energy"]
+
+            # Sanity-check that pair (11, 0) (scale=12) and the wrapped-target
+            # pair (1, 8) (scale=20) actually have distinct energies so a
+            # regression would be caught immediately.
+            e_pair_11_0 = 0.5 * 12.0 * np.exp(-1.2 * 1.2)
+            e_pair_1_8 = 0.5 * 20.0 * np.exp(-1.2 * 1.2)
+            assert abs(e_pair_11_0 - e_pair_1_8) > 0.5
+            np.testing.assert_allclose(
+                ref_i64[0, 1, 0], e_pair_11_0, rtol=1e-4, atol=1e-4
+            )
+
+            self.assert_namespace_equal(got_xp_i8, xp.asarray(coords_np))
+            self.assert_dtype_equal(got_xp_i8, xp.asarray(coords_np))
+            np.testing.assert_allclose(got_np_i8, ref_i64, rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(
+                np.asarray(got_xp_i64), ref_i64, rtol=1e-12, atol=1e-12
+            )
+            np.testing.assert_allclose(
+                np.asarray(got_xp_i8), ref_i64, rtol=1e-12, atol=1e-12
+            )
