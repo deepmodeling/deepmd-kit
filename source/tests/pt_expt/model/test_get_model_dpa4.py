@@ -293,8 +293,6 @@ class TestGetModelDPA4(unittest.TestCase):
         for native_spin in (False, True):
             with self.subTest(native_spin=native_spin):
                 child = _make_raw_model_config()
-                if native_spin:
-                    child["spin"] = {"use_spin": [True, False], "scheme": "native"}
                 child["descriptor"]["exclude_types"] = [(0, 1), (1, 1)]
                 model = {
                     "type": "linear_ener",
@@ -302,8 +300,11 @@ class TestGetModelDPA4(unittest.TestCase):
                     "weights": "sum",
                     "models": [child],
                 }
+                if native_spin:
+                    model["spin"] = {"use_spin": [True, False], "scheme": "native"}
                 with self.assertWarnsRegex(FutureWarning, "pair_exclude_types"):
-                    get_model(copy.deepcopy(model))
+                    built = get_model(copy.deepcopy(model))
+                self.assertEqual(built.has_spin(), native_spin)
                 with warnings.catch_warnings():
                     warnings.filterwarnings(
                         "error", "Using descriptor.exclude_types", FutureWarning
