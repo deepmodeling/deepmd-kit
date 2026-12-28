@@ -582,16 +582,9 @@ class TestEnerLower(CommonTest, ModelTest, unittest.TestCase):
                 SKIP_FLAG,
                 SKIP_FLAG,
             )
-        elif backend is self.RefBackend.PT_EXPT:
-            return (
-                ret["energy_redu"].ravel(),
-                ret["energy"].ravel(),
-                ret["energy_derv_r"].ravel(),
-                ret["energy_derv_c_redu"].ravel(),
-                ret["energy_derv_c"].ravel(),
-            )
         elif backend in {
             self.RefBackend.PT,
+            self.RefBackend.PT_EXPT,
             self.RefBackend.JAX,
             self.RefBackend.TF2,
             self.RefBackend.PD,
@@ -848,53 +841,6 @@ class TestEnerModelAPIs(_EnerHead, StandardModelAPITest, unittest.TestCase):
                 atol=1e-10,
                 err_msg=f"new type at index {idx} should have unit std",
             )
-
-    def test_update_sel(self) -> None:
-        """update_sel should return the same result on dp and pt."""
-        from unittest.mock import (
-            patch,
-        )
-
-        from deepmd.dpmodel.model.dp_model import DPModelCommon as DPModelCommonDP
-        from deepmd.pt.model.model.dp_model import DPModelCommon as DPModelCommonPT
-
-        mock_min_nbor_dist = 0.5
-        mock_sel = [10, 20]
-        local_jdata = {
-            "type_map": ["O", "H"],
-            "descriptor": {
-                "type": "se_e2_a",
-                "sel": "auto",
-                "rcut_smth": 0.50,
-                "rcut": 6.00,
-            },
-            "fitting_net": {
-                "neuron": [5, 5],
-            },
-        }
-        type_map = ["O", "H"]
-
-        with patch(
-            "deepmd.dpmodel.neighbor.update_sel.UpdateSel.get_nbor_stat",
-            return_value=(mock_min_nbor_dist, mock_sel),
-        ):
-            dp_result, dp_min_dist = DPModelCommonDP.update_sel(
-                None, type_map, local_jdata
-            )
-
-        with patch(
-            "deepmd.pt.utils.update_sel.UpdateSel.get_nbor_stat",
-            return_value=(mock_min_nbor_dist, mock_sel),
-        ):
-            pt_result, pt_min_dist = DPModelCommonPT.update_sel(
-                None, type_map, local_jdata
-            )
-
-        self.assertEqual(dp_result, pt_result)
-        self.assertEqual(dp_min_dist, pt_min_dist)
-        # Verify sel was actually updated (not still "auto")
-        self.assertIsInstance(dp_result["descriptor"]["sel"], list)
-        self.assertNotEqual(dp_result["descriptor"]["sel"], "auto")
 
 
 @parameterized_cases(*MODEL_STAT_CURATED_CASES)

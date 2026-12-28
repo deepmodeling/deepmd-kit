@@ -444,6 +444,46 @@ class StandardModelAPITest(OutputStatTest):
 
         self.coords, self.atype, self.box = _water_inputs()
 
+    def test_update_sel(self) -> None:
+        """Resolve automatic neighbor counts through each backend's model registry."""
+        from unittest.mock import (
+            patch,
+        )
+
+        from deepmd.dpmodel.model.base_model import BaseModel as BaseModelDP
+        from deepmd.dpmodel.neighbor.update_sel import UpdateSel as UpdateSelDP
+        from deepmd.pt.model.model import BaseModel as BaseModelPT
+        from deepmd.pt.utils.update_sel import UpdateSel as UpdateSelPT
+        from deepmd.pt_expt.model import BaseModel as BaseModelPTExpt
+        from deepmd.pt_expt.neighbor.selection import UpdateSel as UpdateSelPTExpt
+
+        data = {
+            "type_map": ["O", "H"],
+            "descriptor": {
+                "type": "se_e2_a",
+                "sel": "auto",
+                "rcut_smth": 0.5,
+                "rcut": 6.0,
+            },
+            "fitting_net": {"neuron": [4, 4, 4], **self.fitting},
+        }
+        expected = deepcopy(data)
+        # Automatic selection adds 10% and rounds up to a multiple of four.
+        expected["descriptor"]["sel"] = [12, 24]
+        for model, selector in (
+            (BaseModelDP, UpdateSelDP),
+            (BaseModelPT, UpdateSelPT),
+            (BaseModelPTExpt, UpdateSelPTExpt),
+        ):
+            with (
+                self.subTest(backend=model.__module__),
+                patch.object(selector, "get_nbor_stat", return_value=(0.5, [10, 20])),
+            ):
+                config = deepcopy(data)
+                result, minimum = model.update_sel(None, config["type_map"], config)
+                self.assertEqual(result, expected)
+                self.assertEqual(minimum, 0.5)
+
     def test_model_metadata(self) -> None:
         for model in (self.dp_model, self.pt_model):
             self.assertIsNotNone(model.get_descriptor())

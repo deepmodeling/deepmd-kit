@@ -8,6 +8,10 @@ function(deepmd_configure_numerics target abi)
   target_compile_definitions(
     ${target}
     PUBLIC "$<$<COMPILE_LANGUAGE:CXX,CUDA,HIP>:_GLIBCXX_USE_CXX11_ABI=${abi}>")
+  if(MSVC)
+    # Both ewald.cc and the public switcher.h use the constants from <cmath>.
+    target_compile_definitions(${target} PUBLIC _USE_MATH_DEFINES)
+  endif()
   if(USE_CUDA_TOOLKIT)
     target_compile_definitions(${target} PUBLIC $<BUILD_INTERFACE:GOOGLE_CUDA>)
     target_link_libraries(${target} PUBLIC deepmd_dyn_cudart

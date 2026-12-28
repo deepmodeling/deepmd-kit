@@ -380,54 +380,6 @@ class TestPolarModelAPIs(_PolarHead, StandardModelAPITest, unittest.TestCase):
             "set_case_embd(0) and set_case_embd(1) produced the same global_polar",
         )
 
-    def test_update_sel(self) -> None:
-        """update_sel should return the same result on dp and pt."""
-        from unittest.mock import (
-            patch,
-        )
-
-        from deepmd.dpmodel.model.dp_model import DPModelCommon as DPModelCommonDP
-        from deepmd.pt.model.model.dp_model import DPModelCommon as DPModelCommonPT
-
-        mock_min_nbor_dist = 0.5
-        mock_sel = [10, 20]
-        local_jdata = {
-            "type_map": ["O", "H"],
-            "descriptor": {
-                "type": "se_e2_a",
-                "sel": "auto",
-                "rcut_smth": 0.50,
-                "rcut": 6.00,
-            },
-            "fitting_net": {
-                "type": "polar",
-                "neuron": [4, 4, 4],
-            },
-        }
-        type_map = ["O", "H"]
-
-        with patch(
-            "deepmd.dpmodel.neighbor.update_sel.UpdateSel.get_nbor_stat",
-            return_value=(mock_min_nbor_dist, mock_sel),
-        ):
-            dp_result, dp_min_dist = DPModelCommonDP.update_sel(
-                None, type_map, local_jdata
-            )
-
-        with patch(
-            "deepmd.pt.utils.update_sel.UpdateSel.get_nbor_stat",
-            return_value=(mock_min_nbor_dist, mock_sel),
-        ):
-            pt_result, pt_min_dist = DPModelCommonPT.update_sel(
-                None, type_map, local_jdata
-            )
-
-        self.assertEqual(dp_result, pt_result)
-        self.assertEqual(dp_min_dist, pt_min_dist)
-        # Verify sel was actually updated (not still "auto")
-        self.assertIsInstance(dp_result["descriptor"]["sel"], list)
-        self.assertNotEqual(dp_result["descriptor"]["sel"], "auto")
-
 
 @parameterized_cases(*MODEL_STAT_CURATED_CASES)
 @unittest.skipUnless(INSTALLED_PT and INSTALLED_PT_EXPT, "PT and PT_EXPT are required")

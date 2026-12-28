@@ -758,7 +758,7 @@ struct ExternalFrame {
                             /*aparam_nall=*/false);
   }
 
-  void pad_ghost_partition(int width) {
+  void pad_ghost_partition(std::size_t width) {
     if (owned == 0 && ghosts > 0) {
       phantoms = 2;
       coord.insert(coord.begin(), phantoms * 3, T{});

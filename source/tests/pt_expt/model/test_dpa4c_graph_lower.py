@@ -1264,12 +1264,12 @@ def test_an_uncompressed_export_keeps_the_charge_state_as_a_runtime_input() -> N
     )
     assert lower.metadata["dim_chg_spin"] == 2
     assert lower.metadata["default_chg_spin"] == [2.0, 3.0]
-    placeholders = [
-        node.name
-        for node in lower.program.graph_module.graph.nodes
-        if node.op == "placeholder"
-    ]
-    assert placeholders[-1].startswith("charge_spin")
+    assert lower.input_names[-1] == "charge_spin"
+    charge_input = lower.program.graph_signature.user_inputs[-1]
+    assert any(
+        node.name == charge_input and node.users
+        for node in lower.program.graph.find_nodes(op="placeholder")
+    )
 
 
 @_GPU

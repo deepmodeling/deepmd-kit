@@ -457,11 +457,16 @@ def compile_graph(
     # Dynamic edge-to-frame reductions use scalar indices that Inductor's
     # CPU vectorizer cannot lower as a vector scatter.
     options = {"cpp.simdlen": 0}
-    if compute_hessian and trace_device.type == "cpu":
-        # With a fixed single thread, CPU Inductor can fuse the read of a
-        # batched scatter result with its zero fill, before the accumulation.
-        # Dynamic threading keeps scatter-add as an ordered ATen reduction.
-        options["cpp.dynamic_threads"] = True
+    if trace_device.type == "cpu":
+        if model.training:
+            # Peak-memory scheduling can read a node gradient after its zero
+            # fill but before index_add accumulates the edge contributions.
+            options["reorder_for_peak_memory"] = False
+        if compute_hessian:
+            # With a fixed single thread, CPU Inductor can fuse the read of a
+            # batched scatter result with its zero fill, before the accumulation.
+            # Dynamic threading keeps scatter-add as an ordered ATen reduction.
+            options["cpp.dynamic_threads"] = True
     return compile_lower(
         traced_lower,
         compile_opts,

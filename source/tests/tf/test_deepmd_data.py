@@ -198,8 +198,8 @@ class TestData(unittest.TestCase):
             self.assertEqual(data["type"][ii][1], 1)
         self.assertEqual(data["find_coord"], 1)
         self._comp_np_mat2(data["coord"], self.coord)
-        self.assertEqual(data["find_test_atom"], 1)
-        self._comp_np_mat2(data["test_atom"], self.test_atomic)
+        self.assertEqual(data["find_test_atomic"], 1)
+        self._comp_np_mat2(data["test_atomic"], self.test_atomic)
         self.assertEqual(data["find_test_frame"], 1)
         self._comp_np_mat2(data["test_frame"], self.test_frame)
         self.assertEqual(data["find_test_null"], 0)
@@ -218,15 +218,15 @@ class TestData(unittest.TestCase):
             expected = expected[np.argsort(self.coord[expected, 0])]
             order = np.argsort(batch["coord"][:, 0])
             self._comp_np_mat2(batch["coord"][order], self.coord[expected])
-            self._comp_np_mat2(batch["test_atom"][order], self.test_atomic[expected])
+            self._comp_np_mat2(batch["test_atomic"][order], self.test_atomic[expected])
             self._comp_np_mat2(batch["test_frame"][order], self.test_frame[expected])
 
     def test_reduce(self) -> None:
         dd = DeepmdData(self.data_name).add("test_atomic", 7, atomic=True, must=True)
         dd.reduce("redu", "test_atomic")
         data = dd._load_set(os.path.join(self.data_name, "set.foo"))
-        self.assertEqual(data["find_test_atom"], 1)
-        self._comp_np_mat2(data["test_atom"], self.test_atomic)
+        self.assertEqual(data["find_test_atomic"], 1)
+        self._comp_np_mat2(data["test_atomic"], self.test_atomic)
         self.assertEqual(data["find_redu"], 1)
         self._comp_np_mat2(data["redu"], self.redu_atomic)
 
@@ -234,9 +234,9 @@ class TestData(unittest.TestCase):
         dd = DeepmdData(self.data_name).add("test_atomic_1", 7, atomic=True, must=False)
         dd.reduce("redu", "test_atomic_1")
         data = dd._load_set(os.path.join(self.data_name, "set.foo"))
-        self.assertEqual(data["find_test_atom_1"], 0)
+        self.assertEqual(data["find_test_atomic_1"], 0)
         self._comp_np_mat2(
-            data["test_atom_1"], np.zeros([self.nframes, self.natoms * 7])
+            data["test_atomic_1"], np.zeros([self.nframes, self.natoms * 7])
         )
         self.assertEqual(data["find_redu"], 0)
         self._comp_np_mat2(data["redu"], np.zeros([self.nframes, 7]))

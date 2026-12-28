@@ -297,7 +297,13 @@ def test_committed_model0_reuses_for_baseline_but_seed2_is_rejected(tmp_path):
             )
             archive.writestr(
                 "model/extra/metadata.json",
-                json.dumps({"lower_input_kind": "nlist", "do_atomic_virial": True}),
+                json.dumps(
+                    {
+                        "lower_input_kind": "nlist",
+                        "full_neighbor_list": False,
+                        "do_atomic_virial": True,
+                    }
+                ),
             )
             archive.writestr(
                 "model/extra/model_def_script.json",

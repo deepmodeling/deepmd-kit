@@ -16,6 +16,9 @@ from deepmd.dpmodel.descriptor.dpa2 import (
 from deepmd.pt_expt.descriptor.dpa2 import (
     DescrptDPA2,
 )
+from deepmd.pt_expt.execution.graph import (
+    GraphInputs,
+)
 from deepmd.pt_expt.export.graph import (
     trace_graph,
 )
@@ -417,7 +420,7 @@ class TestDpa2GraphLower:
             dtype=torch.float64,
             device=torch.device("cpu"),
         )
-        compiled_out = compiled_lower(*sample.args, None)
+        compiled_out = compiled_lower(*GraphInputs(**sample.named()))
         eager = model.forward_common_lower_graph(
             **sample.named(), destination_sorted=True, do_atomic_virial=False
         )
@@ -679,7 +682,7 @@ class TestDpa2GraphLower:
         )
 
         compiled_lower = compile_graph(model, fp, None, None, None)
-        compiled_out = compiled_lower(*sample.args, None)
+        compiled_out = compiled_lower(*GraphInputs(**sample.named()))
         ctol = {"rtol": 1e-10, "atol": 1e-10}
         torch.testing.assert_close(compiled_out["energy"], ref["energy_redu"], **ctol)
 

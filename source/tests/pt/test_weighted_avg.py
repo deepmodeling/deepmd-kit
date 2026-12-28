@@ -63,7 +63,7 @@ class Test_testener_without_spin(unittest.TestCase):
         torch.jit.save(model, self.tmp_model.name)
 
     def test_dp_test_ener_without_spin(self) -> None:
-        dp = DeepEval(self.tmp_model.name, head="PyTorch")
+        dp = DeepEval(self.tmp_model.name)
         system = self.config["training"]["validation_data"]["systems"][0]
         data = DeepmdData(
             sys_path=system,
@@ -88,7 +88,7 @@ class Test_testener_without_spin(unittest.TestCase):
         self.assertIn("mae_f", err, "'mae_f' key is missing in the result")
 
     def test_dp_test_ener_with_multisys_and_with_virial(self) -> None:
-        dp = DeepEval(self.tmp_model.name, head="PyTorch")
+        dp = DeepEval(self.tmp_model.name)
         system = self.config["training"]["validation_data"]["systems"][0]
         data = DeepmdData(
             sys_path=system,
@@ -193,7 +193,7 @@ class Test_testener_spin(unittest.TestCase):
         torch.jit.save(model, self.tmp_model.name)
 
     def test_dp_test_ener_with_spin(self) -> None:
-        dp = DeepEval(self.tmp_model.name, head="PyTorch")
+        dp = DeepEval(self.tmp_model.name)
         system = self.config["training"]["validation_data"]["systems"][0]
         data = DeepmdData(
             sys_path=system,
@@ -224,7 +224,7 @@ class Test_testener_spin(unittest.TestCase):
         # The magnetic degrees of freedom enter the virial only through the
         # virtual atoms, whose displacement the model removes again, so a spin
         # model reports the virial and the stress like any energy model.
-        dp = DeepEval(self.tmp_model.name, head="PyTorch")
+        dp = DeepEval(self.tmp_model.name)
         system = self.config["training"]["validation_data"]["systems"][0]
         np.save(
             os.path.join(system, "set.000", "virial.npy"),

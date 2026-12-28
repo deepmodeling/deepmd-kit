@@ -338,7 +338,8 @@ def format_nlist(
     """
     xp = array_api_compat.array_namespace(extended_coord, nlist)
     n_nf, n_nloc, n_nnei = nlist.shape
-    extended_coord = extended_coord.reshape([n_nf, -1, 3])
+    if extended_coord.ndim == 2:
+        extended_coord = extended_coord.reshape([n_nf, -1, 3])
     ret = nlist
 
     if n_nnei < nnei:
