@@ -87,6 +87,10 @@ from deepmd.utils.batch_size import (
 from deepmd.utils.bridging import (
     is_bridged_sezm_config,
 )
+from deepmd.utils.charge_state import (
+    CHARGE_STATE_WIDTH,
+    validate_charge_states,
+)
 from deepmd.utils.econf_embd import (
     sort_element_type,
 )
@@ -536,6 +540,22 @@ class DeepEval(DeepEvalBackend):
             # single-task model
             return {"Default": "Default"}, {"Default": {"alias": [], "info": {}}}
 
+    def _standardize_charge_spin(
+        self, charge_spin: np.ndarray | None, nframes: int
+    ) -> np.ndarray | None:
+        """Validate discrete embedding indices before auto-batching slices frames."""
+        if charge_spin is None or not self.has_chg_spin_ebd():
+            return charge_spin
+        validate_charge_states(charge_spin)
+        states = np.asarray(charge_spin).reshape(-1, CHARGE_STATE_WIDTH)
+        if states.shape[0] == 1 and nframes != 1:
+            return np.repeat(states, nframes, axis=0)
+        if states.shape[0] != nframes:
+            raise ValueError(
+                f"Expected one charge_spin pair or {nframes} pairs, got {states.shape[0]}"
+            )
+        return states
+
     def eval(
         self,
         coords: np.ndarray,
@@ -574,6 +594,8 @@ class DeepEval(DeepEvalBackend):
             - nframes x natoms x dim_aparam.
             - natoms x dim_aparam. Then all frames are assumed to be provided with the same aparam.
             - dim_aparam. Then all frames and atoms are provided with the same aparam.
+        charge_spin
+            One [charge, multiplicity] pair per frame or one shared pair.
         **kwargs
             Other parameters
 
@@ -599,6 +621,7 @@ class DeepEval(DeepEvalBackend):
             self.get_dim_fparam(),
             self.get_dim_aparam(),
         )
+        charge_spin = self._standardize_charge_spin(charge_spin, numb_test)
         if "grid" in kwargs and kwargs["grid"] is not None:
             grid_input = np.array(kwargs["grid"])
             # the directional neighbor list is dense in ngrid x nall, so the
@@ -1445,8 +1468,7 @@ class DeepEval(DeepEvalBackend):
             - natoms x dim_aparam. Then all frames are assumed to be provided with the same aparam.
             - dim_aparam. Then all frames and atoms are provided with the same aparam.
         charge_spin
-            The frame-level charge and spin conditions.
-            The array should be of size nframes x 2
+            One [charge, multiplicity] pair per frame or one shared pair.
         dtype
             Output dtype: ``"fp32"``, ``"fp64"``, or ``"native"``.
 
@@ -1496,6 +1518,7 @@ class DeepEval(DeepEvalBackend):
             self.get_dim_fparam(),
             self.get_dim_aparam(),
         )
+        charge_spin = self._standardize_charge_spin(charge_spin, numb_test)
         return self._eval_func(self._eval_embedding, numb_test, natoms)(
             coords, cells, atom_types, fparam, aparam, charge_spin, dtype
         )
