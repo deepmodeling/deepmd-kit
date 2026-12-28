@@ -662,9 +662,8 @@ struct FusedNetwork {
   const float* b_head;            //!< (1,) head bias or nullptr.
   const double* bias_atom_e;      //!< (ntypes,) per-type energy bias.
   const double* d_e;              //!< (nodes,) energy cotangent.
-  float* saved;                   //!< n_layer sheets of (nodes, width): the
-                                  //!< pre-activations of every layer but the
-                                  //!< last, then the exchange sheet.
+  float* saved;                   //!< Pre-activations before the last layer,
+                                  //!< then an exchange sheet for clusters.
   double* e;                      //!< (nodes,) atomic energy.
   float* d_x;                     //!< (nodes, din) input cotangent, which
                                   //!< may take the place of ``x``.
@@ -974,8 +973,8 @@ class PanelExchange {
   /// The quads of one slice that a lane carries from the sheet.
   using Quads = float4[kQuads];
 
-  __device__ PanelExchange(float* sheet, long row0, int rows, int rank)
-      : sheet_(sheet + row0 * S::width), rows_(rows), rank_(rank) {
+  __device__ PanelExchange(float* sheet, int rows, int rank)
+      : sheet_(sheet), rows_(rows), rank_(rank) {
     release();
   }
 
@@ -1154,7 +1153,10 @@ __global__ void __launch_bounds__(S::threads, S::min_blocks)
   const int rows = (int)min((long)S::rows, p.nodes - row0);
   const int last = p.n_layer - 1;
   const long sheet = p.nodes * S::width;
-  const PanelExchange<S> exchange(p.saved + last * sheet, row0, rows, rank);
+  // A one-layer, single-CTA run has no saved storage at all.
+  float* panel =
+      S::cluster > 1 ? p.saved + last * sheet + row0 * S::width : nullptr;
+  const PanelExchange<S> exchange(panel, rows, rank);
   Accumulators<S> acc;
 
   // Energy cotangent of accumulator row ``i``; rows past the run carry none.
@@ -1649,9 +1651,47 @@ void check_energy_parameters(const std::vector<torch::Tensor>& ws,
 
 }  // namespace
 
+long FittingScratch::width(const FittingLayerPlan& plan, long nodes) {
+  const long last = plan.saved_width() - plan.offset[plan.n_layer - 1];
+  // Keep the original two-slot layout for the latency-sensitive small
+  // tiles, and when the final pre-activation is too narrow to borrow.
+  bool large = false;
+  dispatch_tile(nodes, plan.width_max, [&](auto tile) {
+    large = std::is_same_v<decltype(tile), LargeTile>;
+  });
+  if (!large || (plan.n_layer > 2 && last < plan.width_max)) {
+    return (plan.n_layer > 1 ? 2 : 1) * plan.width_max;
+  }
+  // The last layer needs only one partial dot per head group.
+  return (plan.n_layer > 1 ? plan.width_max : 0) + ceil_div(last, kHeadGroup);
+}
+
+FittingScratch::FittingScratch(const FittingLayerPlan& plan,
+                               long nodes,
+                               float* saved,
+                               const torch::Tensor& buffer) {
+  float* const data = buffer.data_ptr<float>();
+  const bool compact =
+      buffer.size(1) < (plan.n_layer > 1 ? 2 : 1) * plan.width_max;
+  slot[0] = plan.n_layer > 1 ? data : nullptr;
+  slot[1] = nullptr;
+  if (plan.n_layer > 2) {
+    // The penultimate forward and first backward both write slot zero in
+    // the compact layout. Slot one is then free to borrow the last
+    // pre-activation before it is written and after it is consumed.
+    slot[1] = compact ? saved + nodes * plan.offset[plan.n_layer - 1]
+                      : data + buffer.size(0) * plan.width_max;
+  }
+  first = compact ? plan.n_layer & 1 : 0;
+  head = data;
+  if (plan.n_layer > 1 && (compact || plan.n_layer % 2 == 0)) {
+    head += buffer.size(0) * plan.width_max;
+  }
+}
+
 // Evaluate the network over one contiguous run of nodes. Every full-width
 // tensor is indexed from the run's first node, so the same code serves the
-// whole node axis and a single tile of it. ``saved`` and ``activation`` are
+// whole node axis and a single tile of it. ``saved`` and ``scratch`` are
 // 16-byte aligned and sized for the run, not for the system.
 void fitting_forward_range(cudaStream_t stream,
                            const FittingLayerPlan& plan,
@@ -1667,7 +1707,7 @@ void fitting_forward_range(cudaStream_t stream,
                            int64_t act,
                            long run_nodes,
                            float* saved,
-                           float* const activation[2],
+                           const FittingScratch& scratch,
                            double* e) {
   check_energy_parameters(ws, bs, resnets, w_head, b_head, bias_atom_e);
   const float* cur = x;
@@ -1687,10 +1727,8 @@ void fitting_forward_range(cudaStream_t stream,
     p.w = ws[l].data_ptr<float>();
     p.b = bs[l].numel() ? bs[l].data_ptr<float>() : nullptr;
     p.pre = saved + plan.offset[l] * run_nodes;
-    // The last layer stores no activation; its slot, which it does not read,
-    // holds the partial head dots instead.
-    p.y = last ? nullptr : activation[l & 1];
-    p.head_partial = last ? activation[l & 1] : nullptr;
+    p.y = last ? nullptr : scratch.slot[(scratch.first + l) & 1];
+    p.head_partial = last ? scratch.head : nullptr;
     p.din = din;
     p.dout = dout;
     p.residual = resnets[l] && dout == din ? 1 : 0;
@@ -2139,6 +2177,22 @@ bool dispatch_fused_shape(long width, long run_nodes, Fn&& launch) {
   });
 }
 
+// Workspace sizing and launch must agree on the shape, including when a
+// freeze-time table overrides the rules for just the tail of a tiled run.
+template <typename Fn>
+bool visit_fused_route(long width, long run_nodes, int64_t route, Fn&& visit) {
+  if (route == kFittingRules) {
+    return dispatch_fused_shape(width, run_nodes, visit);
+  }
+  return visit_fused_shapes(width, [&](auto shape) {
+    if (decltype(shape)::key != route) {
+      return false;
+    }
+    visit(shape);
+    return true;
+  });
+}
+
 /// Whether the device runs shape S on a run of ``run_nodes`` nodes: an image
 /// of compute_70 or later whose shared memory the device admits and, for a
 /// cluster shape, a cluster per panel resident at once. A single-CTA shape
@@ -2407,6 +2461,31 @@ int64_t fitting_route(const FittingLayerPlan& plan,
                                                    : kFittingPerLayer;
 }
 
+long fitting_saved_floats(const FittingLayerPlan& plan,
+                          long nodes,
+                          long run,
+                          int64_t full_route,
+                          int64_t tail_route) {
+  const auto size = [&](long count, int64_t route) {
+    // Per-layer kernels keep every pre-activation. A fused kernel uses the
+    // last sheet only for communication between CTAs.
+    long width = plan.saved_width();
+    if (route != kFittingPerLayer) {
+      visit_fused_route(plan.width_max, count, route, [&](auto shape) {
+        if constexpr (decltype(shape)::cluster == 1) {
+          width = plan.offset[plan.n_layer - 1];
+        }
+      });
+    }
+    return count * width;
+  };
+  // A shorter tail can need more space when the full run uses a single
+  // CTA per panel and the tail uses a cluster or the per-layer kernels.
+  const long tail = nodes % run;
+  return std::max(nodes >= run ? size(run, full_route) : 0L,
+                  tail ? size(tail, tail_route) : 0L);
+}
+
 long fitting_fused_transposed_floats(const std::vector<torch::Tensor>& ws) {
   long total = 0;
   for (const auto& w : ws) {
@@ -2496,15 +2575,7 @@ void fitting_energy_gradient_range(cudaStream_t stream,
     });
   };
   const long width = ws[0].size(1);
-  const bool launched = route == kFittingRules
-                            ? dispatch_fused_shape(width, run_nodes, launch)
-                            : visit_fused_shapes(width, [&](auto shape) {
-                                if (decltype(shape)::key != route) {
-                                  return false;
-                                }
-                                launch(shape);
-                                return true;
-                              });
+  const bool launched = visit_fused_route(width, run_nodes, route, launch);
   TORCH_CHECK(launched, "graph_fitting fused network: no fused shape serves ",
               run_nodes, " nodes of hidden width ", width, " on route ", route,
               "; fitting_fused_serves and fitting_route select the routes");
@@ -2533,20 +2604,13 @@ std::tuple<torch::Tensor, torch::Tensor> graph_fitting(
   if (n_node == 0) {
     return {e, saved};
   }
-  // Two-slot ping-pong for the activations: layer l writes slot ``l & 1``
-  // while reading the previous layer's slot, so an activation is overwritten
-  // only after the next GEMM has consumed it (kernels run in stream order).
-  // The last layer stores no activation; its slot holds the head partial dots,
-  // so a single-layer network requires only that slot.
-  const int slots = plan.n_layer > 1 ? 2 : 1;
-  auto act_buf = torch::empty({slots, n_node, plan.width_max}, f32);
-  float* activation[2] = {
-      act_buf[0].data_ptr<float>(),
-      slots > 1 ? act_buf[1].data_ptr<float>() : act_buf[0].data_ptr<float>()};
+  auto act_buf =
+      torch::empty({n_node, FittingScratch::width(plan, n_node)}, f32);
+  const FittingScratch scratch(plan, n_node, saved.data_ptr<float>(), act_buf);
   fitting_forward_range(
       at::cuda::getCurrentCUDAStream(), plan, x.data_ptr<float>(), x.size(1),
       atype.data_ptr<long>(), ws, bs, resnets, w_head, b_head, bias_atom_e, act,
-      n_node, saved.data_ptr<float>(), activation, e.data_ptr<double>());
+      n_node, saved.data_ptr<float>(), scratch, e.data_ptr<double>());
   return {e, saved};
 }
 
@@ -2660,9 +2724,9 @@ torch::Tensor graph_fitting_energy_gradient(torch::Tensor x,
       "per node on the device of x");
 
   const long run = tile > 0 ? std::min<long>(tile, n_node) : n_node;
-  auto saved = torch::empty({run * plan.saved_width()}, f32);
   auto stream = at::cuda::getCurrentCUDAStream();
   if (fitting_fused_serves(plan, ws, run)) {
+    auto saved = torch::empty({fitting_saved_floats(plan, n_node, run)}, f32);
     auto transposed = torch::empty({fitting_fused_transposed_floats(ws)}, f32);
     fitting_fused_transpose(stream, plan, ws, transposed.data_ptr<float>());
     for (long begin = 0; begin < n_node; begin += run) {
@@ -2677,25 +2741,19 @@ torch::Tensor graph_fitting_energy_gradient(torch::Tensor x,
     }
     return e;
   }
-  // The backward reads only the saved pre-activations, never the activations,
-  // so the forward ping-pong and the two cotangent buffers never hold live
-  // data at the same time and share one allocation.
-  const int slots = plan.n_layer > 1 ? 2 : 1;
-  auto scratch = torch::empty({slots, run, plan.width_max}, f32);
-  float* slot[2] = {
-      scratch[0].data_ptr<float>(),
-      slots > 1 ? scratch[1].data_ptr<float>() : scratch[0].data_ptr<float>()};
+  auto saved = torch::empty({run * plan.saved_width()}, f32);
+  auto scratch = torch::empty({run, FittingScratch::width(plan, run)}, f32);
   for (long begin = 0; begin < n_node; begin += run) {
     const long count = std::min(run, n_node - begin);
+    const FittingScratch work(plan, count, saved.data_ptr<float>(), scratch);
     fitting_forward_range(
         stream, plan, x.data_ptr<float>() + begin * input_width, input_width,
         atype.data_ptr<long>() + begin, ws, bs, resnets, w_head, b_head,
-        bias_atom_e, act, count, saved.data_ptr<float>(), slot,
+        bias_atom_e, act, count, saved.data_ptr<float>(), work,
         e.data_ptr<double>() + begin);
     fitting_backward_range(stream, plan, seed_c.data_ptr<double>() + begin,
                            saved.data_ptr<float>(), ws, bs, resnets, w_head,
-                           act, count, slot[0],
-                           plan.n_layer > 1 ? slot[1] : nullptr,
+                           act, count, work.slot[0], work.slot[1],
                            x.data_ptr<float>() + begin * input_width);
   }
   return e;
