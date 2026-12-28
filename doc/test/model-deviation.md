@@ -65,6 +65,11 @@ where `-m` specifies model files to be calculated, `-s` gives the data to be eva
 
 For more details concerning the definition of model deviation and its application, please refer to [Yuzhi Zhang, Haidi Wang, Weijie Chen, Jinzhe Zeng, Linfeng Zhang, Han Wang, and Weinan E, DP-GEN: A concurrent learning platform for the generation of reliable deep learning based potential energy models, Computer Physics Communications, 2020, 253, 107206.](https://doi.org/10.1016/j.cpc.2020.107206)
 
+For models with charge and spin conditioning, supply one `[charge, multiplicity]` pair per frame in `set.*/charge_spin.npy` with shape `(nframes, 2)`.
+If a set omits this file, each conditioned model uses its own default.
+The file is required if any conditioned model has no default.
+The Python function `calc_model_devi` accepts the same array as the `charge_spin` keyword argument.
+
 ## Relative model deviation
 
 By default, the model deviation is output in absolute value. If the argument `--relative` is passed, then the relative model deviation of the force will be output, including values output by the argument `--atomic`. The relative model deviation of the force on atom $i$ is defined by
