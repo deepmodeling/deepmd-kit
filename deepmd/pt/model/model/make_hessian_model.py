@@ -87,6 +87,8 @@ def make_hessian_model(T_Model: type) -> type:
                 atomic parameter. nf x nloc x nda
             do_atomic_virial
                 If calculate the atomic virial.
+            charge_spin
+                Per-frame charge and spin. nf x 2
 
             Returns
             -------
@@ -113,6 +115,7 @@ def make_hessian_model(T_Model: type) -> type:
                     box=box,
                     fparam=fparam,
                     aparam=aparam,
+                    charge_spin=charge_spin,
                 )
                 ret.update(hess)
             return ret
@@ -124,6 +127,7 @@ def make_hessian_model(T_Model: type) -> type:
             box: torch.Tensor | None = None,
             fparam: torch.Tensor | None = None,
             aparam: torch.Tensor | None = None,
+            charge_spin: torch.Tensor | None = None,
         ) -> dict[str, torch.Tensor]:
             nf, nloc = atype.shape
             coord = coord.view([nf, (nloc * 3)])
@@ -150,10 +154,11 @@ def make_hessian_model(T_Model: type) -> type:
                     ibox = box[ii] if box is not None else None
                     ifparam = fparam[ii] if fparam is not None else None
                     iaparam = aparam[ii] if aparam is not None else None
+                    icharge_spin = charge_spin[ii] if charge_spin is not None else None
                     # loop over all components
                     for idx in range(vsize):
                         hess = self._cal_hessian_one_component(
-                            idx, icoord, iatype, ibox, ifparam, iaparam
+                            idx, icoord, iatype, ibox, ifparam, iaparam, icharge_spin
                         )
                         res[get_hessian_name(kk)].append(hess)
                 res[get_hessian_name(kk)] = torch.stack(res[get_hessian_name(kk)]).view(
@@ -169,13 +174,16 @@ def make_hessian_model(T_Model: type) -> type:
             box: torch.Tensor | None = None,
             fparam: torch.Tensor | None = None,
             aparam: torch.Tensor | None = None,
+            charge_spin: torch.Tensor | None = None,
         ) -> torch.Tensor:
             # coord, # (nloc x 3)
             # atype, # nloc
             # box: Optional[torch.Tensor] = None,     # 9
             # fparam: Optional[torch.Tensor] = None,  # nfp
             # aparam: Optional[torch.Tensor] = None,  # (nloc x nap)
-            wc = wrapper_class_forward_energy(self, ci, atype, box, fparam, aparam)
+            wc = wrapper_class_forward_energy(
+                self, ci, atype, box, fparam, aparam, charge_spin
+            )
             hess = torch.autograd.functional.hessian(
                 wc,
                 coord,
@@ -192,8 +200,10 @@ def make_hessian_model(T_Model: type) -> type:
             box: torch.Tensor | None,
             fparam: torch.Tensor | None,
             aparam: torch.Tensor | None,
+            charge_spin: torch.Tensor | None,
         ) -> None:
             self.atype, self.box, self.fparam, self.aparam = atype, box, fparam, aparam
+            self.charge_spin = charge_spin
             self.ci = ci
             self.obj = obj
 
@@ -210,6 +220,9 @@ def make_hessian_model(T_Model: type) -> type:
                 fparam.unsqueeze(0) if fparam is not None else None,
                 aparam.unsqueeze(0) if aparam is not None else None,
                 do_atomic_virial=False,
+                charge_spin=self.charge_spin.unsqueeze(0)
+                if self.charge_spin is not None
+                else None,
             )
             er = res["energy_redu"][0].view([-1])[ci]
             return er

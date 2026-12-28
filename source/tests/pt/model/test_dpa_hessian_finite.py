@@ -57,6 +57,52 @@ class TestDPAHessianFinite(unittest.TestCase):
         model_params["fitting_net"]["precision"] = "float64"
         self._assert_hessian_finite(model_params)
 
+    def test_dpa3_hessian_uses_frame_charge_spin(self):
+        # Identical positions isolate the effect of the electronic state.
+        coord = torch.tensor(
+            [[[0.0, 0.0, 0.0], [0.96, 0.01, 0.0], [-0.24, 0.93, 0.0]]],
+            dtype=dtype,
+            device=env.DEVICE,
+        ).repeat(2, 1, 1)
+        atype = torch.tensor([[0, 1, 1]], device=env.DEVICE).repeat(2, 1)
+        charge_spin = torch.tensor(
+            [[0.0, 0.0], [1.0, 1.0]], dtype=dtype, device=env.DEVICE
+        )
+        step = 1.0e-5
+        delta = torch.zeros_like(coord)
+        delta[:, 1, 0] = step
+
+        for default in (None, [0.0, 0.0]):
+            with self.subTest(default=default):
+                params = copy.deepcopy(model_dpa3)
+                params["descriptor"].update(
+                    precision="float64",
+                    seed=17,
+                    add_chg_spin_ebd=True,
+                    default_chg_spin=default,
+                )
+                params["descriptor"]["repflow"].update(
+                    nlayers=1,
+                    update_angle=False,
+                    n_dim=8,
+                    e_dim=6,
+                    a_dim=4,
+                    e_sel=8,
+                    a_sel=4,
+                )
+                params["fitting_net"].update(precision="float64", neuron=[8, 8])
+                model = get_model(params).to(env.DEVICE).eval()
+                f_plus = model(coord + delta, atype, charge_spin=charge_spin)["force"]
+                f_minus = model(coord - delta, atype, charge_spin=charge_spin)["force"]
+                column = -(f_plus - f_minus).reshape(2, -1) / (2 * step)
+                self.assertFalse(torch.allclose(column[0], column[1]))
+
+                model.enable_hessian()
+                hessian = model(coord, atype, charge_spin=charge_spin)["hessian"]
+                torch.testing.assert_close(
+                    hessian[:, :, 3], column, rtol=1.0e-6, atol=1.0e-8
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
