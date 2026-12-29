@@ -136,6 +136,23 @@ class DeepEval(DeepEvalBackend):
         """Check if the model has default frame parameters."""
         return self.dp.has_default_fparam()
 
+    def has_chg_spin_ebd(self) -> bool:
+        """Check if the model has charge spin embedding."""
+        return self.dp.has_chg_spin_ebd()
+
+    def get_dim_chg_spin(self) -> int:
+        """Get the dimension of charge_spin input."""
+        return self.dp.get_dim_chg_spin()
+
+    def has_default_chg_spin(self) -> bool:
+        """Check if the model has default charge_spin values.
+
+        ``has_default_chg_spin`` was merged into ``get_default_chg_spin`` on
+        the live-model interfaces; this wrapper method is kept for API
+        stability and computes the predicate directly.
+        """
+        return self.dp.get_default_chg_spin() is not None
+
     @property
     def model_type(self) -> type["DeepEvalWrapper"]:
         """The evaluator of the model type."""
@@ -256,8 +273,18 @@ class DeepEval(DeepEvalBackend):
         # into concrete model ``call`` signatures.
         model_kwargs = {}
         charge_spin = kwargs.get("charge_spin")
-        if charge_spin is not None:
-            model_kwargs["charge_spin"] = charge_spin
+        if charge_spin is not None and self.has_chg_spin_ebd():
+            dim_chg_spin = self.get_dim_chg_spin()
+            charge_spin_arr = np.asarray(charge_spin, dtype=GLOBAL_NP_FLOAT_PRECISION)
+            if dim_chg_spin > 0:
+                # AutoBatchSize slices only 2D+ arrays along axis 0. Normalize
+                # list or single-pair inputs before batching so each model call
+                # receives the conditions matching its coordinate frames.
+                charge_spin_arr = np.broadcast_to(
+                    charge_spin_arr.reshape(-1, dim_chg_spin),
+                    (numb_test, dim_chg_spin),
+                )
+            model_kwargs["charge_spin"] = charge_spin_arr
         if self.get_has_spin():
             spin = kwargs.get("spin")
             if spin is None:

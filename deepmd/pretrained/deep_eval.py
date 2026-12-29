@@ -154,6 +154,12 @@ class PretrainedDeepEvalBackend(DeepEvalBackend):
     def has_default_fparam(self) -> bool:
         return self._backend.has_default_fparam()
 
+    def has_chg_spin_ebd(self) -> bool:
+        return self._backend.has_chg_spin_ebd()
+
+    def has_default_chg_spin(self) -> bool:
+        return self._backend.has_default_chg_spin()
+
     def get_dim_aparam(self) -> int:
         return self._backend.get_dim_aparam()
 

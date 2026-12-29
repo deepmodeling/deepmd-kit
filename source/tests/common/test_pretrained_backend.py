@@ -3,6 +3,10 @@
 
 import importlib
 import unittest
+from unittest.mock import (
+    Mock,
+    patch,
+)
 
 from deepmd.backend.backend import (
     Backend,
@@ -68,6 +72,30 @@ class TestPretrainedBackend(unittest.TestCase):
         )
 
         self.assertIs(PretrainedBackend().deep_eval, PretrainedDeepEvalBackend)
+
+    def test_pretrained_deep_eval_delegates_charge_spin_predicates(self) -> None:
+        from deepmd.pretrained.deep_eval import (
+            PretrainedDeepEvalBackend,
+        )
+
+        inner = Mock()
+        inner.has_chg_spin_ebd.return_value = True
+        inner.has_default_chg_spin.return_value = False
+        with (
+            patch(
+                "deepmd.pretrained.deep_eval.resolve_model_path",
+                return_value="/tmp/fake.pth",
+            ),
+            patch(
+                "deepmd.pretrained.deep_eval.DeepEvalBackend",
+                return_value=inner,
+            ),
+        ):
+            backend = PretrainedDeepEvalBackend("DPA-3.2-5M", object())
+        self.assertTrue(backend.has_chg_spin_ebd())
+        self.assertFalse(backend.has_default_chg_spin())
+        inner.has_chg_spin_ebd.assert_called_once_with()
+        inner.has_default_chg_spin.assert_called_once_with()
 
     def test_format_model_suffix_keeps_pretrained_alias(self) -> None:
         # CLI deep-eval commands normalize `-m` through format_model_suffix
