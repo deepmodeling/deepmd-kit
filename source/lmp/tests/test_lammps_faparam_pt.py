@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Test LAMMPS with default_fparam (PyTorch backend)."""
 
-import importlib
 from collections.abc import (
     Callable,
 )
@@ -80,8 +79,6 @@ type_OH = np.array([1, 1, 1, 1, 1, 1])
 
 def setup_module() -> None:
     require_backend("ENABLE_PYTORCH", "PyTorch")
-    # Initialize Python autograd before the LAMMPS C++ backend uses it.
-    importlib.import_module("torch")
     write_lmp_data(box, coord, type_OH, data_file)
 
 
