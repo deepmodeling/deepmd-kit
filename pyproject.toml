@@ -225,6 +225,8 @@ dev = [
   "mpich",
 ]
 pin_tensorflow_cpu = [
+  # TensorFlow 2.21 sets attributes on np.issubdtype, a built-in in NumPy 2.6.
+  "numpy<2.6",
   # https://github.com/tensorflow/tensorflow/issues/75279
   # macos x86 has been deprecated
   "tensorflow-cpu==2.21.0; platform_machine=='x86_64' and platform_system == 'Linux'",
