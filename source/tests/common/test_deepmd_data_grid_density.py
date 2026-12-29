@@ -214,6 +214,27 @@ class TestDeepmdDataGridDensity(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "extents"):
             data.get_item_torch(0)
 
+    def test_equivalent_grid_layouts_across_sets(self) -> None:
+        other = self.root / "set.001"
+        other.mkdir()
+        for key in ("coord", "box", "type", "density"):
+            np.save(other / key, np.load(self.set_dir / f"{key}.npy"))
+        grid = np.arange(2 * NFRAMES * NGRID * 3).reshape(2, NFRAMES, NGRID, 3)
+        for flat in (0, 1):
+            for index, directory in enumerate((self.set_dir, other)):
+                points = grid[index]
+                if index == flat:
+                    points = points.reshape(NFRAMES, -1)
+                np.save(directory / "grid.npy", points)
+            data = self.build_data()
+            data.shuffle_test = False
+            for size in (NFRAMES, 2 * NFRAMES):
+                with self.subTest(flat=flat, size=size):
+                    chunks = list(data.iter_test(chunk_atoms=size * NGRID))
+                    self.assertEqual(len(chunks), 2 * NFRAMES // size)
+                    actual = np.concatenate([c["grid"].reshape(-1, 3) for c in chunks])
+                    np.testing.assert_array_equal(actual, grid.reshape(-1, 3))
+
     def test_cross_set_extent_mismatch(self) -> None:
         # two sets of one system must agree on the frame-major extent;
         # numpy would otherwise fail with a raw shape error in get_test

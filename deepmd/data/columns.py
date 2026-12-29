@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Set-local column reads and layout conversion for NumPy and HDF5 sources."""
 
+import math
 from collections.abc import (
     Iterable,
 )
@@ -368,10 +369,14 @@ def assemble_rows(
                 pad_atoms is None and field.get("type_sel") is not None
             )
             if fixed_width and dest.shape[1:] != value.shape[1:]:
-                raise ValueError(
-                    f"The data {key} has inconsistent extents "
-                    f"{dest.shape[1:]} and {value.shape[1:]}"
-                )
+                # grid_extent validates ndof for both flat and structured sets.
+                width = math.prod(dest.shape[1:])
+                if special != "frame_major" or math.prod(value.shape[1:]) != width:
+                    raise ValueError(
+                        f"The data {key} has inconsistent extents "
+                        f"{dest.shape[1:]} and {value.shape[1:]}"
+                    )
+                value = value.reshape(len(positions), *dest.shape[1:])
             if pad_atoms is not None and (key == "hessian" or special == "hessian"):
                 width = 3 * pad_atoms
                 size = 3 * data["type"].shape[1]
