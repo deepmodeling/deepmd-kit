@@ -383,9 +383,9 @@ def test_expert_checkpoint(
 ) -> None:
     """Initialization takes the weights alone. Restart reproduces the next update."""
     monkeypatch.chdir(tmp_path)
-    # The multi-task sequence is vapor, water, water. Resetting the sampling
-    # stream would update the wrong branch after the second step.
-    config["training"].update(numb_steps=3, seed=6)
+    # Seed 6 selects vapor, water, water, so resetting the sampler changes
+    # the third task. Dense search fixes the input order of edge reductions.
+    config["training"].update(numb_steps=3, seed=6, neighbor_graph_method="dense")
     uninterrupted = build_trainer(config)
     uninterrupted.run()
 
