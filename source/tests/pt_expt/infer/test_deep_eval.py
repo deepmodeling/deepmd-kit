@@ -1440,28 +1440,28 @@ class TestCompressedChargeStateRoutes(unittest.TestCase):
 
     def test_one_state_per_request(self) -> None:
         """A folded state is shared across batches of the same request."""
-        backend = self.dp.deep_eval
         args = (
             self.coords.repeat(2, axis=0),
             self.cells.repeat(2, axis=0),
             self.atom_types,
         )
         state = np.array([[1.0, 2.0]])
-        for evaluate in (self.dp.eval, backend.eval_embedding):
-            with (
-                self.subTest(route=evaluate.__name__),
-                mock.patch.object(
-                    backend, "auto_batch_size", AutoBatchSize(len(self.atom_types))
-                ),
-            ):
-                with self.assertRaisesRegex(ValueError, "single state"):
-                    evaluate(*args, charge_spin=np.array([[0, 1], [1, 2]]))
-                actual = evaluate(*args, charge_spin=state)
-                expected = evaluate(
-                    self.coords, self.cells, self.atom_types, charge_spin=state
-                )
-                for value, reference in zip(actual, expected, strict=True):
-                    np.testing.assert_allclose(value, reference.repeat(2, axis=0))
+        # Fix the batch shape and neighbor order so only the request boundary
+        # changes between the two evaluations, not the float32 reductions.
+        with (
+            mock.patch.dict(os.environ, DP_INFER_BATCH_SIZE=str(len(self.atom_types))),
+            DeepPot(self.tmpfile.name, neighbor_graph_method="dense") as dp,
+        ):
+            for evaluate in (dp.eval, dp.deep_eval.eval_embedding):
+                with self.subTest(route=evaluate.__name__):
+                    with self.assertRaisesRegex(ValueError, "single state"):
+                        evaluate(*args, charge_spin=np.array([[0, 1], [1, 2]]))
+                    actual = evaluate(*args, charge_spin=state)
+                    expected = evaluate(
+                        self.coords, self.cells, self.atom_types, charge_spin=state
+                    )
+                    for value, reference in zip(actual, expected, strict=True):
+                        np.testing.assert_allclose(value, reference.repeat(2, axis=0))
 
     def test_a_state_is_not_left_behind(self) -> None:
         """Serving one state must not shift what a later call answers for.
@@ -1524,7 +1524,7 @@ class TestCanonicalChargeStateRoutes(TestCompressedChargeStateRoutes):
                     actual = dp.eval(
                         self.coords, self.cells, self.atom_types, charge_spin=state
                     )
-                self.assertEqual(convert.call_count, 0 if method == "vesin" else 1)
+                self.assertEqual(convert.call_count, 1 if method == "dense" else 0)
                 for value, key in zip(
                     actual[:3], ("energy", "force", "virial"), strict=True
                 ):

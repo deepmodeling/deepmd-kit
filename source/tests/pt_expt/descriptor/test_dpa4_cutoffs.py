@@ -530,7 +530,12 @@ def test_compact_fused_paths(
             )
             assert binding is not None
         if "triton" in path:
-            assert convolution._flash_atten_fn is not None
+            aggregate = (
+                convolution._flash_atten_train_fn
+                if training
+                else convolution._flash_atten_fn
+            )
+            assert aggregate is not None
             assert convolution._segment_softmax_fn is not None
     outputs, forces, gradients = [], [], []
     for descriptor in (reference, fused):
