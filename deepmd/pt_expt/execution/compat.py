@@ -202,16 +202,17 @@ static bool deepmd_allocation_failure(std::string_view entry, std::string_view e
 
 @contextmanager
 def aoti_graph_layout_guards() -> Iterator[None]:
-    """Keep singleton graph dimensions valid during PyTorch 2.13 AOTI lowering.
+    """Keep symbolic dimensions valid during AOTI layout inference.
 
     Fake copy's overlap test and the view-stride calculation compare symbolic
     sizes to one. A layout that works for a nonsingleton dimension still works
     when it has only one element. A regular guard on the example nevertheless
-    raises the exported node or frame minimum from one to two. Use PyTorch's
+    can specialize the frame count during a strided select on PyTorch 2.11
+    or raise the node or frame minimum from one to two on 2.13. Use PyTorch's
     size-oblivious boolean guard for these two layout decisions only. Bounds
     checks on the archive's inputs and all other shape guards stay active.
     """
-    if _torch_release() != (2, 13):
+    if _torch_release() not in ((2, 11), (2, 13)):
         yield
         return
     from torch._subclasses import (

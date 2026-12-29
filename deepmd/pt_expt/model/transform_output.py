@@ -29,7 +29,10 @@ def atomic_virial_corr(
 ) -> torch.Tensor:
     """Project local atomic energies onto all extended coordinate rows."""
     positions = extended_coord if centers is None else centers
-    local = positions[:, : atom_energy.shape[1], :].detach()
+    # An explicit partition keeps the center axis identical to the energy
+    # axis during dynamic export, including when there are no ghost rows.
+    nloc = atom_energy.shape[1]
+    local, _ = positions.detach().split([nloc, positions.shape[1] - nloc], dim=1)
     return center_gradient(atom_energy[..., 0], extended_coord, local)
 
 
