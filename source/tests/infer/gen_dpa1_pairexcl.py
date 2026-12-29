@@ -55,19 +55,18 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 
 from gen_common import (
     derive_pair_exclude_pt2,
-    ensure_inductor_compiler,
-    load_custom_ops,
+    prepare_runtime,
     reuse_pt2,
     write_expected_ref,
 )
 
 
 def main(*, reuse_dpa1=False):
+    prepare_runtime()
+
     from deepmd.dpmodel.model.model import (
         get_model,
     )
-
-    ensure_inductor_compiler()
 
     base_dir = os.path.dirname(__file__)
 
@@ -100,14 +99,11 @@ def main(*, reuse_dpa1=False):
         },
     }
 
-    from deepmd.pt_expt.export.serialization import (
-        deserialize_to_file as pt_expt_deserialize_to_file,
-    )
-
-    load_custom_ops()
-
     from deepmd.infer import (
         DeepPot,
+    )
+    from deepmd.pt_expt.export.serialization import (
+        deserialize_to_file as pt_expt_deserialize_to_file,
     )
 
     coord = np.array(

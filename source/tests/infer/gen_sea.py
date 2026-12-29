@@ -13,12 +13,13 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 
 from gen_common import (
-    ensure_inductor_compiler,
-    load_custom_ops,
+    prepare_runtime,
 )
 
 
 def main():
+    prepare_runtime()
+
     import json
 
     import torch
@@ -29,10 +30,6 @@ def main():
     from deepmd.pt_expt.export.serialization import (
         deserialize_to_file,
     )
-
-    # Load custom ops after deepmd.pt import to avoid double registration
-    load_custom_ops()
-    ensure_inductor_compiler()
 
     base_dir = os.path.dirname(__file__)
     pth_path = os.path.join(base_dir, "deeppot_sea.pth")

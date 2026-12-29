@@ -60,8 +60,7 @@ from dpa4_fixtures import (
     jitter_zero_arrays,
 )
 from gen_common import (
-    ensure_inductor_compiler,
-    load_custom_ops,
+    prepare_runtime,
     write_expected_ref,
 )
 
@@ -315,15 +314,14 @@ def _export_graph(
 
 
 def main(*, compressed_only: bool = False) -> None:
+    prepare_runtime()
+
     from deepmd.pt_expt.execution.capabilities import (
         mesh_freeze_supported,
     )
 
     if compressed_only and os.environ.get("DP_VARIANT") != "cuda":
         raise ValueError("--compressed-only requires DP_VARIANT=cuda")
-
-    ensure_inductor_compiler()
-    load_custom_ops()
 
     directory = os.path.dirname(__file__)
     prefix = os.path.join(directory, "deeppot_dpa4c_long_range")

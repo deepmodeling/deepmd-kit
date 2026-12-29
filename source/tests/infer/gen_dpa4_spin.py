@@ -50,8 +50,7 @@ from dpa4_fixtures import (
 )
 from gen_common import (
     derive_pair_exclude_pt2,
-    ensure_inductor_compiler,
-    load_custom_ops,
+    prepare_runtime,
     write_expected_ref,
 )
 
@@ -314,12 +313,11 @@ def _eval_and_write_ref(
 
 
 def main():
+    prepare_runtime()
+
     from deepmd.pt_expt.export.serialization import (
         deserialize_to_file as pt_expt_deserialize_to_file,
     )
-
-    ensure_inductor_compiler()
-    load_custom_ops()
 
     base_dir = os.path.dirname(__file__)
     base_pt2 = os.path.join(base_dir, "deeppot_dpa4_spin_graph.pt2")

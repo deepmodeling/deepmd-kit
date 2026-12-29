@@ -20,8 +20,7 @@ from dpa4_fixtures import (
     jitter_zero_arrays,
 )
 from gen_common import (
-    ensure_inductor_compiler,
-    load_custom_ops,
+    prepare_runtime,
 )
 
 CFG = {
@@ -44,6 +43,8 @@ OUT = os.path.join(os.path.dirname(__file__), "deeppot_dpa4c_spin_lmp.pt2")
 
 
 def export(cfg: dict, path: str) -> None:
+    prepare_runtime()
+
     from torch._inductor import config as inductor_config
 
     from deepmd.dpmodel.model.model import (
@@ -53,8 +54,6 @@ def export(cfg: dict, path: str) -> None:
         deserialize_to_file,
     )
 
-    ensure_inductor_compiler()
-    load_custom_ops()
     model = get_model(copy.deepcopy(cfg))
     md = jitter_zero_arrays(model.serialize(), np.random.default_rng(_JITTER_SEED))
     data = {

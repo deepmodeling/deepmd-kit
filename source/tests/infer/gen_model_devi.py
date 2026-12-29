@@ -17,18 +17,17 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 
 from gen_common import (
-    ensure_inductor_compiler,
-    load_custom_ops,
+    prepare_runtime,
     write_expected_ref,
 )
 
 
 def main():
+    prepare_runtime()
+
     from deepmd.dpmodel.model.model import (
         get_model,
     )
-
-    ensure_inductor_compiler()
 
     # ---- 1. Model config (SE(A) + fparam + aparam + default_fparam) ----
     config = {
@@ -77,9 +76,6 @@ def main():
     from deepmd.pt_expt.export.serialization import (
         deserialize_to_file as pt_expt_deserialize_to_file,
     )
-
-    # Load custom ops after deepmd.pt import to avoid double registration
-    load_custom_ops()
 
     base_dir = os.path.dirname(__file__)
 

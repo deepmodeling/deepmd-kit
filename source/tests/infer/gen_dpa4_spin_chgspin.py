@@ -28,8 +28,7 @@ from dpa4_fixtures import (
     jitter_zero_arrays,
 )
 from gen_common import (
-    ensure_inductor_compiler,
-    load_custom_ops,
+    prepare_runtime,
     write_expected_ref,
 )
 
@@ -231,12 +230,11 @@ def _eval_one(dp, cell, charge_spin, label: str) -> tuple[dict, float]:
 
 
 def main():
+    prepare_runtime()
+
     from deepmd.pt_expt.export.serialization import (
         deserialize_to_file as pt_expt_deserialize_to_file,
     )
-
-    ensure_inductor_compiler()
-    load_custom_ops()
 
     base_dir = os.path.dirname(__file__)
     pt2_path = os.path.join(base_dir, "deeppot_dpa4_spin_chgspin.pt2")

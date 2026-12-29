@@ -23,8 +23,7 @@ import zipfile
 import gen_dpa4c_spin_lmp as host_fixture
 import numpy as np
 from gen_common import (
-    ensure_inductor_compiler,
-    load_custom_ops,
+    prepare_runtime,
 )
 
 CFG = copy.deepcopy(host_fixture.CFG)
@@ -96,6 +95,8 @@ def _check_metadata(path: str) -> None:
 
 
 def main() -> None:
+    prepare_runtime()
+
     from deepmd.pt_expt.export.serialization import (
         deserialize_to_file,
     )
@@ -115,8 +116,6 @@ def main() -> None:
             "The dpa4spin/kk fixture requires a CUDA-enabled DeePMD build "
             "and a visible GPU (without DEVICE=cpu)."
         )
-    ensure_inductor_compiler()
-    load_custom_ops()
     if not op_available():
         raise RuntimeError(
             "The compressed canonical DPA4C CUDA operators are required."

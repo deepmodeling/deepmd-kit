@@ -28,8 +28,7 @@ from dpa4_fixtures import (
     jitter_zero_arrays,
 )
 from gen_common import (
-    ensure_inductor_compiler,
-    load_custom_ops,
+    prepare_runtime,
     write_expected_ref,
 )
 
@@ -95,6 +94,8 @@ def main() -> None:
         print("Skipping DPA4 graph export under LeakSanitizer.")  # noqa: T201
         return
 
+    prepare_runtime()
+
     from deepmd.infer import (
         DeepPot,
     )
@@ -108,9 +109,6 @@ def main() -> None:
     from deepmd.pt_expt.model.model import (
         BaseModel,
     )
-
-    ensure_inductor_compiler()
-    load_custom_ops()
 
     # Activate the residual projections and output biases so the fixture
     # exercises both message passing and the atomic energy offsets.

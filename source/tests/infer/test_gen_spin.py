@@ -36,8 +36,7 @@ def generator(monkeypatch, tmp_path):
     )
 
     monkeypatch.setattr(module, "__file__", str(tmp_path / "gen_spin.py"))
-    monkeypatch.setattr(module, "ensure_inductor_compiler", lambda: None)
-    monkeypatch.setattr(module, "load_custom_ops", lambda: None)
+    monkeypatch.setattr(module, "prepare_runtime", lambda: None)
     for name in ("deeppot_dpa_spin.pt2", *_DPA3_MODELS):
         (tmp_path / name).with_suffix(".yaml").write_text("fixture YAML")
     (tmp_path / "deeppot_dpa_spin_md0.pt2").write_bytes(b"model 0 generated this run")

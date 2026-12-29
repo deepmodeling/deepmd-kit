@@ -4,14 +4,48 @@
 import copy
 import json
 import zipfile
+from pathlib import (
+    Path,
+)
 
 import numpy as np
 import pytest
 
+from . import (
+    gen_common,
+)
 from .gen_common import (
     derive_pair_exclude_pt2,
     reuse_pt2,
 )
+
+
+def test_standalone_operator_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit build directory disambiguates independent SDK builds."""
+    source = tmp_path / "source"
+    monkeypatch.setattr(
+        gen_common, "__file__", str(source / "tests/infer/gen_common.py")
+    )
+    monkeypatch.chdir(tmp_path)
+    assert gen_common._standalone_op() is None
+    build = source / "build_tests"
+    name = "op/pt/libdeepmd_op_pt.so"
+    first = build / name
+    first.parent.mkdir(parents=True)
+    first.touch()
+    assert gen_common._standalone_op() == first
+    wheel = tmp_path / "build/py37-none-linux_x86_64"
+    second = wheel / name
+    second.parent.mkdir(parents=True)
+    second.touch()
+    with pytest.raises(RuntimeError, match="Multiple PyTorch operator libraries"):
+        gen_common._standalone_op()
+    monkeypatch.chdir(build)
+    assert gen_common._standalone_op() == first
+    monkeypatch.chdir(wheel)
+    assert gen_common._standalone_op() == second
 
 
 @pytest.fixture

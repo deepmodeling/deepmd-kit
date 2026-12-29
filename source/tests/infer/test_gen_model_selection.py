@@ -23,8 +23,7 @@ def generator(monkeypatch):
     )
 
     calls = {"graph": [], "compressed": [], "mesh": [], "metadata": [], "reference": []}
-    monkeypatch.setattr(module, "ensure_inductor_compiler", lambda: None)
-    monkeypatch.setattr(module, "load_custom_ops", lambda: None)
+    monkeypatch.setattr(module, "prepare_runtime", lambda: None)
     monkeypatch.setattr(module, "_model_dict", lambda cfg: {"config": cfg})
     monkeypatch.setattr(capabilities, "mesh_freeze_supported", lambda: True)
     monkeypatch.setattr(
