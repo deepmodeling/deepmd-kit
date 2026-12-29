@@ -238,6 +238,11 @@ def _check_tmaps(tmaps: list[list[str]], ref_tmap: list[str] | None = None) -> b
     return flag
 
 
+def _uses_charge_spin(model: DeepPot) -> bool:
+    """Allow evaluators predating the charge/spin interface."""
+    return hasattr(model, "has_chg_spin_ebd") and model.has_chg_spin_ebd()
+
+
 def calc_model_devi(
     coord: np.ndarray,
     box: np.ndarray | None,
@@ -252,6 +257,8 @@ def calc_model_devi(
     atomic: bool = False,
     relative: float | None = None,
     relative_v: float | None = None,
+    charge_spin: np.ndarray | None = None,
+    spin: np.ndarray | None = None,
 ) -> np.ndarray:
     """Python interface to calculate model deviation.
 
@@ -287,6 +294,12 @@ def calc_model_devi(
         If given, calculate the relative model deviation of virial. The
         value is the level parameter for computing the relative model
         deviation of the virial.
+    charge_spin : numpy.ndarray, optional
+        One [charge, multiplicity] pair per frame, shape (n_frames, 2).
+        Only models with charge and spin conditioning receive this input.
+    spin : numpy.ndarray, optional
+        Per-atom spin vectors, shape (n_frames, n_atoms, 3). Required by
+        spin models. Force deviations use the mechanical forces.
 
     Returns
     -------
@@ -310,6 +323,13 @@ def calc_model_devi(
     virials = []
     natom = np.array(atype).shape[-1]
     for dp in models:
+        condition = {}
+        if charge_spin is not None and _uses_charge_spin(dp):
+            condition["charge_spin"] = charge_spin
+        if getattr(dp, "has_spin", False):
+            if spin is None:
+                raise ValueError("A spin model requires per-atom spin vectors.")
+            condition["spin"] = spin
         ret = dp.eval(
             coord,
             box,
@@ -317,6 +337,7 @@ def calc_model_devi(
             fparam=fparam,
             aparam=aparam,
             mixed_type=mixed_type,
+            **condition,
         )
         energies.append(ret[0] / natom)
         forces.append(ret[1])
@@ -408,6 +429,8 @@ def make_model_devi(
     devis_coll = []
 
     first_dp = dp_models[0]
+    conditioned = [dp for dp in dp_models if _uses_charge_spin(dp)]
+    needs_spin = any(getattr(dp, "has_spin", False) for dp in dp_models)
 
     for system in all_sys:
         # create data-system
@@ -430,6 +453,16 @@ def make_model_devi(
                 must=True,
                 high_prec=False,
             )
+        if conditioned:
+            dp_data.add(
+                "charge_spin",
+                2,
+                atomic=False,
+                must=any(not dp.has_default_chg_spin() for dp in conditioned),
+                high_prec=False,
+            )
+        if needs_spin:
+            dp_data.add("spin", 3, atomic=True, must=True, high_prec=False)
         if real_error:
             dp_data.add(
                 "energy",
@@ -492,6 +525,10 @@ def make_model_devi(
                 mixed_type=mixed_type,
                 fparam=fparam,
                 aparam=aparam,
+                charge_spin=data["charge_spin"]
+                if data.get("find_charge_spin", 0.0)
+                else None,
+                spin=data.get("spin"),
                 real_data=real_data,
                 atomic=atomic,
                 relative=relative,
