@@ -14,12 +14,18 @@ from pathlib import (
     Path,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
 
 import h5py
 import numpy as np
 import yaml
+
+if TYPE_CHECKING:
+    from deepmd.dpmodel.model.base_model import (
+        BaseModel,
+    )
 
 try:
     from deepmd._version import version as __version__
@@ -39,6 +45,7 @@ def model_constants(model: Any) -> dict[str, Any]:
     )
     from deepmd.dpmodel.model.base_model import (
         get_property_var_name,
+        graph_model,
     )
 
     def values(default: Any) -> list[float] | None:
@@ -46,6 +53,7 @@ def model_constants(model: Any) -> dict[str, Any]:
             return None
         return to_numpy_array(default).tolist()
 
+    model = graph_model(model)
     variable = get_property_var_name(model)
     return {
         "type_map": list(model.get_type_map()),
@@ -102,6 +110,120 @@ def traverse_model_dict(
     return model_obj
 
 
+def network_record(value: Any, *, fp64: bool = False) -> Any:
+    """Recover the network without its optional deployment tables.
+
+    Isolated-site calculations can additionally promote the layer
+    specifications and weights together for evaluation in double precision.
+    Unchanged arrays remain shared with the portable record.
+    """
+    if isinstance(value, dict):
+        record = {
+            key: network_record(item, fp64=fp64)
+            for key, item in value.items()
+            if key != "compress" or not isinstance(item, dict)
+        }
+        if fp64 and "precision" in record:
+            record["precision"] = "float64"
+        if fp64 and "use_amp" in record:
+            record["use_amp"] = False
+        return record
+    if isinstance(value, list):
+        return [network_record(item, fp64=fp64) for item in value]
+    if (
+        fp64
+        and isinstance(value, np.ndarray)
+        and value.dtype in (np.float16, np.float32)
+    ):
+        return value.astype(np.float64)
+    return value
+
+
+def bounded_neighbors(record: dict) -> bool | None:
+    """Resolve the physical neighborhood of a portable model or program.
+
+    A graph can carry either selected or full neighborhoods. Only records
+    without that distinction derive the selection from a concrete input ABI.
+    """
+    if "bounded_neighbors" in record:
+        if not isinstance(record["bounded_neighbors"], bool):
+            raise ValueError(
+                "Expected a boolean 'bounded_neighbors' in the model record."
+            )
+        return record["bounded_neighbors"]
+    kind = record.get("lower_input_kind")
+    return None if kind in (None, "auto") else kind == "nlist"
+
+
+def execution_model(record: dict) -> dict:
+    """Select the weights used for prediction, excluding storage-only tables."""
+    model = record["model"]
+    return network_record(model) if record.get("auxiliary_tables") else model
+
+
+def read_saved_min_nbor_dist(model: Any, model_dict: dict) -> tuple[float | None, str]:
+    """Read a measured neighbor distance from the model or portable record.
+
+    The model buffer takes precedence over the top-level scalar and
+    any distance stored among the portable variables.
+
+    Returns
+    -------
+    float or None
+        The stored minimal neighbor distance, None if the model has none.
+    str
+        Human-readable description of where the value was read from.
+    """
+    min_nbor_dist = model.get_min_nbor_dist()
+    if min_nbor_dist is not None:
+        return float(min_nbor_dist), "the model"
+    min_nbor_dist = model_dict.get("min_nbor_dist")
+    if min_nbor_dist is not None:
+        return float(min_nbor_dist), "the model file"
+    min_nbor_dist = (model_dict.get("@variables") or {}).get("min_nbor_dist")
+    if min_nbor_dist is not None:
+        return float(min_nbor_dist), "the model file (@variables)"
+    return None, ""
+
+
+def deserialize_model(record: dict, *, external_neighbors: bool = False) -> "BaseModel":
+    """Restore an Array API model with the neighborhood recorded for prediction.
+
+    An unbound record keeps the model's default. External neighbor lists
+    require the bounded interface and cannot replace a saved full graph.
+    """
+    from deepmd.dpmodel.model.base_model import (
+        BaseModel,
+    )
+    from deepmd.dpmodel.model.make_model import (
+        Model,
+    )
+
+    kind = record.get("lower_input_kind")
+    if kind not in (None, "auto", "nlist", "graph", "dpa_canonical"):
+        raise ValueError(f"Unsupported lower_input_kind {kind!r}.")
+    model = BaseModel.deserialize(execution_model(record))
+    bounded = bounded_neighbors(record)
+    if bounded is False:
+        if external_neighbors:
+            raise ValueError(
+                "A model saved with a full cutoff graph cannot be combined "
+                "with an external neighbor_list."
+            )
+        # A wrapper can delegate attributes to a graph-capable backbone
+        # while its own call still requires a bounded neighbor list.
+        if not isinstance(model, Model):
+            raise ValueError(f"{type(model).__name__} has no graph interface.")
+        model.neighbor_graph_method = model._resolve_graph_method("dense")
+    elif bounded or external_neighbors:
+        model.atomic_model.check_nlist_lower()
+    model.model_def_script = json.dumps(record.get("model_def_script") or {})
+    minimum, _ = read_saved_min_nbor_dist(model, record)
+    if minimum is not None:
+        model.min_nbor_dist = minimum
+    return model
+
+
 def _copy_model_containers(model_obj: Any) -> Any:
     """Copy only containers that :func:`traverse_model_dict` mutates.
 
@@ -134,7 +256,7 @@ def array_to_record(value: Any) -> Any:
     Any
         The record of an array; any other variable unchanged.
     """
-    if not isinstance(value, np.ndarray):
+    if not isinstance(value, (np.ndarray, np.generic)):
         return value
     return {
         "@class": "np.ndarray",

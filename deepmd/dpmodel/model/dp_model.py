@@ -48,7 +48,7 @@ from deepmd.dpmodel.sharing import (
 )
 
 
-class DPModelCommon:
+class DPModelBase:
     """Public predictions and fitting statistics shared by the backend models."""
 
     output_kind: ClassVar[str | None] = None
@@ -134,8 +134,8 @@ class DPModelCommon:
     ) -> dict[str, Array]:
         """Evaluate local atoms using the model's neighborhood contract.
 
-        The optional neighbor list selects a bounded lower. Leave it unset
-        for models requiring every neighbor inside the cutoff.
+        A backend may accept a custom neighbor builder for models with a
+        bounded neighborhood.
         """
         result = self.call_common(
             coord,
@@ -150,42 +150,6 @@ class DPModelCommon:
         )
         return self._translate_eager_call(
             result, atype, do_atomic_virial=do_atomic_virial, request=request
-        )
-
-    def call_lower(
-        self,
-        extended_coord: Array,
-        extended_atype: Array,
-        nlist: Array,
-        mapping: Array | None = None,
-        fparam: Array | None = None,
-        aparam: Array | None = None,
-        do_atomic_virial: bool = False,
-        charge_spin: Array | None = None,
-        *,
-        comm_dict: dict | None = None,
-        request: frozenset[str] | None = None,
-    ) -> dict[str, Array]:
-        """Evaluate a supplied neighbor list, retaining the extended derivative axes."""
-        result = self.call_common_lower(
-            extended_coord,
-            extended_atype,
-            nlist,
-            mapping,
-            fparam=fparam,
-            aparam=aparam,
-            do_atomic_virial=do_atomic_virial,
-            charge_spin=charge_spin,
-            comm_dict=comm_dict,
-            request=request,
-        )
-        return translate_output(
-            self.model_output_def(),
-            result,
-            model_output_kind(self),
-            local=False,
-            do_atomic_virial=do_atomic_virial,
-            request=request,
         )
 
     @classmethod
@@ -261,6 +225,46 @@ class DPModelCommon:
         self.get_fitting_net().compute_input_stats(sampled_func)
         if self.atomic_model.has_long_range():
             self.atomic_model.long_range.compute_input_stats(sampled_func)
+
+
+class DPModelCommon(DPModelBase):
+    """Expose predictions on extended atoms for neighbor-list backends."""
+
+    def call_lower(
+        self,
+        extended_coord: Array,
+        extended_atype: Array,
+        nlist: Array,
+        mapping: Array | None = None,
+        fparam: Array | None = None,
+        aparam: Array | None = None,
+        do_atomic_virial: bool = False,
+        charge_spin: Array | None = None,
+        *,
+        comm_dict: dict | None = None,
+        request: frozenset[str] | None = None,
+    ) -> dict[str, Array]:
+        """Evaluate a supplied neighbor list, retaining the extended derivative axes."""
+        result = self.call_common_lower(
+            extended_coord,
+            extended_atype,
+            nlist,
+            mapping,
+            fparam=fparam,
+            aparam=aparam,
+            do_atomic_virial=do_atomic_virial,
+            charge_spin=charge_spin,
+            comm_dict=comm_dict,
+            request=request,
+        )
+        return translate_output(
+            self.model_output_def(),
+            result,
+            model_output_kind(self),
+            local=False,
+            do_atomic_virial=do_atomic_virial,
+            request=request,
+        )
 
 
 class DPModel(DPModelCommon, Model, NativeOP, BaseModel):

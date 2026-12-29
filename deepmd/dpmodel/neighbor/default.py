@@ -11,8 +11,10 @@ import array_api_compat
 from deepmd.dpmodel.array_api import (
     Array,
     xp_hint_dynamic_size,
+    xp_index_iota,
     xp_scatter_sum,
     xp_take_along_axis,
+    xp_take_rows,
 )
 from deepmd.dpmodel.neighbor.neighbor_list import (
     EdgeNeighborList,
@@ -78,26 +80,6 @@ _NEIGHBOR_CELL_OFFSETS = tuple(
 # distributions keep the compact representation to avoid excessive memory use.
 _PADDED_CANDIDATE_OVERHEAD_LIMIT = 4
 _INT32_MAX = 2**31 - 1
-
-
-def _index_iota(value: Array) -> Array:
-    """Return ``[0, ..., value.shape[0] - 1]`` without an avoidable scan.
-
-    Eager backends expose the data-dependent length as a concrete Python
-    integer, so ``arange`` avoids allocating an all-ones temporary and running a
-    cumulative sum over the full candidate stream.  Traced backends can carry a
-    symbolic length that ``arange`` can not consume portably; retain the scan
-    construction there to preserve TensorFlow and torch.export compatibility.
-    """
-    xp = array_api_compat.array_namespace(value)
-    length = value.shape[0]
-    if isinstance(length, int):
-        return xp.arange(
-            length,
-            dtype=xp.int64,
-            device=array_api_compat.device(value),
-        )
-    return xp.cumulative_sum(xp.ones_like(value)) - 1
 
 
 def _supports_cell_list(coord: Array, nloc: Any, *, periodic: bool) -> bool:
@@ -251,7 +233,7 @@ def _select_nearest_padded(
         return None
 
     center_start = xp.cumulative_sum(count_per_center) - count_per_center
-    edge_iota = _index_iota(center)
+    edge_iota = xp_index_iota(center)
     rank = edge_iota - xp.take(center_start, center, axis=0)
     slot = center * max_candidates + rank
 
@@ -336,42 +318,43 @@ def _supports_padded_selection(coord: Array) -> bool:
     return False
 
 
-def _build_neighbor_list_cell(
+def _extend_coordinates(
+    coord: Array,
+    atype: Array,
+    box: Array | None,
+    rcut: float,
+) -> tuple[Array, Array, Array, Array]:
+    """Wrap local coordinates and append periodic images in extended-index order."""
+    xp = array_api_compat.array_namespace(coord, atype)
+    nframes, nloc = atype.shape
+    coord = xp.reshape(coord, (nframes, nloc, 3))
+    if box is not None:
+        box = xp.reshape(box, (nframes, 3, 3))
+        coord = normalize_coord(coord, box)
+    extended_coord, extended_atype, mapping = extend_coord_with_ghosts(
+        coord, atype, box, rcut
+    )
+    extended_coord = xp.reshape(extended_coord, (nframes, extended_atype.shape[1], 3))
+    return extended_coord, extended_atype, mapping, coord
+
+
+def _neighbor_cell_pairs(
     coord: Array,
     atype: Array,
     nloc: int,
     rcut: float,
-    nsel: int,
-    pair_excl: "PairExcludeMask | None" = None,
-) -> Array:
-    """Build a fixed-width neighbor list from Cartesian spatial cells.
+) -> tuple[Array, Array]:
+    """Enumerate centers and extended atoms in neighboring Cartesian cells.
 
-    Extended coordinates already contain all required periodic images, so the
-    search itself is non-periodic: atoms are assigned to axis-aligned cells of
-    width ``rcut`` and each local center examines only its 27 adjacent cells.
-    Cell members are represented by sorted integer keys; ``searchsorted`` finds
-    the member ranges and an array-valued ``repeat`` expands only real candidate
-    pairs.  At constant density this uses O(N) candidate memory and O(N log N)
-    work, instead of the dense O(N**2) distance matrix.  Eager NumPy, eager
-    PyTorch on validated CPU/CUDA devices, and eager JAX on CPU select neighbors
-    with two bounded row-wise sorts.  TensorFlow, traced PyTorch/JAX, and JAX on
-    accelerators retain compact global sorting to avoid a host-dependent shape.
-
-    The final stable lexicographic ordering is ``(center, distance, ext_index)``.
-    It matches the dense builder's nearest-neighbor contract, including selecting
-    before applying pair exclusions (excluded entries leave holes, without
-    backfilling farther neighbors).
+    Periodic images are explicit, so each center queries the 27 adjacent
+    Cartesian cells of width ``rcut``. Sorted cell keys and ``searchsorted`` give
+    the ranges of members. Expanding only those ranges uses O(N) candidate
+    memory at constant density and preserves non-decreasing center order.
     """
     xp = array_api_compat.array_namespace(coord, atype)
     device = array_api_compat.device(coord)
     nframes, nall = atype.shape
-    coord = xp.reshape(coord, (nframes, nall, 3))
-
-    if nloc == 0:
-        return xp.full((nframes, 0, nsel), -1, dtype=xp.int64, device=device)
-
     real_mask = atype >= 0
-    coord_flat = xp.reshape(coord, (nframes * nall, 3))
     # NumPy and eager PyTorch gain from halving the candidate-index traffic.
     # JAX and TensorFlow retain int64 internals because their measured compact
     # selection/graph paths did not recover the added conversion cost.
@@ -422,6 +405,7 @@ def _build_neighbor_list_cell(
     )
 
     if compact_periodic_images:
+        coord_flat = xp.reshape(coord, (nframes * nall, 3))
         # Periodic extension normally contains every atom in every adjacent box.
         # An image outside the local Cartesian bounds expanded by ``rcut`` can
         # not neighbor any local center, so omit it from cell construction while
@@ -468,11 +452,9 @@ def _build_neighbor_list_cell(
         selected_ext_index = flat_selected - selected_frame * nall
         if use_int32_internal_indices:
             selected_ext_index = xp.astype(selected_ext_index, xp.int32)
-        selected_coord = xp.take(coord_flat, flat_selected, axis=0)
-        selected_atype = xp.take(xp.reshape(atype, (-1,)), flat_selected, axis=0)
-        selected_origin = xp.take(
-            xp.reshape(origin, (nframes, 3)), selected_frame, axis=0
-        )
+        selected_coord = xp_take_rows(coord_flat, flat_selected)
+        selected_atype = xp_take_rows(xp.reshape(atype, (-1,)), flat_selected)
+        selected_origin = xp_take_rows(xp.reshape(origin, (nframes, 3)), selected_frame)
         coord_for_binning = xp.where(
             selected_atype[:, None] >= 0, selected_coord, selected_origin
         )
@@ -489,12 +471,12 @@ def _build_neighbor_list_cell(
         cells_per_frame = dims[0] * dims[1] * dims[2]
         frame_base = xp.arange(nframes, dtype=xp.int64, device=device) * cells_per_frame
         flat_key = cell[:, 0] + dims[0] * (cell[:, 1] + dims[1] * cell[:, 2])
-        flat_key = flat_key + xp.take(frame_base, selected_frame, axis=0)
+        flat_key = flat_key + xp_take_rows(frame_base, selected_frame)
         sentinel = cells_per_frame * nframes
         flat_key = xp.where(selected_atype >= 0, flat_key, sentinel)
         order = xp.argsort(flat_key, stable=True)
-        sorted_key = xp.take(flat_key, order, axis=0)
-        sorted_ext_index = xp.take(selected_ext_index, order, axis=0)
+        sorted_key = xp_take_rows(flat_key, order)
+        sorted_ext_index = xp_take_rows(selected_ext_index, order)
     else:
         # Virtual atoms can carry arbitrary placeholder coordinates.  Pin them to
         # the per-frame real-atom origin so they do not expand or overflow the grid.
@@ -522,8 +504,8 @@ def _build_neighbor_list_cell(
             (nframes, nall),
         )
         order = xp.argsort(flat_key, stable=True)
-        sorted_key = xp.take(flat_key, order, axis=0)
-        sorted_ext_index = xp.take(xp.reshape(local_ext_index, (-1,)), order, axis=0)
+        sorted_key = xp_take_rows(flat_key, order)
+        sorted_ext_index = xp_take_rows(xp.reshape(local_ext_index, (-1,)), order)
 
     # Query the 27 cells surrounding every local center.  Out-of-grid queries and
     # virtual centers get key -1; searchsorted then returns an empty interval.
@@ -581,34 +563,68 @@ def _build_neighbor_list_cell(
         candidate_iota = xp.arange(candidate_count, dtype=xp.int32, device=device)
         candidate_starts = xp.astype(starts, xp.int32)
     else:
-        candidate_iota = _index_iota(query_ids)
+        candidate_iota = xp_index_iota(query_ids)
         candidate_starts = starts
-    member_offset = candidate_iota - xp.take(query_output_start, query_ids, axis=0)
-    sorted_position = xp.take(candidate_starts, query_ids, axis=0) + member_offset
-    neighbor_ext = xp.take(sorted_ext_index, sorted_position, axis=0)
+    # Within each query the output and member positions have the same stride.
+    query_offset = candidate_starts - query_output_start
+    sorted_position = candidate_iota + xp_take_rows(query_offset, query_ids)
+    neighbor_ext = xp_take_rows(sorted_ext_index, sorted_position)
+    return query_ids // len(_NEIGHBOR_CELL_OFFSETS), neighbor_ext
 
-    center = query_ids // len(_NEIGHBOR_CELL_OFFSETS)
+
+def _cell_candidates(
+    coord: Array,
+    atype: Array,
+    nloc: int,
+    rcut: float,
+) -> tuple[Array, Array, Array]:
+    """Keep non-self pairs within cutoff in non-decreasing center order."""
+    xp = array_api_compat.array_namespace(coord, atype)
+    nframes, nall = atype.shape
+    coord = xp.reshape(coord, (nframes, nall, 3))
+    center, neighbor_ext = _neighbor_cell_pairs(coord, atype, nloc, rcut)
+    coord_flat = xp.reshape(coord, (nframes * nall, 3))
     frame = center // nloc
-    center_local = center - frame * nloc
-    center_coord = xp.take(coord_flat, frame * nall + center_local, axis=0)
-    neighbor_coord = xp.take(coord_flat, frame * nall + neighbor_ext, axis=0)
-    diff = neighbor_coord - center_coord
+    center_index = center + frame * (nall - nloc)
+    neighbor_index = frame * nall + neighbor_ext
+    diff = xp_take_rows(coord_flat, neighbor_index) - xp_take_rows(
+        coord_flat, center_index
+    )
     # Use the same norm as the historical dense implementation for both cutoff
     # and ordering.  Sorting squared distances can distinguish values that round
     # to the same norm, changing the stable order of symmetry-equivalent images.
     distance = xp.linalg.vector_norm(diff, axis=-1)
-    keep_mask = (neighbor_ext != center_local) & (distance <= rcut)
+    keep_mask = (neighbor_index != center_index) & (distance <= rcut)
     (keep,) = xp.nonzero(keep_mask)
     keep = xp.reshape(keep, (-1,))
     if not isinstance(keep.shape[0], int):
         xp_hint_dynamic_size(keep)
-    center = xp.take(center, keep, axis=0)
-    neighbor_ext = xp.take(neighbor_ext, keep, axis=0)
-    if use_int32_internal_indices:
-        center = xp.astype(center, xp.int64)
-        neighbor_ext = xp.astype(neighbor_ext, xp.int64)
-    distance = xp.take(distance, keep, axis=0)
+    center = xp.astype(xp_take_rows(center, keep), xp.int64, copy=False)
+    neighbor_ext = xp.astype(xp_take_rows(neighbor_ext, keep), xp.int64, copy=False)
+    return center, neighbor_ext, xp_take_rows(distance, keep)
 
+
+def _build_neighbor_list_cell(
+    coord: Array,
+    atype: Array,
+    nloc: int,
+    rcut: float,
+    nsel: int,
+    pair_excl: "PairExcludeMask | None" = None,
+) -> Array:
+    """Select by center, distance and extended index before applying exclusions.
+
+    Eager NumPy, eager PyTorch on CPU/CUDA and eager JAX on CPU use bounded
+    row-wise sorts. Other backends retain compact global sorting to avoid a
+    host-dependent shape. Excluded entries leave holes without backfilling.
+    """
+    xp = array_api_compat.array_namespace(coord, atype)
+    device = array_api_compat.device(coord)
+    nframes = atype.shape[0]
+    if nloc == 0:
+        return xp.full((nframes, 0, nsel), -1, dtype=xp.int64, device=device)
+
+    center, neighbor_ext, distance = _cell_candidates(coord, atype, nloc, rcut)
     ncenters = nframes * nloc
     if _supports_padded_selection(coord):
         # repeat(arange(query_count), counts) is non-decreasing; integer division
@@ -639,7 +655,7 @@ def _build_neighbor_list_cell(
         xp.zeros((ncenters,), dtype=xp.int64, device=device), 0, center, ones
     )
     center_start = xp.cumulative_sum(count_per_center) - count_per_center
-    edge_iota = _index_iota(center)
+    edge_iota = xp_index_iota(center)
     rank = edge_iota - xp.take(center_start, center, axis=0)
     (selected,) = xp.nonzero(rank < nsel)
     selected = xp.reshape(selected, (-1,))
@@ -717,17 +733,9 @@ class DefaultNeighborList(NeighborList):
             raise NotImplementedError(
                 "DefaultNeighborList only supports the extended-coordinate contract."
             )
-        xp = array_api_compat.array_namespace(coord, atype)
-        nframes, nloc = atype.shape[:2]
-        if box is not None:
-            coord_normalized = normalize_coord(
-                xp.reshape(coord, (nframes, nloc, 3)),
-                xp.reshape(box, (nframes, 3, 3)),
-            )
-        else:
-            coord_normalized = xp.reshape(coord, (nframes, nloc, 3))
-        extended_coord, extended_atype, mapping = extend_coord_with_ghosts(
-            coord_normalized, atype, box, rcut
+        nloc = atype.shape[1]
+        extended_coord, extended_atype, mapping, _ = _extend_coordinates(
+            coord, atype, box, rcut
         )
         # Types are distinguished in the lower interface, so keep them merged
         # here.  The dense path remains faster for small systems; the spatial
@@ -751,5 +759,4 @@ class DefaultNeighborList(NeighborList):
                 distinguish_types=False,
                 pair_excl=pair_excl,
             )
-        extended_coord = xp.reshape(extended_coord, (nframes, -1, 3))
         return extended_coord, extended_atype, nlist, mapping

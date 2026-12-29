@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Exercise parameter shorthand through the pt_expt DeepEval adapter."""
 
-from unittest import (
-    mock,
-)
-
 import numpy as np
 import pytest
 
@@ -56,81 +52,77 @@ def _backend(descriptor: str, *, auto_batch_size: bool = False) -> DeepEval:
     )
 
 
-@pytest.mark.parametrize(
-    ("method", "dispatch"),
-    [
-        ("eval", "_eval_model"),
-        ("eval_descriptor", "_prepare_nlist_inputs"),
-        ("eval_fitting_last_layer", "_prepare_nlist_inputs"),
-    ],
-)
-def test_parameter_shorthand_before_dispatch(method: str, dispatch: str) -> None:
-    """Each route expands shared parameters before dispatch or reshaping."""
+def test_eval_parameter_shorthand() -> None:
+    """Shared parameters produce the same energy and derivatives as explicit rows."""
     backend = _backend("se_e2_a")
-    nframes = len(_COORDS)
-    with mock.patch.object(backend, dispatch, wraps=getattr(backend, dispatch)) as call:
-        result = getattr(backend, method)(
-            _COORDS, None, _TYPES, fparam=_FPARAM, aparam=_APARAM
+    args = _COORDS, None, _TYPES
+    shared = {"fparam": _FPARAM, "aparam": _APARAM}
+    per_frame = {
+        "fparam": np.tile(_FPARAM, (len(_COORDS), 1)),
+        "aparam": np.tile(_APARAM, (len(_COORDS), 1, 1)),
+    }
+    shorthand = backend.eval(*args, **shared)
+    expanded = backend.eval(*args, **per_frame)
+    assert shorthand.keys() == {"energy_redu", "energy_derv_r", "energy_derv_c_redu"}
+    for key, value in shorthand.items():
+        np.testing.assert_allclose(value, expanded[key], err_msg=key)
+    for evaluate in (backend.eval_descriptor, backend.eval_fitting_last_layer):
+        np.testing.assert_allclose(
+            evaluate(*args, **shared), evaluate(*args, **per_frame)
         )
-
-    call.assert_called_once()
-    np.testing.assert_array_equal(
-        call.call_args.args[3], np.tile(_FPARAM, (nframes, 1))
-    )
-    np.testing.assert_array_equal(
-        call.call_args.args[4], np.tile(_APARAM, (nframes, 1, 1))
-    )
-    if method == "eval":
-        assert result.keys() == {"energy_redu", "energy_derv_r", "energy_derv_c_redu"}
+    with pytest.raises(ValueError, match="aparam is required"):
+        backend.eval_descriptor(*args, fparam=_FPARAM)
 
 
-@pytest.mark.parametrize("use_forced_batch", [False, True])
 def test_eval_embedding_standardizes_parameter_shorthand(
-    use_forced_batch: bool, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The embedding route must normalize shorthand before batching and lowering."""
+    """The full batch and single-frame batches preserve shared and distinct inputs."""
     nframes, natoms, _ = _COORDS.shape
     monkeypatch.setenv("DP_INFER_BATCH_SIZE", str(natoms))
-    backend = _backend("dpa1", auto_batch_size=use_forced_batch)
-    atomic_model = backend._dpmodel.atomic_model
-    expected_batches = [1, 1] if use_forced_batch else [nframes]
+    full = _backend("dpa1")
+    split = _backend("dpa1", auto_batch_size=True)
+    args = _COORDS, None, _TYPES
 
-    def evaluate(
-        fparam: np.ndarray, aparam: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        with mock.patch.object(
-            atomic_model,
-            "forward_common_embedding_graph",
-            wraps=atomic_model.forward_common_embedding_graph,
-        ) as forward:
-            result = backend.eval_embedding(
-                _COORDS, None, _TYPES, fparam=fparam, aparam=aparam, dtype="fp64"
-            )
-        calls = forward.call_args_list
-        assert [len(call.args[0].n_node) for call in calls] == expected_batches
-        assert all(call.kwargs["charge_spin"] is None for call in calls)
-        np.testing.assert_array_equal(
-            np.concatenate([call.kwargs["fparam"].numpy() for call in calls]),
-            np.broadcast_to(fparam, (nframes, 2)),
+    def check_parameters(fparam: np.ndarray, aparam: np.ndarray) -> np.ndarray:
+        reference = full.eval_embedding(
+            *args,
+            fparam=np.broadcast_to(fparam, (nframes, 2)).copy(),
+            aparam=np.broadcast_to(aparam, (nframes, natoms, 1)).copy(),
+            dtype="fp64",
         )
-        np.testing.assert_array_equal(
-            np.concatenate([call.kwargs["aparam"].numpy() for call in calls]),
-            np.broadcast_to(aparam, (nframes, natoms, 1)).reshape(-1, 1),
-        )
-        return result
+        params = {"fparam": fparam, "aparam": aparam}
+        desc = split.eval_descriptor(*args, **params)
+        atomic = split.eval_fitting_last_layer(*args, **params)
+        for result in (
+            full.eval_embedding(*args, **params, dtype="fp64"),
+            split.eval_embedding(*args, **params, dtype="fp64"),
+            (desc, atomic, atomic.sum(axis=1)),
+        ):
+            for actual, expected in zip(result, reference, strict=True):
+                np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
+        assert not np.allclose(desc[0], desc[1])
+        assert not np.allclose(atomic[0, 0], atomic[0, 1])
+        return atomic
 
-    for aparam in (_APARAM, np.array([0.7])):
-        reference = evaluate(
-            np.tile(_FPARAM, (nframes, 1)),
-            np.broadcast_to(aparam, (nframes, natoms, 1)).copy(),
-        )
-        shorthand = evaluate(_FPARAM, aparam)
-        for actual, expected in zip(shorthand, reference, strict=True):
-            np.testing.assert_allclose(actual, expected)
-        assert not np.allclose(shorthand[0][0], shorthand[0][1])
-        assert not np.allclose(shorthand[1][0, 0], shorthand[1][0, 1])
+    shared = check_parameters(_FPARAM, _APARAM)
+    check_parameters(_FPARAM, np.array([0.7]))
+    # Change only the frame parameter in frame zero and only atomic parameters
+    # in frame one. Both must reach the fitting network.
+    varied = check_parameters(
+        np.stack([-_FPARAM, _FPARAM]), np.stack([_APARAM, -_APARAM])
+    )
+    for frame in range(nframes):
+        assert not np.allclose(shared[frame], varied[frame])
 
+    # A full-graph descriptor does not consume fitting parameters.
+    np.testing.assert_allclose(
+        split.eval_descriptor(*args),
+        full.eval_descriptor(*args, fparam=_FPARAM, aparam=_APARAM),
+    )
+    with pytest.raises(ValueError, match="fparam is required"):
+        split.eval_embedding(*args, aparam=_APARAM)
+    with pytest.raises(ValueError, match="aparam is required"):
+        split.eval_embedding(*args, fparam=_FPARAM)
     with pytest.raises(RuntimeError, match="got wrong size of frame param"):
-        backend.eval_embedding(
-            _COORDS, None, _TYPES, fparam=_FPARAM[:1], aparam=_APARAM, dtype="fp64"
-        )
+        split.eval_embedding(*args, fparam=_FPARAM[:1], aparam=_APARAM)

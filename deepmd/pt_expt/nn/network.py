@@ -105,11 +105,15 @@ class NativeLayer(NativeLayerDP, torch.nn.Module):
         """
         if self.w is None or self.activation_function is None:
             raise ValueError("w, b, and activation_function must be set")
-        y = (
-            torch.matmul(x, self.w) + self.b
-            if self.b is not None
-            else torch.matmul(x, self.w)
-        )
+        if x.ndim == 2 and x.shape[1] == 1:
+            # For (N, 1) with strides (1, 1), mm backward tests N == 1 to
+            # choose a column-major gradient. N can count selected edges or
+            # angles and is unknown during tracing. Give the column strides
+            # (1, N) explicitly, including after an autocast dtype conversion.
+            x = x.squeeze(-1).contiguous().unsqueeze(0).mT
+        y = torch.matmul(x, self.w)
+        if self.b is not None:
+            y = y + self.b
         return self._activate(x, y)
 
     def _activate(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:

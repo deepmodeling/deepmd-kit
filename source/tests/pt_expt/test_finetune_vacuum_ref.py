@@ -13,6 +13,9 @@ from pathlib import (
 import numpy as np
 import torch
 
+from deepmd.pt_expt.export.compress import (
+    compress_model,
+)
 from deepmd.pt_expt.model.get_model import (
     get_model,
 )
@@ -27,9 +30,15 @@ from deepmd.pt_expt.train.checkpoint import (
 )
 from deepmd.pt_expt.train.finetune import (
     get_finetune_rules,
+    prepare_finetune_layout,
+    transfer_finetune_weights,
 )
 from deepmd.utils.argcheck import (
     normalize,
+)
+
+from .model.test_graph_export_with_comm import (
+    DPA2_CONFIG,
 )
 
 TYPE_MAP = ["O", "H"]
@@ -79,6 +88,44 @@ def reference(model) -> np.ndarray:
     """The condition every type is referenced to, or None without a reference."""
     conditions = model.atomic_model.vacuum_charge_spin
     return None if conditions is None else conditions.cpu().numpy()
+
+
+def test_finetune_folded_vacuum_bias(tmp_path: Path) -> None:
+    """Both targets recover the original fitting offsets before applying a preset."""
+    params = deepcopy(DPA2_CONFIG)
+    params["descriptor"].update(precision="float64", seed=1)
+    params["descriptor"]["repinit"]["tebd_input_mode"] = "strip"
+    params["fitting_net"].update(precision="float64", vacuum_ref=True)
+    params["preset_out_bias"] = {"energy": {"O": -3.0, "H": 0.5}}
+    model = get_model(deepcopy(params)).to(DEVICE).eval()
+    fitting = model.atomic_model.fitting_net
+    bias = fitting.bias_atom_e.new_tensor([[0.01], [-0.025]])
+    fitting.bias_atom_e.copy_(bias)
+    archive = str(tmp_path / "compressed.pte")
+    compress_model(
+        model, archive, min_nbor_dist=0.5, model_def_script=params, with_comm=False
+    )
+    source = TrainingSource.load(finetune_model=archive)
+
+    for preset in ({"energy": {"O": 2.0, "H": -1.0}}, None):
+        target = deepcopy(params)
+        target["preset_out_bias"] = preset
+        config, rules = get_finetune_rules(source, target)
+        tuned = get_model(deepcopy(config)).to(DEVICE)
+        rule = rules["Default"]
+        prepare_finetune_layout(source, tuned, rule)
+        transfer_finetune_weights(source, tuned, config, rule)
+        fitting = tuned.atomic_model.fitting_net
+        torch.testing.assert_close(fitting.bias_atom_e, bias, rtol=0, atol=0)
+        assert fitting.vacuum_ref == (preset is not None)
+        if preset is None:
+            continue
+        coord = torch.zeros((2, 1, 3), device=DEVICE, dtype=torch.float64)
+        atype = torch.arange(2, device=DEVICE).reshape(2, 1)
+        tuned.change_out_bias([{"atype": atype}])
+        energy = tuned(coord, atype)["energy"].reshape(-1)
+        expected = bias.flatten() + bias.new_tensor([2.0, -1.0])
+        torch.testing.assert_close(energy, expected.to(energy), rtol=1e-12, atol=1e-12)
 
 
 class TestFinetuneVacuumReference(unittest.TestCase):

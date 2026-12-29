@@ -26,6 +26,9 @@ from deepmd.dpmodel.common import (
 from deepmd.dpmodel.descriptor.base_descriptor import (
     BaseDescriptor,
 )
+from deepmd.dpmodel.descriptor.make_base_descriptor import (
+    GraphFeatures,
+)
 from deepmd.dpmodel.neighbor.nlist import (
     nlist_distinguish_types,
 )
@@ -35,6 +38,25 @@ from deepmd.utils.path import (
 from deepmd.utils.version import (
     check_version_compatibility,
 )
+
+
+def _combine_features(features: list[GraphFeatures]) -> GraphFeatures:
+    """Concatenate invariants and rotation bases in descriptor order."""
+    xp = array_api_compat.array_namespace(features[0].invariant)
+    rotations = [child.rot_mat for child in features if child.rot_mat is not None]
+    site_energy = None
+    for child in features:
+        if child.site_energy is not None:
+            site_energy = (
+                child.site_energy
+                if site_energy is None
+                else site_energy + xp.astype(child.site_energy, site_energy.dtype)
+            )
+    return GraphFeatures(
+        xp.concat([child.invariant for child in features], axis=-1),
+        xp.concat(rotations, axis=-2) if rotations else None,
+        site_energy,
+    )
 
 
 @BaseDescriptor.register("hybrid")
@@ -135,7 +157,10 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
             start_idx = np.cumsum(np.pad(hybrid_sel, (1, 0), "constant"))[:-1]
             end_idx = start_idx + np.array(sub_sel)
             cut_idx = np.concatenate(
-                [range(ss, ee) for ss, ee in zip(start_idx, end_idx, strict=True)]
+                [
+                    np.arange(ss, ee, dtype=np.int64)
+                    for ss, ee in zip(start_idx, end_idx, strict=True)
+                ]
             )
             nlist_cut_idx.append(cut_idx)
         self.nlist_cut_idx = nlist_cut_idx
@@ -145,6 +170,14 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
         return any(
             descriptor.requires_full_neighbor_list() for descriptor in self.descrpt_list
         )
+
+    def min_frame_size(self) -> int:
+        """Smallest supported number of real atoms in a frame."""
+        return max(child.min_frame_size() for child in self.descrpt_list)
+
+    def requires_complete_frames(self) -> bool:
+        """Keep molecular coordinates alongside any local neighborhoods."""
+        return any(child.requires_complete_frames() for child in self.descrpt_list)
 
     def iter_leaf_descriptors(self) -> Iterator[BaseDescriptor]:
         for descriptor in self.descrpt_list:
@@ -265,6 +298,10 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
         """Returns the output dimension."""
         return np.sum([descrpt.get_dim_emb() for descrpt in self.descrpt_list]).item()
 
+    def get_rotation_dim(self) -> int:
+        """Return the total width of the child rotation matrices."""
+        return sum(child.get_rotation_dim() for child in self.descrpt_list)
+
     def mixed_types(self) -> bool:
         """Returns if the descriptor requires a neighbor list that distinguish different
         atomic types or not.
@@ -274,6 +311,10 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
     def has_message_passing(self) -> bool:
         """Returns whether the descriptor has message passing."""
         return any(descrpt.has_message_passing() for descrpt in self.descrpt_list)
+
+    def uses_multihop_geometry(self) -> bool:
+        """Whether any child depends on edges of another center."""
+        return any(child.uses_multihop_geometry() for child in self.descrpt_list)
 
     def has_message_passing_across_ranks(self) -> bool:
         """Returns whether per-layer node embeddings need MPI ghost exchange.
@@ -476,12 +517,7 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
                 "graph lower. Its per-type neighbor slices can truncate edges."
             )
         xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)
-        out_descriptor = []
-        out_gr = []
-        out_g2 = None
-        out_h2 = None
-        out_sw = None
-        site_energy = None
+        features = []
         if self.sel_no_mixed_types is not None:
             nl_distinguish_types = nlist_distinguish_types(
                 nlist,
@@ -511,19 +547,17 @@ class DescrptHybrid(BaseDescriptor, NativeOP):
                     odescriptor, gr, _g2, _h2, _sw = descrpt(
                         coord_ext, atype_ext, nl, mapping, **kwargs
                     )[:5]
-            if child_e is not None:
-                site_energy = (
-                    child_e
-                    if site_energy is None
-                    else site_energy + xp.astype(child_e, site_energy.dtype)
-                )
-            out_descriptor.append(odescriptor)
-            if gr is not None:
-                out_gr.append(gr)
+            features.append(GraphFeatures(odescriptor, gr, child_e))
 
-        out_descriptor = xp.concat(out_descriptor, axis=-1)
-        out_gr = xp.concat(out_gr, axis=-2) if out_gr else None
-        return out_descriptor, out_gr, out_g2, out_h2, out_sw, site_energy
+        combined = _combine_features(features)
+        return (
+            combined.invariant,
+            combined.rot_mat,
+            None,
+            None,
+            None,
+            combined.site_energy,
+        )
 
     @classmethod
     def update_sel(

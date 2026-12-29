@@ -25,9 +25,19 @@ from deepmd.utils.plugin import (
 )
 
 
+def graph_model(model: Any) -> Any:
+    """Return the model that defines the physical inputs and outputs.
+
+    A frozen model delegates the whole interface. Wrappers that transform
+    inputs or outputs, such as virtual spin, own their physical interface.
+    """
+    # An attribute fallback to a backbone must not bypass its wrapper.
+    return model.graph_model if hasattr(type(model), "graph_model") else model
+
+
 def get_property_var_name(model: Any) -> str | None:
     """Read optional property metadata from a live model or a frozen program."""
-    getter = getattr(model, "get_var_name", None)
+    getter = getattr(graph_model(model), "get_var_name", None)
     if getter is None:
         return None
     try:
@@ -43,6 +53,7 @@ def model_output_kind(model: Any) -> str:
     ``model_output_type()`` alone. A property can have the same name as a
     physical output, so its metadata takes precedence over fixed names.
     """
+    model = graph_model(model)
     kind = getattr(model, "output_kind", None)
     if kind is not None:
         return kind

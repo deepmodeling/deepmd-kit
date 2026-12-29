@@ -47,8 +47,12 @@ extern "C" void* deepmd_create_deepspin_backend_v5(
     const std::string content(file_content == nullptr ? "" : file_content,
                               file_content_size);
     deepmd::ptexpt::ModelPackage package(model ? model : "", gpu_rank, content);
+    using deepmd::ptexpt::SpinScheme;
+    if (package.program.spin_scheme == SpinScheme::None) {
+      throw deepmd::deepmd_exception("DeepSpin requires a spin model.");
+    }
     std::unique_ptr<deepmd::DeepSpinBackend> backend;
-    if (package.metadata.value("spin_scheme", "") == "native") {
+    if (package.program.spin_scheme == SpinScheme::Native) {
       backend = package.make_spin_backend<deepmd::NativeSpinPTExpt>();
     } else {
       backend = package.make_spin_backend<deepmd::DeepSpinPTExpt>();

@@ -79,10 +79,11 @@ __all__ = [
     "patch_inductor_symbolic_divisibility",
     "rebuild_graph_module",
     "relax_views_to_reshapes",
-    "replace_sym_numel_with_method",
+    "stop_gradient",
     "strip_saved_tensor_detach",
     "trace_pad_dim",
     "traced_output_keys",
+    "use_tensor_shape_methods",
 ]
 
 
@@ -684,6 +685,23 @@ def traced_output_keys(traced: torch.fx.GraphModule) -> list[str]:
     return list(output)
 
 
+def stop_gradient(value: torch.Tensor) -> torch.Tensor:
+    """Keep an intentional differentiation boundary in a decomposed FX trace."""
+    from torch.fx.experimental.proxy_tensor import (
+        get_proxy_mode,
+    )
+
+    if get_proxy_mode() is None:
+        return value.detach()
+    # A traced backward contains both explicit stops and incidental detaches
+    # of saved activations. Tag the former at their point of definition.
+    with (
+        torch.fx.traceback.preserve_node_meta(),
+        torch.fx.traceback.annotate({"deepmd_stop_gradient": True}),
+    ):
+        return value.detach()
+
+
 def strip_saved_tensor_detach(
     gm: torch.fx.GraphModule, *, remove_all: bool = False
 ) -> None:
@@ -709,11 +727,9 @@ def strip_saved_tensor_detach(
     and left untouched.  This is the right behaviour for the SeZM model
     inference compile path, which contains legitimate user ``.detach()`` calls.
 
-    With ``remove_all=True``, *every* detach node is removed unconditionally.
-    The pt_expt training trace is invoked with already-detached, grad-enabled
-    inputs and opens with ``coord.detach().requires_grad_(True)``; that
-    boundary detach must also go or the force-loss gradient path is severed, so
-    the training path passes ``remove_all=True``.
+    With ``remove_all=True``, remove all unmarked detaches. Geometry leaves
+    are supplied by the caller, and intentional stops inside a differentiable
+    program are marked by :func:`stop_gradient`.
     """
     _DETACH = torch.ops.aten.detach.default
 
@@ -728,7 +744,9 @@ def strip_saved_tensor_detach(
     # topology rules well defined.
     to_remove: list[torch.fx.Node] = []
     for node in gm.graph.nodes:
-        if not _is_detach(node):
+        if not _is_detach(node) or node.meta.get("custom", {}).get(
+            "deepmd_stop_gradient"
+        ):
             continue
         if remove_all:
             to_remove.append(node)
@@ -807,32 +825,24 @@ def relax_views_to_reshapes(gm: torch.fx.GraphModule) -> None:
         gm.recompile()
 
 
-def replace_sym_numel_with_method(gm: torch.fx.GraphModule) -> None:
-    """Rewrite every ``aten.sym_numel`` in a ``make_fx`` graph to ``Tensor.numel``.
+def use_tensor_shape_methods(gm: torch.fx.GraphModule) -> None:
+    """Keep symbolic shape queries valid under Dynamo and vmap.
 
-    ``make_fx`` emits ``aten.sym_numel`` for a symbolic size that the trace
-    first meets as the element count of a tensor; the length of an
-    ``index_select`` output, which is the element count of its index, is such
-    a size. ``torch.compile`` retraces the graph with Dynamo for every shape
-    specialization, and Dynamo specializes an axis of length one. The element
-    count of a tensor whose axes are all specialized is a Python integer,
-    which Dynamo does not accept as the result of an ATen operator: it breaks
-    the graph at the node and resumes in a separate frame. ``Tensor.numel``
-    returns the same value; Dynamo folds it to a constant for a specialized
-    shape and keeps it symbolic otherwise, so the rewritten graph is traced as
-    one frame for every specialization.
-
-    Parameters
-    ----------
-    gm : torch.fx.GraphModule
-        The ``make_fx`` graph to rewrite in place.
+    Dynamo can specialize a size-one axis to a Python integer, which breaks
+    the graph when it is returned by an ATen operator. The batching rules
+    for a Cartesian Hessian also need the logical size of a tensor without
+    its direction axis. Tensor methods support both representations, while
+    ``aten.sym_size.int`` has no batching rule.
     """
-    sym_numel = torch.ops.aten.sym_numel.default
+    methods = {
+        torch.ops.aten.sym_numel.default: "numel",
+        torch.ops.aten.sym_size.int: "size",
+    }
     replaced = False
     for node in gm.graph.nodes:
-        if node.op == "call_function" and node.target is sym_numel:
+        if node.op == "call_function" and node.target in methods:
             node.op = "call_method"
-            node.target = "numel"
+            node.target = methods[node.target]
             replaced = True
     if replaced:
         gm.graph.lint()
@@ -893,8 +903,9 @@ def build_inductor_compile_options(*, inference: bool = False) -> dict[str, Any]
         ``aot_module_simplified`` path and the AOTInductor freeze) rather
         than the ``torch.compile`` training graph.  Inference graphs enter
         Inductor with hint-less data-dependent symbols, which breaks the
-        peak-memory reordering pass (see below); training graphs carry real
-        size hints from the first traced call and benefit from the pass.
+        peak-memory reordering pass. Training graphs have size hints from
+        their first call. CPU graph training also disables reordering to
+        preserve the dependencies of scatter reductions.
 
     Returns
     -------
@@ -1002,9 +1013,8 @@ def build_inductor_compile_options(*, inference: bool = False) -> dict[str, Any]
         # model, and the pass rewrites the schedule into an order that hoists
         # the dynamic allocations to the head of the generated ``call()`` --
         # all forward/backward intermediates then coexist, more than doubling
-        # peak memory on the SeZM inference graph.  Training compiles through
-        # Dynamo with real hints from the first call and measurably benefits
-        # from the pass, so it keeps the upstream default.
+        # peak memory on the SeZM inference graph. Training through Dynamo
+        # can use real size hints from the first call.
         compile_options["reorder_for_peak_memory"] = False
         # The C++ backend parallelizes a loop only when its size hint reaches
         # ``cpp.min_chunk_size`` elements per thread. An inference graph is

@@ -6,6 +6,7 @@ import numpy as np
 from deepmd.dpmodel.descriptor import (
     DescrptDPA1,
     DescrptSeA,
+    DescrptSeAttenV2,
 )
 
 from ...seed import (
@@ -43,6 +44,24 @@ class TestDescrptDPA1(unittest.TestCase, TestCaseSingleFrameWithNlist):
         for index in (0, 1, 4):
             np.testing.assert_allclose(actual[index], expected[index])
             np.testing.assert_allclose(actual[index][:1], single[index])
+
+    def test_graph_lower_roundtrip(self) -> None:
+        """Explicit neighbor-list execution survives a descriptor round trip."""
+        for cls in (DescrptDPA1, DescrptSeAttenV2):
+            with self.subTest(descriptor=cls.__name__):
+                descriptor = cls(
+                    self.rcut,
+                    self.rcut_smth,
+                    self.sel,
+                    ntypes=self.nt,
+                    seed=GLOBAL_SEED,
+                )
+                data = descriptor.serialize()
+                self.assertNotIn("graph_lower_disabled", data["@variables"])
+                self.assertTrue(cls.deserialize(data).uses_graph_lower())
+                descriptor.disable_graph_lower()
+                restored = cls.deserialize(descriptor.serialize())
+                self.assertFalse(restored.uses_graph_lower())
 
     def test_lmax_two_serialization(self) -> None:
         descriptor = DescrptDPA1(

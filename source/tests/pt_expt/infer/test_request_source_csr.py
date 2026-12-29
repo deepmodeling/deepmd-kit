@@ -126,7 +126,6 @@ def _canonical_evaluator(
     )
     metadata = archive_metadata(
         model,
-        spin_scheme="native" if native_spin else None,
         lower_kind=CANONICAL_LOWER_KIND,
         canonical_route=route,
     )

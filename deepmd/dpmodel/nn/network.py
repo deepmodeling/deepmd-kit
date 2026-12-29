@@ -27,7 +27,6 @@ from deepmd.dpmodel.array_api import (
     xp_add_at,
     xp_bincount,
     xp_erf,
-    xp_setitem_at,
     xp_sigmoid,
 )
 from deepmd.dpmodel.common import (
@@ -616,20 +615,23 @@ class LayerNorm(NativeLayer):
         return y
 
     @staticmethod
-    def layer_norm_numpy(  # noqa: ANN205
-        x,  # noqa: ANN001
+    def layer_norm_numpy(
+        x: Array,
         shape: tuple[int, ...],
-        weight=None,  # noqa: ANN001
-        bias=None,  # noqa: ANN001
+        weight: Array | None = None,
+        bias: Array | None = None,
         eps: float = 1e-5,
-    ):
+    ) -> Array:
         xp = array_api_compat.array_namespace(x)
-        # mean and variance
-        mean = xp.mean(x, axis=tuple(range(-len(shape), 0)), keepdims=True)
-        var = xp.var(x, axis=tuple(range(-len(shape), 0)), keepdims=True)
-        # normalize
-        x_normalized = (x - mean) / xp.sqrt(var + eps)
-        # shift and scale
+        # An empty batch has no moments to compute. Keep the affine map
+        # connected so that its parameters receive empty sums as gradients.
+        if any(isinstance(d, int) and d == 0 for d in x.shape[: -len(shape)]):
+            x_normalized = x
+        else:
+            axes = tuple(range(-len(shape), 0))
+            mean = xp.mean(x, axis=axes, keepdims=True)
+            var = xp.var(x, axis=axes, keepdims=True)
+            x_normalized = (x - mean) / xp.sqrt(var + eps)
         if weight is not None and bias is not None:
             x_normalized = x_normalized * weight + bias
         return x_normalized
@@ -1575,105 +1577,68 @@ def aggregate(  # noqa: ANN201
     return output
 
 
-def get_graph_index(  # noqa: ANN201
-    nlist,  # noqa: ANN001
-    nlist_mask,  # noqa: ANN001
-    a_nlist_mask,  # noqa: ANN001
+def get_graph_index(
+    nlist: Array,
+    nlist_mask: Array | None,
+    a_nlist_mask: Array,
     nall: int,
     use_loc_mapping: bool = True,
-):
-    """
-    Get the index mapping for edge graph and angle graph, ready in `aggregate` or `index_select`.
+) -> tuple[Array, Array]:
+    """Index flattened edge and angle messages in frame and slot order.
 
     Parameters
     ----------
-    nlist : nf x nloc x nnei
-        Neighbor list. (padded neis are set to 0)
-    nlist_mask : nf x nloc x nnei
-        Masks of the neighbor list. real nei 1 otherwise 0
-    a_nlist_mask : nf x nloc x a_nnei
-        Masks of the neighbor list for angle. real nei 1 otherwise 0
+    nlist
+        Neighbor indices with shape (nf, nloc, nnei). Padding addresses
+        atom zero. With local mapping, indices already address local owners.
+    nlist_mask
+        Valid edge slots with shape (nf, nloc, nnei). Pass None to retain
+        fixed edge and angle capacities for shape-static backends.
+    a_nlist_mask
+        Angular eligibility within the edge prefix, with shape (nf, nloc, na).
     nall
-        The number of extended atoms.
+        Number of extended atoms per frame.
     use_loc_mapping
-        Whether to use local atom index mapping in training or non-parallel inference.
-        When True, local indexing and mapping are applied to neighbor lists and embeddings during descriptor computation.
+        Whether neighbor indices refer to local atoms.
 
     Returns
     -------
-    edge_index : 2 x n_edge
-        n2e_index : n_edge
-            Broadcast indices from node(i) to edge(ij), or reduction indices from edge(ij) to node(i).
-        n_ext2e_index : n_edge
-            Broadcast indices from extended node(j) to edge(ij).
-    angle_index : 3 x n_angle
-        n2a_index : n_angle
-            Broadcast indices from extended node(j) to angle(ijk).
-        eij2a_index : n_angle
-            Broadcast indices from extended edge(ij) to angle(ijk), or reduction indices from angle(ijk) to edge(ij).
-        eik2a_index : n_angle
-            Broadcast indices from extended edge(ik) to angle(ijk).
+    edge_index
+        Center and neighbor rows with shape (2, E).
+    angle_index
+        Center rows and edge pairs (ij, ik) with shape (3, A). Both orders
+        and the diagonal participate in the angular reduction.
     """
-    xp = array_api_compat.array_namespace(nlist, nlist_mask, a_nlist_mask)
-
+    xp = array_api_compat.array_namespace(nlist, a_nlist_mask)
     nf, nloc, nnei = nlist.shape
-    _, _, a_nnei = a_nlist_mask.shape
-
-    a_nlist_mask_3d = xp.logical_and(
-        a_nlist_mask[:, :, :, None], a_nlist_mask[:, :, None, :]
-    )
-
-    n_edge = int(xp.sum(xp.astype(nlist_mask, xp.int32)))
-
-    # following: get n2e_index, n_ext2e_index, n2a_index, eij2a_index, eik2a_index
-
-    # 1. atom graph
-    # node(i) to edge(ij) index_select; edge(ij) to node aggregate
+    na = a_nlist_mask.shape[2]
     dev = array_api_compat.device(nlist)
-    nlist_loc_index = xp.arange(nf * nloc, dtype=nlist.dtype, device=dev)
-    # nf x nloc x nnei
-    n2e_index = xp.broadcast_to(
-        xp.reshape(nlist_loc_index, (nf, nloc, 1)), (nf, nloc, nnei)
+    centers = xp.arange(nf * nloc, dtype=nlist.dtype, device=dev)
+    centers = xp.reshape(centers, (nf, nloc))
+    offset = xp.arange(nf, dtype=nlist.dtype, device=dev) * (
+        nloc if use_loc_mapping else nall
     )
-    # n_edge
-    n2e_index = n2e_index[xp.astype(nlist_mask, xp.bool)]
+    owner = xp.broadcast_to(centers[:, :, None], nlist.shape)
+    neighbor = nlist + offset[:, None, None]
+    if nlist_mask is None:
+        slots = xp.arange(nf * nloc * nnei, dtype=nlist.dtype, device=dev)
+    else:
+        # The prefix count gives the compact edge ID of every valid slot,
+        # including when exclusions leave holes in the angular prefix.
+        valid = xp.astype(nlist_mask, xp.bool, copy=False)
+        owner = owner[valid]
+        neighbor = neighbor[valid]
+        flags = xp.astype(xp.reshape(valid, (-1,)), nlist.dtype)
+        slots = xp.cumulative_sum(flags, dtype=nlist.dtype) - 1
+    edge_index = xp.stack([xp.reshape(x, (-1,)) for x in (owner, neighbor)])
 
-    # node_ext(j) to edge(ij) index_select
-    frame_shift = xp.arange(nf, dtype=nlist.dtype, device=dev) * (
-        nall if not use_loc_mapping else nloc
-    )
-    shifted_nlist = nlist + frame_shift[:, xp.newaxis, xp.newaxis]
-    # n_edge
-    n_ext2e_index = shifted_nlist[xp.astype(nlist_mask, xp.bool)]
-
-    # 2. edge graph
-    # node(i) to angle(ijk) index_select
-    n2a_index = xp.broadcast_to(
-        xp.reshape(nlist_loc_index, (nf, nloc, 1, 1)), (nf, nloc, a_nnei, a_nnei)
-    )
-    # n_angle
-    n2a_index = n2a_index[a_nlist_mask_3d]
-
-    # edge(ij) to angle(ijk) index_select; angle(ijk) to edge(ij) aggregate
-    edge_id = xp.arange(n_edge, dtype=nlist.dtype, device=dev)
-    edge_index = xp.zeros((nf, nloc, nnei), dtype=nlist.dtype, device=dev)
-    edge_index = xp_setitem_at(edge_index, xp.astype(nlist_mask, xp.bool), edge_id)
-    # only cut a_nnei neighbors, to avoid nnei x nnei
-    edge_index = edge_index[:, :, :a_nnei]
-    edge_index_ij = xp.broadcast_to(
-        edge_index[:, :, :, xp.newaxis], (nf, nloc, a_nnei, a_nnei)
-    )
-    # n_angle
-    eij2a_index = edge_index_ij[a_nlist_mask_3d]
-
-    # edge(ik) to angle(ijk) index_select
-    edge_index_ik = xp.broadcast_to(
-        edge_index[:, :, xp.newaxis, :], (nf, nloc, a_nnei, a_nnei)
-    )
-    # n_angle
-    eik2a_index = edge_index_ik[a_nlist_mask_3d]
-
-    edge_index_result = xp.stack([n2e_index, n_ext2e_index], axis=0)
-    angle_index_result = xp.stack([n2a_index, eij2a_index, eik2a_index], axis=0)
-
-    return edge_index_result, angle_index_result
+    prefix = xp.reshape(slots, nlist.shape)[:, :, :na]
+    shape = (nf, nloc, na, na)
+    center = xp.broadcast_to(centers[:, :, None, None], shape)
+    ij = xp.broadcast_to(prefix[:, :, :, None], shape)
+    ik = xp.broadcast_to(prefix[:, :, None, :], shape)
+    if nlist_mask is not None:
+        pairs = xp.logical_and(a_nlist_mask[:, :, :, None], a_nlist_mask[:, :, None, :])
+        center, ij, ik = center[pairs], ij[pairs], ik[pairs]
+    angle_index = xp.stack([xp.reshape(x, (-1,)) for x in (center, ij, ik)])
+    return edge_index, angle_index

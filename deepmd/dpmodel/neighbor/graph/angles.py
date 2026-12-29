@@ -21,6 +21,10 @@ if TYPE_CHECKING:
 
 import dataclasses
 
+from deepmd.dpmodel.array_api import (
+    xp_nonempty_count,
+    xp_take_rows,
+)
 from deepmd.dpmodel.math.safe_gradient import (
     safe_for_vector_norm,
 )
@@ -68,7 +72,8 @@ def build_angle_index(
     include_self : bool, optional
         If True, include self-angle pairs (a, a).
     layout : GraphLayout or None, optional
-        If provided, uses layout.angle_capacity as static padding capacity.
+        A positive static angle capacity requires at least one edge slot.
+        Dynamic layouts omit guard angles when the edge axis is empty.
 
     Returns
     -------
@@ -78,44 +83,25 @@ def build_angle_index(
         Shape (A,) boolean mask for valid angles.
     """
     xp = array_api_compat.array_namespace(edge_index)
-    # a_rcut edge gate: only edges within a_rcut may participate in an angle.
-    # Strict `<` (not the edge channel's `<= rcut`, builder.py:284) is
-    # intentional: it mirrors dpa3's dense angle gate exactly
-    # (`a_dist_mask = safe_for_vector_norm(diff, axis=-1) < self.a_rcut`,
-    # repflows.py:598), so an edge sitting exactly at a_rcut is excluded from
-    # angles the same way dense excludes it, even though it would still be kept
-    # as an edge. `safe_for_vector_norm` (not plain `vector_norm`) matches dpa3
-    # value-for-value and keeps the gate off the NaN-gradient path shared with
-    # the normalization below.
+    cap = layout.angle_capacity if layout is not None else None
+    n_edges = edge_index.shape[1]
+    if cap is not None and cap > 0 and n_edges == 0:
+        raise ValueError(f"angle_capacity={cap} requires at least one edge slot")
+    # DPA3 uses a strict angular cutoff even when the edge cutoff is inclusive.
     dist = safe_for_vector_norm(edge_vec, axis=-1)  # (E,)
     a_edge_mask = xp.astype(edge_mask, xp.bool) & (dist < a_rcut)
-    # The compact eager form groups by destination under the [src, dst] SoA
-    # convention.
-    q_e, k_e, pair_mask = center_edge_pairs(
+    # Compact enumeration drops invalid pairs before any capacity padding.
+    q_e, k_e, _ = center_edge_pairs(
         edge_index[1, :],
         a_edge_mask,
         n_total,
         include_self=include_self,
         ordered=ordered,
     )
-    # compact form returns all-True pair_mask, but NEVER discard it: the
-    # shape-static form keeps filtered pairs and invalidates them only here.
     angle_index = xp.stack([q_e, k_e], axis=0)  # (2, A_real)
-    cap = layout.angle_capacity if layout is not None else None
-    ai, am = pad_and_guard_angles(angle_index, cap, min_angles=2)
-    # fold pair_mask into the real-angle prefix of the padded mask
-    pm_padded = xp.concat(
-        [
-            pair_mask,
-            xp.zeros(
-                (am.shape[0] - pair_mask.shape[0],),
-                dtype=xp.bool,
-                device=array_api_compat.device(pair_mask),
-            ),
-        ],
-        axis=0,
+    return pad_and_guard_angles(
+        angle_index, cap, min_angles=xp_nonempty_count(n_edges, 2)
     )
-    return ai, am & pm_padded
 
 
 def attach_angles(
@@ -140,6 +126,7 @@ def attach_angles(
         If True, include self-angle pairs (a, a).
     layout : GraphLayout or None, optional
         If provided, uses layout.angle_capacity and layout.node_capacity.
+        Positive angle capacity requires at least one edge slot for padding.
 
     Returns
     -------
@@ -165,38 +152,43 @@ def attach_angles(
     return dataclasses.replace(graph, angle_index=ai, angle_mask=am)
 
 
-def graph_angle_cos(angle_index: Array, edge_vec: Array, eps: float = 1e-6) -> Array:
-    """Per-angle cosine, mirroring dpa3 ``cosine_ij`` (repflows.py:632-644).
+def graph_angle_cos(
+    angle_index: Array | tuple[Array, Array],
+    edge_vec: Array,
+    eps: float = 1e-6,
+    *,
+    length: Array | None = None,
+) -> Array:
+    """Compute the regularized cosine for each pair of edge vectors.
 
     Parameters
     ----------
-    angle_index : Array
-        Shape (2, A) index pairs into edge list. ``angle_index[0, a]`` is
-        edge_a and ``angle_index[1, a]`` is edge_b for angle ``a``.
-    edge_vec : Array
-        Shape (E, 3) edge vectors (r_src - r_dst, i.e. neighbor - center).
-    eps : float, optional
-        Numerical stabiliser: norm denominators use ``||v|| + eps`` and the
-        dot product is scaled by ``(1 - eps)``.  Mirrors the dpa3 dense
-        channel exactly (repflows.py:643-649).
+    angle_index
+        Edge indices with shape (2, A) or a pair of arrays with shape (A,).
+    edge_vec
+        Neighbor displacements with shape (E, 3).
+    eps
+        Added to each norm. The cosine is scaled by ``1 - eps``.
+    length
+        Optional differentiable norms of ``edge_vec`` with shape (E, 1).
 
     Returns
     -------
     Array
-        Shape (A,) cosine values, one per angle slot (valid and padding).
-        Padding slots carry arbitrary values; mask with angle_mask before use.
+        Cosines with shape (A,). Padded pairs require masking before reduction.
     """
     xp = array_api_compat.array_namespace(edge_vec)
-    va = xp.take(edge_vec, angle_index[0, :], axis=0)  # (A, 3)
-    vb = xp.take(edge_vec, angle_index[1, :], axis=0)  # (A, 3)
-    # safe_for_vector_norm (not plain vector_norm) mirrors dpa3 exactly
-    # (repflows.py:642-643) and gives a 0 gradient at ||v||==0 instead of NaN;
-    # edge_vec is the sole autograd leaf, so this removes a latent NaN-gradient
-    # landmine on the geometry path (values are identical for real, non-zero
-    # edges, so fp64 dense/se_t parity is unchanged).
-    na = va / (safe_for_vector_norm(va, axis=-1, keepdims=True) + eps)
-    nb = vb / (safe_for_vector_norm(vb, axis=-1, keepdims=True) + eps)
-    return xp.sum(na * nb, axis=-1) * (1.0 - eps)
+    if length is None:
+        length = safe_for_vector_norm(edge_vec, axis=-1, keepdims=True)
+    # Each edge can participate in many pairs. Normalize on the edge axis.
+    unit = edge_vec / (length + eps)
+    if isinstance(angle_index, tuple):
+        first, second = angle_index
+    else:
+        first, second = angle_index[0, :], angle_index[1, :]
+    va = xp_take_rows(unit, first)
+    vb = xp_take_rows(unit, second)
+    return xp.sum(va * vb, axis=-1) * (1.0 - eps)
 
 
 def angle_to_edge_sum(data: Array, angle_index: Array, num_edges: int) -> Array:

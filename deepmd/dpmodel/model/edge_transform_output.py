@@ -54,7 +54,8 @@ def fit_output_to_model_output_graph(
         Optional real-node mask with shape ``(N,)``.
     n_local
         Owned node counts with shape ``(nf,)``. Each frame owns its first
-        ``n_local[f]`` nodes. By default, all non-padding nodes are owned.
+        ``n_local[f]`` nodes. Defaults to ``graph.n_local``, or all non-padding
+        nodes if the graph has no halo.
 
     Returns
     -------
@@ -71,6 +72,8 @@ def fit_output_to_model_output_graph(
     )
 
     n_node = graph.n_node
+    if n_local is None:
+        n_local = graph.n_local
     xp = array_api_compat.get_namespace(n_node)
     # The configured energy precision is represented by a NumPy dtype class,
     # which is not accepted as a dtype by every array namespace (notably Torch).
@@ -96,7 +99,7 @@ def fit_output_to_model_output_graph(
         if not vdef.reducible:
             continue
         kk_redu = get_reduce_name(kk)
-        vv_e = xp.astype(fit_ret[kk], energy_dtype)
+        vv_e = xp.astype(fit_ret[kk], energy_dtype, copy=False)
         redu = segment_sum(vv_e, segment_id, nf + 1)[:nf, ...]
         if vdef.intensive:
             if count is None:

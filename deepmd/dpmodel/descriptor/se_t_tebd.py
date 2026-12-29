@@ -24,10 +24,14 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.array_api import (
     Array,
     xp_take_along_axis,
+    xp_take_rows,
 )
 from deepmd.dpmodel.common import (
     cast_precision,
     to_numpy_array,
+)
+from deepmd.dpmodel.compression.tabulate import (
+    tabulate_points,
 )
 from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
@@ -75,28 +79,22 @@ from .descriptor import (
 
 @BaseDescriptor.register("se_e3_tebd")
 class DescrptSeTTebd(NativeOP, BaseDescriptor):
-    r"""Construct an embedding net that takes angles between two neighboring atoms and type embeddings as input.
+    r"""Embed the ordered neighbor pairs of each center.
 
-    The descriptor :math:`\mathcal{D}^i \in \mathbb{R}^{M}` is given by
-
-    .. math::
-        \mathcal{D}^i = \frac{1}{N_c^2} \sum_{j,k} \mathcal{N}(\cos\theta_{jik}, \mathcal{T}_j, \mathcal{T}_k),
-
-    where :math:`\theta_{jik}` is the angle between neighbors :math:`j` and :math:`k`
-    around the central atom :math:`i`, :math:`\mathcal{T}_j` and :math:`\mathcal{T}_k`
-    are the type embeddings of atoms :math:`j` and :math:`k`, and :math:`\mathcal{N}`
-    is the embedding network.
-
-    The cosine of the angle is computed from the normalized relative coordinates:
+    Let :math:`\boldsymbol{u}_{ij}` be the three angular components of
+    the normalized environment row for slot :math:`j` at center :math:`i`.
+    The descriptor includes the diagonal and both orientations of each pair.
 
     .. math::
-        \cos\theta_{jik} = \frac{\boldsymbol{r}_{ij} \cdot \boldsymbol{r}_{ik}}{|\boldsymbol{r}_{ij}| |\boldsymbol{r}_{ik}|}.
 
-    The type embedding can be incorporated in two modes:
+        z_{ijk} = \boldsymbol{u}_{ij} \cdot \boldsymbol{u}_{ik}, \qquad
+        \mathcal{D}^i = \frac{1}{N_c^2}\sum_{j,k} z_{ijk}
+        \mathcal{N}(z_{ijk}, \mathcal{T}_j, \mathcal{T}_k).
 
-    - "concat": Concatenate :math:`[\cos\theta_{jik}, \mathcal{T}_j, \mathcal{T}_k]` as input to the embedding network.
-    - "strip": Use separate embedding networks for :math:`\cos\theta_{jik}` and :math:`[\mathcal{T}_j, \mathcal{T}_k]`,
-      then combine their outputs multiplicatively.
+    Here :math:`N_c` is the mixed neighbor capacity. In ``concat`` mode
+    the network receives the dot product and both type embeddings.
+    In ``strip`` mode a separate type-pair network modulates the angular
+    embedding. Smoothing weights this modulation by both neighbor switches.
 
     Parameters
     ----------
@@ -105,8 +103,7 @@ class DescrptSeTTebd(NativeOP, BaseDescriptor):
     rcut_smth
             From where the environment matrix should be smoothed
     sel : Union[list[int], int]
-            list[int]: sel[i] specifies the maxmum number of type i atoms in the cut-off radius
-            int: the total maxmum number of atoms in the cut-off radius
+            Mixed neighbor capacity. A list contributes its sum across types.
     ntypes : int
             Number of element types
     neuron : list[int]
@@ -149,6 +146,7 @@ class DescrptSeTTebd(NativeOP, BaseDescriptor):
     """
 
     _update_sel_cls = UpdateSel
+    _tabulate_points = staticmethod(tabulate_points)
 
     def __init__(
         self,
@@ -251,6 +249,10 @@ class DescrptSeTTebd(NativeOP, BaseDescriptor):
     def get_dim_emb(self) -> int:
         return self.se_ttebd.dim_emb
 
+    def get_rotation_dim(self) -> int:
+        """Angular invariants provide no rotation matrix."""
+        return 0
+
     def mixed_types(self) -> bool:
         """If true, the descriptor
         1. assumes total number of atoms aligned across frames;
@@ -269,7 +271,7 @@ class DescrptSeTTebd(NativeOP, BaseDescriptor):
 
     def has_message_passing_across_ranks(self) -> bool:
         """Returns whether per-layer node embeddings need MPI ghost exchange."""
-        return self.se_ttebd.has_message_passing_across_ranks()
+        return False
 
     def need_sorted_nlist_for_lower(self) -> bool:
         """Returns whether the descriptor needs sorted nlist when using `forward_lower`."""
@@ -558,20 +560,8 @@ class DescrptSeTTebd(NativeOP, BaseDescriptor):
 class DescrptBlockSeTTebd(NativeOP, DescriptorBlock):
     r"""The three-body descriptor block with type embedding.
 
-    This block computes an embedding using angles between two neighboring atoms and type embeddings.
-    The descriptor is computed as:
-
-    .. math::
-        \mathcal{D}^i = \frac{1}{N_c^2} \sum_{j,k} \mathcal{N}(\cos\theta_{jik}, \mathcal{T}_j, \mathcal{T}_k),
-
-    where :math:`\theta_{jik}` is the angle between neighbors :math:`j` and :math:`k`
-    around the central atom :math:`i`, :math:`\mathcal{T}_j` and :math:`\mathcal{T}_k`
-    are the type embeddings of atoms :math:`j` and :math:`k`.
-
-    The cosine of the angle is computed from the normalized relative coordinates:
-
-    .. math::
-        \cos\theta_{jik} = \frac{\boldsymbol{r}_{ij} \cdot \boldsymbol{r}_{ik}}{|\boldsymbol{r}_{ij}| |\boldsymbol{r}_{ik}|}.
+    The block computes the invariant pair sum of :class:`DescrptSeTTebd`
+    with a caller-supplied type embedding table.
 
     Parameters
     ----------
@@ -850,6 +840,42 @@ class DescrptBlockSeTTebd(NativeOP, DescriptorBlock):
         gg = self.embeddings_strip[embedding_idx].call(ss)
         return gg
 
+    def type_pair_embedding(self, type_embedding: Array) -> Array:
+        """Embed ordered type pairs, including the padding type on each axis."""
+        xp = array_api_compat.array_namespace(type_embedding)
+        ntypes, dim = type_embedding.shape
+        shape = (ntypes, ntypes, dim)
+        table = xp.concat(
+            [
+                xp.broadcast_to(type_embedding[:, None, :], shape),
+                xp.broadcast_to(type_embedding[None, :, :], shape),
+            ],
+            axis=-1,
+        )
+        return self.cal_g_strip(xp.reshape(table, (-1, 2 * dim)), 0)
+
+    def _strip_embedding(
+        self,
+        angular: Array,
+        type_i: Array,
+        type_j: Array,
+        sw_i: Array,
+        sw_j: Array,
+        type_embedding: Array,
+        type_table: Array | None = None,
+    ) -> Array:
+        """Combine each angular embedding with its ordered type-pair gate."""
+        xp = array_api_compat.array_namespace(angular)
+        if type_table is None:
+            type_table = self.type_pair_embedding(type_embedding)
+        ntypes = type_embedding.shape[0]
+        index = xp.astype(type_i * ntypes + type_j, xp.int64, copy=False)
+        pair = xp_take_rows(type_table, xp.reshape(index, (-1,)))
+        pair = xp.reshape(pair, angular.shape)
+        if self.smooth:
+            pair = pair * sw_i * sw_j
+        return angular * pair + angular
+
     def call(
         self,
         nlist: Array,
@@ -902,8 +928,6 @@ class DescrptBlockSeTTebd(NativeOP, DescriptorBlock):
         # nfnl x nt_i x nt_j x 1
         ss = env_ij[..., None]
         nlist_masked = xp.where(nlist_mask, nlist, xp.zeros_like(nlist))
-        ng = self.neuron[-1]
-        nt = self.tebd_dim
 
         if self.tebd_input_mode in ["concat"]:
             index = xp.tile(
@@ -926,62 +950,19 @@ class DescrptBlockSeTTebd(NativeOP, DescriptorBlock):
             # nfnl x nt_i x nt_j x ng
             gg = self.cal_g(ss, 0)
         elif self.tebd_input_mode in ["strip"]:
-            # nfnl x nt_i x nt_j x ng
-            gg_s = self.cal_g(ss, 0)
-            assert self.embeddings_strip is not None
             assert type_embedding is not None
-            ntypes_with_padding = type_embedding.shape[0]
-            # nf x (nl x nnei)
             nlist_index = xp.reshape(nlist_masked, (nf, nloc * nnei))
-            # nf x (nl x nnei)
             nei_type = xp_take_along_axis(atype_ext, nlist_index, axis=1)
-            # nfnl x nnei
             nei_type = xp.reshape(nei_type, (nf * nloc, nnei))
-            nei_type = remap_atype_to_padding(nei_type, ntypes_with_padding)
-
-            # nfnl x nnei x nnei
-            nei_type_i = xp.tile(nei_type[:, :, np.newaxis], (1, 1, nnei))
-            nei_type_j = xp.tile(nei_type[:, np.newaxis, :], (1, nnei, 1))
-
-            idx_i = nei_type_i * ntypes_with_padding
-            idx_j = nei_type_j
-
-            # (nf x nl x nt_i x nt_j) x ng
-            idx = xp.tile(xp.reshape((idx_i + idx_j), (-1, 1)), (1, ng))
-            # Cast to int64 for PyTorch backend (take_along_dim requires Long indices)
-            idx = xp.astype(idx, xp.int64)
-
-            # ntypes * (ntypes) * nt
-            type_embedding_i = xp.tile(
-                xp.reshape(type_embedding, (ntypes_with_padding, 1, nt)),
-                (1, ntypes_with_padding, 1),
+            nei_type = remap_atype_to_padding(nei_type, type_embedding.shape[0])
+            gg = self._strip_embedding(
+                self.cal_g(ss, 0),
+                nei_type[:, :, None],
+                nei_type[:, None, :],
+                sw[:, :, None, :],
+                sw[:, None, :, :],
+                type_embedding,
             )
-
-            # (ntypes) * ntypes * nt
-            type_embedding_j = xp.tile(
-                xp.reshape(type_embedding, (1, ntypes_with_padding, nt)),
-                (ntypes_with_padding, 1, 1),
-            )
-
-            # (ntypes * ntypes) * (nt+nt)
-            two_side_type_embedding = xp.reshape(
-                xp.concat([type_embedding_i, type_embedding_j], axis=-1), (-1, nt * 2)
-            )
-            tt_full = self.cal_g_strip(two_side_type_embedding, 0)
-
-            # (nfnl x nt_i x nt_j) x ng
-            gg_t = xp_take_along_axis(tt_full, idx, axis=0)
-
-            # (nfnl x nt_i x nt_j) x ng
-            gg_t = xp.reshape(gg_t, (nf * nloc, nnei, nnei, ng))
-            if self.smooth:
-                gg_t = (
-                    gg_t
-                    * xp.reshape(sw, (nf * nloc, self.nnei, 1, 1))
-                    * xp.reshape(sw, (nf * nloc, 1, self.nnei, 1))
-                )
-            # nfnl x nt_i x nt_j x ng
-            gg = gg_s * gg_t + gg_s
         else:
             raise NotImplementedError
 

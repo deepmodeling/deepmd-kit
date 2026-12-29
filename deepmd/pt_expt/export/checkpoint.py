@@ -48,8 +48,8 @@ def export_checkpoint(
     if not output.endswith((".pte", ".pt2")):
         suffix = ".pt2" if form == "graph" else ".pte"
         output = str(Path(output).with_suffix(suffix))
-    # The portable record omits the checkpoint's graph opt-out. Only a
-    # selected graph may specialize its ABI on the final AOTI snapshot.
+    # Preserve the selected neighborhood. Only a graph chosen for AOTI
+    # can specialize its storage layout on the final snapshot.
     if lower_kind == "auto" and (form == "nlist" or not output.endswith(".pt2")):
         lower_kind = form
 

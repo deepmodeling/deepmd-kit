@@ -1,33 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Pairs of edges sharing a center (``dst``) — the edge-pair axis.
+"""Ordered and triangular edge products within each center.
 
-Graph-native attention uses
-``(ordered=True, include_self=True)`` = the full transformer neighbor-pair
-square per center; 3-body angles use ``(ordered=False,
-include_self=False)``.
-
-Two forms:
-
-- **compact** (``static_nnei=None``): segment-based enumeration over the
-  real edges only — sort edge ids by center, expand each center's Cartesian
-  square via cumsum offsets. Dynamic ``P = sum(deg**2)``; memory ``O(P)``
-  (same order as dense attention's ``O(nloc * nnei**2)``). The data-dependent
-  sizes (``nonzero`` output, tensor-``repeat`` output) are registered as
-  UNBACKED SymInt sizes via :func:`xp_hint_dynamic_size`, so the form traces
-  through ``make_fx``/``torch.export`` and compiles under AOTI (torch >= 2.6
-  unbacked-symint support) — this is what makes the carry-all attention
-  graph lower exportable to a ``.pt2``. NumPy and JAX run it eagerly;
-  ``jax.jit`` requires the shape-static form.
-- **shape-static** (``static_nnei`` set): assumes the center-major static
-  layout (``E = n_center * static_nnei``, edge ``c * static_nnei + m`` belongs
-  to center ``c`` — the layout ``from_dense_quartet(compact=False)`` emits).
-  Pure arange/reshape arithmetic, ``P = n_center * static_nnei**2`` with all
-  pairs materialized and validity carried by ``pair_mask`` — no data-dependent
-  ops at all, so it traces with only BACKED symbolic shapes (bit-parity with
-  the dense layout; used by the dense-quartet adapter).
-
-A global ``(E, E)`` same-center boolean is deliberately NOT used: with
-``E ~ N * nnei`` it costs ``O(N**2 * nnei**2)`` memory.
+Compact products use the actual row lengths, with memory proportional to
+the number of edges and pairs. Their data-dependent lengths are symbolic
+under Torch export. The static layout enumerates a fixed square per center
+and carries validity in a mask, as required by shape-static tracing.
 """
 
 from __future__ import (
@@ -42,9 +19,69 @@ import array_api_compat
 
 from deepmd.dpmodel.array_api import (
     Array,
-    xp_add_at,
     xp_hint_dynamic_size,
+    xp_index_iota,
+    xp_take_along_axis,
+    xp_take_rows,
 )
+
+from .segment import (
+    segment_sum,
+)
+
+
+def expand_ranges(stop: Array, count: Array) -> tuple[Array, Array]:
+    """Enumerate consecutive indices from a sequence of variable-length rows.
+
+    Parameters
+    ----------
+    stop : Array
+        Exclusive end index of each row with shape (R,) and dtype int64.
+    count : Array
+        Number of entries per row with shape (R,) and dtype int64.
+
+    Returns
+    -------
+    row : Array
+        Row indices with shape (P,), where P is the sum of the counts.
+    index : Array
+        Corresponding indices with shape (P,). Row i contributes the range
+        ``[stop[i] - count[i], stop[i])`` in ascending order.
+    """
+    xp = array_api_compat.array_namespace(count)
+    row = xp.repeat(xp_index_iota(count), count)
+    xp_hint_dynamic_size(row)
+    # Translate flat positions to source indices with one offset per row.
+    offset = stop - xp.cumulative_sum(count)
+    return row, xp_index_iota(row) + xp_take_rows(offset, row)
+
+
+def grouped_edge_pairs(query_dst: Array, key_count: Array) -> tuple[Array, Array]:
+    """Pair each query edge with the contiguous key row of its center.
+
+    Parameters
+    ----------
+    query_dst : Array
+        Center indices with shape (Q,) in query order.
+    key_count : Array
+        Number of keys per center with shape (N,) and dtype int64. The
+        keys are packed by ascending center, independently of the queries.
+
+    Returns
+    -------
+    query_edge : Array
+        Indices into the query array with shape (P,), in query order.
+    key_edge : Array
+        Corresponding indices into the key array with shape (P,), in key
+        order within each query. Using the same edges for both roles
+        includes the diagonal and both orientations.
+    """
+    xp = array_api_compat.array_namespace(query_dst)
+    key_end = xp.cumulative_sum(key_count)
+    return expand_ranges(
+        xp_take_rows(key_end, query_dst),
+        xp_take_rows(key_count, query_dst),
+    )
 
 
 def center_edge_pairs(
@@ -55,6 +92,7 @@ def center_edge_pairs(
     include_self: bool = True,
     ordered: bool = True,
     static_nnei: int | None = None,
+    presorted: bool = False,
 ) -> tuple[Array, Array, Array]:
     """Enumerate pairs of edges sharing a center.
 
@@ -75,6 +113,9 @@ def center_edge_pairs(
     static_nnei : int | None
         ``None`` -> compact eager form. Set -> shape-static form assuming the
         center-major layout ``E = n_center * static_nnei``.
+    presorted : bool
+        Whether the valid edges already have nondecreasing centers.
+        Skips sorting in the compact layout. Masked edges may occur anywhere.
 
     Returns
     -------
@@ -88,12 +129,12 @@ def center_edge_pairs(
         compact form drops such pairs and returns all-True).
     """
     xp = array_api_compat.array_namespace(dst)
-    dev = array_api_compat.device(dst)
     if static_nnei is not None:
+        dev = array_api_compat.device(dst)
         return _pairs_shape_static(
             xp, dev, dst, edge_mask, static_nnei, include_self, ordered
         )
-    return _pairs_compact(xp, dev, dst, edge_mask, n_total, include_self, ordered)
+    return _pairs_compact(xp, dst, edge_mask, n_total, include_self, ordered, presorted)
 
 
 def _pairs_shape_static(
@@ -126,73 +167,37 @@ def _pairs_shape_static(
 
 def _pairs_compact(
     xp: Any,
-    dev: Any,
     dst: Array,
     edge_mask: Array,
     n_total: int,
     include_self: bool,
     ordered: bool,
+    presorted: bool,
 ) -> tuple[Array, Array, Array]:
-    empty = (
-        xp.zeros((0,), dtype=xp.int64, device=dev),
-        xp.zeros((0,), dtype=xp.int64, device=dev),
-        xp.zeros((0,), dtype=xp.bool, device=dev),
+    (edges,) = xp.nonzero(edge_mask)
+    xp_hint_dynamic_size(edges)
+    centers = xp_take_along_axis(dst, edges, axis=0)
+    if not presorted:
+        order = xp.argsort(centers, stable=True)
+        edges = xp_take_along_axis(edges, order, axis=0)
+        centers = xp_take_along_axis(centers, order, axis=0)
+
+    counts = segment_sum(xp.ones_like(centers, dtype=xp.int64), centers, n_total)
+    query, key = grouped_edge_pairs(centers, counts)
+    if not include_self or not ordered:
+        # Stable grouping preserves the original order within each center.
+        if ordered:
+            keep = query != key
+        elif include_self:
+            keep = key >= query
+        else:
+            keep = key > query
+        (kept,) = xp.nonzero(keep)
+        xp_hint_dynamic_size(kept)
+        query = xp_take_along_axis(query, kept, axis=0)
+        key = xp_take_along_axis(key, kept, axis=0)
+    return (
+        xp_take_along_axis(edges, query, axis=0),
+        xp_take_along_axis(edges, key, axis=0),
+        xp.ones_like(query, dtype=xp.bool),
     )
-    # early-return fast paths ONLY when the shape is a concrete Python int:
-    # under make_fx/torch.export symbolic tracing shape[0] is a SymInt (the
-    # nonzero output size is UNBACKED), and branching on it raises
-    # GuardOnDataDependentSymNode. The general code below handles the empty
-    # case correctly anyway (all downstream arrays come out empty).
-    if isinstance(dst.shape[0], int) and dst.shape[0] == 0:
-        return empty
-    # real edges only, grouped by center (stable sort keeps original order
-    # within a center — irrelevant for correctness, deterministic for tests)
-    (real_idx,) = xp.nonzero(edge_mask)
-    xp_hint_dynamic_size(real_idx)  # unbacked size R: register >= 0 size hint
-    r_tot = real_idx.shape[0]
-    if isinstance(r_tot, int) and r_tot == 0:
-        return empty
-    d_real = xp.take(dst, real_idx, axis=0)
-    order = xp.argsort(d_real, stable=True)
-    eid = xp.take(real_idx, order, axis=0)  # (R,) edge ids, center-grouped
-    ds = xp.take(d_real, order, axis=0)  # (R,) sorted centers
-    # per-center degree and group start (over the sorted layout)
-    ones = xp.ones((r_tot,), dtype=xp.int64, device=dev)
-    counts = xp_add_at(
-        xp.zeros((n_total,), dtype=xp.int64, device=dev), ds, ones
-    )  # (n_total,)
-    csum = xp.cumulative_sum(counts)
-    start = csum - counts  # (n_total,) group start per center
-    deg = xp.take(counts, ds, axis=0)  # (R,) degree of each edge's center
-    # iota over the (unbacked-size) R and P axes via cumsum(ones) - 1 instead
-    # of xp.arange: the array_api_compat arange wrapper branches on the length
-    # in Python, which raises GuardOnDataDependentSymNode for unbacked SymInts.
-    iota_r = xp.cumulative_sum(ones) - 1  # (R,) = arange(r_tot)
-    # each sorted edge t emits deg[t] pairs; P = sum(deg**2)
-    query_sorted = xp.repeat(iota_r, deg)  # (P,)
-    xp_hint_dynamic_size(query_sorted)  # unbacked size P = sum(deg**2)
-    # within each query's block, a 0..deg-1 ramp indexes the key group
-    pair_off = xp.cumulative_sum(deg) - deg  # (R,) exclusive prefix of deg
-    p_tot = query_sorted.shape[0]
-    iota_p = xp.cumulative_sum(xp.ones_like(query_sorted)) - 1  # (P,) = arange(p_tot)
-    ramp = iota_p - xp.take(pair_off, query_sorted, axis=0)
-    key_sorted = xp.take(start, xp.take(ds, query_sorted, axis=0), axis=0) + ramp
-    query_edge = xp.take(eid, query_sorted, axis=0)
-    key_edge = xp.take(eid, key_sorted, axis=0)
-    if include_self and ordered:
-        # no policy filter (the attention default): every enumerated pair is
-        # real. Skipping the compression nonzero here keeps the attention
-        # graph-lower traceable with a single unbacked size (P).
-        pair_mask = xp.ones((p_tot,), dtype=xp.bool, device=dev)
-        return query_edge, key_edge, pair_mask
-    keep = xp.ones((p_tot,), dtype=xp.bool, device=dev)
-    if not include_self:
-        keep = keep & (query_edge != key_edge)
-    if not ordered:
-        keep = keep & (key_edge >= query_edge)
-    (kept,) = xp.nonzero(keep)
-    xp_hint_dynamic_size(kept)  # unbacked size: policy-filtered pair count
-    query_edge = xp.take(query_edge, kept, axis=0)
-    key_edge = xp.take(key_edge, kept, axis=0)
-    pair_mask = xp.ones((query_edge.shape[0],), dtype=xp.bool, device=dev)
-    return query_edge, key_edge, pair_mask

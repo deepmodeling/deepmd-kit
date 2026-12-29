@@ -17,6 +17,8 @@ from deepmd.config.output_bias import (
 from deepmd.dpmodel.array_api import (
     Array,
     xp_asarray_nodetach,
+    xp_take_along_axis,
+    xp_take_first_n,
 )
 from deepmd.dpmodel.common import (
     NativeOP,
@@ -97,6 +99,12 @@ def _pack_spin_stat_sample(
     return packed
 
 
+def virtual_site_types(atype: Array, ntypes: int) -> Array:
+    """Map each real type to its paired site type, preserving padding."""
+    xp = array_api_compat.array_namespace(atype)
+    return xp.where(atype >= 0, atype + ntypes, atype)
+
+
 class SpinModel(NativeOP):
     r"""A spin model wrapper, with spin input preprocess and output split.
 
@@ -111,10 +119,12 @@ class SpinModel(NativeOP):
     The model then computes interactions between real atoms, virtual atoms, and between
     real and virtual atoms, enabling the prediction of spin-dependent properties.
 
-    The output forces on virtual atoms are converted to magnetic torques:
+    A displacement of an atom moves both sites, while a spin variation
+    moves only its virtual site. The physical and magnetic forces are
 
     .. math::
-        \boldsymbol{\tau}_i = \mathbf{F}_i^{\mathrm{virtual}} \times \boldsymbol{\sigma}_i.
+        \mathbf{F}_i = \mathbf{F}_i^{\mathrm{real}} + \mathbf{F}_i^{\mathrm{virtual}},
+        \qquad \mathbf{F}_i^{\mathrm{mag}} = s_i \mathbf{F}_i^{\mathrm{virtual}}.
     """
 
     output_kind = "ener"
@@ -135,11 +145,8 @@ class SpinModel(NativeOP):
             )
         self.backbone_model = backbone_model
         self.spin = spin
-        # Spin graph-lower unsupported: carry-all routing diverges on
-        # sel-binding spin systems and spin export trips inductor scatter
-        # codegen. Re-derived structurally here so it survives both
-        # construction and serialize/deserialize round trips (the flag is
-        # not part of the serialized schema).
+        # Virtual sites consume the backbone's finite neighbor slots.
+        # Its statistics and vacuum reference use the same convention.
         dp_atomic_model = self.backbone_model.get_dp_atomic_model()
         if dp_atomic_model is not None:
             descriptor = getattr(dp_atomic_model, "descriptor", None)
@@ -189,6 +196,10 @@ class SpinModel(NativeOP):
         scale = cls._lookup_type_values(virtual_scale, atype, spin)
         return spin * scale[..., None]
 
+    def virtual_types(self, atype: Array) -> Array:
+        """Map each real type to its paired site type, preserving padding."""
+        return virtual_site_types(atype, self.ntypes_real)
+
     def process_spin_input(
         self, coord: Array, atype: Array, spin: Array
     ) -> tuple[Array, Array, Array]:
@@ -207,12 +218,12 @@ class SpinModel(NativeOP):
         shape = (*atype.shape, 3)
         coord = xp.reshape(coord, shape)
         spin = xp.reshape(spin, shape)
-        virtual_atype = xp.where(atype >= 0, atype + self.ntypes_real, atype)
+        virtual_atype = self.virtual_types(atype)
         atype_spin = xp.concat([atype, virtual_atype], axis=-1)
         spin_dist = self.virtual_displacement(spin, atype, self.virtual_scale_mask)
         virtual_coord = coord + spin_dist
         coord_spin = xp.concat([coord, virtual_coord], axis=-2)
-        # for spin virial correction
+        # At fixed spin only the physical position follows the strain.
         coord_corr = xp.concat(
             [
                 xp.zeros(
@@ -264,15 +275,11 @@ class SpinModel(NativeOP):
             extended_spin, extended_atype, self.virtual_scale_mask
         )
         virtual_extended_coord = extended_coord + extended_spin_dist
-        virtual_extended_atype = xp.where(
-            extended_atype >= 0,
-            extended_atype + self.ntypes_real,
-            extended_atype,
-        )
+        virtual_extended_atype = self.virtual_types(extended_atype)
         extended_coord_updated = self.concat_switch_virtual(
             extended_coord, virtual_extended_coord, nloc
         )
-        # for spin virial correction
+        # At fixed spin only the physical position follows the strain.
         extended_coord_corr = self.concat_switch_virtual(
             xp.zeros(
                 extended_coord.shape,
@@ -314,39 +321,42 @@ class SpinModel(NativeOP):
             extended_coord_corr,
         )
 
+    def magnetic_mask(self, atype: Array) -> Array:
+        """Return magnetic activity independently of the signed site displacement."""
+        active = self._lookup_type_values(self.spin_mask, atype, atype)
+        return (active != 0)[..., None]
+
+    def _site_pair(self, tensor: Array, nloc: int | None) -> tuple[Array, Array]:
+        if nloc is not None:
+            return self.split_virtual(tensor, nloc)
+        size = tensor.shape[1] // 2
+        return tensor[:, :size, ...], tensor[:, size:, ...]
+
+    def _magnetic_output(
+        self, atype: Array, virtual: Array, active: Array, virtual_scale: bool
+    ) -> Array:
+        """Apply the signed chain rule to forces and only the mask to virials."""
+        xp = array_api_compat.array_namespace(virtual)
+        weight = (
+            self._lookup_type_values(self.virtual_scale_mask, atype, virtual)
+            if virtual_scale
+            else xp.astype(active, virtual.dtype)
+        )
+        shape = (*atype.shape, *((1,) * (virtual.ndim - atype.ndim)))
+        return virtual * xp.reshape(weight, shape)
+
     def process_spin_output(
         self,
         atype: Array,
         out_tensor: Array,
         add_mag: bool = True,
         virtual_scale: bool = True,
-    ) -> tuple[Array, Array]:
-        """Split the output both real and virtual atoms, and scale the latter."""
-        xp = array_api_compat.array_namespace(out_tensor)
-        nframes, nloc_double = out_tensor.shape[:2]
-        nloc = nloc_double // 2
-        if virtual_scale:
-            mask = self._to_xp(self.virtual_scale_mask, xp, out_tensor)
-        else:
-            # spin_mask is integral; it multiplies out_mag below, and the array
-            # API does not promote across kinds.
-            mask = xp.astype(
-                self._to_xp(self.spin_mask, xp, out_tensor), out_tensor.dtype
-            )
-        atomic_mask = xp.reshape(
-            self._lookup_type_values(mask, atype, out_tensor),
-            (nframes, nloc, 1),
-        )
-        # Trailing ellipsis: the array API does not specify numpy's implicit
-        # expansion of a partial multi-axis index.
-        out_real, out_mag = out_tensor[:, :nloc, ...], out_tensor[:, nloc:, ...]
-        if add_mag:
-            out_real = out_real + out_mag
-        out_mag = xp.reshape(
-            xp.reshape(out_mag, (nframes, nloc, -1)) * atomic_mask,
-            out_mag.shape,
-        )
-        return out_real, out_mag, atomic_mask > 0.0
+    ) -> tuple[Array, Array, Array]:
+        """Combine the real and virtual outputs of complete frames."""
+        real, virtual = self._site_pair(out_tensor, None)
+        active = self.magnetic_mask(atype)
+        magnetic = self._magnetic_output(atype, virtual, active, virtual_scale)
+        return real + virtual if add_mag else real, magnetic, active
 
     def process_spin_output_lower(
         self,
@@ -355,50 +365,66 @@ class SpinModel(NativeOP):
         nloc: int,
         add_mag: bool = True,
         virtual_scale: bool = True,
-    ) -> tuple[Array, Array]:
-        """Split the extended output of both real and virtual atoms with switch, and scale the latter."""
-        xp = array_api_compat.array_namespace(extended_out_tensor)
-        nframes, nall_double = extended_out_tensor.shape[:2]
-        nall = nall_double // 2
-        if virtual_scale:
-            mask = self._to_xp(self.virtual_scale_mask, xp, extended_out_tensor)
-        else:
-            # spin_mask is integral; it multiplies extended_out_mag below, and
-            # the array API does not promote across kinds.
-            mask = xp.astype(
-                self._to_xp(self.spin_mask, xp, extended_out_tensor),
-                extended_out_tensor.dtype,
-            )
-        atomic_mask = xp.reshape(
-            self._lookup_type_values(mask, extended_atype, extended_out_tensor),
-            (nframes, nall, 1),
-        )
-        extended_out_real, extended_out_mag = self.split_virtual(
-            extended_out_tensor, nloc
-        )
-        if add_mag:
-            extended_out_real = extended_out_real + extended_out_mag
-        extended_out_mag = xp.reshape(
-            xp.reshape(extended_out_mag, (nframes, nall, -1)) * atomic_mask,
-            extended_out_mag.shape,
-        )
-        return extended_out_real, extended_out_mag, atomic_mask > 0.0
+    ) -> tuple[Array, Array, Array]:
+        """Combine site outputs while preserving the local and ghost ordering."""
+        real, virtual = self._site_pair(extended_out_tensor, nloc)
+        active = self.magnetic_mask(extended_atype)
+        magnetic = self._magnetic_output(extended_atype, virtual, active, virtual_scale)
+        return real + virtual if add_mag else real, magnetic, active
+
+    def _physical_outputs(
+        self,
+        model_ret: dict[str, Array],
+        atype: Array,
+        do_atomic_virial: bool,
+        nloc: int | None = None,
+    ) -> dict[str, Array]:
+        """Return energies on local atoms and derivatives on their physical images."""
+        size = atype.shape[1] if nloc is None else nloc
+        model_ret["energy"] = model_ret["energy"][:, :size, ...]
+        if "mask" in model_ret:
+            model_ret["mask"] = model_ret["mask"][:, :size, ...]
+        active = self.magnetic_mask(atype)
+        model_ret["mask_mag"] = active
+        # A frame virial can be reduced from image contributions even when
+        # the atomic correction is disabled. Each image must have one row
+        # before folding the derivatives with the physical owner map.
+        for key in ("energy_derv_r", "energy_derv_c"):
+            tensor = model_ret.get(key)
+            if tensor is None:
+                continue
+            real, virtual = self._site_pair(tensor, nloc)
+            model_ret[key] = real + virtual
+            force = key == "energy_derv_r"
+            if force or do_atomic_virial:
+                model_ret[key + "_mag"] = self._magnetic_output(
+                    atype, virtual, active, virtual_scale=force
+                )
+        return model_ret
 
     @staticmethod
     def extend_nlist(extended_atype: Array, nlist: Array) -> Array:
         """Expand real-image candidates in the order of the paired site layout."""
         xp = array_api_compat.array_namespace(nlist)
-        nframes, nloc, _ = nlist.shape
+        nframes, nloc, nnei = nlist.shape
         nall = extended_atype.shape[1]
+        centers = xp.arange(
+            nloc, dtype=nlist.dtype, device=array_api_compat.device(nlist)
+        )
+        centers = xp.broadcast_to(centers[None, :, None], (nframes, nloc, 1))
+        # Each center's partner enters exactly once below. Discard the
+        # unshifted self index and any padding before ranking candidates.
+        valid = extended_atype >= 0
+        index = xp.reshape(xp.where(nlist >= 0, nlist, 0), (nframes, nloc * nnei))
+        neighbor = xp_take_along_axis(valid, index, axis=1)
+        keep = xp.reshape(neighbor, nlist.shape) & (nlist != centers)
+        nlist = xp.where(keep, nlist, -1)
+        valid_center = xp_take_first_n(valid, 1, nloc)[..., None]
         # Local virtual sites precede the real ghosts. Virtual ghosts
         # follow all real ghosts, with the same order within each block.
         real = xp.where(nlist < nloc, nlist, nlist + nloc)
         virtual = xp.where(nlist < nloc, nlist + nloc, nlist + nall)
         virtual = xp.where(nlist >= 0, virtual, xp.full_like(nlist, -1))
-        centers = xp.arange(
-            nloc, dtype=nlist.dtype, device=array_api_compat.device(nlist)
-        )
-        centers = xp.broadcast_to(centers[None, :, None], (nframes, nloc, 1))
         # Both centers see the same sites except for themselves. Order
         # candidates by site index before the stable distance sort, so a
         # tied partner has the same priority as in an explicit site search.
@@ -408,8 +434,8 @@ class SpinModel(NativeOP):
         empty = xp.full_like(sites, -1)
         return xp.concat(
             [
-                xp.where(sites == centers, empty, sites),
-                xp.where(sites == centers + nloc, empty, sites),
+                xp.where(valid_center & (sites != centers), sites, empty),
+                xp.where(valid_center & (sites != centers + nloc), sites, empty),
             ],
             axis=1,
         )
@@ -553,13 +579,31 @@ class SpinModel(NativeOP):
         """Get the output type for the model."""
         return self.backbone_model.model_output_type()
 
+    @property
+    def model_def_script(self) -> str:
+        """Model definition shared by the wrapper and its backbone."""
+        return self.backbone_model.get_model_def_script()
+
+    @model_def_script.setter
+    def model_def_script(self, value: str) -> None:
+        self.backbone_model.model_def_script = value
+
+    @property
+    def min_nbor_dist(self) -> float | None:
+        """Minimum neighbor distance used for compression by the backbone."""
+        return self.backbone_model.get_min_nbor_dist()
+
+    @min_nbor_dist.setter
+    def min_nbor_dist(self, value: float | None) -> None:
+        self.backbone_model.min_nbor_dist = value
+
     def get_model_def_script(self) -> str:
         """Get the model definition script."""
-        return self.backbone_model.get_model_def_script()
+        return self.model_def_script
 
     def get_min_nbor_dist(self) -> float | None:
         """Get the minimum neighbor distance."""
-        return self.backbone_model.get_min_nbor_dist()
+        return self.min_nbor_dist
 
     def get_nnei(self) -> int:
         """Returns the total number of selected neighboring atoms in the cut-off radius."""
@@ -749,50 +793,9 @@ class SpinModel(NativeOP):
             charge_spin=charge_spin,
             do_atomic_virial=do_atomic_virial,
             coord_corr_for_virial=coord_corr_for_virial,
-            # Spin graph support is not yet implemented; the carry-all graph
-            # route diverges on sel-binding spin systems (virtual atoms double
-            # the density).  Belt-and-braces: the backbone descriptor already
-            # has graph-lower disabled in ``__init__``, but force the legacy
-            # dense-nlist path here too until spin-graph support lands.
             neighbor_graph_method="legacy",
         )
-        model_ret["energy"] = model_ret["energy"][:, :nloc]
-        if "mask" in model_ret:
-            model_ret["mask"] = model_ret["mask"][:, :nloc]
-        if (
-            self.backbone_model.do_grad_r("energy")
-            and model_ret.get("energy_derv_r") is not None
-        ):
-            (
-                model_ret["energy_derv_r"],
-                model_ret["energy_derv_r_mag"],
-                model_ret["mask_mag"],
-            ) = self.process_spin_output(atype, model_ret["energy_derv_r"])
-        if (
-            self.backbone_model.do_grad_c("energy")
-            and do_atomic_virial
-            and model_ret.get("energy_derv_c") is not None
-        ):
-            (
-                model_ret["energy_derv_c"],
-                model_ret["energy_derv_c_mag"],
-                model_ret["mask_mag"],
-            ) = self.process_spin_output(
-                atype,
-                model_ret["energy_derv_c"],
-                add_mag=True,
-                virtual_scale=False,
-            )
-        # Always compute mask_mag from atom types (even when forces are unavailable)
-        if "mask_mag" not in model_ret:
-            xp = array_api_compat.array_namespace(atype)
-            nframes_m, nloc_m = atype.shape[:2]
-            atomic_mask = xp.reshape(
-                self._lookup_type_values(self.virtual_scale_mask, atype, atype),
-                (nframes_m, nloc_m, 1),
-            )
-            model_ret["mask_mag"] = atomic_mask > 0.0
-        return model_ret
+        return self._physical_outputs(model_ret, atype, do_atomic_virial)
 
     def call(
         self,
@@ -907,7 +910,7 @@ class SpinModel(NativeOP):
             the result dict, defined by the `FittingOutputDef`.
 
         """
-        nframes, nloc = nlist.shape[:2]
+        nloc = nlist.shape[1]
         (
             extended_coord_updated,
             extended_atype_updated,
@@ -931,48 +934,7 @@ class SpinModel(NativeOP):
             extended_coord_corr=extended_coord_corr,
             comm_dict=comm_dict,
         )
-        model_ret["energy"] = model_ret["energy"][:, :nloc]
-        if "mask" in model_ret:
-            model_ret["mask"] = model_ret["mask"][:, :nloc]
-        if (
-            self.backbone_model.do_grad_r("energy")
-            and model_ret.get("energy_derv_r") is not None
-        ):
-            (
-                model_ret["energy_derv_r"],
-                model_ret["energy_derv_r_mag"],
-                model_ret["mask_mag"],
-            ) = self.process_spin_output_lower(
-                extended_atype, model_ret["energy_derv_r"], nloc
-            )
-        if (
-            self.backbone_model.do_grad_c("energy")
-            and do_atomic_virial
-            and model_ret.get("energy_derv_c") is not None
-        ):
-            (
-                model_ret["energy_derv_c"],
-                model_ret["energy_derv_c_mag"],
-                model_ret["mask_mag"],
-            ) = self.process_spin_output_lower(
-                extended_atype,
-                model_ret["energy_derv_c"],
-                nloc,
-                add_mag=True,
-                virtual_scale=False,
-            )
-        # Always compute mask_mag from atom types (even when forces are unavailable)
-        if "mask_mag" not in model_ret:
-            xp = array_api_compat.array_namespace(extended_atype)
-            nall = extended_atype.shape[1]
-            atomic_mask = xp.reshape(
-                self._lookup_type_values(
-                    self.virtual_scale_mask, extended_atype, extended_atype
-                ),
-                (nframes, nall, 1),
-            )
-            model_ret["mask_mag"] = atomic_mask > 0.0
-        return model_ret
+        return self._physical_outputs(model_ret, extended_atype, do_atomic_virial, nloc)
 
     def call_lower(
         self,

@@ -13,6 +13,7 @@ from deepmd.pt_expt.common import (
 from deepmd.pt_expt.nn.network import (
     EmbeddingNet,
     FittingNet,
+    LayerNorm,
     NativeLayer,
 )
 from deepmd.pt_expt.runtime import (
@@ -33,6 +34,17 @@ def test_native_layer_clears_weight_on_none(trainable: bool) -> None:
     layer.w = None
     assert layer.w is None
     assert weights.get("w") is None
+
+
+@pytest.mark.filterwarnings("error:var.*degrees of freedom")
+def test_layer_norm_empty_rows() -> None:
+    """Empty batches preserve the gradient path to the affine parameters."""
+    layer = LayerNorm(4, precision="float64").to(env.DEVICE)
+    x = torch.empty(2, 0, 4, dtype=torch.float64, device=env.DEVICE, requires_grad=True)
+    y = layer(x)
+    torch.testing.assert_close(y, x)
+    for grad in torch.autograd.grad(y.sum(), (x, layer.w, layer.b)):
+        torch.testing.assert_close(grad, torch.zeros_like(grad))
 
 
 @pytest.mark.parametrize(

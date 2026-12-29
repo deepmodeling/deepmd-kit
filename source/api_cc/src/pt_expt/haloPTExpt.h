@@ -289,26 +289,8 @@ inline HaloTensors halo_tensors(const InputNlist& lmp_list,
                           sendnum.data(), recvnum.data(), firstrecv.data())};
 }
 
-// ============================================================================
-// Communication tensor packing for the with-comm artifact
-//
-// The with-comm AOTInductor artifact accepts comm tensors as 8 additional
-// positional inputs (after the regular 4-6 inputs) in this canonical order:
-//   send_list (nswap, int64 ptr-array packed as int64 tensor)
-//   send_proc (nswap, int32)
-//   recv_proc (nswap, int32)
-//   send_num  (nswap, int32)
-//   recv_num  (nswap, int32)
-//   communicator (1, int64 — MPI handle as opaque int)
-//   nlocal    (scalar int32)
-//   nghost    (scalar int32)
-// This mirrors deepmd_export::border_op's argument order in
-// deepmd/pt_expt/execution/communication.py.
-// ============================================================================
-
-/**
- * @brief Build the 8 comm-tensor positional inputs from LAMMPS data.
- */
+// The separate communication program receives the physical swap plan after
+// the model inputs, including the two host counts used by border_op.
 inline std::vector<at::Tensor> build_comm_tensors_positional(
     const InputNlist& lmp_list,
     int** sendlist,

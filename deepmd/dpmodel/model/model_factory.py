@@ -291,7 +291,13 @@ class BackendModelFactory:
             dim_descrpt=descriptor.get_dim_out(),
         )
         if fitting_type in {"dipole", "polar"}:
-            fitting_data["embedding_width"] = descriptor.get_dim_emb()
+            width = descriptor.get_rotation_dim()
+            if width <= 0:
+                raise ValueError(
+                    f"The {fitting_type} fitting requires a rotation matrix, "
+                    f"which {type(descriptor).__name__} does not provide."
+                )
+            fitting_data["embedding_width"] = width
         if "direct" in fitting_type:
             fitting_data["out_dim"] = descriptor.get_dim_emb()
             if "ener" in fitting_type:

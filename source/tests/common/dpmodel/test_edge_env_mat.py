@@ -11,6 +11,13 @@ from deepmd.dpmodel.neighbor.graph import (
     edge_env_mat,
     from_dense_quartet,
 )
+from deepmd.dpmodel.neighbor.graph.env import (
+    slot_env_mat,
+)
+from deepmd.dpmodel.neighbor.graph.selection import (
+    mixed_slots,
+    vacant_rows,
+)
 
 
 class TestEdgeEnvMat(unittest.TestCase):
@@ -54,6 +61,39 @@ class TestEdgeEnvMat(unittest.TestCase):
             np.testing.assert_allclose(
                 em[k], dmat[0, dst, slot], rtol=1e-12, atol=1e-12
             )
+
+    def test_slot_statistics_with_holes(self) -> None:
+        """Occupied rows and grouped vacancies reproduce dense normalization."""
+        self.nlist[:, :, 1] = -1
+        mean = np.repeat(self.davg[:, None], self.nnei, axis=1)
+        mean[:, 4:] *= 2
+        std = np.broadcast_to(self.dstd[:, None], mean.shape)
+        dense, _, _ = EnvMat(self.rcut, self.rcut_smth).call(
+            self.ext_coord, self.atype, self.nlist, mean, std
+        )
+        graph = from_dense_quartet(
+            self.ext_coord, self.nlist, self.mapping, compact=False
+        )
+        edges, slot, count = mixed_slots(graph, self.nloc, preserve_holes=True)
+        rows = slot_env_mat(
+            graph,
+            self.atype[0],
+            edges,
+            slot,
+            mean,
+            std,
+            self.rcut,
+            self.rcut_smth,
+            0.0,
+            precision="float64",
+        )
+        owner, extra, repeats, first = vacant_rows(
+            rows.dst, count, slot, self.atype[0], rows.vacant()
+        )
+        np.testing.assert_allclose(rows.env, dense[0, rows.dst, slot])
+        np.testing.assert_allclose(extra, dense[0, owner, first])
+        np.testing.assert_array_equal(first, np.tile([1, 3, 4], self.nloc))
+        np.testing.assert_array_equal(repeats, np.tile([1, 1, 2], self.nloc))
 
     def test_slot_broadcast_stats(self) -> None:
         """After compute_input_stats, DescrptBlockSeAtten stats must be

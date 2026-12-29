@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Per-edge environment-matrix 4-vector, the graph-native analogue of
-EnvMat.call (deepmd/dpmodel/neighbor/env_mat.py).
+"""Radial and full environment rows for graph edges.
 
-Computes, per edge, [1/r, dx/r^2, dy/r^2, dz/r^2] * smooth_weight, then
-normalizes by (davg, dstd) indexed by the edge's CENTER (dst) atom type.
-Stats are (ntypes, 4) — slot-independent — which is valid because
-EnvMatStatSe tiles a single per-type vector across all nnei slots
-(``np.tile(davgunit, [nsel, 1])``), so the slot axis carries no information.
+The full environment row is the smooth switch times
+``[1 / (r + p), dx / (r + p)^2, dy / (r + p)^2, dz / (r + p)^2]``,
+where p is the protection offset. Slot-independent statistics allow
+normalization by center type alone. Slot-dependent statistics require
+the index of the selected edge within the center's neighborhood.
 """
 
 from __future__ import (
@@ -15,14 +14,23 @@ from __future__ import (
 
 from typing import (
     TYPE_CHECKING,
+    Any,
+    NamedTuple,
 )
 
 import array_api_compat
 
+from deepmd.dpmodel.array_api import (
+    xp_take_rows,
+)
+from deepmd.dpmodel.common import (
+    get_xp_precision,
+)
 from deepmd.dpmodel.math.safe_gradient import (
     safe_for_vector_norm,
 )
 from deepmd.dpmodel.neighbor.env_mat import (
+    compute_exp_sw,
     compute_smooth_weight,
 )
 
@@ -30,6 +38,105 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.array_api import (
         Array,
     )
+
+    from .graph import (
+        NeighborGraph,
+    )
+
+
+class SlotEnvMat(NamedTuple):
+    """Geometry and normalized rows of occupied slots with their statistics."""
+
+    dst: Array
+    env: Array
+    sw: Array
+    vec: Array
+    length: Array
+    davg: Array
+    dstd: Array
+
+    def vacant(self) -> Array:
+        """Normalize zero geometry once per center type and slot."""
+        return _scale_slot_rows(-self.davg, self.dstd, self.env.dtype)
+
+
+def _scale_slot_rows(centered: Array, std: Array, dtype: Any) -> Array:
+    """Round after both subtraction and division, as in EnvMat.call."""
+    xp = array_api_compat.array_namespace(centered)
+    centered = xp.astype(centered, dtype, copy=False)
+    return xp.astype(centered / std, dtype, copy=False)
+
+
+def raw_edge_env_mat(
+    edge_vec: Array,
+    length: Array,
+    rcut: float,
+    rcut_smth: float,
+    protection: float,
+    *,
+    radial_only: bool = False,
+    use_exp_switch: bool = False,
+) -> tuple[Array, Array]:
+    """Return unnormalized environment rows and the smooth switch.
+
+    Each displacement in ``edge_vec`` has its length in ``length`` with shape
+    (E, 1). The caller protects padded lengths before evaluating the switch.
+    """
+    xp = array_api_compat.array_namespace(edge_vec)
+    denom = length + protection
+    rows = 1.0 / denom
+    if not radial_only:
+        rows = xp.concat([rows, edge_vec / (denom**2)], axis=-1)
+    switch = compute_exp_sw if use_exp_switch else compute_smooth_weight
+    sw = switch(length, rcut_smth, rcut)
+    return rows * sw, sw
+
+
+def slot_env_mat(
+    graph: NeighborGraph,
+    atype: Array,
+    edges: Array,
+    slot: Array,
+    davg: Array,
+    dstd: Array,
+    rcut: float,
+    rcut_smth: float,
+    protection: float,
+    *,
+    precision: str,
+    radial_only: bool = False,
+    use_exp_switch: bool = False,
+) -> SlotEnvMat:
+    """Evaluate selected edges with per-center-type, per-slot statistics.
+
+    The tables have shape (ntypes, nnei, D), with D = 1 for radial rows
+    and D = 4 for full rows. Each index in ``edges`` pairs with an absolute
+    column in ``slot``, including the offset of its species block.
+    Each selected edge has a real displacement, including at zero distance.
+    The length and switch both have shape (E, 1). Geometry and normalized
+    rows use the descriptor precision independently of the statistics dtype.
+    """
+    xp = array_api_compat.array_namespace(graph.edge_vec)
+    dst = xp_take_rows(graph.edge_index[1, :], edges)
+    vec = xp_take_rows(graph.edge_vec, edges)
+    vec = xp.astype(vec, get_xp_precision(xp, precision), copy=False)
+    length = safe_for_vector_norm(vec, axis=-1, keepdims=True)
+    env, sw = raw_edge_env_mat(
+        vec,
+        length,
+        rcut,
+        rcut_smth,
+        protection,
+        radial_only=radial_only,
+        use_exp_switch=use_exp_switch,
+    )
+    _, nnei, dim = davg.shape
+    centers = xp_take_rows(atype, dst)
+    index = centers * nnei + slot
+    avg = xp_take_rows(xp.reshape(davg, (-1, dim)), index)
+    std = xp_take_rows(xp.reshape(dstd, (-1, dim)), index)
+    env = _scale_slot_rows(env - avg, std, env.dtype)
+    return SlotEnvMat(dst, env, sw, vec, length, davg, dstd)
 
 
 def edge_env_mat(
@@ -101,16 +208,7 @@ def edge_env_mat(
     else:
         length = xp.where(length < 1e-10, xp.ones_like(length), length)
 
-    denom = length + protection  # (E, 1)
-    t0 = 1.0 / denom  # (E, 1)  — radial component
-    t1 = edge_vec / (denom**2)  # (E, 3) — angular components
-
-    # ── smooth switch (same polynomial as compute_smooth_weight) ───────────
-    # length has shape (E, 1); compute_smooth_weight broadcasts over any shape
-    sw = compute_smooth_weight(length, rcut_smth, rcut)  # (E, 1)
-
-    # ── raw (unnormalized) env-mat ─────────────────────────────────────────
-    em = xp.concat([t0, t1], axis=-1) * sw  # (E, 4)
+    em, sw = raw_edge_env_mat(edge_vec, length, rcut, rcut_smth, protection)
 
     # ── per-type normalization (indexed by center-atom type) ───────────────
     # davg/dstd must be asarray'd to ensure device placement when called with

@@ -9,12 +9,14 @@ from collections.abc import (
 )
 from typing import (
     Any,
+    NamedTuple,
 )
 
 import array_api_compat
 
 from deepmd.dpmodel.array_api import (
     Array,
+    xp_take_along_axis,
 )
 from deepmd.dpmodel.stats.environment import (
     StatItem,
@@ -177,6 +179,32 @@ class DescriptorBlock(ABC, make_plugin_registry("DescriptorBlock")):
     @abstractmethod
     def need_sorted_nlist_for_lower(self) -> bool:
         """Returns whether the descriptor block needs sorted nlist when using `forward_lower`."""
+
+
+class FeatureMapping(NamedTuple):
+    """Owner indices and a validity mask shared by message-passing layers."""
+
+    indices: Array
+    valid: Array
+
+    @classmethod
+    def from_mapping(cls, mapping: Array, width: int) -> "FeatureMapping":
+        """Prepare a per-frame image-to-owner mapping for feature gathers.
+
+        Negative indices mark unmapped rows. The mask has one value per
+        image, while the gather indices broadcast across the feature width.
+        """
+        xp = array_api_compat.array_namespace(mapping)
+        valid = mapping >= 0
+        owners = xp.where(valid, mapping, xp.zeros_like(mapping))
+        indices = xp.broadcast_to(owners[..., None], (*mapping.shape, width))
+        return cls(indices, valid[..., None])
+
+    def gather(self, features: Array) -> Array:
+        """Extend local features to image rows and zero unmapped entries."""
+        xp = array_api_compat.array_namespace(features)
+        extended = xp_take_along_axis(features, self.indices, axis=1)
+        return xp.where(self.valid, extended, xp.zeros_like(extended))
 
 
 def extend_descrpt_stat(

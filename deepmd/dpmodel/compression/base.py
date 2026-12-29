@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import logging
+import math
 from abc import (
     ABC,
     abstractmethod,
 )
-from functools import (
-    lru_cache,
+from fractions import (
+    Fraction,
 )
 from typing import (
     Any,
@@ -66,7 +67,7 @@ class BaseTabulate(ABC):
 
     def build(
         self, min_nbor_dist: float, extrapolate: float, stride0: float, stride1: float
-    ) -> tuple[dict[str, int], dict[str, int]]:
+    ) -> tuple[dict[str, float], dict[str, float]]:
         r"""Build the tables for model compression.
 
         Parameters
@@ -82,9 +83,9 @@ class BaseTabulate(ABC):
 
         Returns
         -------
-        lower : dict[str, int]
+        lower : dict[str, float]
             The lower boundary of environment matrix by net
-        upper : dict[str, int]
+        upper : dict[str, float]
             The upper boundary of environment matrix by net
         """
         # tabulate range [lower, upper] with stride0 'stride0'
@@ -106,10 +107,8 @@ class BaseTabulate(ABC):
             nspline = ((uu - ll) / stride0 + (extrapolate * uu - uu) / stride1).astype(
                 int
             )
-            self._build_lower(
-                "filter_net", xx, 0, uu, ll, stride0, stride1, extrapolate, nspline
-            )
-        elif self.descrpt_type == "A":
+            self._build_lower("filter_net", xx, 0, uu, ll, stride0, stride1, nspline)
+        elif self.descrpt_type in ("A", "R"):
             for ii in range(self.table_size):
                 if (self.type_one_side and not self._all_excluded(ii)) or (
                     not self.type_one_side
@@ -117,10 +116,10 @@ class BaseTabulate(ABC):
                 ):
                     if self.type_one_side:
                         net = "filter_-1_net_" + str(ii)
-                        # upper and lower should consider all types which are not excluded and sel>0
+                        # A zero neighbor capacity does not exclude that
+                        # species from the set of possible center atoms.
                         idx = [
                             (type_i, ii) not in self.exclude_types
-                            and self.sel_a[type_i] > 0
                             for type_i in range(self.ntypes)
                         ]
                         uu = np.max(upper[idx])
@@ -143,135 +142,78 @@ class BaseTabulate(ABC):
                     nspline = (
                         (uu - ll) / stride0 + (extrapolate * uu - uu) / stride1
                     ).astype(int)
-                    self._build_lower(
-                        net, xx, ii, uu, ll, stride0, stride1, extrapolate, nspline
-                    )
-        elif self.descrpt_type == "T":
-            xx_all = []
-            for ii in range(self.ntypes):
-                ll = lower[ii]
-                uu = upper[ii]
-                xx = np.arange(extrapolate * ll, ll, stride1, dtype=self.data_type)
-                xx = np.append(xx, np.arange(ll, uu, stride0, dtype=self.data_type))
-                xx = np.append(
-                    xx,
-                    np.arange(
-                        uu,
-                        extrapolate * uu,
-                        stride1,
-                        dtype=self.data_type,
-                    ),
+                    self._build_lower(net, xx, ii, uu, ll, stride0, stride1, nspline)
+        elif self.descrpt_type in ("T", "T_TEBD"):
+            # Angular networks are indexed by neighbor types or shared by
+            # all pairs. Each network therefore spans every center type.
+            uu, xx, fine_slice = self._angular_grid(
+                float(np.max(upper)), extrapolate, stride0, stride1
+            )
+            if self.descrpt_type == "T":
+                networks = [
+                    f"filter_{i}_net_{j}"
+                    for i in range(self.ntypes)
+                    for j in range(i, self.ntypes)
+                ]
+            else:
+                networks = ["filter_net"]
+            for idx, net in enumerate(networks):
+                self._build_lower(
+                    net, xx, idx, uu, -uu, stride0, stride1, len(xx) - 1, fine_slice
                 )
-                xx = np.append(xx, np.array([extrapolate * uu], dtype=self.data_type))
-                xx_all.append(xx)
-            nspline = (
-                (upper - lower) / stride0
-                + 2 * ((extrapolate * upper - upper) / stride1)
-            ).astype(int)
-            idx = 0
-            for ii in range(self.ntypes):
-                ll = lower[ii]
-                uu = upper[ii]
-                for jj in range(ii, self.ntypes):
-                    net = "filter_" + str(ii) + "_net_" + str(jj)
-                    self._build_lower(
-                        net,
-                        xx_all[ii],
-                        idx,
-                        uu,
-                        ll,
-                        stride0,
-                        stride1,
-                        extrapolate,
-                        nspline[ii],
-                    )
-                    idx += 1
-        elif self.descrpt_type == "T_TEBD":
-            # 1. Find the global range [ll, uu] of cos(theta) across all types
-            uu = np.max(upper)
-            ll = np.min(lower)
-
-            # 2. Create a unique input grid xx for this shared geometric network based on the global range
-            xx = np.arange(extrapolate * ll, ll, stride1, dtype=self.data_type)
-            xx = np.append(
-                xx,
-                np.arange(ll, uu, stride0, dtype=self.data_type),
-            )
-            xx = np.append(
-                xx,
-                np.arange(
-                    uu,
-                    extrapolate * uu,
-                    stride1,
-                    dtype=self.data_type,
-                ),
-            )
-            xx = np.append(xx, np.array([extrapolate * uu], dtype=self.data_type))
-
-            # 3. Calculate the number of spline points
-            nspline = (
-                (uu - ll) / stride0
-                + ((extrapolate * uu - uu) / stride1)
-                + ((ll - extrapolate * ll) / stride1)
-            ).astype(int)
-
-            # 4. Call _build_lower only once to generate the table for this shared network
-            geometric_net_name = "filter_net"
-            self._build_lower(
-                geometric_net_name,
-                xx,
-                0,
-                uu,
-                ll,
-                stride0,
-                stride1,
-                extrapolate,
-                nspline,
-            )
-        elif self.descrpt_type == "R":
-            for ii in range(self.table_size):
-                if (self.type_one_side and not self._all_excluded(ii)) or (
-                    not self.type_one_side
-                    and (ii // self.ntypes, ii % self.ntypes) not in self.exclude_types
-                ):
-                    if self.type_one_side:
-                        net = "filter_-1_net_" + str(ii)
-                        # upper and lower should consider all types which are not excluded and sel>0
-                        idx = [
-                            (type_i, ii) not in self.exclude_types
-                            and self.sel_a[type_i] > 0
-                            for type_i in range(self.ntypes)
-                        ]
-                        uu = np.max(upper[idx])
-                        ll = np.min(lower[idx])
-                    else:
-                        ielement = ii // self.ntypes
-                        net = (
-                            "filter_" + str(ielement) + "_net_" + str(ii % self.ntypes)
-                        )
-                        uu = upper[ielement]
-                        ll = lower[ielement]
-                    xx = np.arange(ll, uu, stride0, dtype=self.data_type)
-                    xx = np.append(
-                        xx,
-                        np.arange(uu, extrapolate * uu, stride1, dtype=self.data_type),
-                    )
-                    xx = np.append(
-                        xx, np.array([extrapolate * uu], dtype=self.data_type)
-                    )
-                    nspline = (
-                        (uu - ll) / stride0 + (extrapolate * uu - uu) / stride1
-                    ).astype(int)
-                    self._build_lower(
-                        net, xx, ii, uu, ll, stride0, stride1, extrapolate, nspline
-                    )
         else:
             raise RuntimeError("Unsupported descriptor")
 
         self._convert_numpy_to_tensor()
         return self.lower, self.upper
 
-    # generate_spline_table
+    def _angular_grid(
+        self, radius: float, extrapolate: float, stride0: float, stride1: float
+    ) -> tuple[float, np.ndarray, slice]:
+        """Align both angular transitions and the origin with interpolation knots."""
+        if stride0 <= 0 or stride1 <= 0 or extrapolate < 1:
+            raise ValueError(
+                "Angular tabulation requires positive strides and extrapolation "
+                f"of at least 1, got {stride0}, {stride1}, {extrapolate}"
+            )
+        # Native and Array API lookups truncate each interval count separately.
+        # One block contains q fine steps on either side of zero and p
+        # coarse steps in each tail, with p/q = (extrapolate - 1) * s0/s1.
+        ratio = (extrapolate - 1) * stride0 / stride1
+        # An interval spanning an odd number of fine steps needs twice
+        # its radius to place the origin at a knot. Bound the padding by
+        # that full interval or two coarse steps for narrow ranges.
+        limit = math.ceil(2 * max(radius, stride1) / stride0)
+        block = Fraction(ratio).limit_denominator(limit)
+        if not math.isclose(float(block), ratio, rel_tol=1e-12):
+            raise ValueError(
+                f"Angular strides {stride0} and {stride1} cannot align with "
+                f"extrapolation factor {extrapolate} within the table range"
+            )
+        blocks = max(1, math.ceil(radius / (block.denominator * stride0)))
+        ncoarse = blocks * block.numerator
+        nfine = 2 * blocks * block.denominator
+
+        # Round the bound outwards if storing the metadata in the network
+        # precision would truncate a complete interval at a transition.
+        dtype = np.dtype(self.data_type).type
+        upper = dtype(nfine * stride0 / 2)
+        extent = dtype(float(upper) * extrapolate)
+        while (extent - upper) / dtype(stride1) < ncoarse or (upper + upper) / dtype(
+            stride0
+        ) < nfine:
+            upper = np.nextafter(upper, dtype(np.inf))
+            extent = dtype(float(upper) * extrapolate)
+
+        # The native upper-tail lookup uses the last representable input
+        # below the endpoint. Rounding can put it on an extra coarse knot.
+        last = int((np.nextafter(extent, -extent) - upper) / dtype(stride1))
+        left = np.arange(ncoarse, dtype=dtype) * stride1 - extent
+        fine = np.arange(nfine, dtype=dtype) * stride0 - upper
+        right = np.arange(last + 2, dtype=dtype) * stride1 + upper
+        knots = np.concatenate((left, fine, right))
+        return float(upper), knots, slice(ncoarse, ncoarse + nfine)
+
     def _build_lower(
         self,
         net: str,
@@ -279,27 +221,23 @@ class BaseTabulate(ABC):
         idx: int,
         upper: float,
         lower: float,
-        stride0: int,
-        stride1: int,
-        extrapolate: bool,
+        stride0: float,
+        stride1: float,
         nspline: int,
+        fine_slice: slice | None = None,
     ) -> None:
         vv, dd, d2 = self._make_data(xx, idx)
         self.data[net] = np.zeros(
             [nspline, 6 * self.last_layer_size], dtype=self.data_type
         )
 
-        # tt.shape: [nspline, self.last_layer_size]
-        if self.descrpt_type in ("Atten", "A", "AEbdV2", "R"):
-            tt = np.full((nspline, self.last_layer_size), stride1)  # pylint: disable=no-explicit-dtype
-            tt[: int((upper - lower) / stride0), :] = stride0
-        elif self.descrpt_type in ("T", "T_TEBD"):
-            tt = np.full((nspline, self.last_layer_size), stride1)  # pylint: disable=no-explicit-dtype
-            start_index = int((lower - extrapolate * lower) / stride1) + 1
-            end_index = start_index + int((upper - lower) / stride0)
-            tt[start_index:end_index, :] = stride0
-        else:
-            raise RuntimeError("Unsupported descriptor")
+        # The first fine interval starts at the lower bound. Angular
+        # tables prepend a coarse grid ending at that same knot.
+        # A single step per interval broadcasts over the output channels.
+        tt = np.full((nspline, 1), float(stride1))  # pylint: disable=no-explicit-dtype
+        if fine_slice is None:
+            fine_slice = slice(0, int((upper - lower) / stride0))
+        tt[fine_slice] = stride0
 
         # hh.shape: [nspline, self.last_layer_size]
         hh = (
@@ -366,8 +304,9 @@ class BaseTabulate(ABC):
             * tt
         )
 
-        self.upper[net] = upper
-        self.lower[net] = lower
+        bound_type = float if self.descrpt_type in ("T", "T_TEBD") else int
+        self.upper[net] = bound_type(upper)
+        self.lower[net] = bound_type(lower)
 
     @abstractmethod
     def _make_data(
@@ -389,20 +328,8 @@ class BaseTabulate(ABC):
         """
         pass
 
-    @lru_cache
     def _all_excluded(self, ii: int) -> bool:
-        """Check if type ii excluds all types.
-
-        Parameters
-        ----------
-        ii : int
-            type index
-
-        Returns
-        -------
-        bool
-            if type ii excluds all types
-        """
+        """Whether all type pairs involving species ii are excluded."""
         return all((ii, type_i) in self.exclude_types for type_i in range(self.ntypes))
 
     @abstractmethod
@@ -460,11 +387,6 @@ class BaseTabulate(ABC):
         """Convert self.data from np.ndarray to torch.Tensor."""
         pass
 
-    def _convert_numpy_float_to_int(self) -> None:
-        """Convert self.lower and self.upper from np.float32 or np.float64 to int."""
-        self.lower = {k: int(v) for k, v in self.lower.items()}
-        self.upper = {k: int(v) for k, v in self.upper.items()}
-
     def _get_env_mat_range(self, min_nbor_dist: float) -> tuple[np.ndarray, np.ndarray]:
         """Change the embedding net range to sw / min_nbor_dist."""
         sw = self._spline5_switch(min_nbor_dist, self.rcut_smth, self.rcut)
@@ -472,9 +394,17 @@ class BaseTabulate(ABC):
             lower = -self.davg[:, 0] / self.dstd[:, 0]
             upper = ((1 / min_nbor_dist) * sw - self.davg[:, 0]) / self.dstd[:, 0]
         elif self.descrpt_type in ("T", "T_TEBD"):
-            var = np.square(sw / (min_nbor_dist * self.dstd[:, 1:4]))
-            lower = np.min(-var, axis=1)
-            upper = np.max(var, axis=1)
+            # TF flattens the neighbor and component axes. Only the three
+            # directional components of each slot enter the dot product.
+            mean = self.davg.reshape(self.ntypes, -1, 4)[..., 1:]
+            std = self.dstd.reshape(self.ntypes, -1, 4)[..., 1:]
+            # The raw vector has norm at most sw / r. Scaling stretches it
+            # by at most 1 / min(std), and centering shifts it by -mean / std.
+            # The squared maximum norm bounds every pair by Cauchy-Schwarz.
+            radius = sw / (min_nbor_dist * np.min(std, axis=-1))
+            radius += np.linalg.norm(mean / std, axis=-1)
+            upper = np.square(np.max(radius, axis=1))
+            lower = -upper
         elif self.descrpt_type == "R":
             lower = -self.davg[:, 0] / self.dstd[:, 0]
             upper = ((1 / min_nbor_dist) * sw - self.davg[:, 0]) / self.dstd[:, 0]

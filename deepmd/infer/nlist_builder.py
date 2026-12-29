@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Extended coordinates and padded neighbor lists for inference."""
+"""Neighbor search, image positions and distance ranking for inference."""
 
 from dataclasses import (
     dataclass,
@@ -15,6 +15,9 @@ from deepmd.dpmodel.array_api import (
 )
 from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
+)
+from deepmd.dpmodel.neighbor.graph.selection import (
+    rank_candidate_rows,
 )
 from deepmd.dpmodel.neighbor.neighbor_list import (
     NeighborList,
@@ -127,113 +130,103 @@ class DenseNeighborList:
         candidate_radius: float | None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Map out-of-cell neighbors to explicit periodic images."""
-        sel = self.sel
-        mixed_types = self.mixed_types
-        nsel = sum(sel)
-        natoms = positions.shape[0]
-        cell_3x3 = (
-            np.zeros((3, 3), dtype=np.float64) if cell is None else cell.reshape(3, 3)
-        )
-        pbc = np.repeat(cell is not None, 3)
-        # ASE permits each endpoint to move by one skin before rebuilding.
-        # A scalar cutoff bounds the pair distance directly, whereas ASE
-        # adds the two radii for per-atom cutoffs. Its search uses strict <.
         rcut = self.rcut if candidate_radius is None else candidate_radius
-        radius = np.nextafter(rcut + 2 * nl.skin, np.inf)
-        if np.isscalar(nl.cutoffs):
-            covers_model = nl.cutoffs >= radius
-        else:
-            covers_model = len(nl.cutoffs) == natoms and np.all(
-                nl.cutoffs >= radius / 2
-            )
-        # ASE update checks cell and displacement only, and assumes a
-        # nonempty set of atoms with the same shape as the cached positions.
-        if (
-            not nl.bothways
-            or nl.self_interaction
-            or not nl.nupdates
-            or not natoms
-            or nl.positions.shape != positions.shape
-            or not covers_model
-        ):
-            nl.bothways = True
-            nl.self_interaction = False
-            if not covers_model:
-                nl.cutoffs = radius
-            nl.build(pbc, cell_3x3, positions)
-        else:
-            nl.update(pbc, cell_3x3, positions)
-        first_neigh = nl.first_neigh
-        pair_second = nl.pair_second
-        offset_vec = nl.offset_vec
-
-        # Identify ghost atoms (out-of-box neighbors)
-        out_mask = np.any(offset_vec != 0, axis=1)
-        out_idx = pair_second[out_mask]
-        out_offset = offset_vec[out_mask]
-        out_coords = positions[out_idx] + out_offset.dot(cell_3x3)
-        out_atype = atype[out_idx]
-
-        nloc = natoms
-        nghost = out_idx.size
-
-        # Extended arrays (no leading frame dimension)
-        extended_coord = np.concatenate((positions, out_coords), axis=0)
-        extended_atype = np.concatenate((atype, out_atype))
+        dst, src, images, shifted, distance = ase_candidates(
+            nl, positions, atype, cell, rcut
+        )
+        nloc = positions.shape[0]
+        ghost = src[shifted]
+        extended_coord = np.concatenate((positions, images[shifted]))
+        extended_atype = np.concatenate((atype, atype[ghost]))
         mapping = np.concatenate(
-            (np.arange(nloc, dtype=np.int32), out_idx.astype(np.int32))
+            (np.arange(nloc, dtype=np.int32), ghost.astype(np.int32))
         )
+        image = src.copy()
+        image[shifted] = np.arange(nloc, len(extended_coord), dtype=np.int64)
 
-        # Remap neighbor indices: ghost atoms get new indices [nloc, nloc+nghost)
-        ghost_remap = pair_second.copy()
-        ghost_remap[out_mask] = np.arange(nloc, nloc + nghost, dtype=np.int64)
-
-        # Build nlist: vectorized CSR-to-dense conversion
-        counts = np.diff(first_neigh)
-        max_nn = int(counts.max()) if counts.size > 0 else 0
-
-        # CSR to dense: (nloc, max_nn) neighbor index array, padded with -1
-        col_idx = np.arange(len(ghost_remap), dtype=np.int64) - np.repeat(
-            first_neigh[:-1], counts
-        )
-        row_idx = np.repeat(np.arange(nloc, dtype=np.int64), counts)
-        dense_idx = np.full((nloc, max_nn), -1, dtype=np.int64)
-        dense_idx[row_idx, col_idx] = ghost_remap
-
-        # Compute all distances at once
-        valid = dense_idx >= 0
-        lookup = np.where(valid, dense_idx, 0)
-        neigh_coords = extended_coord[lookup]  # (nloc, max_nn, 3)
-        dists = np.linalg.norm(
-            neigh_coords - positions[:, None, :], axis=-1
-        )  # (nloc, max_nn)
-
-        # Virtual atoms cannot occupy a slot before distance truncation.
-        valid &= atype[:, None] >= 0
-        valid &= extended_atype[lookup] >= 0
-        valid &= dists <= rcut
+        counts = np.bincount(dst, minlength=nloc)
         if candidate_radius is not None:
-            dense_idx[~valid] = -1
-            return extended_coord, extended_atype, dense_idx, mapping
-        dists = np.where(valid, dists, np.inf)
-        order = np.argsort(dists, axis=-1)
-        sorted_idx = np.take_along_axis(dense_idx, order, axis=-1)
-        sorted_valid = np.take_along_axis(valid, order, axis=-1)
+            # Site expansion consumes ASE row positions before any selection.
+            width = int(counts.max(initial=0))
+            nlist = np.full((nloc, width), -1, dtype=np.int64)
+            starts = counts.cumsum() - counts
+            column = np.arange(len(src), dtype=np.int64) - starts[dst]
+            nlist[dst, column] = np.where(np.isfinite(distance), image, -1)
+            return extended_coord, extended_atype, nlist, mapping
 
-        # Take first nsel neighbors, pad if fewer than nsel
-        if max_nn >= nsel:
-            nlist = sorted_idx[:, :nsel]
-            nlist = np.where(sorted_valid[:, :nsel], nlist, -1)
-        else:
-            nlist = np.full((nloc, nsel), -1, dtype=np.int64)
-            nlist[:, :max_nn] = np.where(sorted_valid, sorted_idx, -1)
-
-        if not mixed_types:
-            # nlist_distinguish_types expects (nframes, nloc, nsel)
+        limit = sum(self.sel)
+        ids, slot = rank_candidate_rows(distance, counts, limit, rcut)
+        nlist = np.full((nloc, limit), -1, dtype=np.int64)
+        nlist[dst[ids], slot] = image[ids]
+        if not self.mixed_types:
             nlist = nlist_distinguish_types(
-                nlist[None],
-                extended_atype[None],
-                sel,
+                nlist[None], extended_atype[None], self.sel
             )[0]
-
         return extended_coord, extended_atype, nlist, mapping
+
+
+def ase_candidates(
+    nl: "ase.neighborlist.NewPrimitiveNeighborList",
+    positions: np.ndarray,
+    atype: np.ndarray,
+    cell: np.ndarray | None,
+    rcut: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Refresh one frame's ASE pairs and measure their current distances.
+
+    Returns
+    -------
+    dst, src, images, shifted, distance
+        Center indices, local neighbor indices, periodic source coordinates,
+        image flags and search distances in ASE order within each row. Phantom and
+        out-of-cutoff candidates have infinite distance. Keeping their
+        positions preserves the row width used to resolve distance ties.
+    """
+    natoms = positions.shape[0]
+    cell_3x3 = (
+        np.zeros((3, 3), dtype=np.float64) if cell is None else cell.reshape(3, 3)
+    )
+    pbc = np.repeat(cell is not None, 3)
+    # ASE permits each endpoint to move by one skin before rebuilding.
+    # A scalar cutoff bounds the pair distance directly, whereas ASE
+    # adds the two radii for per-atom cutoffs. Its search uses strict <.
+    radius = np.nextafter(rcut + 2 * nl.skin, np.inf)
+    if np.isscalar(nl.cutoffs):
+        covers_model = nl.cutoffs >= radius
+    else:
+        covers_model = len(nl.cutoffs) == natoms and np.all(nl.cutoffs >= radius / 2)
+    # ASE update checks cell and displacement only, and assumes a
+    # nonempty set of atoms with the same shape as the cached positions.
+    if (
+        not nl.bothways
+        or nl.self_interaction
+        or nl.use_scaled_positions
+        or not nl.nupdates
+        or not natoms
+        or nl.positions.shape != positions.shape
+        or not covers_model
+    ):
+        nl.bothways = True
+        nl.self_interaction = False
+        # Inference supplies Cartesian positions and tracks motion in angstrom.
+        nl.use_scaled_positions = False
+        if not covers_model:
+            nl.cutoffs = radius
+        nl.build(pbc, cell_3x3, positions)
+    else:
+        nl.update(pbc, cell_3x3, positions)
+
+    dst, src, shifts = nl.pair_first, nl.pair_second, nl.offset_vec
+    # ASE's sorted pair key can interleave centers when the pair count is
+    # smaller than the atom count. Preserve each row's original tie order.
+    if np.any(dst[1:] < dst[:-1]):
+        order = np.argsort(dst, kind="stable")
+        dst, src, shifts = dst[order], src[order], shifts[order]
+    shifted = np.any(shifts != 0, axis=1)
+    offset = shifts[shifted].dot(cell_3x3)
+    images = positions[src].astype(np.result_type(positions, offset), copy=False)
+    images[shifted] += offset
+    distance = np.linalg.norm(images - positions[dst], axis=-1)
+    valid = (atype[dst] >= 0) & (atype[src] >= 0) & (distance <= rcut)
+    distance[~valid] = np.inf
+    return dst, src, images, shifted, distance

@@ -12,10 +12,19 @@ import numpy as np
 
 from deepmd.dpmodel.array_api import (
     Array,
+    xp_softmax,
+    xp_take_rows,
+)
+from deepmd.dpmodel.neighbor.env_mat import (
+    compute_smooth_weight,
 )
 from deepmd.dpmodel.neighbor.graph import (
     ALL_PAIRS,
+    NeighborGraph,
     apply_pair_exclusion,
+)
+from deepmd.dpmodel.neighbor.graph.selection import (
+    needs_ranked_view,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     apply_pair_exclusion_nlist,
@@ -54,6 +63,15 @@ def _excluded_pair_names(
     return {frozenset((type_map[i], type_map[j])) for i, j in pairs}
 
 
+def _remap_types(atype: Array, lookup: Array) -> Array:
+    """Translate real sites to a child's type order and retain padding sentinels."""
+    xp = array_api_compat.array_namespace(atype)
+    valid = atype >= 0
+    indices = xp.reshape(xp.where(valid, atype, 0), (-1,))
+    mapped = xp.reshape(xp_take_rows(lookup, indices), atype.shape)
+    return xp.where(valid, mapped, atype)
+
+
 def _remap_input_samples(
     sampler: Callable[[], list[dict]], type_ids: list[int]
 ) -> Callable[[], list[dict]]:
@@ -69,10 +87,7 @@ def _remap_input_samples(
         lookup = xp.asarray(
             type_ids, dtype=atype.dtype, device=array_api_compat.device(atype)
         )
-        valid = atype >= 0
-        indices = xp.reshape(xp.where(valid, atype, 0), (-1,))
-        mapped = xp.reshape(xp.take(lookup, indices, axis=0), atype.shape)
-        row["atype"] = xp.where(valid, mapped, atype)
+        row["atype"] = _remap_types(atype, lookup)
         if "atom_exclude_types" in sample:
             row["atom_exclude_types"] = [
                 type_ids[i] for i in sample["atom_exclude_types"]
@@ -241,19 +256,12 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         ]
 
     def _rebuild_mapping_state(self) -> None:
-        """Rebuild ``mapping_list`` and everything derived from it.
-
-        The ONE owner of the mapping state: called at construction and after
-        ``change_type_map`` (submodels may reorder or add species).
-        ``_graph_mapping_is_identity`` is a static composition property
-        computed EAGERLY here: the graph route requires identity atype
-        mappings, and checking at forward time would iterate (possibly
-        traced) tensors and trip ``torch.export``'s data-dependent guards.
-        """
-        self.mapping_list = self._build_mapping_list()
-        self._graph_mapping_is_identity = all(
-            list(m) == list(range(len(m))) for m in self.mapping_list
+        """Identify unchanged type orders before mappings become device buffers."""
+        mappings = self._build_mapping_list()
+        self._identity_mappings = tuple(
+            np.array_equal(m, np.arange(len(m), dtype=m.dtype)) for m in mappings
         )
+        self.mapping_list = mappings
 
     def _build_mapping_list(self) -> list[Array]:
         """Map common type IDs to the current type IDs of every submodel."""
@@ -298,9 +306,10 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
 
     def observe_contacts(self, graph: Any, atype: Array) -> None:
         """Record only contacts visible to each child."""
-        for model in self.models:
+        for index, model in enumerate(self.models):
+            child_types = self._child_types(index, atype)
             model.observe_contacts(
-                apply_pair_exclusion(graph, atype, model.pair_excl), atype
+                apply_pair_exclusion(graph, child_types, model.pair_excl), child_types
             )
 
     def has_message_passing_across_ranks(self) -> bool:
@@ -367,9 +376,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
                 if model_with_new_type_stat is not None
                 else None,
             )
-        # Submodels may reorder existing species or add new ones.  Rebuild only
-        # after every submodel has changed so runtime type IDs use their new maps
-        # (also refreshes the derived _graph_mapping_is_identity flag).
+        # Submodels may reorder existing species or add new ones.
         self._rebuild_mapping_state()
 
     def get_model_rcuts(self) -> list[float]:
@@ -453,13 +460,44 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         return any(model.requires_full_neighbor_list() for model in self.models)
 
     def uses_graph_lower(self) -> bool:
-        """Graph-capable iff EVERY child supports the graph lower.
-
-        All children evaluate on one shared graph. A dense-only child
-        prevents graph evaluation and cannot be combined at inference
-        with a child requiring the complete neighborhood.
-        """
+        """All children must select the same full neighborhood."""
         return all(m.uses_graph_lower() for m in self.models)
+
+    def supports_graph_lower(self) -> bool:
+        """Every child must be able to evaluate the shared graph.
+
+        A dense-only child prevents graph evaluation and cannot be combined
+        at inference with a child requiring the complete neighborhood.
+        """
+        return all(m.supports_graph_lower() for m in self.models)
+
+    def min_frame_size(self) -> int:
+        """Smallest supported number of real atoms in a frame."""
+        return max(model.min_frame_size() for model in self.models)
+
+    def requires_complete_frames(self) -> bool:
+        """Preserve molecular coordinates alongside local neighborhoods."""
+        return any(model.requires_complete_frames() for model in self.models)
+
+    @property
+    def uses_neighbor_slots(self) -> bool:
+        """Molecular compositions rank only the terms that consume local edges."""
+        if self.requires_complete_frames():
+            return any(needs_ranked_view(model) for model in self.models)
+        return any(model.uses_neighbor_slots for model in self.models)
+
+    def ranked_edge_precision(self) -> str | None:
+        """Share one working precision or retain endpoints for distinct precisions."""
+        precisions = {
+            model.ranked_edge_precision()
+            for model in self.models
+            if needs_ranked_view(model)
+        }
+        return precisions.pop() if len(precisions) == 1 else None
+
+    def uses_multihop_geometry(self) -> bool:
+        """The atomic virial must include message paths of every term."""
+        return any(model.uses_multihop_geometry() for model in self.models)
 
     def fused_decomposition(self) -> "tuple[Any, Any] | None":
         """Merge the children's parts when the composition is their plain sum.
@@ -472,7 +510,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         The analytical child contributes no output bias to the pipeline,
         because its output statistics are never computed and remain zero.
         """
-        if self.weights != "sum" or not self._graph_mapping_is_identity:
+        if self.weights != "sum" or not all(self._identity_mappings):
             return None
         parts = [model.fused_decomposition() for model in self.models]
         if any(part is None for part in parts) or any(
@@ -556,9 +594,15 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             return [float(w) for w in self.weights]
         return None
 
+    def _child_types(self, index: int, atype: Array) -> Array:
+        """Express the supplied sites in a child's species order."""
+        if self._identity_mappings[index]:
+            return atype
+        return _remap_types(atype, self.mapping_list[index])
+
     def forward_atomic_graph(
         self,
-        graph: Any,
+        graph: NeighborGraph,
         atype: Array,
         fparam: Array | None = None,
         aparam: Array | None = None,
@@ -623,6 +667,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
                 "('sum'/'mean'/list); distance-switched weights are a "
                 "dense-route feature"
             )
+        self.check_graph_selection(graph)
         energy = None
         for model, ww in zip(self.models, weights, strict=True):
             ret = model.forward_common_atomic_graph(
@@ -723,7 +768,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             If a child remaps the atom types, which the graph route does not
             support.
         """
-        if not self._graph_mapping_is_identity:
+        if not all(self._identity_mappings):
             raise NotImplementedError(
                 "the graph route supports children sharing the parent "
                 "type_map only (no atype remapping)"
@@ -798,10 +843,10 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         # share the same geometric list but may exclude different pairs.
         child_nlists = []
         ener_list = []
-        for model, type_ids in zip(self.models, self.mapping_list, strict=True):
+        for index, model in enumerate(self.models):
             if child is not None and model is not child:
                 continue
-            child_types = type_ids[extended_atype]
+            child_types = self._child_types(index, extended_atype)
             key = get_multiple_nlist_key(model.get_rcut(), model.get_nsel())
             child_nlist = apply_pair_exclusion_nlist(
                 nlists[key], child_types, model.pair_excl
@@ -823,10 +868,7 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             ener_list.append(result["energy"])
         weights = self._compute_weight(extended_coord, extended_atype, child_nlists)
 
-        fit_ret = {
-            "energy": xp.sum(xp.stack(ener_list) * xp.stack(weights), axis=0),
-        }  # (nframes, nloc, 1)
-        return fit_ret
+        return {"energy": xp.sum(xp.stack(ener_list) * xp.stack(weights), axis=0)}
 
     @staticmethod
     def remap_atype(ori_map: list[str], new_map: list[str]) -> Array:
@@ -958,20 +1000,15 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         extended_atype: Array,
         nlists_: list[Array],
     ) -> list[Array]:
-        """This should be a list of user defined weights that matches the number of models to be combined."""
-        xp = array_api_compat.array_namespace(extended_coord, extended_atype)
-        nframes, nloc, _ = nlists_[0].shape
-        dev = array_api_compat.device(extended_coord)
+        """Broadcast constant coefficients over frames, atoms and energy channels."""
         weights = self.constant_weights()
         if weights is None:
-            if isinstance(self.weights, str):
-                raise ValueError(
-                    "`weights` must be 'sum' or 'mean' when provided as a string."
-                )
-            raise NotImplementedError
+            raise ValueError("Expected 'sum', 'mean' or a weight for each energy term.")
+        xp = array_api_compat.array_namespace(extended_coord)
+        device = array_api_compat.device(extended_coord)
         return [
-            xp.ones((nframes, nloc, 1), dtype=extended_coord.dtype, device=dev) * w
-            for w in weights
+            xp.full((1, 1, 1), weight, dtype=extended_coord.dtype, device=device)
+            for weight in weights
         ]
 
     def get_dim_fparam(self) -> int:
@@ -1179,66 +1216,42 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
         """Distance-switched ZBL interpolation weights depend on local geometry."""
         return None
 
+    def _switch_index(self) -> int:
+        """Use the wider child neighborhood, favoring the table for equal widths."""
+        return 1 if self.models[1].get_nsel() >= self.models[0].get_nsel() else 0
+
+    def _switch_coefficient(self, sigma: Array) -> Array:
+        """Evaluate the ZBL fraction, retaining only DP for empty environments."""
+        xp = array_api_compat.array_namespace(sigma)
+        weight = compute_smooth_weight(sigma, self.sw_rmin, self.sw_rmax)
+        # A narrow interval can lose precision in (rmax - rmin) at the
+        # clipped upper endpoint. Enforce both branches in distance space.
+        weight = xp.where(sigma <= self.sw_rmin, xp.ones_like(weight), weight)
+        active = (sigma != 0) & (sigma < self.sw_rmax)
+        return xp.where(active, weight, xp.zeros_like(weight))
+
     def _compute_weight(
         self,
         extended_coord: Array,
         extended_atype: Array,
         nlists_: list[Array],
     ) -> list[Array]:
-        """ZBL weight.
-
-        Returns
-        -------
-        list[Array]
-            the atomic ZBL weight for interpolation. (nframes, nloc, 1)
-        """
-        assert self.sw_rmax > self.sw_rmin, (
-            "The upper boundary `sw_rmax` must be greater than the lower boundary `sw_rmin`."
-        )
-
+        """Return the two interpolation weights with shape (nframes, nloc, 1)."""
         xp = array_api_compat.array_namespace(extended_coord, extended_atype)
-        dp_nlist = nlists_[0]
-        zbl_nlist = nlists_[1]
-
-        zbl_nnei = zbl_nlist.shape[-1]
-        dp_nnei = dp_nlist.shape[-1]
-
-        # use the larger rr based on nlist
-        nlist_larger = zbl_nlist if zbl_nnei >= dp_nnei else dp_nlist
-        masked_nlist = xp.maximum(nlist_larger, xp.zeros_like(nlist_larger))
-        pairwise_rr = PairTabAtomicModel._get_pairwise_dist(
-            extended_coord, masked_nlist
+        nlist = nlists_[self._switch_index()]
+        valid = nlist >= 0
+        distance = PairTabAtomicModel._get_pairwise_dist(
+            extended_coord, xp.maximum(nlist, xp.zeros_like(nlist))
         )
-
-        numerator = xp.sum(
-            xp.where(
-                nlist_larger != -1,
-                pairwise_rr * xp.exp(-pairwise_rr / self.smin_alpha),
-                xp.zeros_like(nlist_larger),
-            ),
-            axis=-1,
-        )  # masked nnei will be zero, no need to handle
-        denominator = xp.sum(
-            xp.where(
-                nlist_larger != -1,
-                xp.exp(-pairwise_rr / self.smin_alpha),
-                xp.zeros_like(nlist_larger),
-            ),
-            axis=-1,
-        )  # handle masked nnei.
-        with np.errstate(divide="ignore", invalid="ignore"):
-            sigma = numerator / denominator
-        u = (sigma - self.sw_rmin) / (self.sw_rmax - self.sw_rmin)
-        coef = xp.zeros_like(u)
-        left_mask = sigma < self.sw_rmin
-        mid_mask = (self.sw_rmin <= sigma) & (sigma < self.sw_rmax)
-        right_mask = sigma >= self.sw_rmax
-        coef = xp.where(left_mask, xp.ones_like(coef), coef)
-        with np.errstate(invalid="ignore"):
-            smooth = -6 * u**5 + 15 * u**4 - 10 * u**3 + 1
-        coef = xp.where(mid_mask, smooth, coef)
-        coef = xp.where(right_mask, xp.zeros_like(coef), coef)
-        # to handle masked atoms
-        coef = xp.where(sigma != 0, coef, xp.zeros_like(coef))
-        self.zbl_weight = coef
-        return [1 - xp.expand_dims(coef, axis=-1), xp.expand_dims(coef, axis=-1)]
+        # Shift before exponentiation even for a single very distant neighbor.
+        # Empty rows require finite logits and contribute zero distance.
+        distance = xp.where(valid, distance, xp.zeros_like(distance))
+        if self.get_nsel() > 0:
+            logits = xp.where(valid, -distance / self.smin_alpha, -xp.inf)
+            logits = xp.where(xp.any(valid, axis=-1, keepdims=True), logits, 0.0)
+            distance = distance * xp_softmax(logits)
+        sigma = xp.sum(distance, axis=-1)
+        coefficient = self._switch_coefficient(sigma)
+        self.zbl_weight = coefficient
+        weight = coefficient[..., None]
+        return [1 - weight, weight]

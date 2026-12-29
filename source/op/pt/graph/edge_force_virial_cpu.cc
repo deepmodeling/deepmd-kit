@@ -284,6 +284,18 @@ assemble_entry(int64_t node_count,
                const torch::Tensor& n_node_per_frame,
                const torch::Tensor& edge_spin_gradient,
                bool want_atom_virial) {
+  const int64_t edge_count = edge_gradient.size(0);
+  TORCH_CHECK(destination_row_ptr.numel() == node_count + 1 &&
+                  source_row_ptr.numel() == node_count + 1,
+              "edge_force_virial: row pointers must have N + 1 entries");
+  TORCH_CHECK(
+      destination_order.dim() == 1 && (destination_order.numel() == 0 ||
+                                       destination_order.numel() == edge_count),
+      "edge_force_virial: destination_order must be empty or have E entries");
+  TORCH_CHECK(source_order.dim() == 1 && source_order.numel() == edge_count,
+              "edge_force_virial: source_order must hold one position per edge "
+              "slot, expected ",
+              edge_count, ", got ", source_order.numel());
   const int64_t frame_count = n_node_per_frame.size(0);
   auto options = edge_gradient.options();
   auto force = torch::empty({node_count, 3}, options);
@@ -356,15 +368,6 @@ canonical_edge_force_virial(torch::Tensor edge_gradient,
   TORCH_CHECK(edge_gradient.device().is_cpu(),
               "canonical_edge_force_virial: the CPU kernel needs CPU tensors");
   const int64_t node_count = node_capacity.expect_int();
-  TORCH_CHECK(destination_row_ptr.numel() == node_count + 1 &&
-                  source_row_ptr.numel() == node_count + 1,
-              "canonical_edge_force_virial: row pointers must have N + 1 "
-              "entries");
-  TORCH_CHECK(
-      source_order.dim() == 1 && source_order.numel() == edge_gradient.size(0),
-      "canonical_edge_force_virial: source_order must hold one "
-      "position per edge slot, expected ",
-      edge_gradient.size(0), ", got ", source_order.numel());
   const auto empty_index = torch::empty({0}, source_order.options());
   const auto empty_mask =
       torch::empty({0}, edge_gradient.options().dtype(torch::kBool));

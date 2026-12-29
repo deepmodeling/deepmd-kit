@@ -228,6 +228,7 @@ Other settings and output for this pair style is the same as `deepmd` pair style
 ### Restrictions
 
 - The `deepspin` pair style is provided in the USER-DEEPMD package, which is compiled from the DeePMD-kit, visit the [DeePMD-kit website](https://github.com/deepmodeling/deepmd-kit) for more information.
+- For virtual-spin `.pt2` models, use `run ... pre yes` to recompute the neighbor cutoff if larger spin magnitudes increase the maximum virtual-atom displacement beyond its initial value.
 
 ## pair_style `dpa4spin`
 

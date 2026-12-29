@@ -68,13 +68,10 @@ class ModelWrapper(ModelState):
         objective = self.loss[task_key]
         executor = self.executors.get(task_key)
         request = self.requests[task_key]
-        # The forces are derivatives with respect to the coordinates. They are
-        # marked here rather than on the batch: a parameter-sharding wrapper
-        # ties its resharding to the backward of every input of this module
-        # that requires gradients, and the engine may run that backward before
-        # the nodes of the force graph, which still read the parameters.
+        # Geometry leaves belong to the model evaluation. The batch remains
+        # detached so that FSDP can reshard after the force-loss backward.
         input_dict = {
-            "coord": coord.requires_grad_(True),
+            "coord": coord,
             "atype": atype,
             "box": box,
             "do_atomic_virial": do_atomic_virial,

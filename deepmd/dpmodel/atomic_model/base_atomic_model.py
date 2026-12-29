@@ -72,6 +72,8 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
     combine outputs from existing atomic models.
     """
 
+    uses_neighbor_slots = False
+
     def __init__(
         self,
         type_map: list[str],
@@ -211,16 +213,16 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             )
 
     def uses_graph_lower(self) -> bool:
-        """Returns whether this atomic model supports the NeighborGraph lower.
+        """Whether this atomic model selects the full neighbor graph.
 
-        Generic capability (concrete default ``False``): the model layer
-        consults it for graph-route eligibility without assuming anything
-        about the atomic model's internal architecture. Implementations
-        answer from their own structure (e.g. a descriptor+fitting model
-        delegates to its descriptor; a composition supports it iff ALL its
-        children do).
+        A descriptor-fitting model delegates the choice to its descriptor.
+        A composition selects the shared graph only if all its children do.
         """
         return False
+
+    def supports_graph_lower(self) -> bool:
+        """Whether the model can use a full graph before neighbor selection."""
+        return self.uses_graph_lower()
 
     def fused_decomposition(self) -> "tuple[Any, Any] | None":
         """Returns the parts a fused energy-force pipeline evaluates, if any.
@@ -370,6 +372,51 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         """Whether the graph lower emits compact ``center_edge_pairs``
         (drives the torch>=2.6 unbacked-SymInt export guard).
         """
+        return False
+
+    def check_graph_selection(self, graph: "NeighborGraph") -> None:
+        """Validate the selection against the physical model before using edges."""
+        if graph.selection is None:
+            if not self.uses_neighbor_slots:
+                return
+        elif not self.supports_ranked_graph():
+            raise ValueError("The model requires a full neighborhood.")
+        limit = self.get_nsel()
+        if graph.selection is None or graph.selection.limit != limit:
+            raise ValueError(
+                f"Expected a distance-ranked graph with a mixed neighbor limit of {limit}."
+            )
+
+    def uses_fused_csr(self) -> bool:
+        """Whether eager graph evaluation uses precomputed CSR rows."""
+        return False
+
+    def supports_ranked_graph(self) -> bool:
+        """Whether the atomic model can consume selected edges."""
+        return False
+
+    def supports_ranked_export(self) -> bool:
+        """Whether the graph program can trace the selected neighborhood."""
+        return False
+
+    def ranked_edge_precision(self) -> str | None:
+        """Endpoint precision shared by ranked consumers, if any."""
+        return None
+
+    def uses_multihop_geometry(self) -> bool:
+        """Whether one site's prediction can depend on edges of another center."""
+        return False
+
+    def min_frame_size(self) -> int:
+        """Minimum number of valid atoms per frame."""
+        return 0
+
+    def max_frame_size(self) -> int | None:
+        """Maximum capacity of a fixed-width molecular head."""
+        return None
+
+    def requires_complete_frames(self) -> bool:
+        """Whether the model consumes coordinates of complete molecules."""
         return False
 
     def graph_edge_dtype(self) -> str:
@@ -682,7 +729,7 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             frame-level charge/spin conditioning, forwarded unchanged to
             :meth:`forward_atomic_graph`, which only passes it on to the
             descriptor's ``call_graph`` for descriptors that declare
-            ``supports_charge_spin`` (currently DPA4 only).
+            ``supports_charge_spin``.
         spin
             flat (N, 3) per-node spin, forwarded unchanged to
             :meth:`forward_atomic_graph` (and, from there, the descriptor's
@@ -1245,26 +1292,23 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         self.out_bias = out_bias_data
         self.out_std = out_std_data
 
-    def _get_forward_wrapper_func(self) -> Callable[..., dict[str, np.ndarray]]:
-        """Get a forward wrapper of the atomic model for output bias calculation.
+    def _get_forward_wrapper_func(
+        self,
+        *,
+        graph_batch: Callable[..., tuple["NeighborGraph", Array, Array | None]]
+        | None = None,
+    ) -> Callable[..., dict[str, np.ndarray]]:
+        """Predict atomic outputs in the rectangular layout of the bias sample.
 
-        The wrapper starts from raw coordinates and therefore has to construct
-        the neighbor representation itself. It builds the one this model
-        declares through :meth:`uses_graph_lower`: a carry-all
-        ``NeighborGraph`` for graph-native models, whose neighbor count follows
-        the geometry, or the fixed-capacity neighbor list sized by
-        :meth:`get_sel` otherwise. Sizing a dense list from ``get_sel`` is not
-        merely wasteful for a graph-native model -- such a model reports no
-        finite capacity, so the allocation is unbounded.
-
-        A native-spin model conditions on a per-atom magnetic moment, which the
-        wrapper forwards on the graph route alone: that scheme implements only
-        the graph lower, so the dense route never carries a moment.
+        Parameters
+        ----------
+        graph_batch
+            Build the model's geometry and return the graph, its flat types,
+            and the node map into the physical bias sample.
         """
-        import array_api_compat
-
         from deepmd.dpmodel.neighbor.graph import (
             build_neighbor_graph,
+            expand_node_values,
         )
         from deepmd.dpmodel.neighbor.nlist import (
             extend_input_and_build_neighbor_list,
@@ -1302,21 +1346,29 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             if spin is not None:
                 spin = xp.asarray(spin, device=device)
 
-            if self.uses_graph_lower():
-                nframes, nloc = atype.shape
-                # Pair exclusion is a neighbor-BUILD transform (decision
-                # #18/A4) on both routes; the graph builder folds it into
-                # ``edge_mask``.
-                graph = build_neighbor_graph(
-                    coord,
-                    atype,
-                    box,
-                    self.get_rcut(),
-                    pair_excl=self.pair_excl,
+            full_graph = self.uses_graph_lower()
+            if spin is not None and not full_graph:
+                raise NotImplementedError(
+                    "Native-spin output-bias calibration requires a "
+                    "NeighborGraph with the full neighborhood."
                 )
-                atype_flat = xp.reshape(atype, (-1,))
+            if full_graph or graph_batch is not None:
+                nframes, nloc = atype.shape
+                if full_graph:
+                    graph = build_neighbor_graph(
+                        coord, atype, box, self.get_rcut(), pair_excl=self.pair_excl
+                    )
+                    atype_flat, index = xp.reshape(atype, (-1,)), None
+                else:
+                    graph, atype_flat, index = graph_batch(coord, atype, box)
+                compact = atype_flat.shape[0] != nframes * nloc
+
+                def nodes(values: Array, width: int = 3) -> Array:
+                    rows = xp.reshape(values, (nframes * nloc, width))
+                    return xp.take(rows, index, axis=0) if compact else rows
+
                 topologies = self.build_topologies(
-                    xp.reshape(coord, (-1, 3)),
+                    nodes(coord),
                     graph.n_node,
                     box,
                     atype=atype_flat,
@@ -1327,31 +1379,25 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
                     graph,
                     atype_flat,
                     fparam=fparam,
-                    aparam=(
-                        xp.reshape(
-                            aparam,
-                            (nframes * nloc, self.get_dim_aparam()),
-                        )
-                        if aparam is not None
-                        else None
-                    ),
+                    aparam=None
+                    if aparam is None
+                    else nodes(aparam, self.get_dim_aparam()),
                     charge_spin=charge_spin,
-                    spin=None if spin is None else xp.reshape(spin, (-1, 3)),
+                    spin=None if spin is None else nodes(spin),
                     topologies=topologies,
                 )
-                # The graph route works on a flat node axis; restore the
-                # per-frame layout the dense route returns.
+                # Restore the frame and atom axes before pairing with labels.
+                if compact:
+                    atomic_ret = {
+                        key: expand_node_values(value, index, nframes * nloc)
+                        for key, value in atomic_ret.items()
+                    }
                 atomic_ret = {
                     kk: xp.reshape(vv, (nframes, nloc, *vv.shape[1:]))
                     for kk, vv in atomic_ret.items()
                 }
             else:
                 self.check_nlist_lower()
-                if spin is not None:
-                    raise NotImplementedError(
-                        "native-spin output-bias calibration requires the "
-                        "NeighborGraph lower"
-                    )
                 (
                     extended_coord,
                     extended_atype,

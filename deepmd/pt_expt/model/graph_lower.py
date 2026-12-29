@@ -18,6 +18,9 @@ from typing import (
 
 import torch
 
+from deepmd.dpmodel.model.base_model import (
+    graph_model,
+)
 from deepmd.pt_expt.kernels.utils import (
     backend_device,
     kernel_target,
@@ -54,25 +57,36 @@ def graph_edge_dtype(model: Any, lower_kind: str) -> str:
         return "float32"
     if lower_kind != "graph":
         return "float64"
+    model = graph_model(model)
+    if model_uses_ranked_graph(model):
+        return model.atomic_model.ranked_edge_precision() or "float64"
     return str(model.atomic_model.graph_edge_dtype())
 
 
-def model_uses_graph_lower(model: Any) -> bool:
-    """Return whether a model's default lower uses ``NeighborGraph``.
+def model_supports_embedding(model: Any, *, declared: bool | None = None) -> bool:
+    """Validate feature access against the selected head's embedding weights.
 
-    Parameters
-    ----------
-    model : Any
-        Model exposing the atomic-model and descriptor capability interfaces.
-
-    Returns
-    -------
-    bool
-        ``True`` for mixed-type models with a public graph result translation
-        and a graph-enabled atomic model.
+    An unmarked model exposes features when it selects the full graph. A
+    snapshot retains that decision even if deployment limits the neighbors.
     """
-    # A wrapper may delegate attribute reads to a backbone with a different
-    # input layout. The model itself must own a flat node interface.
+    source = graph_model(model)
+    if not source.mixed_types():
+        return False
+    if declared is None:
+        return source.atomic_model.uses_graph_lower()
+    if not isinstance(declared, bool):
+        raise ValueError("Expected a boolean 'supports_embedding' in the model record.")
+    return declared and source.atomic_model.supports_graph_lower()
+
+
+def model_uses_ranked_graph(model: Any) -> bool:
+    """Whether a selected neighborhood can be evaluated on graph edges."""
+    atomic = graph_model(model).atomic_model
+    return atomic.supports_ranked_graph() and model_uses_bounded_neighbors(model)
+
+
+def model_uses_graph_lower(model: Any) -> bool:
+    """Whether the public head and atomic model use a graph by default."""
     return (
         callable(getattr(type(model), "forward_ragged", None))
         and model.mixed_types()
@@ -80,11 +94,39 @@ def model_uses_graph_lower(model: Any) -> bool:
     )
 
 
+def model_uses_bounded_neighbors(model: Any) -> bool:
+    """Resolve the physical neighborhood at the model boundary."""
+    source = graph_model(model)
+    return not (
+        source.atomic_model.requires_full_neighbor_list()
+        or model_uses_graph_lower(source)
+    )
+
+
+def resolve_eager_lower(model: Any, bounded: bool | None = None) -> str:
+    """Check the recorded neighborhood against the eager model's interface.
+
+    Both graph storage layouts use the ordinary graph for eager evaluation.
+    Whether a model exposes that interface also depends on the output head
+    and any wrapper around the atomic model.
+    """
+    if not bounded and model_uses_graph_lower(model):
+        return "graph"
+    if bounded is False:
+        raise ValueError(f"{type(model).__name__} has no eager graph interface.")
+    if graph_model(model).atomic_model.requires_full_neighbor_list():
+        raise ValueError(
+            f"{type(model).__name__} requires all neighbors within the cutoff "
+            "and cannot be evaluated through the dense lower."
+        )
+    return "nlist"
+
+
 def model_exports_graph_lower(model: Any) -> bool:
     """Return whether the model exposes the graph deployment ABI."""
-    return bool(
-        getattr(type(model), "graph_exportable", False)
-    ) and model_uses_graph_lower(model)
+    return bool(getattr(type(model), "graph_exportable", False)) and (
+        model_uses_graph_lower(model) or model.atomic_model.supports_ranked_export()
+    )
 
 
 def graph_neutral_requires_n_global(model: Any) -> bool:

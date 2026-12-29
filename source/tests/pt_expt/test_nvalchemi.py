@@ -11,6 +11,9 @@ import logging
 from dataclasses import (
     replace,
 )
+from functools import (
+    partial,
+)
 from itertools import (
     pairwise,
 )
@@ -73,6 +76,7 @@ from deepmd.pt_expt.export.serialization import (
 from deepmd.pt_expt.infer.graph_session import (
     GraphRequest,
     GraphSession,
+    graph_inputs,
 )
 from deepmd.pt_expt.infer.loader import (
     BoxedGraph,
@@ -383,7 +387,16 @@ def test_matrix_replay() -> None:
             pbc = nodes.new_full((1, 3), i % 2, dtype=torch.uint8)
             data = replace(batch, pbc=pbc, matrix=batch.matrix[:])
             source = MatrixGraph(data, 5.0, None, session)
-            result = session.run(source, (), x.dtype, False, request)
+            bind = partial(
+                graph_inputs,
+                types=source.types,
+                spin=None,
+                fparam=None,
+                aparam=None,
+                charge_spin=None,
+                tail=(),
+            )
+            result = session.run(source, bind, x.dtype, False, request)
             results.append(result["force"])
     session.release()
     streams[1].synchronize()

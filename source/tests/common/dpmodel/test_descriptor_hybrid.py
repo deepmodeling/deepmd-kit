@@ -15,6 +15,9 @@ from deepmd.dpmodel.descriptor.se_e2_a import (
 from deepmd.dpmodel.descriptor.se_r import (
     DescrptSeR,
 )
+from deepmd.dpmodel.descriptor.se_t import (
+    DescrptSeT,
+)
 
 from ...seed import (
     GLOBAL_SEED,
@@ -48,11 +51,55 @@ class TestDescrptHybrid(unittest.TestCase, TestCaseSingleFrameWithNlist):
             [rng.normal(size=value.shape) for value in mean],
             [0.1 + np.abs(rng.normal(size=value.shape)) for value in std],
         )
-        restored = DescrptHybrid.deserialize(hybrid.serialize())
         expected = hybrid.call(self.coord_ext, self.atype_ext, self.nlist)
+        self.assertEqual(hybrid.get_rotation_dim(), expected[1].shape[-2])
+        restored = DescrptHybrid.deserialize(hybrid.serialize())
         actual = restored.call(self.coord_ext, self.atype_ext, self.nlist)
         for index in (0, 1):
             np.testing.assert_allclose(actual[index], expected[index])
+
+    def test_serialization_preserves_vacant_slots(self) -> None:
+        """Excluding a real neighbor leaves the networks for vacant slots intact."""
+        args = (self.rcut, self.rcut_smth, self.sel)
+        hybrid = DescrptHybrid(
+            list=[
+                DescrptSeA(
+                    *args, type_one_side=False, exclude_types=[[0, 1]], seed=GLOBAL_SEED
+                ),
+                DescrptSeT(*args, exclude_types=[(0, 1)], seed=GLOBAL_SEED),
+            ]
+        )
+        mean, std = hybrid.get_stat_mean_and_stddev()
+        hybrid.set_stat_mean_and_stddev([np.full_like(m, 0.3) for m in mean], std)
+        inputs = (self.coord_ext, self.atype_ext, self.nlist)
+        expected = hybrid.call(*inputs)[0]
+        restored = DescrptHybrid.deserialize(hybrid.serialize())
+        for descriptor in (hybrid, restored):
+            np.testing.assert_allclose(descriptor.call(*inputs)[0], expected)
+
+    def test_zero_neighbor_capacity(self) -> None:
+        """A zero-width species contributes no rows to either type of sum."""
+        width = self.sel[0]
+        children = (DescrptSeR, DescrptSeT)
+        hybrid = DescrptHybrid(
+            list=[
+                cls(self.rcut, self.rcut_smth, [width, 0], seed=GLOBAL_SEED)
+                for cls in children
+            ]
+        )
+        nlist = self.nlist[..., :width]
+        result, rotation, *_ = hybrid.call(self.coord_ext, self.atype_ext, nlist)
+        # All surviving slots use the first species network. With default
+        # statistics the center's type has no effect on its input.
+        expected = [
+            cls(self.rcut, self.rcut_smth, [width], seed=GLOBAL_SEED).call(
+                self.coord_ext, np.zeros_like(self.atype_ext), nlist
+            )[0]
+            for cls in children
+        ]
+        np.testing.assert_allclose(result, np.concatenate(expected, axis=-1))
+        self.assertIsNone(rotation)
+        self.assertEqual(hybrid.get_rotation_dim(), 0)
 
     def test_inconsistent_protection(self) -> None:
         sea = DescrptSeA(self.rcut, self.rcut_smth, self.sel)

@@ -15,9 +15,6 @@ import torch
 from deepmd.dpmodel.atomic_model.dp_atomic_model import (
     _extend_graph_aparam,
 )
-from deepmd.dpmodel.common import (
-    get_xp_precision,
-)
 from deepmd.dpmodel.neighbor.graph import (
     frame_id_from_n_node,
 )
@@ -83,12 +80,7 @@ def _readout(
     name = fitting.var_name
     if fparam is not None:
         fparam = fparam[frame_id_from_n_node(n_node, n_total=atype.shape[0])]
-    value = fitting.call_graph(
-        descriptor.to(get_xp_precision(torch, fitting.precision)),
-        atype,
-        fparam=fparam,
-        aparam=aparam,
-    )
+    value = fitting.call_graph(descriptor, atype, fparam=fparam, aparam=aparam)
     result = learned._finalize_atomic_ret(value, live, atype)
     if request is None or name in request:
         result = reduce_atomic_outputs(

@@ -201,13 +201,17 @@ def _toy_graph_with_angles():
     return dataclasses.replace(g, angle_index=angle_index, angle_mask=angle_mask)
 
 
-def test_compact_drops_angles_touching_excluded_edges() -> None:
-    """compact=True remaps angle_index and drops angles whose edges were excluded."""
+def test_angles_touching_excluded_edges() -> None:
+    """Both layouts retain exactly the angles with two surviving edges."""
     g = _toy_graph_with_angles()
     atype = np.array([0, 1, 0, 1], dtype=np.int64)
     # exclusion (0,1) masks edges 0 and 3 (see the mask-only test): survivors are
     # old edges [1, 2] -> new positions [0, 1]; padding edge 4 is dropped too.
-    out = apply_pair_exclusion(g, atype, PairExcludeMask(2, [(0, 1)]), compact=True)
+    exclusion = PairExcludeMask(2, [(0, 1)])
+    masked = apply_pair_exclusion(g, atype, exclusion)
+    np.testing.assert_array_equal(masked.angle_mask, [0, 1])
+    assert masked.angle_index is g.angle_index
+    out = apply_pair_exclusion(g, atype, exclusion, compact=True)
     # edges compacted to the two survivors
     assert out.edge_index.shape[1] == 2
     # angle0 = (edge0, edge1): edge0 excluded -> angle0 DROPPED.

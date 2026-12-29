@@ -1,16 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Graph-native se_atten attention (attn_layer > 0) vs the dense reference.
+"""DPA1 attention on padded and compact graphs.
 
-The graph is built from the same dense
-nlist (``from_dense_quartet``), so the neighbor sets are identical and the
-graph attention must reproduce ``GatedAttentionLayer``/``NeighborGatedAttention``
-bit-exactly (CPU rtol 1e-12) for any sel.
-
-The smooth branch needs the SHAPE-STATIC graph (``compact=False`` +
-``static_nnei``): dense smooth keeps padding slots in the softmax DENOMINATOR
-(weight ``exp(-attnw_shift)`` since ``sw = 0``), so bit-parity requires the
-same padded pairs on the graph side. The compact (carry-all-like) form drops
-padding pairs and is exercised on the non-smooth branch only.
+A padded graph represents each vacant key explicitly. Smooth attention
+retains its weight in the softmax denominator. A compact full-neighborhood
+graph contains only the physical neighbors.
 """
 
 import numpy as np
@@ -18,9 +11,11 @@ import pytest
 
 from deepmd.dpmodel.descriptor.dpa1 import (
     DescrptDPA1,
+    GatedAttentionLayer,
 )
 from deepmd.dpmodel.neighbor.graph import (
     from_dense_quartet,
+    graph_from_dense_quartet,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
@@ -30,16 +25,14 @@ GLOBAL_SEED = 20260703
 
 
 def _make(
-    attn_layer,
-    dotr=False,
-    smooth=False,
-    normalize=False,
-    temperature=1.0,
-    sel=(20,),
-):
-    # attention `smooth` is wired to smooth_type_embedding (NOT rcut_smth);
-    # pass it explicitly — its default (True) would silently enable the
-    # smooth branch in the non-smooth cases.
+    attn_layer: int,
+    dotr: bool = False,
+    smooth: bool = False,
+    normalize: bool = False,
+    temperature: float | None = 1.0,
+    sel: tuple[int] = (20,),
+    precision: str = "float64",
+) -> DescrptDPA1:
     return DescrptDPA1(
         rcut=4.0,
         rcut_smth=0.5,
@@ -56,7 +49,7 @@ def _make(
         temperature=temperature,
         tebd_input_mode="concat",
         type_one_side=True,
-        precision="float64",
+        precision=precision,
         seed=GLOBAL_SEED,
     )
 
@@ -68,7 +61,9 @@ class TestGraphAttentionParity:
         self.coord = rng.normal(size=(1, self.nloc, 3)) * 1.5
         self.atype = np.array([[0, 1, 0, 1, 1]], dtype=np.int64)
 
-    def _quartet(self, dd):
+    def _quartet(
+        self, dd: DescrptDPA1
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         return extend_input_and_build_neighbor_list(
             self.coord,
             self.atype,
@@ -78,16 +73,25 @@ class TestGraphAttentionParity:
             box=None,
         )
 
-    def _dense_vs_adapter(self, dd, rtol=1e-12):
-        """Descriptor-level: legacy dense body vs the graph adapter (shape-static)."""
+    def _assert_static_features(self, dd: DescrptDPA1) -> None:
+        """The static graph and explicit list have identical padded pairs."""
         ext_coord, ext_atype, mapping, nlist = self._quartet(dd)
-        dense = dd._call_dense(ext_coord, ext_atype, nlist)
-        graph = dd._call_graph_adapter(ext_coord, ext_atype, nlist, mapping)
+        dense = dd.call(ext_coord, ext_atype, nlist, mapping)
+        graph, atype = graph_from_dense_quartet(ext_coord, ext_atype, nlist, mapping)
+        features = dd.call_graph(graph, atype, static_nnei=nlist.shape[2])
         np.testing.assert_allclose(
-            graph[0], dense[0], rtol=rtol, atol=rtol, err_msg="descriptor"
+            features.invariant,
+            dense[0].reshape(atype.size, -1),
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=False,
         )
         np.testing.assert_allclose(
-            graph[1], dense[1], rtol=rtol, atol=rtol, err_msg="rot_mat"
+            features.rot_mat,
+            dense[1].reshape(atype.size, -1, 3),
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=False,
         )
 
     @pytest.mark.parametrize(
@@ -102,7 +106,7 @@ class TestGraphAttentionParity:
             (2, (20,), True, None, True, True),
         ],
     )
-    def test_static_adapter(
+    def test_static_graph(
         self,
         attn_layer: int,
         sel: tuple[int],
@@ -113,11 +117,39 @@ class TestGraphAttentionParity:
     ) -> None:
         dd = _make(attn_layer, dotr, smooth, normalize, temperature, sel)
         assert dd.uses_graph_lower()
-        self._dense_vs_adapter(dd)
+        self._assert_static_features(dd)
 
-    # ── compact (carry-all-form) graph through the BLOCK kernel, non-smooth ──
-    @pytest.mark.parametrize("attn_layer", [1, 2])  # single + stacked layers
-    def test_block_compact_graph_no_smooth(self, attn_layer) -> None:
+    def test_isolated_center_and_zero_projection(self) -> None:
+        """A zero projection stays finite with one active key or no keys."""
+        attention = GatedAttentionLayer(
+            nnei=2,
+            embed_dim=3,
+            hidden_dim=4,
+            bias=False,
+            smooth=False,
+            seed=GLOBAL_SEED,
+        )
+        mask = np.array([[True, False], [False, False]])
+        with np.errstate(invalid="raise", divide="raise"):
+            output, weights = attention(np.zeros((2, 2, 3)), mask)
+        np.testing.assert_array_equal(output, 0.0)
+        np.testing.assert_array_equal(
+            weights[:, 0], [[[1, 0], [0, 0]], [[0, 0], [0, 0]]]
+        )
+
+    def test_half_precision_padded_directions(self) -> None:
+        """The direction of a padding row remains zero in half precision."""
+        dd = _make(2, dotr=True, normalize=True, precision="float16")
+        coord, atype, mapping, nlist = self._quartet(dd)
+        graph, local = graph_from_dense_quartet(coord, atype, nlist, mapping)
+        with np.errstate(invalid="raise", divide="raise"):
+            dense = dd.call(coord, atype, nlist, mapping)
+            features = dd.call_graph(graph, local, static_nnei=nlist.shape[2])
+        assert np.isfinite(dense[0]).all()
+        assert np.isfinite(features.invariant).all()
+
+    @pytest.mark.parametrize("attn_layer", [1, 2])
+    def test_block_compact_graph_no_smooth(self, attn_layer: int) -> None:
         dd = _make(attn_layer, dotr=True, normalize=True)
         blk = dd.se_atten
         ext_coord, ext_atype, mapping, nlist = self._quartet(dd)
@@ -144,17 +176,7 @@ class TestGraphAttentionParity:
         )
 
     def test_block_compact_graph_smooth_clean_divergence(self) -> None:
-        """Carry-all smooth attention deliberately DIVERGES from dense.
-
-        The dense smooth branch keeps sel-padding slots in the attention
-        softmax DENOMINATOR at weight ``exp(-attnw_shift)``, which makes the
-        dense output depend on ``sel`` itself (same physical neighbors,
-        different sel => different output, up to ~1e-4). The carry-all graph
-        drops those phantom terms. Bit-parity (1e-12) is proven on the shape-static
-        adapter (same padded pairs on both sides, ``test_dotr_smooth``); here
-        we pin only that the compact form stays CLOSE to dense (the artifact
-        is a bounded denominator perturbation) while NOT bit-equal.
-        """
+        """Compact smooth attention excludes the padding terms in the denominator."""
         dd = _make(1, smooth=True)
         blk = dd.se_atten
         ext_coord, ext_atype, mapping, nlist = self._quartet(dd)
@@ -182,8 +204,6 @@ class TestGraphAttentionParity:
         # ... but NOT bit-equal: the phantom-padding terms are really gone
         assert np.max(np.abs(graph_g - dense_g)) > 1e-9
 
-    # The smoke test runs the block kernel with a torch type_embedding table;
-    # the raw dpmodel adapter is numpy-weighted by design (pt_expt wraps it).
     def test_torch_block_matches_numpy(self) -> None:
         import torch
 
@@ -213,41 +233,20 @@ class TestGraphAttentionParity:
         np.testing.assert_allclose(out.numpy(), ref, rtol=1e-12, atol=1e-12)
 
     def test_se_atten_v2_graph_equals_dense(self) -> None:
-        """The se_atten_v2 graph adapter is bit-exact with ``_call_dense``
-        (the ``static_nnei`` adapter reproduces the dense phantom terms despite
-        smooth=True) at a non-binding sel, for a fresh model (trivial
-        statistics -- the adapter's bit-exact regime; the public ``call``
-        itself is always dense).
-        """
+        """The stripped descriptor preserves smooth attention on a padded graph."""
         from deepmd.dpmodel.descriptor.se_atten_v2 import (
             DescrptSeAttenV2,
         )
 
-        rng = np.random.default_rng(GLOBAL_SEED)
-        nloc = 4
-        coord = rng.normal(size=(1, nloc, 3)) * 1.5
-        atype = np.array([[0, 1, 0, 1]], dtype=np.int64)
-        dd = DescrptSeAttenV2(rcut=4.0, rcut_smth=0.5, sel=[20], ntypes=2, attn_layer=2)
-        assert dd.uses_graph_lower() is True
-        ext_coord, ext_atype, mapping, nlist = extend_input_and_build_neighbor_list(
-            coord, atype, dd.get_rcut(), dd.get_sel(), mixed_types=True, box=None
+        dd = DescrptSeAttenV2(
+            rcut=4.0, rcut_smth=0.5, sel=[20], ntypes=2, attn_layer=2, seed=GLOBAL_SEED
         )
-        adapter = dd._call_graph_adapter(ext_coord, ext_atype, nlist, mapping)
-        dense = dd._call_dense(ext_coord, ext_atype, nlist)
-        assert len(adapter) == len(dense)
-        for r, d in zip(adapter, dense, strict=True):
-            if r is None:
-                assert d is None
-                continue
-            assert not np.any(np.isnan(r))
-            np.testing.assert_allclose(r, d, rtol=1e-12, atol=1e-12)
+        assert dd.uses_graph_lower()
+        self._assert_static_features(dd)
 
 
 class TestBindingSelDivergence:
-    """At BINDING sel the carry-all graph attends over MORE neighbors than the
-    sel-truncated dense path — outputs must differ (sanity, not parity;
-    spec decision #17).
-    """
+    """With a binding limit, the full graph attends over additional neighbors."""
 
     def test_carry_all_attention_differs_at_binding_sel(self) -> None:
         from deepmd.dpmodel.neighbor.graph import (

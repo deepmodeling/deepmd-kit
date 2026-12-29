@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "pt2_metadata.h"
 
-#if defined(LMP_KOKKOS) ||                    \
-    __has_include("spin_field_provider.h") || \
-                  __has_include("SPIN/spin_field_provider.h")
-
 #include <algorithm>
 #include <climits>
 #include <fstream>
 #include <vector>
 
+#if __has_include("json.h")
 #include "json.h"
+#else
+#include "deepmd_json.h"
+namespace LAMMPS_NS {
+using json = nlohmann::json;
+}
+#endif
 
 namespace LAMMPS_NS {
 namespace {
@@ -474,6 +477,25 @@ void field_precision(const json& root, bool metadata, double& eps) {
 
 }  // namespace
 
+std::vector<double> pt2_virtual_scale(const std::string& path) {
+  std::vector<double> scale;
+  const bool complete =
+      visit_pt2_json(path, false, [&](Part, const json& node) {
+        const auto values = node.find("virtual_scale");
+        if (!scale.empty() || values == node.end() || !values->is_array()) {
+          return false;
+        }
+        for (const auto& value : *values) {
+          if (!value.is_number()) {
+            return false;
+          }
+          scale.push_back(value.get<double>());
+        }
+        return !scale.empty();
+      });
+  return complete ? scale : std::vector<double>{};
+}
+
 PrecisionProbe detect_pt2_field_eps(const std::string& path) {
   PrecisionProbe probe;
   probe.resolved = visit_pt2_json(path, true, [&](Part part, const json& node) {
@@ -522,4 +544,3 @@ SlabProfile detect_canonical_slab(const std::string& path) {
 #endif
 
 }  // namespace LAMMPS_NS
-#endif

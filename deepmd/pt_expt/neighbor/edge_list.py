@@ -216,6 +216,54 @@ def neighbor_matrix_edges(
     return slots, dst, src, shift
 
 
+def image_offsets(
+    shifts: torch.Tensor, cell: torch.Tensor, frame: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Convert integer lattice shifts to displacements in the search precision.
+
+    A single cell with shape (3, 3) uses a short reduction, avoiding a tall
+    matrix product for three-component vectors. Batched cells use the frame
+    of each image and retain the batched contraction used for ranking.
+    """
+    shifts = shifts.to(dtype=cell.dtype)
+    if frame is None:
+        return (shifts[:, :, None] * cell).sum(1)
+    return torch.bmm(shifts.unsqueeze(1), cell.index_select(0, frame)).squeeze(1)
+
+
+def _local_edge_schema(
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    cell: torch.Tensor | None,
+    dst: torch.Tensor,
+    src: torch.Tensor,
+    shifts: torch.Tensor,
+    rcut: float,
+) -> EdgeNeighborList:
+    """Bind flat atom indices and shifts to all physical edges in a batch."""
+    flat = coord.reshape(-1, 3)
+    vectors = flat.index_select(0, src) - flat.index_select(0, dst)
+    if cell is not None:
+        (shifted,) = torch.where(torch.any(shifts != 0, dim=1))
+        if shifted.numel():
+            frame = None if cell.ndim == 2 else dst[shifted] // atype.shape[1]
+            offsets = image_offsets(shifts.index_select(0, shifted), cell, frame)
+            vectors.index_add_(0, shifted, offsets)
+
+    length2 = torch.sum(vectors * vectors, dim=-1)
+    keep = (
+        (length2 > 1e-10)
+        & (length2 <= float(rcut) * float(rcut))
+        & real_atom_edge_mask(atype.reshape(-1), src, dst)
+    )
+    (ids,) = torch.where(keep)
+    index = torch.stack((src.index_select(0, ids), dst.index_select(0, ids)))
+    schema = _append_dummy_edges(index, vectors.index_select(0, ids), index)
+    schema.coord = coord
+    schema.atype = atype
+    return schema
+
+
 def edge_schema_from_neighbor_matrix(
     coord: torch.Tensor,
     atype: torch.Tensor,
@@ -226,67 +274,8 @@ def edge_schema_from_neighbor_matrix(
     rcut: float,
 ) -> EdgeNeighborList:
     """Build edge schema from a dense neighbor matrix and integer shifts."""
-    nf, nloc = atype.shape[:2]
-    device = coord.device
-    edge_idx, dst, src, shift = neighbor_matrix_edges(
-        neighbor_matrix, num_neighbors, shifts
-    )
-    if edge_idx.numel() == 0:
-        empty = _append_dummy_edges(
-            torch.zeros((2, 0), dtype=torch.long, device=device),
-            torch.zeros((0, 3), dtype=coord.dtype, device=device),
-            torch.zeros((2, 0), dtype=torch.long, device=device),
-        )
-        empty.coord = coord
-        empty.atype = atype
-        return empty
-
-    src_local = src % nloc
-    frame_idx = dst // nloc
-    src_actual = frame_idx * nloc + src_local
-    coord_flat = coord.reshape(nf * nloc, 3)
-    edge_vec_all = coord_flat.index_select(0, src_actual) - coord_flat.index_select(
-        0, dst
-    )
-
-    if cell is not None:
-        shifted_idx = torch.nonzero(
-            torch.any(shift != 0, dim=1), as_tuple=False
-        ).flatten()
-        if shifted_idx.numel() > 0:
-            shift_cart = torch.bmm(
-                shift.index_select(0, shifted_idx).to(dtype=coord.dtype).unsqueeze(1),
-                cell.index_select(0, frame_idx.index_select(0, shifted_idx)),
-            ).squeeze(1)
-            edge_vec_all.index_add_(0, shifted_idx, shift_cart)
-
-    edge_len2 = torch.sum(edge_vec_all * edge_vec_all, dim=-1)
-    edge_keep = (
-        (edge_len2 > 1e-10)
-        & (edge_len2 <= float(rcut) * float(rcut))
-        & real_atom_edge_mask(atype.reshape(-1), src_actual, dst)
-    )
-    valid_idx = torch.nonzero(edge_keep, as_tuple=False).flatten()
-    schema = _append_dummy_edges(
-        torch.stack(
-            [
-                src_actual.index_select(0, valid_idx),
-                dst.index_select(0, valid_idx),
-            ],
-            dim=0,
-        ),
-        edge_vec_all.index_select(0, valid_idx),
-        torch.stack(
-            [
-                src_actual.index_select(0, valid_idx),
-                dst.index_select(0, valid_idx),
-            ],
-            dim=0,
-        ),
-    )
-    schema.coord = coord
-    schema.atype = atype
-    return schema
+    _, dst, src, shift = neighbor_matrix_edges(neighbor_matrix, num_neighbors, shifts)
+    return _local_edge_schema(coord, atype, cell, dst, src, shift, rcut)
 
 
 def edge_schema_from_ij_shifts(
@@ -299,64 +288,15 @@ def edge_schema_from_ij_shifts(
     rcut: float,
 ) -> EdgeNeighborList:
     """Build a single-frame edge schema from ``vesin`` ``(i, j, S)`` output."""
-    device = positions.device
-    nloc = positions.shape[0]
-    if ii.numel() == 0:
-        empty = _append_dummy_edges(
-            torch.zeros((2, 0), dtype=torch.long, device=device),
-            torch.zeros((0, 3), dtype=positions.dtype, device=device),
-            torch.zeros((2, 0), dtype=torch.long, device=device),
-        )
-        empty.coord = positions.reshape(1, nloc, 3)
-        empty.atype = atype.reshape(1, nloc)
-        return empty
-
-    ii = ii.to(dtype=torch.long)
-    jj = jj.to(dtype=torch.long)
-    shifts = shifts.to(dtype=positions.dtype)
-    edge_vec_all = positions.index_select(0, jj) - positions.index_select(0, ii)
-    if cell is not None:
-        shifted_idx = torch.nonzero(
-            torch.any(shifts != 0, dim=1), as_tuple=False
-        ).flatten()
-        if shifted_idx.numel() > 0:
-            # Image offset ``S @ cell`` as a broadcast multiply-reduce: the
-            # (n_shift, 3) @ (3, 3) matmul otherwise dispatches to an fp64 GEMM
-            # kernel whose length-3 contraction is catastrophically inefficient,
-            # while this stays bit-identical.
-            sel_shifts = shifts.index_select(0, shifted_idx)
-            edge_vec_all.index_add_(
-                0,
-                shifted_idx,
-                (sel_shifts[:, :, None] * cell).sum(1),
-            )
-    edge_len2 = torch.sum(edge_vec_all * edge_vec_all, dim=-1)
-    edge_keep = (
-        (edge_len2 > 1e-10)
-        & (edge_len2 <= float(rcut) * float(rcut))
-        & real_atom_edge_mask(atype.reshape(-1), jj, ii)
+    return _local_edge_schema(
+        positions.reshape(1, -1, 3),
+        atype.reshape(1, -1),
+        cell,
+        ii.to(dtype=torch.long),
+        jj.to(dtype=torch.long),
+        shifts,
+        rcut,
     )
-    valid_idx = torch.nonzero(edge_keep, as_tuple=False).flatten()
-    schema = _append_dummy_edges(
-        torch.stack(
-            [
-                jj.index_select(0, valid_idx),
-                ii.index_select(0, valid_idx),
-            ],
-            dim=0,
-        ),
-        edge_vec_all.index_select(0, valid_idx),
-        torch.stack(
-            [
-                jj.index_select(0, valid_idx),
-                ii.index_select(0, valid_idx),
-            ],
-            dim=0,
-        ),
-    )
-    schema.coord = positions.reshape(1, nloc, 3)
-    schema.atype = atype.reshape(1, nloc)
-    return schema
 
 
 def merge_frame_edge_schemas(frames: list[EdgeNeighborList]) -> EdgeNeighborList:

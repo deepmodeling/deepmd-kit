@@ -84,6 +84,10 @@ void NativeSpinPTExpt::init(const std::string& model,
 }
 
 void NativeSpinPTExpt::load_package(ptexpt::ModelPackage& package) {
+  if (package.program.spin_scheme != ptexpt::SpinScheme::Native) {
+    throw deepmd_exception(
+        "NativeSpinPTExpt requires a model with spin_scheme 'native'.");
+  }
   canonical_abi_ = package.program.kind == ptexpt::kCanonicalLowerKind;
   if (!canonical_abi_ && package.program.kind != "graph") {
     throw deepmd_exception(
@@ -148,9 +152,7 @@ std::vector<torch::Tensor> NativeSpinPTExpt::run_model_graph(
     const ptexpt::HaloTensors& halo) {
   deepmd::check_graph_aparam_flat(aparam, daparam,
                                   "NativeSpinPTExpt::run_model_graph");
-  auto inputs = ptexpt::graph_inputs(graph);
-  inputs.push_back(spin);
-  ptexpt::append_conditions(inputs, fparam, aparam, charge_spin);
+  auto inputs = ptexpt::graph_inputs(graph, spin, fparam, aparam, charge_spin);
   if (graph_main_halo_) {
     inputs.push_back(ptexpt::communicator_tensor(world));
     inputs.push_back(halo.send_nodes);

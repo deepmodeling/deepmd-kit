@@ -20,14 +20,8 @@ from deepmd.dpmodel.train.finetune import (
     get_finetune_rules_from_model_params,
     warn_configuration_mismatch_during_finetune,
 )
-from deepmd.pt_expt.checkpoint import (
-    checkpoint_head_state,
-)
 from deepmd.pt_expt.descriptor.base_descriptor import (
     GraphLowerState,
-)
-from deepmd.pt_expt.model.checkpoint import (
-    restore_model_state,
 )
 from deepmd.pt_expt.runtime import (
     env,
@@ -169,21 +163,7 @@ def _pretrained_model(
 ) -> torch.nn.Module:
     """Materialize only the selected branch, independently for each type map."""
     head = rule.get_model_branch()
-    if source.frozen_record is not None:
-        from deepmd.pt_expt.export.archive import (
-            deserialize_export_model,
-        )
-
-        pretrained = deserialize_export_model(source.frozen_record)
-        script = source.model_params
-    else:
-        state = checkpoint_head_state(
-            source.model_state,
-            source.model_params,
-            head if "model_dict" in source.model_params else None,
-        )
-        script = state["_extra_state"]["model_params"]
-        pretrained = restore_model_state(state)
+    pretrained, script = source.finetune_head(head)
     pretrained = pretrained.to(env.DEVICE)
     if "descriptor" in params and "descriptor" in script:
         warn_configuration_mismatch_during_finetune(

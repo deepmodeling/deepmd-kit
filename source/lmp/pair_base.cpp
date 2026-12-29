@@ -39,6 +39,7 @@
 #include "deepmd_version.h"
 #include "modify_lookup.h"
 #include "pair_base.h"
+#include "pt2_metadata.h"
 
 using namespace LAMMPS_NS;
 using namespace std;
@@ -69,7 +70,7 @@ int PairDeepBaseModel::get_node_rank() {
 std::string PairDeepBaseModel::get_file_content(const std::string& model) {
   // .pt2 (AOTInductor) models do not support in-memory loading.
   // Return empty so that init() loads from the file path directly.
-  if (model.size() >= 4 && model.compare(model.size() - 4, 4, ".pt2") == 0) {
+  if (is_pt2_path(model)) {
     return std::string();
   }
   int myrank = 0, root = 0;

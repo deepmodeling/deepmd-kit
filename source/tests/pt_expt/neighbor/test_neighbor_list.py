@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Vesin neighbor distances and model predictions against the dense builder.
+"""Selected image slots and predictions for bounded neighbor searches.
 
-The explicit strategies both supply bounded neighbor lists. With no explicit
-strategy, graph-capable models may instead include every in-cutoff neighbor.
+An explicit search supplies a bounded neighborhood. The model's default
+search can include every neighbor inside the cutoff.
 """
 
 import copy
@@ -15,8 +15,18 @@ from deepmd.dpmodel.model.model import get_model as get_model_dp
 from deepmd.dpmodel.neighbor.default import (
     DefaultNeighborList,
 )
+from deepmd.dpmodel.neighbor.exclusions import (
+    PairExcludeMask,
+)
+from deepmd.dpmodel.neighbor.graph.selection import (
+    mixed_slots,
+    type_slots,
+)
 from deepmd.pt_expt.model import (
     get_model,
+)
+from deepmd.pt_expt.neighbor.ranked import (
+    build_ranked_graph,
 )
 from deepmd.pt_expt.neighbor.vesin_neighbor_list import (
     VesinNeighborList,
@@ -268,13 +278,63 @@ def _per_atom_neighbor_dists(ext_coord, nlist, coord):
     return out
 
 
-pytestmark = pytest.mark.skipif(
+@pytest.mark.parametrize(
+    ("sort_neighbors", "mixed_types"), [(False, True), (True, True), (False, False)]
+)
+def test_selected_image_slots(sort_neighbors: bool, mixed_types: bool) -> None:
+    """An external gap preserves a mixed slot without consuming a type quota."""
+
+    class SelectedImages(DefaultNeighborList):
+        def build(
+            self,
+            coord: torch.Tensor,
+            atype: torch.Tensor,
+            box: torch.Tensor,
+            rcut: float,
+            sel: list[int],
+            return_mode: str = "extended",
+            pair_excl: PairExcludeMask | None = None,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            image = coord[:, 1:2] - box[:, :1]
+            owners = atype.new_tensor([[0, 1, 1]])
+            rows = atype.new_tensor([[[-1, 2], [-1, -1]]])
+            return torch.cat((coord, image), dim=1), atype[:, owners[0]], rows, owners
+
+    points = torch.tensor([[[0.1, 0.0, 0.0], [1.9, 0.0, 0.0]]], dtype=torch.float64)
+    types = torch.zeros((1, 2), dtype=torch.int64)
+    graph = build_ranked_graph(
+        points,
+        types,
+        torch.eye(3, dtype=points.dtype)[None] * 2,
+        1.0,
+        [2] if mixed_types else [1, 1],
+        mixed_types=mixed_types,
+        neighbor_list=SelectedImages(),
+        sort_neighbors=sort_neighbors,
+        edge_dtype=torch.float32,
+        coord_dtype=points.dtype,
+        pair_excl=None,
+    )
+    if mixed_types:
+        slots = mixed_slots(graph, 2, preserve_holes=True)
+        assert slots.slot.tolist() == [0 if sort_neighbors else 1]
+    else:
+        slots = next(type_slots(graph, types.flatten(), [1, 1]))
+        assert slots.slot.tolist() == [0]
+    assert graph.edge_index[:, slots.edges].tolist() == [[1], [0]]
+    torch.testing.assert_close(
+        graph.selection.displacements[slots.edges], points.new_tensor([[-0.2, 0, 0]])
+    )
+
+
+requires_vesin = pytest.mark.skipif(
     not is_vesin_torch_available(), reason="vesin.torch is not installed"
 )
 
 
 @pytest.mark.parametrize("periodic", [False, True])
 @pytest.mark.parametrize("multiframe", [False, True])
+@requires_vesin
 def test_builder_matches_default(periodic: bool, multiframe: bool) -> None:
     """Both array namespaces retain each frame's neighbors and input device."""
     coord, atype, box = _system(multiframe)
@@ -305,6 +365,7 @@ def test_builder_matches_default(periodic: bool, multiframe: bool) -> None:
 
 
 @pytest.mark.parametrize("periodic", [False, True])  # non-PBC vs PBC
+@requires_vesin
 def test_builder_empty_system(periodic: bool) -> None:
     """A zero-atom frame must not crash vesin (which rejects empty points); the
     builder returns an empty extended representation, matching the native path.
@@ -322,6 +383,7 @@ def test_builder_empty_system(periodic: bool) -> None:
 
 @pytest.mark.parametrize("name", list(ALL_MODELS))  # descriptor family
 @pytest.mark.parametrize("periodic", [False, True])  # non-PBC vs PBC
+@requires_vesin
 def test_dpmodel_equivalence(name: str, periodic: bool) -> None:
     """Energy / atomic energy (dpmodel) are invariant to the nlist strategy."""
     coord_np, atype_np, box_np = _system()
@@ -344,6 +406,7 @@ def test_dpmodel_equivalence(name: str, periodic: bool) -> None:
         ("dpa1", True, True),
     ],
 )
+@requires_vesin
 def test_pt_expt_equivalence(name: str, periodic: bool, multiframe: bool) -> None:
     """Compare the explicit builders and the model's default dispatch."""
     coord, atype, box = _system(multiframe)

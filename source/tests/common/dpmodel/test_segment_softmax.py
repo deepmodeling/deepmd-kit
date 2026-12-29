@@ -8,6 +8,9 @@ from deepmd.dpmodel.neighbor.graph import (
     segment_max,
     segment_softmax,
 )
+from deepmd.dpmodel.neighbor.graph.attention import (
+    attention_tiles,
+)
 
 
 class TestSegmentMax:
@@ -45,6 +48,24 @@ class TestSegmentSoftmax:
         ref0 = ref0 / ref0.sum()
         np.testing.assert_allclose(w[:3], ref0, atol=1e-12)
         np.testing.assert_allclose(w[3], 1.0, atol=1e-12)
+
+    def test_attention_tiles_with_vacancies(self) -> None:
+        """Short and long rows share blocks without sharing softmax denominators."""
+        rng = np.random.default_rng(42)
+        dst = rng.permutation(np.repeat(np.arange(3), [3, 64, 5]))
+        active = np.arange(dst.size) % 11 != 0
+        query, key, value = rng.normal(size=(3, dst.size, 4))
+        tiles = attention_tiles(dst, active, 3, presorted=False)
+        vacancies = np.arange(dst.size) % 3
+        weights = tiles.softmax(tiles.dot(query, key), vacant_count=vacancies)
+        result = tiles.combine(weights, value)
+        expected = np.zeros_like(value)
+        for center in range(3):
+            take = active & (dst == center)
+            ex = np.exp(query[take] @ key[take].T)
+            denom = ex.sum(axis=1) + vacancies[take]
+            expected[take] = (ex @ value[take]) / denom[:, None]
+        np.testing.assert_allclose(result, expected, rtol=1e-12, atol=1e-12)
 
     def test_stable_large_logits(self) -> None:
         logits = np.array([1e30, 1e30 + 1.0])

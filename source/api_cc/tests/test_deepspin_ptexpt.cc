@@ -246,6 +246,7 @@ void check_archive(const std::string& stem, SpinModel model) {
   deepmd_test::ExpectedRef file;
   file.load(path + ".expected");
   const bool native = model != SpinModel::Virtual;
+  EXPECT_EQ(dp.uses_native_spin_scheme(), native);
   std::string type_map;
   dp.get_type_map(type_map);
   EXPECT_EQ(type_map, native ? "Ni O" : "Ni O H");
@@ -262,6 +263,67 @@ void check_archive(const std::string& stem, SpinModel model) {
 #if defined(BUILD_PYTORCH) && BUILD_PT_EXPT_SPIN
 TEST(TestInferDeepSpinDpaPtExpt, Inference) {
   check_archive("deeppot_dpa_spin", SpinModel::Virtual);
+}
+
+TEST(TestInferDeepSpinDpaPtExpt, periodic_image_derivatives) {
+  // Two Ni atoms interact across the periodic boundary. Atom 1 is excluded,
+  // so the owner of image 3 moves from row 2 to row 1 in the selected input.
+  using Values = std::vector<double>;
+  const Values coord{0.25, 1,     1,     0.8, 0,     0, 11.25, 1.125,
+                     1,    -0.75, 1.125, 1,   12.25, 1, 1};
+  const Values box{12, 0, 0, 0, 12, 0, 0, 0, 12};
+  const std::vector<int> types{0, -1, 0, 0, 0};
+  std::vector<int> mapping{0, 1, 2, 2, 0};
+  deepmd::NeighborListData rows;
+  rows.ilist = {2, 0};
+  rows.jlist = {{4, 1}, {1, 3}};
+  deepmd::InputNlist list;
+  rows.make_inlist(list);
+  for (bool messages : {false, true}) {
+    SCOPED_TRACE(messages);
+    deepmd::DeepSpin dp(messages ? "../../tests/infer/deeppot_dpa3_spin.pt2"
+                                 : "../../tests/infer/deeppot_dpa_spin.pt2");
+    list.mapping = messages ? mapping.data() : nullptr;
+    const Values params = messages ? Values{0.3, 99, 0.4} : Values{};
+    const Values local = messages ? Values{0.3, 0.4} : Values{};
+    for (int ago : {0, 1}) {
+      SCOPED_TRACE(ago);
+      const double x = 0.4 + 0.2 * ago;
+      const Values spin{x,   -0.3, 0,   0,   0, 0,    -0.5, 0.2,
+                        0.1, -0.5, 0.2, 0.1, x, -0.3, 0};
+      double energy, reference;
+      Values f, fm, v, e, av, ref_f, ref_fm, ref_v, ref_e, ref_av;
+      dp.compute(energy, f, fm, v, e, av, coord, spin, types, box, 2, list, ago,
+                 {}, params);
+      dp.compute(reference, ref_f, ref_fm, ref_v, ref_e, ref_av,
+                 Values{0.25, 1, 1, 11.25, 1.125, 1},
+                 Values{x, -0.3, 0, -0.5, 0.2, 0.1}, {0, 0}, box, {}, local);
+      check_filtered_totals(energy, v, reference, ref_v);
+      ASSERT_EQ(e.size(), 5u);
+      ASSERT_EQ(ref_e.size(), 2u);
+      EXPECT_NEAR(e[0], ref_e[0], 1e-10);
+      EXPECT_NEAR(e[2], ref_e[1], 1e-10);
+      EXPECT_EQ(e[1], 0);
+      EXPECT_EQ(e[3], 0);
+      EXPECT_EQ(e[4], 0);
+      const auto check_images = [&](const Values& values, const Values& ref,
+                                    int width) {
+        ASSERT_EQ(values.size(), 5 * width);
+        ASSERT_EQ(ref.size(), 2 * width);
+        EXPECT_TRUE(std::any_of(values.begin() + 3 * width, values.end(),
+                                [](double v) { return std::abs(v) > 1e-12; }));
+        for (int d = 0; d < width; ++d) {
+          EXPECT_EQ(values[width + d], 0);
+          EXPECT_NEAR(values[d] + values[4 * width + d], ref[d], 1e-10);
+          EXPECT_NEAR(values[2 * width + d] + values[3 * width + d],
+                      ref[width + d], 1e-10);
+        }
+      };
+      check_images(f, ref_f, 3);
+      check_images(fm, ref_fm, 3);
+      check_images(av, ref_av, 9);
+    }
+  }
 }
 #endif
 

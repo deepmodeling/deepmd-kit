@@ -10,10 +10,18 @@ import tempfile
 import unittest
 
 import numpy as np
+import pytest
 import torch
 
-from deepmd.pt_expt.descriptor.se_e2_a import (
+from deepmd.infer import (
+    DeepPot,
+)
+from deepmd.pt_expt.descriptor import (
+    DescrptDPA1,
     DescrptSeA,
+)
+from deepmd.pt_expt.export.compress import (
+    compress_model,
 )
 from deepmd.pt_expt.export.serialization import (
     deserialize_to_file,
@@ -228,9 +236,6 @@ class TestModelCompression(unittest.TestCase):
         Verifies that compressed models can be exported to .pt2 format and
         produce consistent results when loaded via DeepPot.
         """
-        from deepmd.infer import (
-            DeepPot,
-        )
         from deepmd.pt_expt.entrypoints.compress import (
             enable_compression as compress_entry,
         )
@@ -278,6 +283,72 @@ class TestModelCompression(unittest.TestCase):
         finally:
             if os.path.exists(compressed_pt2_path):
                 os.unlink(compressed_pt2_path)
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_compressed_dpa1_features_match_atomic_energy(
+    tmp_path: os.PathLike[str],
+    bounded: bool,
+) -> None:
+    """Vacant attention slots must contribute identically to features and energy."""
+    descriptor = DescrptDPA1(
+        4.0,
+        0.5,
+        sel=6,
+        ntypes=2,
+        neuron=[4, 8],
+        axis_neuron=2,
+        tebd_input_mode="strip",
+        smooth_type_embedding=False,
+        attn=4,
+        attn_layer=2,
+        seed=GLOBAL_SEED,
+    )
+    fitting = EnergyFittingNet(
+        2, descriptor.get_dim_out(), mixed_types=True, seed=GLOBAL_SEED
+    )
+    model = EnergyModel(descriptor, fitting, type_map=["foo", "bar"]).to(env.DEVICE)
+    if bounded:
+        descriptor.disable_graph_lower()
+    model.eval()
+    coords = np.array(
+        [[0, 0, 0], [0.9, 0, 0], [0, 0.8, 0.1], [1, 0.9, 0], [1.8, 1.1, 0.2]]
+    )
+    atype = np.array([0, 0, 0, 1, 1])
+    # The molecule has vacancies. Periodic images exceed the same quota.
+    box = np.eye(3) * 3.5
+    reference = model(
+        torch.tensor(coords[None], device=env.DEVICE, requires_grad=True),
+        torch.tensor(atype[None], device=env.DEVICE),
+        torch.tensor(box[None], device=env.DEVICE),
+    )
+    path = os.path.join(tmp_path, "compressed.pte")
+    compress_model(model, path, min_nbor_dist=0.5)
+    record = serialize_from_file(path)
+    assert record["bounded_neighbors"] is bounded
+    assert record["lower_input_kind"] == ("nlist" if bounded else "graph")
+    assert record["auxiliary_tables"]
+    tables = record["model"]["descriptor"]["compress"]
+    np.testing.assert_array_equal(
+        tables["@variables"]["type_embd_data"], descriptor.type_embd_data.cpu().numpy()
+    )
+
+    dp = DeepPot(path)
+    results = dp.eval(coords, box, atype)
+    for name, value in zip(("energy", "force", "virial"), results, strict=True):
+        np.testing.assert_allclose(
+            value, reference[name].detach().cpu().numpy(), rtol=1e-10, atol=1e-10
+        )
+    args = (coords, None, atype)
+    # The stored attention tables restrict the combined embedding interface.
+    with pytest.raises(NotImplementedError, match="neighbor-graph"):
+        dp.eval_embedding(*args)
+    atomic = dp.eval_fitting_last_layer(*args)
+    energy = dp.eval(*args, atomic=True)[3]
+    layer = fitting.nets[()].layers[-1]
+    weight = layer.w.detach().cpu().numpy()
+    bias = layer.b.detach().cpu().numpy()
+    np.testing.assert_allclose(atomic @ weight + bias, energy, rtol=1e-10, atol=1e-10)
 
 
 if __name__ == "__main__":

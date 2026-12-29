@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Read deployment programs and portable model records independently."""
+"""Read deployment programs and restore the semantics of their portable weights."""
 
 import json
 import os
@@ -25,6 +25,9 @@ from typing import (
 import torch
 
 from deepmd.dpmodel.serialization import (
+    bounded_neighbors,
+    execution_model,
+    network_record,
     record_to_array,
     traverse_model_dict,
 )
@@ -127,19 +130,137 @@ class ArchiveRecords:
     charge_state: bytes | None = None
 
 
-def decode_model_record(model_json: str | bytes) -> dict[str, Any]:
-    """Decode the portable record and restore NumPy arrays without device allocation."""
-    return traverse_model_dict(json.loads(model_json), record_to_array)
+def decode_model_record(
+    model_json: str | bytes, metadata: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    """Decode portable weights with the deployment program's neighborhood."""
+    record = traverse_model_dict(json.loads(model_json), record_to_array)
+    if metadata is not None:
+        # The portable record may describe a different source ABI. A .pte
+        # without either declaration uses a selected neighbor list.
+        record["lower_input_kind"] = metadata.get(
+            "lower_input_kind", record.get("lower_input_kind", "nlist")
+        )
+        record["bounded_neighbors"] = metadata.get(
+            "bounded_neighbors", bounded_neighbors(record)
+        )
+        for key in ("auxiliary_tables", "supports_embedding"):
+            if key in metadata:
+                record[key] = metadata[key]
+    return record
+
+
+def _bind_pte_tables(
+    metadata: dict[str, Any],
+    model_json: str | bytes,
+    model_file: str,
+    program: torch.export.ExportedProgram | None = None,
+) -> None:
+    """Resolve unmarked tables from the constants of the actual program.
+
+    A type lookup traces as ordinary indexing, so neither the input layout
+    nor a search for tabulation operators identifies the executed network.
+    Both the table and its complete values survive in a lookup program.
+    """
+    if "bounded_neighbors" in metadata or "auxiliary_tables" in metadata:
+        return
+    if (
+        b'"compress"' if isinstance(model_json, bytes) else '"compress"'
+    ) not in model_json:
+        return
+
+    tables: list[torch.Tensor] = []
+
+    def collect(fields: dict) -> dict:
+        variables = fields.get("compress")
+        if isinstance(variables, dict):
+            values = variables.get("@variables", {})
+            for table in (
+                values.get("type_embd_data"),
+                *values.get("compress_data", ()),
+            ):
+                if isinstance(table, dict) and table.get("@is_variable"):
+                    array = record_to_array(table)
+                    if array.size:
+                        tables.append(torch.from_numpy(array))
+        return fields
+
+    json.loads(model_json, object_hook=collect)
+    if not tables:
+        return
+    if program is None:
+        from deepmd.pt_expt.kernels.utils import (
+            ensure_exported_kernels,
+        )
+
+        ensure_exported_kernels()
+        with torch.device("cpu"):
+            program = torch.export.load(model_file)
+    constants = (*program.state_dict.values(), *program.constants.values())
+    metadata["auxiliary_tables"] = not any(
+        isinstance(value, torch.Tensor)
+        and value.shape == table.shape
+        and torch.equal(value, table)
+        for table in tables
+        for value in constants
+    )
+
+
+def _bind_spin_metadata(
+    metadata: dict[str, Any], model_json: str | bytes, script: dict | None
+) -> None:
+    """Resolve the spin representation from physical model data."""
+    from deepmd.dpmodel.spin import (
+        Spin,
+        is_native_spin_scheme,
+    )
+
+    if metadata.get("spin_scheme") == "native":
+        return
+    if metadata.get("virtual_scale") is not None:
+        metadata["spin_scheme"] = "deepspin"
+        return
+    # A virtual-site program may store its offsets only in the construction
+    # parameters or the portable model. Its lower alone cannot identify spin.
+    spin = (script or {}).get("spin") or {}
+    scale = spin.get("virtual_scale")
+    native = is_native_spin_scheme(spin.get("scheme"))
+    if scale is None and not native and model_json:
+        model = json.loads(model_json)["model"]
+        native = model.get("type") == "native_spin"
+        scale = (model.get("spin") or {}).get("virtual_scale")
+    if native:
+        metadata["spin_scheme"] = "native"
+        return
+    if scale is None:
+        raise ValueError(
+            "Virtual-spin neighbor selection requires virtual_scale in "
+            "the archive metadata, model definition or portable weights."
+        )
+    metadata["spin_scheme"] = "deepspin"
+    sites = Spin(use_spin=metadata["use_spin"], virtual_scale=scale)
+    metadata["virtual_scale"] = sites.get_virtual_scale_mask().tolist()
 
 
 def _deployment_metadata(
-    metadata: dict[str, Any], model_file: str, model_json: str | bytes
+    raw: str | bytes,
+    model_file: str,
+    model_json: str | bytes,
+    script: dict | None,
+    *,
+    for_inference: bool,
+    program: torch.export.ExportedProgram | None = None,
 ) -> dict[str, Any]:
-    """Resolve the model interface and validate the executable layout."""
+    """Resolve portable table usage and validate required program metadata."""
     suffix = Path(model_file).suffix
     label = f"Invalid {suffix} file '{model_file}'"
+    metadata = json.loads(raw) if raw else {}
     if not isinstance(metadata, dict):
         raise ValueError(f"{label}: metadata.json must be an object")
+    if suffix == ".pte":
+        _bind_pte_tables(metadata, model_json, model_file, program)
+        if not for_inference:
+            return metadata
     kind = metadata.get("lower_input_kind")
     if not isinstance(kind, str) or kind not in LOWER_INPUT_KINDS:
         raise ValueError(
@@ -166,8 +287,14 @@ def _deployment_metadata(
             raise ValueError(f"{label}: incomplete model interface requires model.json")
         cpu = torch.device("cpu")
         with cpu, kernel_target(cpu):
-            model = deserialize_export_model(decode_model_record(model_json)["model"])
+            record = decode_model_record(model_json, metadata)
+            model = deserialize_export_model(record)
             metadata = collect_common_graph_metadata(model, lower_kind=kind) | metadata
+    metadata["bounded_neighbors"] = bounded_neighbors(metadata)
+    if for_inference and metadata["bounded_neighbors"] != (kind == "nlist"):
+        raise ValueError(f"{label}: unsupported neighborhood for {kind!r} program")
+    if for_inference and metadata.get("is_spin"):
+        _bind_spin_metadata(metadata, model_json, script)
     if kind == "nlist" and metadata.get("full_neighbor_list") is not False:
         raise ValueError(f"{label}: a complete neighborhood requires a graph program")
     if metadata.get("graph_main_halo") and metadata.get("has_comm_artifact"):
@@ -188,7 +315,7 @@ def _pte_extra_prefix(names: set[str], model_file: str) -> str:
 
 
 def read_archive(model_file: str, *, for_inference: bool = False) -> ArchiveRecords:
-    """Read deployment records without deserializing an executable program.
+    """Read deployment records, consulting a program only for unmarked tables.
 
     Conversion requires portable weights. A .pte can omit deployment metadata,
     whereas the .pt2 metadata identifies its compiled lower. Inference accepts
@@ -213,12 +340,13 @@ def read_archive(model_file: str, *, for_inference: bool = False) -> ArchiveReco
 
         require_metadata = for_inference or suffix == ".pt2"
         raw = read(prefix + "metadata.json", required=require_metadata)
-        metadata = json.loads(raw) if raw else {}
         model = read(prefix + "model.json", required=not for_inference)
-        if require_metadata:
-            metadata = _deployment_metadata(metadata, model_file, model)
+        raw_script = read(prefix + "model_def_script.json", required=False)
+        script = json.loads(raw_script) if raw_script else None
+        metadata = _deployment_metadata(
+            raw, model_file, model, script, for_inference=for_inference
+        )
 
-        script = read(prefix + "model_def_script.json", required=False)
         checkpoint = None
         charge_state = None
         if for_inference and metadata.get("canonical_checkpoint"):
@@ -235,7 +363,7 @@ def read_archive(model_file: str, *, for_inference: bool = False) -> ArchiveReco
         return ArchiveRecords(
             metadata,
             model,
-            json.loads(script) if script else None,
+            script,
             checkpoint,
             charge_state,
         )
@@ -249,28 +377,115 @@ def load_pte(model_file: str) -> tuple[torch.export.ExportedProgram, ArchiveReco
         program = torch.export.load(model_file, extra_files=extra)
     if not extra["metadata.json"]:
         raise ValueError(f"Invalid .pte file '{model_file}': missing 'metadata.json'")
+    raw_script = extra["model_def_script.json"]
+    script = json.loads(raw_script) if raw_script else None
     metadata = _deployment_metadata(
-        json.loads(extra["metadata.json"]), model_file, extra["model.json"]
-    )
-    script = extra["model_def_script.json"]
-    return program, ArchiveRecords(
-        metadata,
+        extra["metadata.json"],
+        model_file,
         extra["model.json"],
-        json.loads(script) if script else None,
+        script,
+        for_inference=True,
+        program=program,
     )
+    return program, ArchiveRecords(metadata, extra["model.json"], script)
 
 
-def deserialize_export_model(record: dict) -> torch.nn.Module:
-    """Restore the PyTorch model used for deployment checks and tracing."""
-    if record.get("type") == "spin_ener":
+def deserialize_export_weights(
+    record: dict, *, restore_network: bool = False
+) -> torch.nn.Module:
+    """Load the embedding weights before applying a program's neighbor selection."""
+    data = (
+        network_record(record["model"]) if restore_network else execution_model(record)
+    )
+    if data.get("type") == "spin_ener":
         from deepmd.pt_expt.model.spin_model import (
             SpinModel,
         )
 
-        return SpinModel.deserialize(record)
+        return SpinModel.deserialize(data)
 
     from deepmd.pt_expt.model.model import (
         BaseModel,
     )
 
-    return BaseModel.deserialize(record)
+    return BaseModel.deserialize(data)
+
+
+def bind_export_neighborhood(model: torch.nn.Module, record: dict) -> bool | None:
+    """Apply and return the source program's selection, if declared."""
+    from deepmd.pt_expt.descriptor.base_descriptor import (
+        GraphLowerState,
+    )
+    from deepmd.pt_expt.model.graph_lower import (
+        model_uses_bounded_neighbors,
+    )
+
+    kind = record.get("lower_input_kind")
+    if kind not in (None, "auto") and kind not in LOWER_INPUT_KINDS:
+        raise ValueError(f"Unsupported lower_input_kind {kind!r}.")
+    bounded = bounded_neighbors(record)
+    if bounded is not None and bounded != model_uses_bounded_neighbors(model):
+        # An explicit program may override the source model's default.
+        # Preserve independent child choices when the composition already
+        # evaluates the declared neighborhood.
+        for descriptor in model.modules():
+            if isinstance(descriptor, GraphLowerState):
+                descriptor.restore_neighborhood(bounded)
+    return bounded
+
+
+def deserialize_export_model(
+    record: dict, *, restore_network: bool = False
+) -> torch.nn.Module:
+    """Restore portable weights with the selected program's neighborhood.
+
+    The executable uses its declared embedding and neighborhood. Training
+    and tabulation restore the underlying network and unfused fitting offsets instead.
+    """
+    model = deserialize_export_weights(record, restore_network=restore_network)
+    bind_export_neighborhood(model, record)
+    if restore_network:
+        _restore_training_bias(model, record)
+    return model
+
+
+def _restore_training_bias(model: torch.nn.Module, record: dict) -> None:
+    """Recover the fitting offsets before transferring any element rows."""
+    from deepmd.config.output_bias import (
+        preset_assigns,
+    )
+    from deepmd.dpmodel.model.expert_merge import (
+        learned_atomic_models,
+    )
+    from deepmd.pt_expt.model.vacuum import (
+        static_vacuum_bias,
+    )
+
+    biases = (record.get("@variables") or {}).get("unfolded_bias", {})
+    script = record.get("model_def_script") or {}
+    references = [
+        part.get("fitting_net", {}).get("vacuum_ref", False)
+        for part in script.get("models", (script,))
+        if "descriptor" in part
+    ]
+    for index, atomic in enumerate(learned_atomic_models(model.atomic_model)):
+        fitting = atomic.fitting_net
+        bias = biases.get(str(index))
+        if bias is None and not (
+            index < len(references)
+            and references[index]
+            and not fitting.vacuum_ref
+            and fitting.uniform_conditioning()
+            and preset_assigns(atomic.preset_out_bias, fitting.var_name)
+        ):
+            continue
+        folded = fitting.bias_atom_e
+        fitting.vacuum_ref = True
+        atomic.init_vacuum_conditions()
+        if bias is not None:
+            fitting.bias_atom_e = folded.new_tensor(bias)
+        else:
+            # For a record carrying only B - R, folding zero under the
+            # original reference conditions yields -R, including site terms.
+            fitting.bias_atom_e = torch.zeros_like(folded)
+            fitting.bias_atom_e = folded - static_vacuum_bias(atomic)

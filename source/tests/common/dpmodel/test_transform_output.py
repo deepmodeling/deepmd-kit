@@ -7,6 +7,7 @@ from deepmd.dpmodel.model.edge_transform_output import (
     fit_output_to_model_output_graph,
 )
 from deepmd.dpmodel.model.transform_output import (
+    communicate_extended_output,
     fit_output_to_model_output,
 )
 from deepmd.dpmodel.neighbor.graph import (
@@ -14,6 +15,7 @@ from deepmd.dpmodel.neighbor.graph import (
 )
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
+    ModelOutputDef,
     OutputVariableDef,
 )
 
@@ -92,9 +94,52 @@ def test_dense_torch_no_mask_intensive_reduction_stays_on_backend() -> None:
     )
 
 
-def test_graph_torch_mask_count_uses_backend_dtype() -> None:
+def test_mixed_precision_ghost_derivatives() -> None:
+    """Fold FP32 coordinate derivatives independently of FP64 pair energies."""
+    energy = torch.tensor([[[1.0], [2.0]]], dtype=torch.float64, device="cpu")
+    definition = OutputVariableDef(
+        "energy",
+        [1],
+        reducible=True,
+        r_differentiable=True,
+        c_differentiable=True,
+        r_hessian=True,
+    )
+    force = torch.arange(9, dtype=torch.float32, device="cpu").reshape(1, 3, 1, 3)
+    virial = torch.arange(27, dtype=torch.float32, device="cpu").reshape(1, 3, 1, 9)
+    extended = {
+        "energy": energy,
+        "energy_redu": energy.sum(dim=1),
+        "energy_derv_r": force,
+        "energy_derv_c": virial,
+        "energy_derv_r_derv_r": torch.outer(force.flatten(), force.flatten()).reshape(
+            1, 1, 3, 3, 3, 3
+        ),
+    }
+    result = communicate_extended_output(
+        extended,
+        ModelOutputDef(FittingOutputDef([definition])),
+        torch.tensor([[0, 1, 0]], device="cpu"),
+        do_atomic_virial=True,
+    )
+    local_force = torch.stack((force[:, 0] + force[:, 2], force[:, 1]), dim=1)
+    local_virial = torch.stack((virial[:, 0] + virial[:, 2], virial[:, 1]), dim=1)
+    torch.testing.assert_close(result["energy"], energy)
+    torch.testing.assert_close(result["energy_derv_r"], local_force)
+    torch.testing.assert_close(result["energy_derv_c"], local_virial)
+    torch.testing.assert_close(result["energy_derv_c_redu"], virial.sum(dim=1))
+    torch.testing.assert_close(
+        result["energy_derv_r_derv_r"],
+        torch.outer(local_force.flatten(), local_force.flatten())[None, None],
+    )
+
+
+@pytest.mark.parametrize("graph_ownership", [True, False])
+def test_graph_torch_mask_count_uses_backend_dtype(graph_ownership: bool) -> None:
     """Only unmasked owned nodes contribute to the frame mean and its gradient."""
+    n_local = torch.tensor([3, 1, 1, 0, 0], dtype=torch.int64, device="cpu")
     graph = NeighborGraph(
+        n_local=n_local if graph_ownership else None,
         n_node=torch.tensor([4, 1, 1, 1, 0], dtype=torch.int64, device="cpu"),
         edge_index=torch.empty((2, 0), dtype=torch.int64, device="cpu"),
         edge_vec=torch.empty((0, 3), dtype=torch.float32, device="cpu"),
@@ -108,14 +153,13 @@ def test_graph_torch_mask_count_uses_backend_dtype() -> None:
         requires_grad=True,
     )
     mask = torch.tensor([1, 1, 0, 1, 1, 0, 1, 0], dtype=torch.int32, device="cpu")
-    n_local = torch.tensor([3, 1, 1, 0, 0], dtype=torch.int64, device="cpu")
 
     result = fit_output_to_model_output_graph(
         {"energy": atomic},
         _output_def(intensive=True),
         graph,
         mask=mask,
-        n_local=n_local,
+        n_local=None if graph_ownership else n_local,
     )["energy_redu"]
 
     assert isinstance(result, torch.Tensor)

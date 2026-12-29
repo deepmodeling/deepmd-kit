@@ -87,9 +87,14 @@ def _load(
         device=device,
     )
     kind = model.metadata["lower_input_kind"]
-    if kind not in ("graph", CANONICAL_LOWER_KIND):
+    if (
+        kind not in ("graph", CANONICAL_LOWER_KIND)
+        or model.metadata["bounded_neighbors"]
+    ):
         raise NotImplementedError(
-            f"nvalchemi requires graph or dpa_canonical inputs, got {kind!r}. Use a graph-native checkpoint, ASE or LAMMPS."
+            "nvalchemi requires graph or dpa_canonical inputs with a full "
+            f"neighborhood, got {kind!r}. Use a graph-native checkpoint, ASE "
+            "or LAMMPS."
         )
     if model.model_type is not DeepPot:
         raise NotImplementedError("nvalchemi requires an energy model.")

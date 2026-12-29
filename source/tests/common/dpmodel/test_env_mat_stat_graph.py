@@ -1,103 +1,149 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Piece B: the input stat's env matrix computed via the NeighborGraph
-(``from_dense_quartet`` -> ``edge_env_mat``) is BIT-IDENTICAL to the dense
-``EnvMat`` path.
+"""Input statistics use bounded neighborhoods and count vacant slots as zeros."""
 
-This is the same machinery the dpa1 graph forward uses. ``from_dense_quartet``
-reuses the same neighbor set and padding, ``edge_env_mat`` mirrors
-``EnvMat.call``, and the row-major ``(frame, center, slot)`` edge order maps 1:1
-back to the dense ``(nf, nloc, nsel, 4)`` env-matrix tensor -- so the stored
-``davg``/``dstd`` are unchanged. The parity must hold with no exclusion, with
-model-level ``pair_exclude_types`` (folded into the nlist at BUILD, Piece A),
-and with descriptor-level ``exclude_types``.
-"""
-
+import array_api_strict
 import numpy as np
+import pytest
 
 from deepmd.dpmodel.descriptor import (
     DescrptDPA1,
     DescrptSeA,
+    DescrptSeR,
+)
+from deepmd.dpmodel.neighbor.env_mat import (
+    EnvMat,
+)
+from deepmd.dpmodel.neighbor.exclusions import (
+    PairExcludeMask,
+)
+from deepmd.dpmodel.neighbor.nlist import (
+    extend_input_and_build_neighbor_list,
 )
 from deepmd.dpmodel.stats.env_mat import (
     EnvMatStatSe,
 )
+from deepmd.dpmodel.stats.environment import (
+    StatItem,
+)
 
 
-def _sample() -> dict:
+def _sample() -> dict[str, np.ndarray]:
     rng = np.random.default_rng(0)
     nf, nloc = 2, 6
     coord = rng.normal(size=(nf, nloc, 3)) * 2.0
-    atype = np.array([[0, 1, 0, 1, 0, 1], [1, 0, 1, 0, 1, 0]], dtype=np.int64)
-    box = np.tile((np.eye(3) * 12.0).reshape(1, 9), (nf, 1))
+    # The first center has two type-1 neighbors closer than any type-0
+    # neighbor. Neither a type quota nor an exclusion may refill their slots.
+    atype = np.array([[0, 1, 0, 1, 0, 1], [1, 0, 1, 0, 1, -1]], dtype=np.int64)
+    box = np.tile((np.eye(3) * 8.0).reshape(1, 9), (nf, 1))
     return {"coord": coord, "atype": atype, "box": box}
 
 
-def _stats(exclude_types, pair_exclude_types, use_graph):
-    ds = DescrptSeA(6.0, 0.5, [10, 10], exclude_types=exclude_types)
+def _assert_moments(item: StatItem, values: np.ndarray) -> None:
+    assert item.number == values.size
+    np.testing.assert_allclose(
+        [item.sum, item.squared_sum],
+        [values.sum(), np.square(values).sum()],
+        rtol=1e-15,
+        atol=1e-15,
+    )
+
+
+@pytest.mark.parametrize(
+    ("descriptor_type", "exclude_types", "pair_exclude_types"),
+    [
+        (DescrptSeA, [], []),
+        (DescrptSeA, [], [(0, 1)]),
+        (DescrptSeA, [(0, 1)], []),
+        (DescrptSeR, [(0, 0)], [(1, 1)]),
+        (DescrptDPA1, [], []),
+        (DescrptDPA1, [], [(0, 1)]),
+    ],
+)
+def test_input_stats_match_dense_environment(
+    descriptor_type: type[DescrptSeA | DescrptSeR | DescrptDPA1],
+    exclude_types: list[tuple[int, int]],
+    pair_exclude_types: list[tuple[int, int]],
+) -> None:
+    """Check raw moments and stored normalization against explicit padded rows."""
     sample = _sample()
-    if pair_exclude_types is not None:
-        sample["pair_exclude_types"] = pair_exclude_types
-    st = EnvMatStatSe(ds, use_graph=use_graph)
-    st.load_or_compute_stats([sample], None)
-    mean, stddev = st()
-    return np.asarray(mean), np.asarray(stddev)
+    atype = sample["atype"]
+    radial_only = descriptor_type is DescrptSeR
+    if descriptor_type is DescrptDPA1:
+        descriptor = DescrptDPA1(
+            6.0, 0.5, 2, ntypes=2, attn_layer=0, exclude_types=exclude_types
+        ).se_atten
+    else:
+        sel = [10, 10] if radial_only else [1, 1]
+        descriptor = descriptor_type(6.0, 0.5, sel, exclude_types=exclude_types)
+    systems = [{**sample, "pair_exclude_types": pair_exclude_types}]
+    descriptor.compute_input_stats(systems)
+    mean, stddev = descriptor.get_stat_mean_and_stddev()
+
+    # DPA1 samples compact edges. The SE descriptors use padded rows.
+    if not radial_only:
+        other = EnvMatStatSe(descriptor, use_graph=descriptor_type is not DescrptDPA1)
+        other.compute_stats(systems)
+        np.testing.assert_allclose(other(), (mean, stddev), rtol=1e-15, atol=1e-15)
+
+    coord_ext, atype_ext, _, nlist = extend_input_and_build_neighbor_list(
+        sample["coord"],
+        atype,
+        6.0,
+        descriptor.get_sel(),
+        mixed_types=descriptor.mixed_types(),
+        box=sample["box"],
+        pair_excl=PairExcludeMask(2, pair_exclude_types),
+    )
+    env, _, _ = EnvMat(6.0, 0.5).call(
+        coord_ext, atype_ext, nlist, radial_only=radial_only
+    )
+    mask = PairExcludeMask(2, exclude_types).build_type_exclude_mask(nlist, atype_ext)
+    env *= mask[..., None]
+    assert mean.shape == stddev.shape == (2, *env.shape[2:])
+    for i in range(2):
+        rows = env[atype == i]
+        radial = rows[..., 0]
+        _assert_moments(descriptor.stats[f"r_{i}"], radial)
+        np.testing.assert_allclose(mean[i, :, 0], radial.mean(), rtol=1e-15, atol=1e-15)
+        np.testing.assert_allclose(
+            stddev[i, :, 0], radial.std(), rtol=1e-15, atol=1e-15
+        )
+        if not radial_only:
+            _assert_moments(other.stats[f"r_{i}"], radial)
+            angular = rows[..., 1:]
+            _assert_moments(descriptor.stats[f"a_{i}"], angular)
+            _assert_moments(other.stats[f"a_{i}"], angular)
+            np.testing.assert_array_equal(mean[i, :, 1:], 0.0)
+            np.testing.assert_allclose(
+                stddev[i, :, 1:], angular.std(), rtol=1e-15, atol=1e-15
+            )
 
 
-def _assert_graph_equals_dense(exclude_types, pair_exclude_types) -> None:
-    m_dense, s_dense = _stats(exclude_types, pair_exclude_types, use_graph=False)
-    m_graph, s_graph = _stats(exclude_types, pair_exclude_types, use_graph=True)
-    np.testing.assert_allclose(m_graph, m_dense, rtol=1e-15, atol=1e-15)
-    np.testing.assert_allclose(s_graph, s_dense, rtol=1e-15, atol=1e-15)
-
-
-def test_graph_equals_dense_no_exclusion() -> None:
-    _assert_graph_equals_dense(exclude_types=[], pair_exclude_types=None)
-
-
-def test_graph_equals_dense_model_level_exclusion() -> None:
-    _assert_graph_equals_dense(exclude_types=[], pair_exclude_types=[[0, 1]])
-
-
-def test_graph_equals_dense_descriptor_level_exclusion() -> None:
-    _assert_graph_equals_dense(exclude_types=[[0, 1]], pair_exclude_types=None)
-
-
-def _dpa1_block_stats(pair_exclude_types, use_graph):
-    """Stats for the actual dpa1 (mixed_types) block, the wired descriptor."""
-    ds = DescrptDPA1(6.0, 0.5, 20, ntypes=2, attn_layer=0)
-    block = ds.se_atten
-    sample = _sample()
-    if pair_exclude_types is not None:
-        sample["pair_exclude_types"] = pair_exclude_types
-    st = EnvMatStatSe(block, use_graph=use_graph)
-    st.load_or_compute_stats([sample], None)
-    mean, stddev = st()
-    return np.asarray(mean), np.asarray(stddev)
-
-
-def test_dpa1_block_graph_equals_dense() -> None:
-    """The wired dpa1 block (use_graph=True) is bit-identical to the dense path."""
-    for pair_exclude_types in (None, [[0, 1]]):
-        m_dense, s_dense = _dpa1_block_stats(pair_exclude_types, use_graph=False)
-        m_graph, s_graph = _dpa1_block_stats(pair_exclude_types, use_graph=True)
-        np.testing.assert_allclose(m_graph, m_dense, rtol=1e-15, atol=1e-15)
-        np.testing.assert_allclose(s_graph, s_dense, rtol=1e-15, atol=1e-15)
-
-
-def test_dpa1_block_accepts_missing_box_for_nonperiodic_sample() -> None:
+@pytest.mark.parametrize("use_graph", [False, True])
+def test_dpa1_block_accepts_missing_box_for_nonperiodic_sample(use_graph: bool) -> None:
     """A missing box key and an explicit None both denote a nonperiodic system."""
     descriptor = DescrptDPA1(6.0, 0.5, 20, ntypes=2, attn_layer=0).se_atten
-    sample_without_box = _sample()
-    sample_without_box.pop("box")
-    sample_with_none = {**sample_without_box, "box": None}
+    sample = {
+        key: array_api_strict.asarray(value)
+        for key, value in _sample().items()
+        if key != "box"
+    }
+    missing = EnvMatStatSe(descriptor, use_graph=use_graph)
+    missing.load_or_compute_stats([sample])
+    explicit = EnvMatStatSe(descriptor, use_graph=use_graph)
+    explicit.load_or_compute_stats([{**sample, "box": None}])
+    np.testing.assert_array_equal(missing(), explicit())
 
-    missing_box_stat = EnvMatStatSe(descriptor, use_graph=False)
-    missing_box_stat.load_or_compute_stats([sample_without_box], None)
-    missing_box_mean, missing_box_stddev = missing_box_stat()
 
-    explicit_none_stat = EnvMatStatSe(descriptor, use_graph=False)
-    explicit_none_stat.load_or_compute_stats([sample_with_none], None)
-    explicit_none_mean, explicit_none_stddev = explicit_none_stat()
-
-    np.testing.assert_array_equal(missing_box_mean, explicit_none_mean)
-    np.testing.assert_array_equal(missing_box_stddev, explicit_none_stddev)
+def test_isolated_center_and_absent_type() -> None:
+    """Only a real center contributes slots when the graph has no edges."""
+    block = DescrptDPA1(6.0, 0.5, 3, ntypes=2, attn_layer=0).se_atten
+    block.compute_input_stats(
+        [{"coord": np.zeros((1, 2, 3)), "atype": np.array([[0, -1]])}]
+    )
+    assert block.stats["r_0"].number == 3
+    assert block.stats["a_0"].number == 9
+    assert block.stats["r_1"].number == block.stats["a_1"].number == 0
+    np.testing.assert_array_equal(block.mean, 0.0)
+    np.testing.assert_array_equal(block.stddev[0], 1e-2)
+    np.testing.assert_array_equal(block.stddev[1], 1e-1)

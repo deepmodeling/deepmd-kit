@@ -114,8 +114,12 @@ def test_pair_deepmd_mpi_dpa1_graph_matches_single_rank(
 
 
 @requires_mpi
-def test_pair_deepmd_mpi_dpa1_graph_empty_subdomain() -> None:
+def test_pair_deepmd_mpi_dpa1_graph_empty_subdomain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The right slab owns no atoms and still receives periodic ghosts."""
+    # A destination-major graph omits the identity edge permutation.
+    monkeypatch.setenv("AOTI_RUNTIME_CHECK_INPUTS", "1")
     check_graph_mpi(data_file_empty_subdomain, pb_file, virial_rtol=0)
 
 

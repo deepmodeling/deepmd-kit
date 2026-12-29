@@ -30,6 +30,9 @@ from deepmd.pt_expt.common import (
 from deepmd.pt_expt.descriptor.base_descriptor import (
     BaseDescriptor,
 )
+from deepmd.pt_expt.execution.communication import (
+    exchange_graph_rows,
+)
 from deepmd.pt_expt.kernels.utils import (
     fused_energy_force_enabled,
     fused_operators_enabled,
@@ -311,43 +314,12 @@ class DescrptDPA4C(DescrptDPA4CDP):
         values: torch.Tensor,
         comm_dict: dict[str, torch.Tensor] | BorderPlan,
     ) -> torch.Tensor:
-        """Refresh the ghost rows of a node feature from their owner ranks.
+        """Refresh the halo of a feature matrix with shape (N, W).
 
-        The copy from owner to ghost is exact: a ghost is a translated image of
-        its owner, every rank describes the equivariant features in the same
-        Cartesian frame, and a translation leaves them unchanged. Both
-        exchanges have a registered backward, which reverse-communicates the
-        cotangent of the ghost rows to their owners.
-
-        Parameters
-        ----------
-        values
-            Node features with shape ``(N, W)``, the owned rows leading.
-        comm_dict
-            Border plan that a lower carrying the exchange in its main program
-            takes, or the ``border_op`` tensors of the domain decomposition.
-
-        Returns
-        -------
-        torch.Tensor
-            ``values`` with every ghost row replaced by its owner's row.
+        All ranks use the same Cartesian frame. Translating a node to its
+        ghost image leaves its equivariant features unchanged.
         """
-        # Both exchanges move whole rows by raw pointer arithmetic, so the
-        # buffer must be contiguous.
-        values = values.contiguous()
-        if isinstance(comm_dict, BorderPlan):
-            return comm_dict.exchange(values)
-        return torch.ops.deepmd_export.border_op(
-            comm_dict["send_list"],
-            comm_dict["send_proc"],
-            comm_dict["recv_proc"],
-            comm_dict["send_num"],
-            comm_dict["recv_num"],
-            values,
-            comm_dict["communicator"],
-            comm_dict["nlocal"],
-            comm_dict["nghost"],
-        )
+        return exchange_graph_rows(values, comm_dict)
 
     def gather_rows(
         self,

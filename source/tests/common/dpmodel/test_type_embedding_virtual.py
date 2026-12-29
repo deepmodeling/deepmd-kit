@@ -118,8 +118,8 @@ def test_dpa1_strict_virtual_type_matches_explicit_padding(
     virtual_atype = array_api_strict.asarray(np.array([[0, 1, -1]], dtype=np.int64))
     padding_atype = array_api_strict.asarray(np.array([[0, 1, 2]], dtype=np.int64))
 
-    actual = descriptor._call_dense(coord, virtual_atype, nlist)
-    expected = descriptor._call_dense(coord, padding_atype, nlist)
+    actual = descriptor.call(coord, virtual_atype, nlist)
+    expected = descriptor.call(coord, padding_atype, nlist)
 
     for actual_value, expected_value in zip(actual, expected, strict=True):
         if actual_value is not None:

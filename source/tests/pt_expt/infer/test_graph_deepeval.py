@@ -280,6 +280,7 @@ def test_graph_evaluator_physical_frame_counts() -> None:
         ev = object.__new__(PtExptDeepEval)
         ev.metadata = {
             "lower_input_kind": "graph",
+            "bounded_neighbors": False,
             "graph_reads_n_global": reads_global,
             "dim_fparam": 0,
             "dim_aparam": 0,
@@ -305,7 +306,7 @@ def test_graph_evaluator_physical_frame_counts() -> None:
     )
     ev = make_evaluator(reads_global=True)
 
-    unpadded_inputs, _, _ = ev._prepare_graph_inputs(
+    unpadded_inputs, _ = ev._prepare_graph_inputs(
         coords[:, :3],
         None,
         np.array([0, 1, 0], dtype=np.int64),
@@ -316,7 +317,7 @@ def test_graph_evaluator_physical_frame_counts() -> None:
     assert unpadded_inputs[-1] is unpadded_inputs[1]
     assert torch.equal(unpadded_inputs[-1], torch.tensor([3, 3], dtype=torch.int64))
 
-    padded_1d, _, _ = ev._prepare_graph_inputs(
+    padded_1d, _ = ev._prepare_graph_inputs(
         coords,
         None,
         np.array([0, 1, 0, -1], dtype=np.int64),
@@ -327,7 +328,7 @@ def test_graph_evaluator_physical_frame_counts() -> None:
     assert torch.equal(padded_1d[1], torch.tensor([4, 4], dtype=torch.int64))
     assert torch.equal(padded_1d[-1], torch.tensor([3, 3], dtype=torch.int64))
 
-    padded_2d, _, _ = ev._prepare_graph_inputs(
+    padded_2d, _ = ev._prepare_graph_inputs(
         coords,
         None,
         np.array([[0, 1, 0, -1], [0, -1, 1, -1]], dtype=np.int64),
@@ -339,7 +340,7 @@ def test_graph_evaluator_physical_frame_counts() -> None:
     assert torch.equal(padded_2d[-1], torch.tensor([3, 2], dtype=torch.int64))
 
     ev_no_global = make_evaluator(reads_global=False)
-    plain_inputs, _, _ = ev_no_global._prepare_graph_inputs(
+    plain_inputs, _ = ev_no_global._prepare_graph_inputs(
         coords,
         None,
         np.array([[0, 1, 0, -1], [0, -1, 1, -1]], dtype=np.int64),

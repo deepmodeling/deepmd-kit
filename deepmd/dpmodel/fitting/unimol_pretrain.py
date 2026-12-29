@@ -305,14 +305,12 @@ class UniMolPretrainFitting(NativeOP, BaseFitting):
                     "cannot be expressed. Convert the data with a matching "
                     "max_atoms, or raise it here"
                 )
-            if dist.shape[-1] < width:
-                pad = xp.zeros(
-                    (nf, nloc, width - dist.shape[-1]),
-                    dtype=dist.dtype,
-                    device=array_api_compat.device(dist),
-                )
-                dist = xp.concat([dist, pad], axis=-1)
-            out["pair_dist"] = dist
+            pad = xp.zeros(
+                (nf, nloc, width - dist.shape[-1]),
+                dtype=dist.dtype,
+                device=array_api_compat.device(dist),
+            )
+            out["pair_dist"] = xp.concat([dist, pad], axis=-1)
         return {
             kk: safe_cast_array(vv, self.precision, "global") for kk, vv in out.items()
         }

@@ -67,6 +67,8 @@ class TraceInputs:
     """
 
     fields: dict[str, _Argument] = dataclasses.field(default_factory=dict)
+    selection_limit: int | None = None
+    preserve_holes: bool = False
     topology_names: tuple[str, ...] = ()
     exchange_names: tuple[str, ...] = ()
     topology_slice: slice = dataclasses.field(default_factory=lambda: slice(0, 0))
@@ -259,6 +261,8 @@ def graph_inputs(
     *,
     canonical: bool = False,
     nswap: int | None = None,
+    owner_index: torch.Tensor | None = None,
+    token_count: torch.export.Dim | int | None = None,
     coord: torch.Tensor | None = None,
     box: torch.Tensor | None = None,
     topologies: dict[str, Topology] | None = None,
@@ -269,9 +273,27 @@ def graph_inputs(
     """Attach each sample tensor to the dynamic extents of its graph ABI."""
     with_comm = comm is not None or nswap is not None
     frames = 1 if with_comm else _graph_dim("nframes", 1, 9)
-    nodes = _graph_dim("n_node_total", 1, 3)
-    edges = _graph_dim("nedge_storage" if canonical else "nedge", 2, 3)
-    inputs = TraceInputs()
+    ranked = graph.selection is not None
+    molecular = graph.coord is not None
+    # The virtual sites share their owner's spin, atom parameters and
+    # communication plan. Graph indices and centers address both sites.
+    paired = graph.spin is not None and graph.spin.shape[0] != graph.atype.shape[0]
+    sites = 2 if paired else 1
+    atoms = _graph_dim("n_node_total", 0 if ranked else 1, 3 * sites)
+    nodes = sites * atoms if paired else atoms
+    # A ranked batch stores only selected candidates, including masked slots.
+    # An isolated molecule without a local descriptor carries no edge rows.
+    edges = (
+        0
+        if molecular and not ranked
+        else _graph_dim(
+            "nedge_storage" if canonical else "nedge", 0 if ranked else 2, 3
+        )
+    )
+    inputs = TraceInputs(
+        selection_limit=graph.selection.limit if ranked else None,
+        preserve_holes=ranked and graph.selection.preserve_holes,
+    )
     if canonical:
         inputs.add("atype", graph.atype, {0: nodes})
         inputs.add("n_node", graph.n_node, {0: frames})
@@ -305,17 +327,31 @@ def graph_inputs(
             "edge_index": {1: edges},
             "edge_vec": {0: edges},
             "edge_mask": {0: edges},
-            "destination_order": {0: edges},
+            # Destination-major producers can omit the identity permutation.
+            # A program without source gathers also accepts an empty source order.
+            "destination_order": {0: torch.export.Dim("n_destination_order", min=0)},
             "destination_row_ptr": {0: nodes + 1},
-            "source_order": {0: edges},
+            "source_order": {0: torch.export.Dim("n_source_order", min=0)},
             "source_row_ptr": {0: nodes + 1},
-            "spin": {0: nodes},
+            "spin": {0: atoms},
             "fparam": {0: frames},
-            "aparam": {0: nodes},
+            "aparam": {0: atoms},
             "charge_spin": {0: frames},
+            "centers": {0: nodes},
+            "displacements": {0: edges},
+            "sources": {0: edges},
+            "coord": {0: nodes},
+            "token_positions": {0: token_count} if token_count is not None else {},
         }
-        for name in graph.program_fields(magnetic=graph.spin is not None):
-            inputs.add(name, getattr(graph, name), axes[name])
+        magnetic = graph.spin is not None
+        names = graph.program_fields(
+            magnetic=magnetic, ranked=ranked, molecular=molecular
+        )
+        values = graph.tensor_args(magnetic=magnetic)
+        for name, value in zip(names, values, strict=True):
+            inputs.add(name, value, axes[name])
+    if owner_index is not None:
+        inputs.add("owner_index", owner_index, {0: atoms})
     if coord is not None:
         inputs.add("coord", coord.double(), {0: nodes})
     if coord is not None or border is not None:
@@ -344,11 +380,44 @@ def graph_inputs(
     if comm is not None:
         inputs.add_exchange(comm)
     elif nswap is not None:
-        owned = int(graph.n_local[0])
-        inputs.add_communication(owned, graph.atype.numel() - owned, nswap)
+        owned = int(graph.n_local[0]) // sites
+        inputs.add_communication(owned, graph.atype.numel() // sites - owned, nswap)
     if n_global is not None:
         inputs.add("n_global", n_global, {0: frames})
     return inputs
+
+
+def _token_axis(meta: dict[str, Any]) -> torch.export.Dim | int:
+    # Each complete sequence includes a start token and an end token.
+    # A fixed-width distance head bounds the padded sequence length.
+    minimum = meta["min_frame_size"] + 2
+    maximum = meta["max_frame_size"]
+    if maximum is None:
+        return _graph_dim("n_tokens", minimum, 3)
+    if minimum == maximum + 2:
+        return minimum
+    return torch.export.Dim("n_tokens", min=minimum, max=maximum + 2)
+
+
+def _validate_bounded_sample(graph: GraphInputs, meta: dict[str, Any]) -> None:
+    """Check the traced geometry against the contract used by external builders."""
+    if graph.n_local is None:
+        raise ValueError("A deployment graph requires explicit local node counts")
+    if (graph.coord is not None) != meta["graph_reads_coord"] or (
+        graph.token_positions is not None
+    ) != meta["graph_reads_coord"]:
+        raise ValueError("Graph sample and metadata disagree on molecular inputs")
+    selection = graph.selection
+    limit = selection.limit if selection is not None else None
+    if limit != meta.get("graph_selection_limit"):
+        raise ValueError("Graph sample and metadata disagree on the selection limit")
+    if selection is not None and (
+        (selection.displacements is not None) != meta["graph_reads_displacements"]
+        or (selection.sources is not None) != meta["graph_reads_sources"]
+        or selection.centers.dtype != getattr(torch, meta["graph_coord_dtype"])
+        or graph.edge_vec.dtype != getattr(torch, meta["graph_edge_dtype"])
+    ):
+        raise ValueError("Graph sample and metadata disagree on selected geometry")
 
 
 def trace_inputs(prepared: PreparedModel, *, with_comm: bool) -> TraceInputs:
@@ -382,9 +451,12 @@ def trace_inputs(prepared: PreparedModel, *, with_comm: bool) -> TraceInputs:
 
     profile = prepared.cuda_profile if not with_comm else None
     canonical = snapshot.route is not None
+    dtype = torch.float32 if canonical else torch.float64
+    if meta["bounded_neighbors"]:
+        dtype = getattr(torch, meta["graph_coord_dtype"])
     sample = build_graph_sample(
         model,
-        dtype=torch.float32 if canonical else torch.float64,
+        dtype=dtype,
         device=_HOST,
         edge_dtype=getattr(torch, meta["graph_edge_dtype"]),
         nloc=profile.sample_atoms
@@ -398,6 +470,8 @@ def trace_inputs(prepared: PreparedModel, *, with_comm: bool) -> TraceInputs:
         if canonical or with_comm
         else tuple(meta.get("topologies", ())),
     )
+    if meta["bounded_neighbors"]:
+        _validate_bounded_sample(sample.inputs, meta)
     border = None
     if meta["graph_main_halo"]:
         from deepmd.pt_expt.execution.communication import (
@@ -414,11 +488,18 @@ def trace_inputs(prepared: PreparedModel, *, with_comm: bool) -> TraceInputs:
         # The global number of atoms may differ from both the owned and the
         # halo-inclusive counts and remains a separate device input.
         n_global = torch.full_like(sample.inputs.n_node, sample.nloc + 1)
+    owner_index = None
+    if meta["graph_reads_owner"] and not with_comm:
+        owner_index = torch.arange(
+            sample.coord.shape[0], dtype=torch.int64, device=_HOST
+        )
     frame_geometry = meta.get("canonical_has_long_range")
     return graph_inputs(
         sample.inputs,
         canonical=canonical,
         nswap=sample.border_sizes[1] if with_comm else None,
+        owner_index=owner_index,
+        token_count=_token_axis(meta) if sample.inputs.coord is not None else None,
         coord=sample.coord if frame_geometry else None,
         box=sample.box if frame_geometry else None,
         topologies=sample.topologies,

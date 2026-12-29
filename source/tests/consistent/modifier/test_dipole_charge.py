@@ -80,15 +80,15 @@ class TestDipoleChargeModifierConsistency(unittest.TestCase):
                     [1.2, 1.1, 1.0],
                     [2.0, 1.1, 1.0],
                     [1.2, 1.9, 1.0],
-                    [7.0, 7.0, 7.0],
-                    [7.8, 7.0, 7.0],
-                    [7.0, 7.8, 7.0],
+                    [np.nan, np.nan, np.nan],
+                    [np.nan, np.nan, np.nan],
+                    [np.nan, np.nan, np.nan],
                 ],
             ],
             dtype=np.float64,
         )
         cls.atype = np.asarray(
-            [[0, 1, 1, 0, 1, 1], [0, 1, 1, 0, 1, 1]],
+            [[0, 1, 1, 0, 1, 1], [0, 1, 1, -1, -1, -1]],
             dtype=np.int32,
         )
         cls.box = np.asarray(
@@ -142,34 +142,70 @@ class TestDipoleChargeModifierConsistency(unittest.TestCase):
                     reference[key],
                     rtol=1e-9,
                     atol=1e-9,
+                    equal_nan=False,
                     err_msg=f"{backend_name} does not match {reference_name} for {key}",
                 )
+
+    @unittest.skipUnless(INSTALLED_PT_EXPT, "pt_expt is required")
+    def test_pt_expt_cartesian_and_strain_derivatives(self) -> None:
+        """Differentiate the energy of a molecule spanning a periodic boundary."""
+        model = PTExptBaseModel.deserialize(self.serialized_model).double()
+        modifier = PTExptModifier(**self.kwargs, dipole_model=model).double().eval()
+        coord = torch.tensor(self.coord[:1], device=PT_EXPT_DEVICE)
+        atype = torch.tensor(self.atype[:1], dtype=torch.int64, device=PT_EXPT_DEVICE)
+        box = torch.tensor(self.box[:1], device=PT_EXPT_DEVICE)
+        # A hydrogen contributes to its oxygen's dipole through a periodic image.
+        coord[0, 1, 0] = 9.8
+        result = modifier(coord, atype, box)
+        padded = modifier(
+            torch.nn.functional.pad(coord, (0, 0, 0, 1), value=torch.nan),
+            torch.nn.functional.pad(atype, (0, 1), value=-1),
+            box,
+        )
+        torch.testing.assert_close(padded["energy"], result["energy"])
+        torch.testing.assert_close(padded["virial"], result["virial"])
+        torch.testing.assert_close(
+            padded["force"], torch.nn.functional.pad(result["force"], (0, 0, 0, 1))
+        )
+
+        def energy(x: torch.Tensor, cell: torch.Tensor) -> torch.Tensor:
+            return modifier(x, atype, cell)["energy"][:, 0]
+
+        step = 1e-5
+        shift = torch.zeros_like(coord)
+        shift[:, 1, 0] = step
+        force = (energy(coord - shift, box) - energy(coord + shift, box)) / (2 * step)
+        # Row vectors transform as y -> y + step * x at fixed reciprocal grid.
+        shear = torch.zeros_like(box)
+        shear[:, 0, 1] = step
+        virial = (
+            energy(coord - coord @ shear, box - box @ shear)
+            - energy(coord + coord @ shear, box + box @ shear)
+        ) / (2 * step)
+        torch.testing.assert_close(
+            result["force"][:, 1, 0], force, atol=1e-7, rtol=1e-8
+        )
+        torch.testing.assert_close(result["virial"][:, 3], virial, atol=1e-7, rtol=1e-8)
 
     @unittest.skipUnless(INSTALLED_ARRAY_API_STRICT, "array_api_strict is required")
     def test_array_api_strict_core(self) -> None:
         """Ensure the shared numerical core uses only standard array operations."""
         xp = array_api_strict
-        padding_coord = np.zeros((self.coord.shape[0], 1, 3), dtype=np.float64)
-        coord = xp.asarray(
-            np.concatenate((self.coord, padding_coord), axis=1), dtype=xp.float64
-        )
-        padding_atype = -np.ones((self.atype.shape[0], 1), dtype=np.int32)
-        atype = xp.asarray(
-            np.concatenate((self.atype, padding_atype), axis=1), dtype=xp.int64
-        )
+        coord = xp.asarray(self.coord, dtype=xp.float64)
+        atype = xp.asarray(self.atype, dtype=xp.int64)
         box = xp.asarray(self.box, dtype=xp.float64)
         all_coord, all_charge = extend_dplr_system(
             coord,
             atype,
-            xp.zeros_like(coord),
+            xp.where(atype[..., None] >= 0, 0.0, coord),
             [0],
             [-8.0],
             [6.0, 1.0],
         )
         # Padding atoms and their paired WC slots must both remain uncharged.
         charge_array = np.asarray(all_charge)
-        np.testing.assert_array_equal(charge_array[:, 6], 0.0)
-        np.testing.assert_array_equal(charge_array[:, 13], 0.0)
+        np.testing.assert_array_equal(charge_array[1, 3:6], 0.0)
+        np.testing.assert_array_equal(charge_array[1, 9:], 0.0)
         grids = compute_ewald_grids(box, self.kwargs["ewald_h"])
         self.assertNotEqual(grids[0], grids[1])
         energy = ewald_reciprocal_energy(all_coord, all_charge, box, grids, 1.0)

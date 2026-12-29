@@ -71,6 +71,11 @@ parser.add_argument(
     help="Optional mass for LAMMPS atom type 3 (and any higher types). "
     "Used by the NULL-type fixture; ignored when only 2 types exist.",
 )
+parser.add_argument("--newton-off", action="store_true")
+parser.add_argument("--skin", type=float, default=2.0)
+parser.add_argument(
+    "--set-spin", help="Arguments to set a spin while reusing the neighbor list."
+)
 parser.add_argument(
     "--no-atom-map",
     action="store_true",
@@ -87,9 +92,11 @@ commands.processors(args.processors)
 commands.units("metal")
 commands.boundary("p p p")
 commands.atom_style("spin")
+if args.newton_off:
+    commands.newton("off")
 if not args.no_atom_map:
     commands.atom_modify("map yes")
-commands.neighbor("2.0 bin")
+commands.neighbor(f"{args.skin} bin")
 commands.neigh_modify("every 10 delay 0 check no")
 commands.read_data(args.DATAFILE)
 commands.mass("1 58")
@@ -100,9 +107,10 @@ if args.mass3 is not None:
     # is physically irrelevant.
     commands.mass(f"3 {args.mass3}")
 commands.timestep(0.0005)
-commands.fix("1 all nve")
+if not args.set_spin:
+    commands.fix("1 all nve")
 
-# A uniform atomic parameter also exercises padding on an empty domain.
+# A uniform parameter also covers domains with zero owned atomic rows.
 commands.pair_style(f"deepspin {args.PB_FILE} aparam 1.0")
 commands.pair_coeff(args.pair_coeff)
 commands.compute("virial all centroid/stress/atom NULL pair")
@@ -110,7 +118,11 @@ commands.compute("virial all centroid/stress/atom NULL pair")
 commands.compute("fmprop all property/atom fmx fmy fmz")
 commands.run(0)
 
-if args.nsteps > 0:
+if args.set_spin:
+    commands.set(args.set_spin)
+    commands.run("1 pre no post no")
+    assert lmp.extract_setting("neigh_ago") == 1
+elif args.nsteps > 0:
     commands.run(args.nsteps)
 
 # All per-atom data goes through the LAMMPS global gather API.

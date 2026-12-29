@@ -88,6 +88,9 @@ from deepmd.dpmodel.loss import (
 from deepmd.dpmodel.loss.factory import (
     build_losses,
 )
+from deepmd.dpmodel.model.base_model import (
+    graph_model,
+)
 from deepmd.dpmodel.model.expert_merge import (
     branch_local_parameters,
     element_banks,
@@ -507,10 +510,7 @@ class Trainer(AbstractTrainer):
             else self.valid_numb_batch_by_task[DEFAULT_TASK_KEY]
         )
 
-        # The layout settles before the schedule below, because under
-        # ``mix:N`` it is what decides how many frames a batch holds, and the
-        # schedule counts those batches to turn epochs into steps.
-        self._configure_batch_layout(training_data, validation_data)
+        self._configure_batch_layout()
 
         # Statistics ----------------------------------------------------------
         synchronize_model_state = not resuming
@@ -1013,58 +1013,27 @@ class Trainer(AbstractTrainer):
             )
 
     # ------------------------------------------------------------------
-    # torch.compile helpers
+    # Batch layout, neighbor search and compilation
     # ------------------------------------------------------------------
 
-    def _configure_batch_layout(self, *data_maps: Any) -> None:
-        """Ask each LMDB data system for the layout its own model can consume.
+    def _configure_batch_layout(self) -> None:
+        """Bind each task's packing after weight restoration and before sampling.
 
-        Under ``mix:N``, a model whose descriptor reads a flat node axis takes
-        the frames of a batch concatenated, which spares it the padding that
-        frames of unequal atom count would otherwise need. Every other model
-        reads an ``(nf, nloc, ...)`` axis and needs them padded to a common
-        width. Non-mixing batch rules retain their established rectangular
-        layout. Only the trainer sees both sides, and it settles the question
-        here, once, before any batch is drawn.
-
-        A graph lower is necessary but not sufficient: the model must expose an
-        entry that takes the flat axis, and the configured loss must accept that
-        representation. Generalized forces and full Hessians require a
-        rectangular label axis. Projected Hessians have one row per atom.
-        Traditional virtual-atom spin models expose no flat-axis
-        entry and therefore remain rectangular; native-spin models follow the
-        same graph capability contract once their loss accepts flat magnetic
-        outputs. Requiring both capabilities keeps the complete objective on a
-        layout it can evaluate.
-
-        Each task has its own data system and its own model, so the answer is
-        each task's own: a multi-task run pairing a graph model with a dense
-        one gives the first concatenated batches and the second padded ones.
-
-        This must run before the run length is resolved. Under ``mix:N`` the
-        layout decides where the sampler cuts a batch -- padding is what makes
-        a batch's cost depend on its widest frame -- so a schedule that
-        counted batches first would count a packing training never uses, and
-        would serve its first epoch in that packing.
-
-        Parameters
-        ----------
-        *data_maps : Any
-            The training and validation data systems, either bare or as the
-            per-task mappings a multi-task run builds.
+        Under ``mix:N``, padding changes the atom budget and therefore the
+        number of steps per epoch. The model's data contract and the loss
+        determine packing independently of the graph execution engine.
+        Generalized forces and full Hessians need rectangular labels. Each
+        reader retains its own batching rule for non-mixing datasets.
         """
-        for task_key in self.model_keys:
-            model = self.models[task_key]
-            loss = self.losses[task_key]
+        for key, model in self.models.items():
             ragged = (
                 model_uses_graph_lower(model)
-                and hasattr(model, "forward_ragged")
-                and loss.supports_ragged_batches
+                and self.losses[key].supports_ragged_batches
             )
-            for data_map in data_maps:
-                data = (
-                    data_map.get(task_key) if isinstance(data_map, dict) else data_map
-                )
+            for data in (
+                self.training_data_by_task[key],
+                self.validation_data_by_task[key],
+            ):
                 if hasattr(data, "use_ragged_batches"):
                     data.use_ragged_batches(ragged)
 
@@ -1073,7 +1042,9 @@ class Trainer(AbstractTrainer):
         # A checkpoint may disable a model's graph lower, so this capability
         # is resolved after loading the weights and before compiling any task.
         self._graph_tasks = {
-            key for key, model in self.models.items() if model_uses_graph_lower(model)
+            key: graph_model(model)
+            for key, model in self.models.items()
+            if model_uses_graph_lower(model)
         }
         for key, loss in self.losses.items():
             if getattr(loss, "hvp", None) is not None and key not in self._graph_tasks:
@@ -1093,8 +1064,8 @@ class Trainer(AbstractTrainer):
         )
 
         resolved = resolve_neighbor_graph_method(requested, env.DEVICE)
-        for key in self._graph_tasks:
-            self.models[key].neighbor_graph_method = resolved
+        for model in self._graph_tasks.values():
+            model.neighbor_graph_method = resolved
 
     def _training_scope(self, task_key: str) -> CompileScope:
         """Resolve the region that requires compilation for the task's objective."""
@@ -2008,13 +1979,16 @@ class Trainer(AbstractTrainer):
             isinstance(data, LmdbDataSystem)
             and not self.pair_filter_enabled_by_task[DEFAULT_TASK_KEY]
         ):
-            model = self.model if DEFAULT_TASK_KEY in self._graph_tasks else None
-            # DDP may broadcast the exclusion table in the next forward.
-            # Build that graph on the consumer stream after the transfer.
+            model = self._graph_tasks.get(DEFAULT_TASK_KEY)
+            # A DDP forward can broadcast buffers read by neighbor search.
+            # Keep those reads on the consumer stream.
             if (
                 self.is_distributed
                 and model is not None
-                and model.atomic_model.pair_excl is not None
+                and (
+                    model.atomic_model.pair_excl is not None
+                    or hasattr(model, "virtual_scale_mask")
+                )
             ):
                 model = None
             self._prefetch = BatchPrefetch(data, model)
@@ -2259,13 +2233,13 @@ def model_change_out_bias(
     The model with updated bias.
     """
     from deepmd.dpmodel.model.dp_model import (
-        DPModelCommon,
+        DPModelBase,
     )
 
     return change_model_out_bias(
         _model,
         _sample_func,
         bias_adjust_mode=_bias_adjust_mode,
-        recompute_input_stats=isinstance(_model, DPModelCommon),
+        recompute_input_stats=isinstance(_model, DPModelBase),
         preset_out_bias=preset_out_bias,
     )

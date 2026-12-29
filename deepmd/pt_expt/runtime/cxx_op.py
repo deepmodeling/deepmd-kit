@@ -153,21 +153,33 @@ ENABLE_CUSTOMIZED_OP = load_library("deepmd_op_pt")
 _DISPATCH_KEYS: dict[str, str] = {"cpu": "CPU", "cuda": "CUDA"}
 
 
-def has_op(op_name: str, device: str | torch.device = "cpu") -> bool:
-    """Return whether ``deepmd::<op_name>`` has a registered kernel for ``device``."""
-    dispatch_key = _DISPATCH_KEYS.get(torch.device(device).type)
+def has_op(
+    op_name: str,
+    device: str | torch.device = "cpu",
+    *,
+    namespace: str = "deepmd",
+    allow_composite: bool = True,
+) -> bool:
+    """Check for a device kernel or an allowed device-independent decomposition.
+
+    A schema alone can describe an operator built for another device. A
+    composite implementation can serve ordinary calls, while a fused engine
+    requires registration under the target device's own dispatch key.
+    """
+    kind = device.type if isinstance(device, torch.device) else device
+    if kind not in _DISPATCH_KEYS:
+        kind = torch.device(kind).type
+    dispatch_key = _DISPATCH_KEYS.get(kind)
     if dispatch_key is None:
         return False
-    ops = getattr(torch.ops, "deepmd", None)
-    packet = getattr(ops, op_name, None) if ops is not None else None
+    packet = getattr(getattr(torch.ops, namespace), op_name, None)
     if not isinstance(packet, torch._ops.OpOverloadPacket):
         return False
-    qualified = f"deepmd::{op_name}"
-    return bool(
-        torch._C._dispatch_has_kernel_for_dispatch_key(qualified, dispatch_key)
-        or torch._C._dispatch_has_kernel_for_dispatch_key(
-            qualified, "CompositeImplicitAutograd"
-        )
+    qualified = f"{namespace}::{op_name}"
+    if torch._C._dispatch_has_kernel_for_dispatch_key(qualified, dispatch_key):
+        return True
+    return allow_composite and torch._C._dispatch_has_kernel_for_dispatch_key(
+        qualified, "CompositeImplicitAutograd"
     )
 
 

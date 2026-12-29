@@ -32,6 +32,7 @@ from deepmd.dpmodel.compression.tables import (
 )
 from deepmd.dpmodel.compression.tabulate import (
     tabulate_fusion,
+    tabulate_points,
 )
 from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
@@ -161,6 +162,8 @@ class DescrptSeA(NativeOP, BaseDescriptor):
     """
 
     _update_sel_cls = UpdateSel
+    _tabulate_points = staticmethod(tabulate_points)
+    _fold_sorted_tail = False
 
     def __init__(
         self,
@@ -276,7 +279,7 @@ class DescrptSeA(NativeOP, BaseDescriptor):
         return self.rcut_smth
 
     def get_sel(self) -> list[int]:
-        """Returns cutoff radius."""
+        """Return the neighbor capacity of each species."""
         return self.sel
 
     def mixed_types(self) -> bool:
@@ -542,7 +545,6 @@ class DescrptSeA(NativeOP, BaseDescriptor):
             self.dstd[...],
         )
         nf, nloc, nnei, _ = rr.shape
-        ng = self.neuron[-1]
         # Each row represents a center, including when the type order differs
         # between frames. Neighbor columns are already grouped by species.
         keep = self.emask.build_type_exclude_mask(nlist, atype_ext)
@@ -553,14 +555,22 @@ class DescrptSeA(NativeOP, BaseDescriptor):
         else:
             centers = xp.reshape(atype_ext[:, :nloc], (nf * nloc,))
             gr = self._project_by_center(rr, centers)
-        gr = xp.reshape(xp.astype(gr, input_dtype), (nf, nloc, ng, 4))
+        descriptor, rot_mat = self._contract(xp.astype(gr, input_dtype), (nf, nloc))
+        return descriptor, rot_mat, None, None, ww
+
+    def _contract(self, gr: Array, node_shape: tuple[int, ...]) -> tuple[Array, Array]:
+        """Form invariants and rotation matrices from the sum of GᵀR."""
+        xp = array_api_compat.array_namespace(gr)
+        # Normalize the reshaped view in place. For an empty node axis
+        # this keeps the fitting parameters unused by the force derivative.
+        gr = xp.reshape(gr, (*node_shape, self.neuron[-1], 4))
         gr /= self.nnei
         # Contract the four environment components to form the invariant
         # descriptor, retaining the spatial components for the rotation matrix.
-        gr1 = gr[:, :, : self.axis_neuron, :]
-        grrg = xp.sum(gr[:, :, :, None, :] * gr1[:, :, None, :, :], axis=4)
-        grrg = xp.reshape(grrg, (nf, nloc, ng * self.axis_neuron))
-        return grrg, gr[..., 1:], None, None, ww
+        gr1 = gr[..., : self.axis_neuron, :]
+        grrg = xp.sum(gr[..., :, None, :] * gr1[..., None, :, :], axis=-1)
+        grrg = xp.reshape(grrg, (*node_shape, self.get_dim_out()))
+        return grrg, gr[..., 1:]
 
     def _project_by_center(self, rr: Array, centers: Array) -> Array:
         """Select the embedding for each center without reading device counts."""
@@ -610,12 +620,6 @@ class DescrptSeA(NativeOP, BaseDescriptor):
 
     def serialize(self) -> dict:
         """Serialize the descriptor to dict."""
-        if not self.type_one_side and self.exclude_types:
-            for embedding_idx in itertools.product(range(self.ntypes), repeat=2):
-                # not actually used; to match serilization data from TF to pass the test
-                if embedding_idx in self.emask:
-                    self.embeddings[embedding_idx].clear()
-
         # Serialization version history:
         #   v2: original format
         #   v3: added optional "compress" key for model compression state

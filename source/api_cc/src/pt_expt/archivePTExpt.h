@@ -107,7 +107,64 @@ inline std::string read_lower_kind(const JsonValue& metadata) {
         (kind == metadata.end() ? std::string("no value") : kind->dump()) +
         ".");
   }
+  if (metadata.contains("bounded_neighbors") &&
+      read_flag(metadata, "bounded_neighbors") != (*kind == "nlist")) {
+    throw deepmd_exception(
+        "The neighborhood selection conflicts with lower_input_kind.");
+  }
   return kind->get<std::string>();
+}
+
+inline bool read_fp32(const JsonValue& metadata, const char* key) {
+  const auto dtype = metadata.find(key);
+  if (dtype == metadata.end() || (*dtype != "float32" && *dtype != "float64")) {
+    throw deepmd_exception(
+        std::string("Expected 'float32' or 'float64' for '") + key +
+        "' in .pt2 metadata.");
+  }
+  return *dtype == "float32";
+}
+
+inline double read_cutoff(const JsonValue& metadata) {
+  const auto cutoff = metadata.find("rcut");
+  if (cutoff == metadata.end() || !cutoff->is_number() || *cutoff < 0) {
+    throw deepmd_exception("Expected a nonnegative 'rcut' in .pt2 metadata.");
+  }
+  return cutoff->get<double>();
+}
+
+enum class SpinScheme { None, Native, Virtual };
+
+// The input layout does not determine whether a moment displaces a site.
+inline SpinScheme read_spin_scheme(const JsonValue& metadata, int ntypes) {
+  const auto scheme = metadata.find("spin_scheme");
+  const auto scale = metadata.find("virtual_scale");
+  if (!metadata.contains("is_spin") || !read_flag(metadata, "is_spin")) {
+    if (scheme != metadata.end() || scale != metadata.end()) {
+      throw deepmd_exception(
+          "Only spin models can declare spin_scheme or virtual_scale.");
+    }
+    return SpinScheme::None;
+  }
+  if (scheme != metadata.end() && *scheme != "native" &&
+      *scheme != "deepspin") {
+    throw deepmd_exception(
+        "A spin model must declare spin_scheme 'native' or 'deepspin'.");
+  }
+  if (scheme != metadata.end() && *scheme == "native") {
+    if (scale != metadata.end()) {
+      throw deepmd_exception("Native spin has no virtual_scale.");
+    }
+    return SpinScheme::Native;
+  }
+  if (scale == metadata.end() || !scale->is_array() ||
+      scale->size() != static_cast<std::size_t>(ntypes) ||
+      !std::all_of(scale->begin(), scale->end(),
+                   [](const JsonValue& value) { return value.is_number(); })) {
+    throw deepmd_exception(
+        "DeepSpin requires one numeric virtual_scale per real atom type.");
+  }
+  return SpinScheme::Virtual;
 }
 
 // The primary program declares its positional inputs independently of the
@@ -115,6 +172,9 @@ inline std::string read_lower_kind(const JsonValue& metadata) {
 struct ProgramMetadata {
   explicit ProgramMetadata(const JsonValue& metadata)
       : kind(read_lower_kind(metadata)),
+        ntypes(read_width(metadata, "ntypes")),
+        rcut(read_cutoff(metadata)),
+        spin_scheme(read_spin_scheme(metadata, ntypes)),
         has_message_passing(read_flag(metadata, "has_message_passing")),
         has_comm_artifact(read_flag(metadata, "has_comm_artifact")),
         do_atomic_virial(read_flag(metadata, "do_atomic_virial")),
@@ -131,12 +191,7 @@ struct ProgramMetadata {
     if (main_halo && has_comm_artifact) {
       throw deepmd_exception("Conflicting primary and separate halo programs.");
     }
-    const auto& dtype = metadata.at("graph_edge_dtype");
-    if (dtype != "float32" && dtype != "float64") {
-      throw deepmd_exception(
-          "metadata graph_edge_dtype must be 'float32' or 'float64'.");
-    }
-    edge_fp32 = dtype == "float32";
+    edge_fp32 = read_fp32(metadata, "graph_edge_dtype");
     if (kind == "graph") {
       source_csr = read_flag(metadata, "graph_source_csr");
       return;
@@ -160,6 +215,9 @@ struct ProgramMetadata {
   }
 
   std::string kind;
+  int ntypes;
+  double rcut;
+  SpinScheme spin_scheme;
   bool has_message_passing;
   bool has_comm_artifact;
   bool do_atomic_virial;

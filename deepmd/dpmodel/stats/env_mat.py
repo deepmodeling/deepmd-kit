@@ -16,9 +16,10 @@ from deepmd.common import (
 )
 from deepmd.dpmodel.array_api import (
     Array,
+    xp_take_rows,
 )
-from deepmd.dpmodel.common import (
-    get_xp_precision,
+from deepmd.dpmodel.math.safe_gradient import (
+    safe_for_vector_norm,
 )
 from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
@@ -27,8 +28,13 @@ from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
 from deepmd.dpmodel.neighbor.graph import (
-    edge_env_mat,
-    graph_from_dense_quartet,
+    build_bounded_graph,
+)
+from deepmd.dpmodel.neighbor.graph.env import (
+    raw_edge_env_mat,
+)
+from deepmd.dpmodel.neighbor.graph.selection import (
+    type_slots,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
@@ -117,69 +123,71 @@ def merge_env_stat(
     if base_obj.set_stddev_constant and base_obj.set_davg_zero:
         return
 
-    # Weighted merge of StatItem objects
-    base_stats = base_obj.stats
-    link_stats = link_obj.stats
-    merged_stats = {}
-    for kk in base_stats:
-        merged_stats[kk] = base_stats[kk] + link_stats[kk] * model_prob
+    merged = EnvMatStatSe(base_obj)
+    merged.stats = {
+        key: item + link_obj.stats[key] * model_prob
+        for key, item in base_obj.stats.items()
+    }
+    mean, stddev = merged()
+    base_obj.stats = merged.stats
 
-    # Compute mean/stddev from merged stats
-    base_env = EnvMatStatSe(base_obj)
-    base_env.stats = merged_stats
-    mean, stddev = base_env()
-
-    # Update base_obj stats for chaining
-    base_obj.stats = merged_stats
-
-    current_mean, current_stddev = base_obj.get_stat_mean_and_stddev()
-    xp = array_api_compat.array_namespace(current_stddev)
-    device = array_api_compat.device(current_stddev)
-    merged_mean = current_mean
+    # Parameter sharing observes the same independent constraints on the
+    # offset and scale as the descriptor's own input statistics.
+    offset, scale = base_obj.get_stat_mean_and_stddev()
+    xp = array_api_compat.array_namespace(scale)
+    device = array_api_compat.device(scale)
     if not base_obj.set_davg_zero:
-        merged_mean = xp.asarray(mean, dtype=current_mean.dtype, device=device)
-    merged_stddev = xp.asarray(
-        stddev,
-        dtype=current_stddev.dtype,
-        device=device,
-    )
-    base_obj.set_stat_mean_and_stddev(merged_mean, merged_stddev)
+        offset = xp.asarray(mean, dtype=offset.dtype, device=device)
+    if not base_obj.set_stddev_constant:
+        scale = xp.asarray(stddev, dtype=scale.dtype, device=device)
+    base_obj.set_stat_mean_and_stddev(offset, scale)
 
 
 class EnvMatStat(BaseEnvMatStat):
     r"""Environment statistics estimating :math:`\mu=\langle R\rangle` and scale."""
 
-    def compute_stat(self, env_mat: dict[str, Array]) -> dict[str, StatItem]:
-        """Compute the statistics of the environment matrix for a single system.
+    def compute_stat(
+        self, env_mat: dict[str, Array], *, nslots: int | None = None
+    ) -> dict[str, StatItem]:
+        """Compute component moments, including implicit zero rows in the count.
 
         Parameters
         ----------
-        env_mat : Array
-            The environment matrix.
-
-        Returns
-        -------
-        dict[str, StatItem]
-            The statistics of the environment matrix.
+        env_mat
+            Radial and angular samples with shape (n_edges, n_components).
+        nslots
+            Total number of slots for these centers, including vacant and
+            excluded slots. By default every slot has an explicit row.
         """
         stats = {}
-        for kk, vv in env_mat.items():
-            xp = array_api_compat.array_namespace(vv)
-            stats[kk] = StatItem(
-                number=array_api_compat.size(vv),
-                sum=float(xp.sum(vv)),
-                squared_sum=float(xp.sum(xp.square(vv))),
+        for key, values in env_mat.items():
+            xp = array_api_compat.array_namespace(values)
+            count = (
+                array_api_compat.size(values)
+                if nslots is None
+                else nslots * values.shape[1]
+            )
+            stats[key] = StatItem(
+                number=count,
+                sum=float(xp.sum(values)),
+                squared_sum=float(xp.sum(xp.square(values))),
             )
         return stats
 
 
 class EnvMatStatSe(EnvMatStat):
-    """Environmental matrix statistics for the se_a/se_r environmental matrix.
+    """Sample radial and angular statistics on a descriptor's bounded neighborhood.
+
+    Each block samples its own cutoff and neighbor quota, including blocks
+    whose forward pass uses all neighbors within the cutoff.
 
     Parameters
     ----------
-    descriptor : Descriptor or DescriptorBlock
-        The descriptor of the model.
+    descriptor
+        Descriptor or block that defines the sampling neighborhood.
+    use_graph
+        Use compact graph edges for a four-component environment. Both
+        representations count all slots of every real center.
     """
 
     def __init__(
@@ -189,219 +197,120 @@ class EnvMatStatSe(EnvMatStat):
     ) -> None:
         super().__init__()
         self.descriptor = descriptor
-        self.last_dim = (
-            self.descriptor.ndescrpt // self.descriptor.nnei
-        )  # se_r=1, se_a=4
-        # ``use_graph`` computes the env matrix through the NeighborGraph path
-        # (``from_dense_quartet`` -> ``edge_env_mat``) instead of the dense
-        # ``EnvMat``, so the input stat runs the SAME machinery the dpa1 graph
-        # forward uses. It is BIT-IDENTICAL to the dense path (same neighbor
-        # set + padding, ``edge_env_mat`` mirrors ``EnvMat.call``, row-major
-        # ``(frame, center, slot)`` edges reshape 1:1 to ``(nf, nloc, nsel)``);
-        # only se_a-type (``last_dim == 4``) descriptors may opt in.
+        self.last_dim = descriptor.ndescrpt // descriptor.nnei
+        if use_graph and self.last_dim != 4:
+            raise ValueError(
+                "Graph statistics require a four-component environment matrix."
+            )
         self.use_graph = use_graph
 
-    def _graph_env_mat(
+    def _dense_env_mat(
         self,
-        extended_coord: Array,
-        extended_atype: Array,
-        mapping: Array,
-        nlist: Array,
-    ) -> Array:
-        """Env matrix via the NeighborGraph, shaped ``(nf, nloc, nsel, last_dim)``.
-
-        Bit-identical to the dense ``EnvMat.call`` with zero mean / unit std:
-        ``from_dense_quartet(compact=False)`` reuses the same neighbor set and
-        padding (row-major ``(frame, center, slot)`` edges), ``edge_env_mat``
-        mirrors ``EnvMat.call``, and padding / model-excluded edges (already
-        ``-1`` in the pre-excluded ``nlist``) carry ``edge_mask=False`` and are
-        zeroed -- so the ``(E, 4)`` output reshapes 1:1 back to the dense
-        ``(nf, nloc, nsel, 4)`` env-matrix tensor.
-
-        Parameters
-        ----------
-        extended_coord
-            extended coordinates, shape: nf x (nall x 3).
-        extended_atype
-            extended atom types, shape: nf x nall.
-        mapping
-            extended-to-local index mapping, shape: nf x nall.
-        nlist
-            pre-excluded neighbor list, shape: nf x nloc x nsel.
-
-        Returns
-        -------
-        env_mat
-            the environment matrix, shape: nf x nloc x nsel x last_dim.
-        """
-        xp = array_api_compat.array_namespace(extended_coord, nlist)
-        dev = array_api_compat.device(extended_coord)
-        nframes, nloc, nsel = nlist.shape
-        ntypes = self.descriptor.get_ntypes()
-        graph, atype_local = graph_from_dense_quartet(
-            extended_coord, extended_atype, nlist, mapping
+        coord: Array,
+        atype: Array,
+        box: Array | None,
+        pair_excl: PairExcludeMask,
+    ) -> tuple[Array, Array]:
+        """Return one type and a full set of padded rows per center."""
+        xp = array_api_compat.array_namespace(coord)
+        coord_ext, atype_ext, _, nlist = extend_input_and_build_neighbor_list(
+            coord,
+            atype,
+            self.descriptor.get_rcut(),
+            self.descriptor.get_sel(),
+            mixed_types=self.descriptor.mixed_types(),
+            box=box,
+            pair_excl=pair_excl,
         )
-        # local center type per edge (dst is the local center index)
-        center_type = xp.take(atype_local, graph.edge_index[1, :], axis=0)
-        zero2 = xp.zeros((ntypes, 4), dtype=graph.edge_vec.dtype, device=dev)
-        one2 = xp.ones((ntypes, 4), dtype=graph.edge_vec.dtype, device=dev)
-        em = edge_env_mat(
-            graph.edge_vec,
-            center_type,
-            zero2,
-            one2,
+        env, _, _ = EnvMat(
             self.descriptor.get_rcut(),
             self.descriptor.get_rcut_smth(),
             protection=self.descriptor.get_env_protection(),
-            edge_mask=graph.edge_mask,
-            return_sw=False,
-        )  # (E, 4)
-        # zero padding / model-excluded edges (edge_mask=False) so they count
-        # as 0 -- exactly like empty slots in the dense path.
-        em = em * xp.astype(graph.edge_mask[:, None], em.dtype)
-        # row-major (frame, center, slot) -> dense (nf, nloc, nsel, last_dim)
-        return xp.reshape(em, (nframes, nloc, nsel, self.last_dim))
+        ).call(coord_ext, atype_ext, nlist, radial_only=self.last_dim == 1)
+        return xp.reshape(atype, (-1,)), xp.reshape(
+            env, (-1, self.descriptor.get_nsel(), self.last_dim)
+        )
+
+    def _graph_env_mat(
+        self,
+        coord: Array,
+        atype: Array,
+        box: Array | None,
+        pair_excl: PairExcludeMask,
+    ) -> tuple[Array, Array]:
+        """Return one center type and one environment row per occupied slot."""
+        xp = array_api_compat.array_namespace(coord)
+        # Sample using all-pairs distances. Rounding cell coordinates can
+        # otherwise change the candidate set as the system size grows.
+        graph = build_bounded_graph(
+            coord,
+            atype,
+            box,
+            self.descriptor.get_rcut(),
+            self.descriptor.get_nsel(),
+            edge_dtype=coord.dtype,
+            method="dense",
+            pair_excl=pair_excl,
+        )
+        types = xp.reshape(atype, (-1,))
+        if self.descriptor.mixed_types():
+            edges = xp.nonzero(graph.edge_mask)[0]
+        else:
+            # The mixed limit applies before the per-species quotas. Stable
+            # grouping retains species order and distance order within a block.
+            groups = type_slots(graph, types, self.descriptor.get_sel())
+            edges = xp.concat([group.edges for group in groups], axis=0)
+            centers = xp_take_rows(graph.edge_index[1, :], edges)
+            edges = xp_take_rows(edges, xp.argsort(centers, stable=True))
+
+        dst = xp_take_rows(graph.edge_index[1, :], edges)
+        vec = xp_take_rows(graph.edge_vec, edges)
+        env, _ = raw_edge_env_mat(
+            vec,
+            safe_for_vector_norm(vec, axis=-1, keepdims=True),
+            self.descriptor.get_rcut(),
+            self.descriptor.get_rcut_smth(),
+            self.descriptor.get_env_protection(),
+        )
+        return xp_take_rows(types, dst), env
 
     def iter(
-        self, data: list[dict[str, np.ndarray | list[tuple[int, int]]]]
+        self, data: list[dict[str, Array | list[tuple[int, int]]]]
     ) -> Iterator[dict[str, StatItem]]:
-        """Get the iterator of the environment matrix.
-
-        Parameters
-        ----------
-        data : list[dict[str, Union[np.ndarray, list[tuple[int, int]]]]]
-            The data.
-
-        Yields
-        ------
-        dict[str, StatItem]
-            The statistics of the environment matrix.
-        """
-        if self.last_dim == 4:
-            radial_only = False
-        elif self.last_dim == 1:
-            radial_only = True
-        else:
+        """Yield moments for each center type in each sampled system."""
+        if self.last_dim not in (1, 4):
             raise ValueError(
-                "last_dim should be 1 for raial-only or 4 for full descriptor."
+                f"Expected 1 radial or 4 full components, got {self.last_dim}."
             )
-        if len(data) == 0:
-            # workaround to fix IndexError: list index out of range
-            yield from ()
-            return
-        xp = array_api_compat.array_namespace(data[0]["coord"])
-        zero_mean = xp.zeros(
-            (
-                self.descriptor.get_ntypes(),
-                self.descriptor.get_nsel(),
-                self.last_dim,
-            ),
-            dtype=get_xp_precision(xp, "global"),
-            device=array_api_compat.device(data[0]["coord"]),
-        )
-        one_stddev = xp.ones(
-            (
-                self.descriptor.get_ntypes(),
-                self.descriptor.get_nsel(),
-                self.last_dim,
-            ),
-            dtype=get_xp_precision(xp, "global"),
-            device=array_api_compat.device(data[0]["coord"]),
-        )
+        sample = self._graph_env_mat if self.use_graph else self._dense_env_mat
+        nsel = self.descriptor.get_nsel()
+        ntypes = self.descriptor.get_ntypes()
         for system in data:
-            coord = system["coord"]
             atype = system["atype"]
-            box = system.get("box")
-            nframes, nloc = atype.shape[:2]
-            pair_excl = None
-            if "pair_exclude_types" in system:
+            xp = array_api_compat.array_namespace(atype)
+            # Both exclusions zero the raw samples after distance selection.
+            # For a given center they exclude an entire neighbor species, so
+            # the per-species quotas cannot refill the excluded slots.
+            pair_excl = self.descriptor.emask
+            excluded = system.get("pair_exclude_types", ())
+            if len(excluded):
                 pair_excl = PairExcludeMask(
-                    self.descriptor.get_ntypes(), system["pair_exclude_types"]
+                    ntypes, [*pair_excl.get_exclude_types(), *excluded]
                 )
-            (
-                extended_coord,
-                extended_atype,
-                mapping,
-                nlist,
-            ) = extend_input_and_build_neighbor_list(
-                coord,
-                atype,
-                self.descriptor.get_rcut(),
-                self.descriptor.get_sel(),
-                mixed_types=self.descriptor.mixed_types(),
-                box=box,
-                # Model-level pair exclusion is a nlist-BUILD transform
-                # (decision #18/A4): fold it in here so the input stat matches
-                # the model forward, which feeds the descriptor a pre-excluded
-                # nlist. Excluded pairs then behave exactly like empty slots
-                # (env_mat 0, still counted) -- identical to descriptor-level
-                # exclude_types, replacing the previous accumulation-deselect.
-                pair_excl=pair_excl,
-            )
-            if self.use_graph:
-                # NeighborGraph env matrix (bit-identical to the dense EnvMat
-                # below): the SAME machinery the dpa1 graph forward uses.
-                env_mat = self._graph_env_mat(
-                    extended_coord, extended_atype, mapping, nlist
-                )
-            else:
-                env_mat_caller = EnvMat(
-                    self.descriptor.get_rcut(),
-                    self.descriptor.get_rcut_smth(),
-                    protection=self.descriptor.get_env_protection(),
-                )
-                env_mat, _, _ = env_mat_caller.call(
-                    extended_coord,
-                    extended_atype,
-                    nlist,
-                    zero_mean,
-                    one_stddev,
-                    radial_only,
-                )
-            # apply excluded_types
-            exclude_mask = self.descriptor.emask.build_type_exclude_mask(
-                nlist, extended_atype
-            )
-            env_mat *= xp.astype(exclude_mask[..., None], env_mat.dtype)
-            # reshape to nframes * nloc at the atom level,
-            # so nframes/mixed_type do not matter
-            env_mat = xp.reshape(
-                env_mat,
-                (
-                    nframes * nloc,
-                    self.descriptor.get_nsel(),
-                    self.last_dim,
-                ),
-            )
-            atype = xp.reshape(atype, (nframes * nloc,))
-            # (1, nloc) eq (ntypes, 1), so broadcast is possible
-            # shape: (ntypes, nloc)
-            type_idx = xp.equal(
-                xp.reshape(atype, (1, -1)),
-                xp.reshape(
-                    xp.arange(
-                        self.descriptor.get_ntypes(),
-                        dtype=xp.int32,
-                        device=array_api_compat.device(atype),
-                    ),
-                    (-1, 1),
-                ),
-            )
-            # NOTE: model-level ``pair_exclude_types`` is NOT re-applied here.
-            # It is folded into the neighbor list at BUILD time above
-            # (decision #18/A4), so excluded pairs already have env_mat == 0
-            # and are counted like empty slots -- the same treatment the model
-            # forward gives them.
-            for type_i in range(self.descriptor.get_ntypes()):
-                dd = env_mat[type_idx[type_i, ...]]
-                dd = xp.reshape(
-                    dd, (-1, self.last_dim)
-                )  # typen_atoms * unmasked_nnei, 4
-                env_mats = {}
-                env_mats[f"r_{type_i}"] = dd[:, :1]
+            types, env = sample(system["coord"], atype, system.get("box"), pair_excl)
+            for type_i in range(ntypes):
+                rows = xp_take_rows(env, xp.nonzero(types == type_i)[0])
+                rows = xp.reshape(rows, (-1, self.last_dim))
+                samples = {f"r_{type_i}": rows[:, :1]}
                 if self.last_dim == 4:
-                    env_mats[f"a_{type_i}"] = dd[:, 1:]
-                yield self.compute_stat(env_mats)
+                    samples[f"a_{type_i}"] = rows[:, 1:]
+                # The dense rows include all vacancies. Compact rows omit
+                # them, even for real centers with no neighbors at all.
+                nslots = None
+                if self.use_graph:
+                    ncenters = int(xp.sum(xp.astype(atype == type_i, xp.int64)))
+                    nslots = ncenters * nsel
+                yield self.compute_stat(samples, nslots=nslots)
 
     def get_stat_keys(self) -> list[str]:
         """Get the dataset names required for a complete statistics cache."""

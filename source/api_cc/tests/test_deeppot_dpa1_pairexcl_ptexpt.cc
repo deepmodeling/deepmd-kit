@@ -25,6 +25,7 @@
 #include "DeepPot.h"
 #include "DeepPotPTExpt.h"
 #include "expected_ref.h"
+#include "neighbor_list.h"
 #include "test_utils.h"
 
 namespace {
@@ -164,6 +165,41 @@ TYPED_TEST(TestInferDpa1PairExclPtExpt, graph_equals_nlist_route) {
   }
   for (int ii = 0; ii < 9; ++ii) {
     EXPECT_LT(fabs(v_g[ii] - v_n[ii]), EPSILON);
+  }
+}
+
+TYPED_TEST(TestInferDpa1PairExclPtExpt, selection_on_cached_candidates) {
+  // Only atom 0 is local. The closest candidate is an excluded H, followed
+  // by 29 O atoms and two tied O images competing for the 30th slot.
+  std::vector<TypeParam> coord{0, 0, 0, 0.5, 0, 0};
+  std::vector<int> types(33, 0);
+  types[1] = 1;
+  deepmd::NeighborListData rows;
+  rows.ilist = {0};
+  rows.jlist = {{1}};
+  for (int i = 2; i <= 30; ++i) {
+    coord.insert(coord.end(), {1 + TypeParam(i) / 20, 0, 0});
+    rows.jlist[0].push_back(i);
+  }
+  coord.insert(coord.end(), {0, -3, 0, 0, 3, 0});
+  rows.jlist[0].insert(rows.jlist[0].end(), {32, 31});
+  deepmd::InputNlist list;
+  rows.make_inlist(list);
+
+  double energy;
+  std::vector<TypeParam> force, virial;
+  for (int ago : {0, 1}) {
+    // A tie follows input row order. Moving image 31 closer reverses the
+    // selection while the external candidate list stays unchanged.
+    if (ago) {
+      coord[31 * 3 + 1] = -2.75;
+    }
+    this->dp_nlist.compute(energy, force, virial, coord, types, {}, 32, list,
+                           ago);
+    ASSERT_EQ(force.size(), coord.size());
+    EXPECT_EQ(force[3], 0);
+    EXPECT_EQ(force[(31 + ago) * 3 + 1], 0);
+    EXPECT_GT(std::abs(force[(32 - ago) * 3 + 1]), 0);
   }
 }
 

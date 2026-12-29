@@ -38,7 +38,9 @@ from deepmd.dpmodel.neighbor.neighbor_list import (
 )
 from deepmd.pt_expt.neighbor.edge_list import (
     edge_schema_from_neighbor_matrix,
+    image_offsets,
     neighbor_matrix_edges,
+    real_atom_edge_mask,
 )
 from deepmd.pt_expt.neighbor.region import (
     normalize_coord,
@@ -421,6 +423,11 @@ def nv_search_matrix(
     return coord, cell, neighbor_matrix, num_neighbors, shifts
 
 
+def nv_requires_ranking(capacity: int, sel: list[int]) -> bool:
+    """Rank Toolkit-Ops candidates only if a total or per-type limit can bind."""
+    return capacity > sum(sel) or len(sel) > 1
+
+
 class NvNeighborList(NeighborList):
     """Neighbor-list strategy using the ``nvalchemiops`` kernels.
 
@@ -493,10 +500,7 @@ class NvNeighborList(NeighborList):
                 num_neighbors=num_neighbors,
                 shifts=shifts,
             )
-            # The search starts at sum(sel) and only grows. Even at that
-            # width, the lower interface keeps the first sel[t] entries of
-            # each type, so a per-type limit can still discard a nearer atom.
-            if nlist.shape[-1] > target_neighbors or len(sel) > 1:
+            if nv_requires_ranking(nlist.shape[-1], sel):
                 nlist = _truncate_to_sel_compiled(
                     extended_coord, nlist, target_neighbors, float(rcut)
                 )
@@ -512,6 +516,20 @@ class NvNeighborList(NeighborList):
 def _grow_search_capacity(capacity: int) -> int:
     """Increase Toolkit-Ops capacity by 1.25x, rounded up."""
     return (capacity * 5 + 3) // 4
+
+
+def _rank_distances(
+    source: torch.Tensor, center: torch.Tensor, valid: torch.Tensor
+) -> torch.Tensor:
+    """Compute Toolkit-Ops selection keys with a fixed Cartesian reduction."""
+    delta = (source - center).reshape(*valid.shape, 3)
+    rr = torch.linalg.norm(delta, dim=-1)
+    return torch.where(valid, rr, float("inf"))
+
+
+# The compiled reduction can break ties differently from an eager norm.
+# Both representations therefore compile the same three-component key.
+nv_rank_distances = torch.compile(_rank_distances, dynamic=True)
 
 
 @torch.no_grad()
@@ -536,8 +554,7 @@ def _truncate_to_sel(
     coord0 = extended_coord[:, :nloc, :]
     index = safe_nlist.view(nf, nloc * nnei, 1).expand(-1, -1, 3)
     coord1 = torch.gather(extended_coord, 1, index).view(nf, nloc, nnei, 3)
-    rr = torch.linalg.norm(coord1 - coord0[:, :, None, :], dim=-1)
-    rr = torch.where(real_neighbor, rr, float("inf"))
+    rr = _rank_distances(coord1, coord0[:, :, None, :], real_neighbor)
     rr, order = torch.sort(rr, dim=-1)
     sorted_nlist = torch.gather(safe_nlist, 2, order)
     sorted_nlist = torch.where(rr > rcut, -1, sorted_nlist)
@@ -611,8 +628,7 @@ def _matrix_to_extended_inputs(
     # the direct branch below: it then writes -1 into its own matrix slot,
     # which is what that slot already holds, and is excluded from the ghost
     # materialization of Step 3.
-    atype_flat = atype.reshape(-1)
-    real_pair = (atype_flat[dst] >= 0) & (atype_flat[src] >= 0)
+    real_pair = real_atom_edge_mask(atype.reshape(-1), src, dst)
     src_local = torch.where(real_pair, src_local, -1)
     zero_shift = zero_shift | ~real_pair
 
@@ -646,7 +662,7 @@ def _matrix_to_extended_inputs(
     unique_keys, inverse = torch.unique(ghost_keys, dim=0, return_inverse=True)
     ghost_frame = unique_keys[:, 0].to(dtype=torch.long)
     ghost_src = unique_keys[:, 1].to(dtype=torch.long)
-    ghost_shift = unique_keys[:, 2:].to(dtype=dtype)
+    ghost_shift = unique_keys[:, 2:]
 
     # Assign per-frame compact ghost indices.  `ghost_rank` is the offset within
     # a frame's ghost block, so the final extended index is `nloc + ghost_rank`.
@@ -674,9 +690,7 @@ def _matrix_to_extended_inputs(
 
     # Convert integer cell shifts to Cartesian ghost coordinates and record the
     # extended-to-local mapping used later to scatter forces/virials back.
-    shift_cart = torch.bmm(
-        ghost_shift.unsqueeze(1), cell.index_select(0, ghost_frame)
-    ).squeeze(1)
+    shift_cart = image_offsets(ghost_shift, cell, ghost_frame)
     extended_coord[ghost_frame, ghost_index] = (
         coord[ghost_frame, ghost_src] + shift_cart
     )

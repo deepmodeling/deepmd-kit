@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import glob
+import json
 import os
 import tempfile
 import unittest
+from pathlib import (
+    Path,
+)
 from typing import (
     Any,
 )
 
 import numpy as np
+import pytest
 
 from deepmd.env import (
     GLOBAL_NP_FLOAT_PRECISION,
@@ -179,3 +184,99 @@ class TestFrozen(CommonTest, ModelTest, unittest.TestCase):
         elif backend in {self.RefBackend.PT, self.RefBackend.PT_EXPT}:
             return (ret["energy"].ravel(), ret["atom_energy"].ravel())
         raise ValueError(f"Unknown backend: {backend}")
+
+
+@pytest.mark.skipif(not INSTALLED_PT_EXPT, reason="PyTorch Export is not installed")
+@pytest.mark.parametrize(
+    ("bounded", "kind"), [(False, "ener"), (True, "ener"), (True, "property")]
+)
+def test_frozen_neighborhood(tmp_path: Path, bounded: bool, kind: str) -> None:
+    """Portable records and checkpoints preserve the source neighborhood and outputs."""
+    import torch
+
+    from deepmd.dpmodel.model.base_model import (
+        model_output_kind,
+    )
+    from deepmd.dpmodel.model.frozen import FrozenModel as FrozenModelDP
+    from deepmd.dpmodel.serialization import (
+        model_constants,
+        save_dp_model,
+    )
+    from deepmd.pt_expt.model import (
+        get_model,
+    )
+    from deepmd.pt_expt.model.graph_lower import (
+        model_exports_graph_lower,
+        model_uses_bounded_neighbors,
+        model_uses_graph_lower,
+    )
+    from deepmd.pt_expt.model.state import (
+        ModelState,
+    )
+    from deepmd.pt_expt.runtime.env import (
+        DEVICE,
+    )
+
+    from ...pt_expt.infer.test_graph_deepeval import (
+        DPA1_CONFIG,
+    )
+
+    config = {**DPA1_CONFIG, "descriptor": {**DPA1_CONFIG["descriptor"], "sel": 1}}
+    if kind == "property":
+        config["fitting_net"] = {
+            **config["fitting_net"],
+            "type": kind,
+            "property_name": "foo",
+            "task_dim": 2,
+            "intensive": True,
+        }
+    model = get_model(config).eval()
+    model.min_nbor_dist = 0.5
+    model.atomic_model.out_bias.fill_(1.25)
+    portable = tmp_path / "model.dp"
+    save_dp_model(
+        str(portable),
+        {
+            "model": model.serialize(),
+            "model_def_script": config,
+            "lower_input_kind": "nlist" if bounded else "graph",
+            "min_nbor_dist": model.get_min_nbor_dist(),
+        },
+    )
+    if bounded:
+        model.atomic_model.descriptor.disable_graph_lower()
+    checkpoint = tmp_path / "model.pt"
+    torch.save(ModelState(model, config).state_dict(), checkpoint)
+
+    # Each site has two neighbors within the cutoff, exceeding the single slot.
+    coord = torch.tensor(
+        [[[0, 0, 0], [1, 0, 0], [0, 1.5, 0]]], dtype=torch.float64, device=DEVICE
+    )
+    atype = torch.tensor([[0, 1, 1]], device=DEVICE)
+    expected = model(coord, atype, do_atomic_virial=True)
+    numpy_model = FrozenModelDP(str(portable))
+    assert numpy_model.get_min_nbor_dist() == model.get_min_nbor_dist()
+    assert json.loads(numpy_model.get_model_def_script()) == config
+    field = "energy" if kind == "ener" else "foo"
+    numpy_result = numpy_model(coord.detach().cpu().numpy(), atype.cpu().numpy())
+    np.testing.assert_allclose(
+        numpy_result[field], expected[field].detach().cpu().numpy()
+    )
+    for path in (portable, checkpoint):
+        frozen = get_model({"type": "frozen", "model_file": str(path)}).eval()
+        assert frozen.get_min_nbor_dist() == model.get_min_nbor_dist()
+        script = json.loads(frozen.get_model_def_script())
+        assert script["descriptor"] == config["descriptor"]
+        assert not model_uses_graph_lower(frozen)
+        assert not model_exports_graph_lower(frozen)
+        assert model_uses_bounded_neighbors(frozen) == bounded
+        assert frozen.get_var_name() == model.get_var_name()
+        assert model_output_kind(frozen) == kind
+        assert model_constants(frozen) == model_constants(model)
+        assert frozen.model_output_def().keys() == model.model_output_def().keys()
+        assert (
+            frozen.fitting_output_def().keys()
+            == model.atomic_model.fitting_output_def().keys()
+        )
+        actual = frozen(coord, atype, do_atomic_virial=True)
+        torch.testing.assert_close(actual, expected)

@@ -737,8 +737,7 @@ class InnerPotentialAtomicModel(BaseAtomicModel):
         dict
             ``{"energy": (N, 1)}`` per-atom analytical energies.
         """
-        import array_api_compat
-
+        self.check_graph_selection(graph)
         xp = array_api_compat.array_namespace(graph.edge_vec)
         n_node = atype.shape[0]
         energy = self.potential.call(

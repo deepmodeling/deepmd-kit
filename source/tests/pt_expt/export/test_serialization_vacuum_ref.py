@@ -273,7 +273,7 @@ def test_unneeded_reference_does_not_rebuild_descriptor(
 
 
 def test_reference_descriptor_preserves_disabled_graph_route(monkeypatch) -> None:
-    """Virtual-spin backbones disable graph lowering outside serialization."""
+    """CPU reference descriptors retain the selected neighbor-list layout."""
     monkeypatch.setattr(env, "DEVICE", torch.device("cpu"))
     for name in LEVELS:
         monkeypatch.setenv(name, "0")

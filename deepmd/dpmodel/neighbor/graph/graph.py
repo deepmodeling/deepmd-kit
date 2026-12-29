@@ -23,6 +23,10 @@ from typing import (
 
 import array_api_compat
 
+from deepmd.dpmodel.array_api import (
+    xp_nonempty_count,
+)
+
 if TYPE_CHECKING:
     from deepmd.dpmodel.array_api import (
         Array,
@@ -32,13 +36,31 @@ if TYPE_CHECKING:
     )
 
 
+@dataclass(frozen=True)
+class NeighborSelection:
+    """Geometry of a distance-ranked neighborhood with a per-center limit.
+
+    The rank includes positions masked by pair exclusions. Centers retain the
+    images used during selection. A change of precision between selection and
+    descriptor evaluation requires the original displacements for derivatives.
+    """
+
+    limit: int
+    centers: Array
+    displacements: Array | None
+    preserve_holes: bool = False
+    """Retain excluded positions when the input is an already selected row."""
+    sources: Array | None = None
+    """Image positions for children evaluating geometry at different precisions."""
+
+
 @dataclass
 class NeighborGraph:
     """Edge-graph neighbor list. Node axis is flat ``N = sum(n_node)``.
 
-    Geometry enters the model ONLY through ``edge_vec`` (the single autograd
-    leaf). ``edge_index``/``angle_index`` use the SoA ``(2, .)`` layout so the
-    src/dst index vectors are contiguous. Destination/source CSR views address
+    Local models use differentiable edge displacements. Complete molecular
+    frames use the coordinate leaf directly. The ``(2, .)`` layout of edge and
+    angle indices keeps each index vector contiguous. The CSR views address
     the current payload through permutations. Builders may preserve incoming
     order or apply a stable destination-major canonicalization. Consumers must
     apply ``edge_mask`` even inside a CSR row.
@@ -49,7 +71,7 @@ class NeighborGraph:
     edge_index: Array
     """(2, E) int  [src, dst]; src = neighbor, dst = center; both in [0, N)."""
     edge_vec: Array
-    """(E, 3) float  r_src - r_dst (neighbor - center); the only geometry / autograd leaf."""
+    """(E, 3) float  r_src - r_dst (neighbor - center); the local displacement leaf."""
     edge_mask: Array
     """(E,) bool  real (1) vs padding (0). Always stored (no n_edge to derive from)."""
     n_local: Array | None = None
@@ -68,8 +90,17 @@ class NeighborGraph:
     """(E,) source-grouped edge permutation; same dtype as edge_index."""
     source_row_ptr: Array | None = field(default=None, kw_only=True)
     """(N + 1,) int64 CSR offsets into ``source_order``."""
+    selection: NeighborSelection | None = field(default=None, kw_only=True)
+    """Selection before pair exclusions, or None for a full neighborhood."""
+    token_positions: Array | None = field(default=None, kw_only=True)
+    """Token positions including special sites for a molecular sequence."""
+    coord: Array | None = field(default=None, kw_only=True)
+    """Complete nonperiodic molecules evaluated directly on the flat coordinate axis."""
     destination_sorted: bool = field(default=False, kw_only=True)
-    """Whether the payload is destination-major and destination_order is identity."""
+    """Whether destinations are grouped and any attached CSR has identity order.
+
+    Ranked rows may contain masked interior slots when there is no CSR.
+    """
 
     @property
     def global_count(self) -> Array:
@@ -80,6 +111,47 @@ class NeighborGraph:
             if owned is not None:
                 count = xp.where(owned > 0, owned, count)
         return count
+
+    def mask_edges(self, keep: Array) -> NeighborGraph:
+        """Filter edges and their incident angles without changing the layout.
+
+        CSR row pointers depend on the valid set. Ranked rows retain the
+        positions of masked edges, whereas a full neighborhood can lose
+        its contiguous active prefix.
+        """
+        xp = array_api_compat.array_namespace(self.edge_mask)
+        mask = xp.logical_and(self.edge_mask, xp.astype(keep, xp.bool, copy=False))
+        return dataclasses.replace(
+            self,
+            edge_mask=mask,
+            angle_mask=self._masked_angles(mask),
+            destination_order=None,
+            destination_row_ptr=None,
+            source_order=None,
+            source_row_ptr=None,
+            destination_sorted=self.selection is not None and self.destination_sorted,
+        )
+
+    def _masked_angles(self, edge_mask: Array) -> Array | None:
+        """An angle survives only if both constituent edges survive."""
+        index, valid = self.angle_index, self.angle_mask
+        if index is None and valid is None:
+            return None
+        if index is None or valid is None:
+            raise ValueError(
+                "angle_index and angle_mask must both be set or both be None"
+            )
+        if index.ndim != 2 or index.shape[0] != 2:
+            raise ValueError(f"angle_index must have shape (2, A), got {index.shape}")
+        if valid.shape != (index.shape[1],):
+            raise ValueError(
+                f"angle_index {index.shape} and angle_mask {valid.shape} disagree on A"
+            )
+        xp = array_api_compat.array_namespace(edge_mask)
+        keep = xp.take(edge_mask, index[0, :], axis=0) & xp.take(
+            edge_mask, index[1, :], axis=0
+        )
+        return xp.where(keep, valid, xp.zeros_like(valid))
 
 
 @dataclass
@@ -98,10 +170,7 @@ class GraphLayout:
         """Dynamic guards require an addressable node zero even when masked."""
         if self.edge_capacity is not None:
             return 0
-        # torch.export specializes comparisons with zero on symbolic axes.
-        # For a nonnegative size, 1 // (size + 1) is one only at size zero.
-        empty = 1 // (n_nodes + 1)
-        return self.min_edges * (1 - empty)
+        return xp_nonempty_count(n_nodes, self.min_edges)
 
 
 def pad_and_guard_edges(
@@ -144,6 +213,8 @@ def pad_and_guard_edges(
     xp = array_api_compat.array_namespace(edge_index)
     dev = array_api_compat.device(edge_index)
     e_real = edge_index.shape[1]
+    if capacity is None and isinstance(min_edges, int) and min_edges == 0:
+        return edge_index, edge_vec, xp.ones((e_real,), dtype=xp.bool, device=dev)
     if capacity is None:
         target = e_real + min_edges
     else:
@@ -198,19 +269,19 @@ def pad_and_guard_angles(
     dev = array_api_compat.device(angle_index)
     a_real = angle_index.shape[1]
     if angle_capacity is None:
-        target = a_real + min_angles
+        n_pad = min_angles
     else:
         if a_real > angle_capacity:
             raise ValueError(
                 f"angle overflow: {a_real} real angles > angle_capacity {angle_capacity}"
             )
-        target = angle_capacity
-    n_pad = target - a_real
+        n_pad = angle_capacity - a_real
     pad_idx = xp.full((2, n_pad), pad_value, dtype=angle_index.dtype, device=dev)
     ai = xp.concat([angle_index, pad_idx], axis=1)
-    arange = xp.arange(target, dtype=angle_index.dtype, device=dev)
-    angle_mask = arange < a_real
-    return ai, angle_mask
+    # The number of pairs and guards can both be data-dependent under export.
+    valid = xp.ones((a_real,), dtype=xp.bool, device=dev)
+    padding = xp.zeros((n_pad,), dtype=xp.bool, device=dev)
+    return ai, xp.concat([valid, padding], axis=0)
 
 
 def frame_id_from_n_node(n_node: Array, n_total: int | None = None) -> Array:
@@ -278,7 +349,8 @@ def append_isolated_frames(
     suffix of the compact-prefix layout, ``[sum(n_node), n_total)``, becomes
     one frame of its own without owned nodes, so that the frame bookkeeping
     keeps assigning every position of the extended axis to its frame. The
-    compressed-sparse-row offsets, when present, gain empty rows.
+    compressed-sparse-row offsets, when present, gain empty rows. The
+    coordinates of isolated nodes are at the origin.
 
     Parameters
     ----------
@@ -299,7 +371,18 @@ def append_isolated_frames(
     n_node = graph.n_node
     padding = xp.reshape(n_total - xp.sum(n_node), (1,))
     ones = xp.ones((count,), dtype=n_node.dtype, device=device)
+
+    def append_origins(coord: Array) -> Array:
+        origins = xp.zeros((count, 3), dtype=coord.dtype, device=device)
+        return xp.concat((coord, origins), axis=0)
+
     fields = {"n_node": xp.concat([n_node, xp.astype(padding, n_node.dtype), ones])}
+    if graph.coord is not None:
+        fields["coord"] = append_origins(graph.coord)
+    if graph.selection is not None:
+        fields["selection"] = dataclasses.replace(
+            graph.selection, centers=append_origins(graph.selection.centers)
+        )
     for name in ("n_local", "n_global"):
         counts = getattr(graph, name)
         if counts is not None:
@@ -373,24 +456,24 @@ def apply_pair_exclusion(
     Parameters
     ----------
     graph
-        The neighbor graph; only ``edge_mask`` (and, if ``compact=True``,
-        ``edge_index``, ``edge_vec``, ``angle_index``, ``angle_mask``) are
-        replaced.
+        The neighbor graph. An angle remains valid only if both of its
+        edges survive the exclusion.
     atype
         (N,) flat node types, clamped >= 0 (virtual atoms already handled
         by the caller / the builders).
     pair_excl
         The ``PairExcludeMask`` holding the excluded (ti, tj) set.
     compact
-        If ``False`` (default), only zero-out masked edges via ``edge_mask``
-        (shape-static; the ONLY mode allowed in compiled / AOTI paths).
+        If ``False`` (default), update the edge and angle masks in the
+        existing layout, keeping shapes static for compiled paths.
         If ``True``, additionally drop masked edges so the returned graph
         has no padding on the edge axis (data-dependent shape; eager /
         dynamic-nedge only). When the graph carries angle fields, angles are
         remapped onto the compacted edge axis and any angle whose constituent
         edges were excluded is dropped. ``angle_index`` and ``angle_mask`` must
         be a consistent pair (both set or both ``None``; matching ``A``);
-        anything else raises ``ValueError``.
+        anything else raises ``ValueError``. Ranked neighborhoods require
+        ``compact=False`` because masked slots retain their positions.
 
     Returns
     -------
@@ -413,6 +496,8 @@ def apply_pair_exclusion(
 
     if pair_excl is None or len(pair_excl.get_exclude_types()) == 0:
         return graph
+    if compact and graph.selection is not None:
+        raise ValueError("Pair exclusions must preserve ranked neighbor positions.")
     xp = array_api_compat.array_namespace(graph.edge_mask)
     keep = (
         pair_excl.build_edge_exclude_mask(
@@ -421,72 +506,27 @@ def apply_pair_exclusion(
         if atype.shape[0]
         else xp.zeros_like(graph.edge_mask)
     )
-    out = dataclasses.replace(
-        graph,
-        edge_mask=xp.logical_and(graph.edge_mask, xp.astype(keep, xp.bool)),
-        destination_order=None,
-        destination_row_ptr=None,
-        source_order=None,
-        source_row_ptr=None,
-        destination_sorted=False,
-    )
-    if compact:
-        # Angle fields are a coupled pair (produced together by the angle
-        # builder): both present or both None. Fail fast on any inconsistent
-        # state — a partial or shape-mismatched pair is a caller bug that would
-        # otherwise remap silently wrong.
-        has_ai = out.angle_index is not None
-        has_am = out.angle_mask is not None
-        if has_ai != has_am:
-            raise ValueError(
-                "apply_pair_exclusion(compact=True): angle_index and angle_mask "
-                "must both be set or both be None; got "
-                f"angle_index={'set' if has_ai else 'None'}, "
-                f"angle_mask={'set' if has_am else 'None'}."
-            )
-        if has_ai:
-            if out.angle_index.ndim != 2 or out.angle_index.shape[0] != 2:
-                raise ValueError(
-                    "apply_pair_exclusion(compact=True): angle_index must have "
-                    f"shape (2, A); got {tuple(out.angle_index.shape)}."
-                )
-            if out.angle_index.shape[1] != out.angle_mask.shape[0]:
-                raise ValueError(
-                    "apply_pair_exclusion(compact=True): angle_index (2, A) and "
-                    f"angle_mask (A,) disagree on A: {out.angle_index.shape[1]} "
-                    f"vs {out.angle_mask.shape[0]}."
-                )
-        (keep_idx,) = xp.nonzero(out.edge_mask)
-        fields = {
-            "edge_index": out.edge_index[:, keep_idx],
-            "edge_vec": xp.take(out.edge_vec, keep_idx, axis=0),
-            "edge_mask": xp.take(out.edge_mask, keep_idx, axis=0),
-        }
-        if has_ai:
-            # Angles reference PRE-compaction edge positions; remap them to the
-            # compacted axis and drop any angle whose constituent edges were
-            # excluded. ``new_pos`` maps old edge position -> new position via an
-            # exclusive prefix sum over the survivors (-1 for dropped edges).
-            surv = xp.astype(out.edge_mask, out.edge_index.dtype)  # (E,) 0/1
-            rank = xp.cumulative_sum(surv, axis=0) - surv  # survivors before me
-            new_pos = xp.where(out.edge_mask, rank, xp.full_like(rank, -1))
-            a_new = xp.take(new_pos, out.angle_index[0, :], axis=0)
-            b_new = xp.take(new_pos, out.angle_index[1, :], axis=0)
-            both_survive = xp.logical_and(a_new >= 0, b_new >= 0)
-            angle_keep = xp.logical_and(
-                xp.astype(out.angle_mask, xp.bool), both_survive
-            )
-            (angle_keep_idx,) = xp.nonzero(angle_keep)
-            fields["angle_index"] = xp.stack(
-                [
-                    xp.take(a_new, angle_keep_idx, axis=0),
-                    xp.take(b_new, angle_keep_idx, axis=0),
-                ],
-                axis=0,
-            )
-            fields["angle_mask"] = xp.take(out.angle_mask, angle_keep_idx, axis=0)
-        out = dataclasses.replace(out, **fields)
-    return out
+    out = graph.mask_edges(keep)
+    if not compact:
+        return out
+
+    (edges,) = xp.nonzero(out.edge_mask)
+    fields = {
+        "edge_index": xp.take(out.edge_index, edges, axis=1),
+        "edge_vec": xp.take(out.edge_vec, edges, axis=0),
+        "edge_mask": xp.take(out.edge_mask, edges, axis=0),
+    }
+    if out.angle_mask is not None:
+        # The inclusive prefix at a surviving edge is its one-based position
+        # in the compacted payload. Only surviving angles index these ranks.
+        rank = xp.cumulative_sum(xp.astype(out.edge_mask, out.edge_index.dtype)) - 1
+        (angles,) = xp.nonzero(xp.astype(out.angle_mask, xp.bool, copy=False))
+        index = xp.take(out.angle_index, angles, axis=1)
+        fields["angle_index"] = xp.reshape(
+            xp.take(rank, xp.reshape(index, (-1,)), axis=0), index.shape
+        )
+        fields["angle_mask"] = xp.take(out.angle_mask, angles, axis=0)
+    return dataclasses.replace(out, **fields)
 
 
 def compact_nodes(
@@ -591,6 +631,17 @@ def compact_nodes(
         order = getattr(graph, f"{endpoint}_order")
         if order is not None and keep_index.shape[0] == 0:
             fields[f"{endpoint}_order"] = order[:0]
+    if graph.coord is not None:
+        fields["coord"] = xp.take(graph.coord, keep_index, axis=0)
+    if graph.selection is not None:
+        selected = graph.selection
+        geometry = {"centers": xp.take(selected.centers, keep_index, axis=0)}
+        if keep_index.shape[0] == 0:
+            for name in ("displacements", "sources"):
+                value = getattr(selected, name)
+                if value is not None:
+                    geometry[name] = value[:0]
+        fields["selection"] = dataclasses.replace(selected, **geometry)
     compacted = dataclasses.replace(
         graph, n_node=n_node, edge_index=edge_index, **fields
     )

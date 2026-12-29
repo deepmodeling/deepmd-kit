@@ -21,10 +21,15 @@ from torch.fx.experimental.proxy_tensor import (
 )
 
 from deepmd.dpmodel.model.base_model import (
+    graph_model,
     model_output_kind,
 )
 from deepmd.pt_expt.kernels.utils import (
+    backend_device,
     cuda_train_level,
+)
+from deepmd.pt_expt.model.graph_lower import (
+    model_uses_bounded_neighbors,
 )
 from deepmd.pt_expt.runtime.precision import (
     amp_device_error,
@@ -208,9 +213,10 @@ def resolve_training_engine(
     """Resolve the whole-model CUDA route for a task or an individual request.
 
     The training engine implements a parameter pullback of energy, forces,
-    magnetic fields and frame virial. Higher coordinate derivatives and
-    traced differentiable lowers use individual operators. Compilation
-    planning omits the spin argument until a concrete batch is available.
+    magnetic fields and frame virial on full neighborhoods. Finite differences
+    use independent force evaluations. Exact second derivatives require
+    differentiable operators. Compilation planning omits the spin argument
+    until a concrete batch is available.
     """
     if (
         not model.training
@@ -231,6 +237,8 @@ def resolve_training_engine(
     learned, pair = parts
     desc, fitting = learned.descriptor, learned.fitting_net
     select = getattr(desc, "training_engine", None)
+    if select is None or not desc.training or not desc.uses_graph_lower():
+        return None
     is_property = model_output_kind(model) == "property"
     if spin is not ...:
         if (spin is not None) != learned.add_spin_ebd:
@@ -238,15 +246,11 @@ def resolve_training_engine(
         if spin is not None and not spin.is_floating_point():
             return None
     if (
-        select is None
-        or not desc.training
-        or not desc.uses_graph_lower()
-        or (learned.add_spin_ebd and is_property)
+        (learned.add_spin_ebd and is_property)
         or learned.has_experts()
         or atomic.atom_exclude_types
         or atomic.pair_exclude_types
         or (not is_property and fitting.exclude_types)
-        or (pair is not None and pair.pair_table.dtype != torch.float32)
         or (
             not is_property
             and not learned.has_long_range()
@@ -262,11 +266,13 @@ def resolve_training_engine(
     from deepmd.pt_expt.kernels.train import (
         Head,
         supports_invariant_head,
+        supports_weight,
     )
 
-    # Native storage precision follows the live module, including Module.to().
-    weight = next(desc.parameters(), None)
-    if weight is None or not weight.is_cuda or weight.dtype != torch.float32:
+    target = backend_device(device)
+    if not supports_weight(next(desc.parameters(), None), target):
+        return None
+    if pair is not None and not supports_weight(pair.pair_table, target):
         return None
     engine = select()
     if learned.requires_l1() and not (
@@ -301,13 +307,15 @@ def resolve_training_engine(
             readout = select_readout()
         if readout is None:
             scope = CompileScope.LONG_RANGE
-    weight = next(fitting.parameters(), None)
-    if weight is None or not weight.is_cuda or weight.dtype != torch.float32:
+    if not supports_weight(next(fitting.parameters(), None), target):
         return None
     return TrainingEngine(parts, engine, head, scope, readout)
 
 
 def compile_scope(model: torch.nn.Module, device: torch.device) -> CompileScope:
     """Plan compilation before the trainer has sampled a batch."""
+    model = graph_model(model)
+    if model_uses_bounded_neighbors(model):
+        return CompileScope.MODEL
     route = resolve_training_engine(model, device=device)
     return CompileScope.MODEL if route is None else route.scope

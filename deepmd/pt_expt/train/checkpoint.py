@@ -31,6 +31,7 @@ from deepmd.dpmodel.spin import (
     spin_selection,
 )
 from deepmd.pt_expt.checkpoint import (
+    checkpoint_head_state,
     load_pt_checkpoint,
     normalize_pt_model_params,
 )
@@ -172,7 +173,7 @@ class TrainingSource:
     model_params: dict[str, Any]
     model_state: dict[str, Any]
     run_state: dict[str, Any] = field(default_factory=dict)
-    frozen_record: dict[str, Any] | None = None
+    frozen_model: torch.nn.Module | None = None
     inherit_model: bool = False
 
     @classmethod
@@ -207,8 +208,14 @@ class TrainingSource:
                     f"Cannot {mode} training from frozen model '{path}'. "
                     "Use a .pt training checkpoint or --finetune."
                 )
+            from deepmd.pt_expt.export.archive import (
+                deserialize_export_model,
+            )
             from deepmd.pt_expt.export.serialization import (
                 serialize_from_file,
+            )
+            from deepmd.pt_expt.model.state import (
+                ModelState,
             )
 
             record = serialize_from_file(path)
@@ -218,7 +225,9 @@ class TrainingSource:
                     f"Cannot fine-tune '{path}' without a model_def_script. "
                     "Freeze the training checkpoint with its model configuration."
                 )
-            return cls(path, mode, params, {}, frozen_record=record["model"])
+            model = deserialize_export_model(record, restore_network=True).cpu()
+            state = ModelState(model, params).state_dict()
+            return cls(path, mode, params, state, frozen_model=model)
 
         from deepmd.pt_expt.model.checkpoint import (
             checkpoint_weights,
@@ -254,6 +263,23 @@ class TrainingSource:
             state,
             inherit_model=mode == "init" and use_pretrain_script,
         )
+
+    def finetune_head(self, head: str) -> tuple[torch.nn.Module, dict[str, Any]]:
+        """Return an independent model for type remapping and its source script."""
+        if self.frozen_model is not None:
+            # Portable records include resources such as pair tables whose
+            # original paths in the training script need not be accessible.
+            return deepcopy(self.frozen_model), self.model_params
+        from deepmd.pt_expt.model.checkpoint import (
+            restore_model_state,
+        )
+
+        state = checkpoint_head_state(
+            self.model_state,
+            self.model_params,
+            head if "model_dict" in self.model_params else None,
+        )
+        return restore_model_state(state), state["_extra_state"]["model_params"]
 
     @property
     def shared_links(self) -> dict[str, Any] | None:

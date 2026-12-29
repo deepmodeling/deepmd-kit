@@ -88,8 +88,9 @@ def test_block_graph_matches_dense(
     )
 
 
-def test_virtual_center_uses_real_type_for_graph_statistics() -> None:
-    """Graph normalization clamps virtual centers before real-only stats."""
+@pytest.mark.parametrize("lmax", [1, 2])
+def test_virtual_center_uses_real_type_for_graph_statistics(lmax: int) -> None:
+    """Virtual centers bypass the real-only statistics in both layouts."""
     dd = DescrptDPA1(
         rcut=4.0,
         rcut_smth=0.5,
@@ -101,8 +102,10 @@ def test_virtual_center_uses_real_type_for_graph_statistics() -> None:
         tebd_input_mode="strip",
         type_one_side=True,
         smooth_type_embedding=False,
+        lmax=lmax,
         seed=17,
     )
+    dd.se_atten.stddev[1, :, 0] = 2.0
     dd.se_atten.mean[0, :, :] = 0.25
     dd.se_atten.mean[1, :, :] = -0.5
     coord = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
@@ -125,3 +128,9 @@ def test_virtual_center_uses_real_type_for_graph_statistics() -> None:
     self_value = actual[0]
     assert np.isfinite(self_value).all()
     np.testing.assert_allclose(self_value, expected[0])
+
+    # A negative sentinel outside the valid Python index range exposes any
+    # direct gather from real-only statistics, even for an empty central row.
+    empty = np.full((1, 2, dd.get_nsel()), -1, dtype=np.int64)
+    dense = dd.call(coord, np.array([[-3, 1]], dtype=np.int64), empty)
+    np.testing.assert_array_equal(dense[0][0, 0], 0.0)

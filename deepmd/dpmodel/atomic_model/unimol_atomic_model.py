@@ -10,6 +10,7 @@ from deepmd.dpmodel.array_api import (
 )
 from deepmd.dpmodel.descriptor.unimol import (
     DescrptUniMol,
+    gather_atom_rows,
 )
 from deepmd.dpmodel.fitting.unimol_pretrain import (
     UniMolPretrainFitting,
@@ -23,11 +24,8 @@ from .dp_atomic_model import (
 class DPUniMolAtomicModel(DPAtomicModel):
     r"""Uni-Mol pretraining, wired at token resolution.
 
-    The standard path hands a descriptor's five-tuple to a fitting, which
-    cannot carry the two virtual tokens, the pair channel or the norm
-    regularisers that these heads read. This model therefore overrides one
-    method to route the backbone's token-resolution output straight into the
-    heads. Nothing else about the atomic model changes.
+    The heads read the two virtual tokens, pair channels and norm regularisers
+    directly from the backbone. Only their outputs use the physical node axis.
     """
 
     def __init__(
@@ -59,6 +57,12 @@ class DPUniMolAtomicModel(DPAtomicModel):
                 "centres every frame, so 'origin' is the centroid anyway"
             )
         super().__init__(descriptor, fitting, type_map, **kwargs)
+
+    def max_frame_size(self) -> int | None:
+        """The distance head reserves two columns for the virtual tokens."""
+        if self.fitting_net.dist_head is None:
+            return None
+        return self.fitting_net.max_atoms
 
     def forward_atomic(
         self,
@@ -96,7 +100,10 @@ class DPUniMolAtomicModel(DPAtomicModel):
             backbone = self.descriptor.forward_tokens(
                 extended_coord, extended_atype, nlist
             )
-        return self.fitting_net.call_tokens(backbone)
+        return {
+            name: gather_atom_rows(value, backbone["atom_rows"])
+            for name, value in self.fitting_net.call_tokens(backbone).items()
+        }
 
     def apply_out_stat(self, ret: dict[str, Array], atype: Array) -> dict[str, Array]:
         """Return the head outputs untouched.

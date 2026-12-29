@@ -4,6 +4,9 @@ import types
 from contextlib import (
     nullcontext,
 )
+from dataclasses import (
+    replace,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -24,6 +27,10 @@ from deepmd.dpmodel.atomic_model.dp_atomic_model import (
 )
 from deepmd.dpmodel.model.make_model import (
     Model,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+    NeighborSelection,
 )
 from deepmd.dpmodel.output_def import (
     get_deriv_name_mag,
@@ -46,6 +53,9 @@ from deepmd.pt_expt.runtime.precision import (
 from .batch_graph import (
     forward_batch_graph,
 )
+from .coordinate_virial import (
+    CoordinateVirial,
+)
 from .edge_transform_output import (
     cartesian_hessian,
     fit_output_to_model_output_graph,
@@ -67,6 +77,21 @@ if TYPE_CHECKING:
     from deepmd.pt_expt.neighbor.canonical_graph import (
         BorderPlan,
     )
+
+
+def bind_edge_geometry(graph: NeighborGraph, vectors: torch.Tensor) -> None:
+    """Bind endpoint differences and mixed-precision images to one pullback."""
+    graph.edge_vec = vectors
+    selection = graph.selection
+    if selection is not None and selection.sources is not None:
+        # Children cast both endpoints before subtracting. Link the original
+        # images to the displacement leaf without reconstructing rounded values.
+        delta = vectors - vectors.detach()
+        graph.selection = replace(
+            selection,
+            sources=selection.sources.detach() + delta,
+            centers=selection.centers.detach(),
+        )
 
 
 def fused_atom_bias(atomic_model: Any, learned: Any) -> torch.Tensor:
@@ -398,7 +423,7 @@ class TorchModel(Model):
         self,
         atype: torch.Tensor,
         n_node: torch.Tensor,
-        n_local: torch.Tensor,
+        n_local: torch.Tensor | None,
         edge_index: torch.Tensor,
         edge_vec: torch.Tensor,
         edge_mask: torch.Tensor,
@@ -419,6 +444,10 @@ class TorchModel(Model):
         compute_virial: bool = True,
         hessian_layout: tuple[torch.Tensor, int] | None = None,
         request: frozenset[str] | None = None,
+        *,
+        selection: NeighborSelection | None = None,
+        coord: torch.Tensor | None = None,
+        token_positions: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Graph-native lower with autograd force/virial (dpa1/se_atten concat-tebd, attention included).
 
@@ -489,7 +518,7 @@ class TorchModel(Model):
             ``None``, forwarded to the atomic model's
             ``forward_common_atomic_graph`` (and, from there, the
             descriptor's ``call_graph`` for descriptors that declare
-            ``supports_charge_spin``; currently DPA4 only).
+            ``supports_charge_spin``).
         spin
             Per-node native spin, flat ``(N, 3)``, or ``None``. When given,
             a SECOND autograd leaf is created next to ``edge_vec`` and
@@ -532,6 +561,12 @@ class TorchModel(Model):
             original rectangular layout.
         request
             Public fields needed by the caller. The default requests all fields.
+        selection
+            Geometry of the ranked neighborhood, when the model limits neighbors.
+        coord
+            Coordinates of complete isolated molecules with shape (N, 3).
+        token_positions
+            Ordered positions in a molecular sequence including special tokens.
 
         Returns
         -------
@@ -542,10 +577,8 @@ class TorchModel(Model):
             (nf, *shape, 9), and -- when ``do_atomic_virial`` --
             ``<var>_derv_c`` (N, *shape, 9).
         """
-        from deepmd.dpmodel.neighbor.graph import (
-            NeighborGraph,
-        )
-
+        if coord is not None:
+            check_owned_frames(n_node, n_local)
         if topologies:
             if comm_dict is not None:
                 raise NotImplementedError(
@@ -558,6 +591,9 @@ class TorchModel(Model):
         second_derivatives = hvp_probes is not None or hessian_layout is not None
         graph = NeighborGraph(
             n_node=n_node,
+            selection=selection,
+            coord=coord,
+            token_positions=token_positions,
             edge_index=edge_index,
             edge_vec=edge_vec,
             edge_mask=edge_mask,
@@ -569,7 +605,7 @@ class TorchModel(Model):
             source_row_ptr=source_row_ptr,
             destination_sorted=destination_sorted,
         )
-        if self.training:
+        if self.training and selection is None and coord is None:
             from deepmd.pt_expt.execution.training import (
                 resolve_training_engine,
             )
@@ -601,6 +637,8 @@ class TorchModel(Model):
         definition = self.atomic_output_def()
         if (
             not self.training
+            and selection is None
+            and coord is None
             and "energy" in definition.keys()
             and definition["energy"].r_differentiable
             and not second_derivatives
@@ -623,9 +661,25 @@ class TorchModel(Model):
         magnetic = spin is not None and (request is None or "force_mag" in request)
         if spin is not None:
             spin = spin.detach().requires_grad_(magnetic)
-        graph.edge_vec = edge_vec.detach().requires_grad_(
-            compute_force or compute_virial
-        )
+        # Local predictions can feed a differentiable outer potential. Only
+        # the owner of the geometric pullback creates fresh leaves.
+        if compute_force or compute_virial:
+            if coord is not None:
+                graph.coord = coord.detach().requires_grad_(True)
+                if selection is not None:
+                    # Isolated molecules share one coordinate leaf across
+                    # global attention and local descriptor components.
+                    src, dst = graph.edge_index
+                    centers = graph.coord
+                    graph.selection = replace(
+                        selection,
+                        centers=centers,
+                        sources=centers[src] if selection.sources is not None else None,
+                    )
+                    endpoints = centers.to(graph.edge_vec.dtype)
+                    graph.edge_vec = endpoints[src] - endpoints[dst]
+            else:
+                bind_edge_geometry(graph, edge_vec.detach().requires_grad_(True))
         with (
             MatmulPrecisionPolicy(enable_tf32=False).projected("exact")
             if second_derivatives
@@ -647,6 +701,12 @@ class TorchModel(Model):
                 atomic_ret,
                 definition,
                 graph,
+                coordinate_virial=CoordinateVirial(
+                    selection.centers,
+                    self.atomic_model.uses_multihop_geometry(),
+                )
+                if selection is not None and do_atomic_virial
+                else None,
                 do_atomic_virial=do_atomic_virial,
                 create_graph=self.training,
                 hvp_probes=hvp_probes,
@@ -788,15 +848,11 @@ class TorchModel(Model):
                 "Hessian outputs require a rectangular atom axis; a flat "
                 "node axis cannot represent their per-frame pair dimensions"
             )
-        # Only compressed single-descriptor inference uses the pre-sorted
-        # CSR views. A prepared batch retains its own ordering.
-        descriptor = getattr(self.atomic_model, "descriptor", None)
         with_csr = (
             not self.training
             and not hessian
             and fused_operators_enabled()
-            and descriptor is not None
-            and descriptor.get_geo_compress()
+            and self.atomic_model.uses_fused_csr()
         )
         batch = forward_batch_graph(
             self, method, cc, atype, bb, n_node, with_csr=with_csr
@@ -881,6 +937,9 @@ class TorchModel(Model):
                 create_graph=self.training or hessian or hvp_method() == "exact",
                 mask=atomic_ret.get("mask"),
                 extended_coord_corr=extended_coord_corr,
+                molecule_mask=extended_atype >= 0
+                if compute_virial and self.atomic_model.requires_complete_frames()
+                else None,
                 compute_force=compute_force,
                 compute_virial=compute_virial,
             )

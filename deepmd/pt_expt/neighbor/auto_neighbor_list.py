@@ -36,38 +36,31 @@ from deepmd.pt_expt.neighbor.vesin_search import (
 )
 
 
-class _NativeNeighborList(DefaultNeighborList):
-    """Build native extended inputs or uncapped edge-vector inputs."""
-
-    def build(
-        self,
-        coord: torch.Tensor,
-        atype: torch.Tensor,
-        box: torch.Tensor | None,
-        rcut: float,
-        sel: list[int],
-        return_mode: str = "extended",
-        pair_excl: PairExcludeMask | None = None,
-    ) -> tuple[Any, Any, Any, Any] | EdgeNeighborList:
-        if return_mode != "edges":
-            return super().build(coord, atype, box, rcut, sel, return_mode, pair_excl)
-        warnings.warn(
-            "Neither vesin[torch] nor nvalchemi-toolkit-ops is available; "
-            "using dense O(N^2) neighbor search (including any periodic images), "
-            "which can exhaust memory for large systems. Install vesin[torch]>=0.6 "
-            "or nvalchemi-toolkit-ops to enable cell-list neighbor search.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-        graph = build_neighbor_graph(coord, atype, box, rcut, pair_excl=pair_excl)
-        return EdgeNeighborList(
-            coord=coord.reshape(*atype.shape, 3).contiguous(),
-            atype=atype.contiguous(),
-            edge_index=graph.edge_index,
-            edge_vec=graph.edge_vec,
-            edge_scatter_index=graph.edge_index,
-            edge_mask=graph.edge_mask & (graph.edge_vec.square().sum(dim=-1) > 1e-10),
-        )
+def _native_edges(
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    box: torch.Tensor | None,
+    rcut: float,
+    pair_excl: PairExcludeMask | None,
+) -> EdgeNeighborList:
+    """Supply uncapped edge vectors when cell-list searches are unavailable."""
+    warnings.warn(
+        "Neither vesin[torch] nor nvalchemi-toolkit-ops is available; "
+        "using dense O(N^2) neighbor search (including any periodic images), "
+        "which can exhaust memory for large systems. Install vesin[torch]>=0.6 "
+        "or nvalchemi-toolkit-ops to enable cell-list neighbor search.",
+        RuntimeWarning,
+        stacklevel=2,
+    )
+    graph = build_neighbor_graph(coord, atype, box, rcut, pair_excl=pair_excl)
+    return EdgeNeighborList(
+        coord=coord.reshape(*atype.shape, 3).contiguous(),
+        atype=atype.contiguous(),
+        edge_index=graph.edge_index,
+        edge_vec=graph.edge_vec,
+        edge_scatter_index=graph.edge_index,
+        edge_mask=graph.edge_mask & (graph.edge_vec.square().sum(dim=-1) > 1e-10),
+    )
 
 
 class AdaptiveNeighborList(NeighborList):
@@ -96,7 +89,7 @@ class AdaptiveNeighborList(NeighborList):
             else VesinNeighborList(skin=skin, search=search)
         )
         self._nv = NvNeighborList()
-        self._native = _NativeNeighborList()
+        self._native = DefaultNeighborList()
 
     def build(
         self,
@@ -109,6 +102,17 @@ class AdaptiveNeighborList(NeighborList):
         pair_excl: PairExcludeMask | None = None,
     ) -> tuple[Any, Any, Any, Any] | EdgeNeighborList:
         """Build the requested schema with the available inference strategy."""
+        builder = self.resolve(coord, atype)
+        if builder is self._native and return_mode == "edges":
+            return _native_edges(coord, atype, box, rcut, pair_excl)
+        return builder.build(
+            coord, atype, box, rcut, sel, return_mode=return_mode, pair_excl=pair_excl
+        )
+
+    def resolve(
+        self, coord: Any, atype: Any
+    ) -> VesinNeighborList | NvNeighborList | DefaultNeighborList:
+        """Select the persistent search for this batch on its input device."""
         coord_device = getattr(coord, "device", None)
         device = coord_device if isinstance(coord_device, torch.device) else "cpu"
         vesin_available = is_vesin_torch_available()
@@ -118,16 +122,12 @@ class AdaptiveNeighborList(NeighborList):
             or coord_device.type == "cpu"
         )
         if single_vesin and vesin_available:
-            builder = self._vesin
-        elif is_nv_available(device):
-            builder = self._nv
-        elif vesin_available:
-            builder = self._vesin
-        else:
-            builder = self._native
-        return builder.build(
-            coord, atype, box, rcut, sel, return_mode=return_mode, pair_excl=pair_excl
-        )
+            return self._vesin
+        if is_nv_available(device):
+            return self._nv
+        if vesin_available:
+            return self._vesin
+        return self._native
 
 
 def make_neighbor_list(
@@ -138,11 +138,10 @@ def make_neighbor_list(
     return_mode: Literal["extended", "edges"] = "extended",
     search: VesinNeighborSearch | None = None,
 ) -> NeighborList | None:
-    """Select a search strategy compatible with the lower-input contract.
+    """Select a persistent strategy for bounded or complete neighborhoods.
 
-    ``None`` delegates extended-coordinate construction to the caller's native
-    builder. Edge inputs require an explicit carry-all builder: falling back to
-    a fixed-capacity neighbor list would discard neighbors before conversion.
+    ``None`` delegates bounded search to the caller's native implementation.
+    Complete neighborhoods require a builder that retains every cutoff edge.
     """
     if method == "native":
         if return_mode == "edges":

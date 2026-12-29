@@ -68,6 +68,7 @@ from deepmd.dpmodel.array_api import (
     xp_asarray_nodetach,
     xp_hint_dynamic_size,
     xp_matmul,
+    xp_nonempty_count,
     xp_sigmoid,
     xp_softmax,
 )
@@ -535,7 +536,7 @@ class RowLayout:
     that its group does not fill repeats a row in its free rows; their
     outputs are dropped on the way back.
 
-    The number of chunks is chosen in one of two ways. A static layout holds
+    An empty layout has no chunks. For nonempty inputs, a static layout holds
     ``(N + (chunk - 1) * n_groups) // chunk`` chunks, which bounds the chunks
     any assignment of ``N`` rows needs; its shape follows from the number of
     rows alone, which lets an exported graph plan its memory, at the price of
@@ -571,8 +572,7 @@ class RowLayout:
         Parameters
         ----------
         group : Array
-            Group of every row with shape (N,), in ``[0, n_groups)``; a
-            layout holds at least one row.
+            Group of every row with shape (N,), in ``[0, n_groups)``.
         n_groups : int
             Number of groups.
         chunk : int
@@ -607,10 +607,10 @@ class RowLayout:
         chunk_end = xp.cumulative_sum(group_chunks)
         chunk_first = chunk_end - group_chunks
         if static:
+            # Idle chunks repeat a real row, which an empty layout cannot supply.
+            capacity = (n_rows + (chunk - 1) * n_groups) // chunk
             chunks = xp.arange(
-                (n_rows + (chunk - 1) * n_groups) // chunk,
-                dtype=group.dtype,
-                device=device,
+                xp_nonempty_count(n_rows, capacity), dtype=group.dtype, device=device
             )
         else:
             # Every chunk in use holds a row, so the rows bound their number.

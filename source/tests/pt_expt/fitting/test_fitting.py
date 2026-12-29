@@ -84,6 +84,18 @@ def test_fitting_roundtrip_and_gradient(
     reference = model(descriptor, atype, gr=gr, fparam=fparam, aparam=aparam)[key]
     eager = evaluate(*inputs)
     torch.testing.assert_close(eager[0], reference, rtol=1e-7, atol=0)
+    # Graph features and conditions can retain a lower precision than the head.
+    for count in (0, atype.numel()):
+        flat = restored.call_graph(
+            descriptor.flatten(0, 1)[:count].float(),
+            atype.flatten()[:count],
+            gr=None if gr is None else gr.flatten(0, 1)[:count].float(),
+            fparam=fparam.repeat_interleave(atype.shape[1], dim=0)[:count].float(),
+            aparam=aparam.flatten(0, 1)[:count].float(),
+        )
+        torch.testing.assert_close(
+            flat[key], reference.flatten(0, 1)[:count], rtol=1e-5, atol=1e-6
+        )
     traced = make_fx(evaluate, tracing_mode="symbolic", _allow_non_fake_inputs=True)(
         *inputs
     )

@@ -33,13 +33,16 @@ from deepmd.dpmodel.descriptor.dpa4_nn.utils import (
 from deepmd.pt_expt.common import (
     torch_module,
 )
-from deepmd.pt_expt.neighbor.canonical_graph import (
-    BorderPlan,
+from deepmd.pt_expt.execution.communication import (
+    exchange_graph_rows,
 )
 
 if TYPE_CHECKING:
     from deepmd.dpmodel.descriptor.dpa4_nn.edge_cache import (
         EdgeCache,
+    )
+    from deepmd.pt_expt.neighbor.canonical_graph import (
+        BorderPlan,
     )
 
 # Environment values that enable an inference flag.
@@ -50,58 +53,13 @@ def exchange_ghost_features(
     x: torch.Tensor,
     comm_dict: dict[str, torch.Tensor] | BorderPlan,
 ) -> torch.Tensor:
-    """Refresh ghost-node rows from their owner ranks.
+    """Exchange the multipole coefficients of each node as a single row.
 
-    Port of the pt-native SeZM exchange (``sezm_nn/block.py``): the node
-    multipole tensor is flattened to ``(nall, D*1*C)`` rows and exchanged
-    whole-row; SO(3) coefficients live in the shared global frame, so the
-    owner-to-ghost copy is exact and equivariant. The border plan of a lower
-    that carries the exchange in its main program, the compact canonical
-    lower or the graph lower of a native-spin model, refreshes the rows on
-    the device of the features; the tensors of the with-comm graph lower
-    drive ``border_op`` with its host send lists. Both carry a registered
-    backward for gradient reverse-communication.
-
-    Parameters
-    ----------
-    x
-        Extended node features with shape ``(nall, D, 1, C)`` in block
-        precision. Owned rows lead; ghost rows are overwritten.
-    comm_dict
-        The border plan of a lower that carries the exchange in its main
-        program, or the border-exchange tensors ``send_list``,
-        ``send_proc``, ``recv_proc``, ``send_num``, ``recv_num``,
-        ``communicator``, ``nlocal``, ``nghost``.
-
-    Returns
-    -------
-    torch.Tensor
-        ``x`` with ghost rows refreshed, same shape.
-
-    Raises
-    ------
-    NotImplementedError
-        When ``comm_dict`` carries ``has_spin`` — spin models do not route
-        the DPA4 graph lower.
+    The input and result have shape (N, D, 1, C). A translation leaves the
+    coefficients unchanged because all ranks use the same Cartesian frame.
     """
-    # Border operators exchange contiguous rows, including zero-row domains.
-    rows = x.flatten(start_dim=1).contiguous()
-    if isinstance(comm_dict, BorderPlan):
-        return comm_dict.exchange(rows).reshape(x.shape)
-    if "has_spin" in comm_dict:
-        raise NotImplementedError("spin models do not route the DPA4 graph lower")
-    exchanged = torch.ops.deepmd_export.border_op(
-        comm_dict["send_list"],
-        comm_dict["send_proc"],
-        comm_dict["recv_proc"],
-        comm_dict["send_num"],
-        comm_dict["recv_num"],
-        rows,
-        comm_dict["communicator"],
-        comm_dict["nlocal"],
-        comm_dict["nghost"],
-    )
-    return exchanged.reshape(x.shape)
+    rows = x.flatten(start_dim=1)
+    return exchange_graph_rows(rows, comm_dict).reshape(x.shape)
 
 
 @torch_module

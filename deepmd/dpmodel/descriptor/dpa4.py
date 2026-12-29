@@ -2850,6 +2850,10 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
     def get_dim_emb(self) -> int:
         return self.get_dim_out()
 
+    def get_rotation_dim(self) -> int:
+        """The degree-one channels do not define a fitting rotation matrix."""
+        return 0
+
     def mixed_types(self) -> bool:
         """
         If true, the descriptor

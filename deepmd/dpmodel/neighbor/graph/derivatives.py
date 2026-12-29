@@ -47,6 +47,8 @@ def edge_force_virial(
     node_capacity: int | None = None,
     *,
     compute_virial: bool = True,
+    virial_precision: object | None = None,
+    ignore_self_force: bool = False,
 ) -> tuple[Array, Array | None, Array | None]:
     """Assemble per-node force/atom-virial and PER-FRAME virial from ``g_e``.
 
@@ -77,6 +79,12 @@ def edge_force_virial(
     compute_virial
         Whether to assemble the per-atom and frame virials. Both are
         ``None`` when only forces are requested.
+    virial_precision
+        Accumulation dtype for the frame virial. The default uses the
+        per-atom virial dtype.
+    ignore_self_force
+        Cancel the two force terms of edges sharing an owner before the
+        scatter. Their periodic translations still contribute to the virial.
 
     Returns
     -------
@@ -97,6 +105,8 @@ def edge_force_virial(
         n_node,
         node_capacity,
         split_virial=False,
+        virial_precision=virial_precision,
+        ignore_self_force=ignore_self_force,
     )
 
 
@@ -169,6 +179,8 @@ def _displacement_derivatives(
     node_capacity: int | None,
     *,
     split_virial: bool,
+    virial_precision: object | None = None,
+    ignore_self_force: bool = False,
 ) -> tuple[Array, Array | None, Array | None]:
     """Scatter signed endpoint forces and, when a vector is supplied, virials."""
     xp = array_api_compat.array_namespace(gradient)
@@ -177,21 +189,23 @@ def _displacement_derivatives(
     n_out = node_capacity if node_capacity is not None else int(xp.sum(n_node))
     nf = n_node.shape[0]
     if isinstance(n_out, int) and n_out == 0:
-        device = array_api_compat.device(gradient)
-        force = xp.zeros((0, 3), dtype=gradient.dtype, device=device)
-        if vector is None:
-            return force, None, None
-        return (
-            force,
-            xp.zeros((0, 3, 3), dtype=gradient.dtype, device=device),
-            xp.zeros((nf, 3, 3), dtype=gradient.dtype, device=device),
-        )
-    # Modulo leaves real endpoints unchanged and bounds masked sentinels after
-    # export removes symbolic equalities between the input and output axes.
-    g = gradient * xp.astype(mask[:, None], gradient.dtype)
-    src = index[0, ...] % n_out
-    dst = index[1, ...] % n_out
-    force = segment_sum(g, dst, n_out) - segment_sum(g, src, n_out)
+        # Discard guards without detaching empty outputs from the energy tape.
+        g = gradient[:0, ...]
+        src = dst = index[0, :0]
+        if vector is not None:
+            vector = vector[:0, ...]
+    else:
+        # Modulo leaves real endpoints unchanged and bounds masked sentinels after
+        # export removes symbolic equalities between the input and output axes.
+        g = gradient * xp.astype(mask[:, None], gradient.dtype)
+        src = index[0, ...] % n_out
+        dst = index[1, ...] % n_out
+    # Forces between two sites of one owner cancel identically. Keeping
+    # them in the sums can obscure smaller contributions from other atoms.
+    pair_force = (
+        xp.where((src != dst)[:, None], g, xp.zeros_like(g)) if ignore_self_force else g
+    )
+    force = segment_sum(pair_force, dst, n_out) - segment_sum(pair_force, src, n_out)
     if vector is None:
         return force, None, None
 
@@ -205,5 +219,8 @@ def _displacement_derivatives(
     # Both endpoints share a frame. Reducing the N nodes instead of the E
     # edges avoids contended updates to the same per-frame accumulator.
     node_frame = frame_id_from_n_node(n_node, n_total=n_out)
-    virial = segment_sum(atom_virial, node_frame, nf)
+    values = atom_virial
+    if virial_precision is not None:
+        values = xp.astype(values, virial_precision, copy=False)
+    virial = segment_sum(values, node_frame, nf)
     return force, atom_virial, virial

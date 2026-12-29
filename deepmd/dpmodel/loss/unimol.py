@@ -28,6 +28,7 @@ from deepmd.data.fields import (
 )
 from deepmd.dpmodel.array_api import (
     Array,
+    xp_scatter_sum,
 )
 from deepmd.dpmodel.loss.loss import (
     Loss,
@@ -96,17 +97,14 @@ def _clean_distances(coord_target: Array, mask: Array, ncol: int) -> Array:
     """
     xp = array_api_compat.array_namespace(coord_target)
     nf = coord_target.shape[0]
-    # The first padding slot of a shorter frame is also its EOS column.
     real = xp.astype(mask, xp.bool, copy=False)[..., None]
     atoms = xp.where(real, coord_target, 0.0)
+    # Rows retain the input atom order. Columns count only real atoms after
+    # BOS, so padding contributes zero to the preceding token and EOS stays zero.
+    columns = xp.cumulative_sum(xp.astype(real, xp.int64), axis=1)
     dev = array_api_compat.device(coord_target)
-    zero = xp.zeros((nf, 1, 3), dtype=coord_target.dtype, device=dev)
-    tokens = xp.concat([zero, atoms, zero], axis=1)
-    if tokens.shape[1] < ncol:
-        pad = xp.zeros(
-            (nf, ncol - tokens.shape[1], 3), dtype=coord_target.dtype, device=dev
-        )
-        tokens = xp.concat([tokens, pad], axis=1)
+    tokens = xp.zeros((nf, ncol, 3), dtype=coord_target.dtype, device=dev)
+    tokens = xp_scatter_sum(tokens, 1, xp.broadcast_to(columns, atoms.shape), atoms)
     diff = atoms[:, :, None, :] - tokens[:, None, :, :]
     return xp.sqrt(xp.sum(diff**2, axis=-1))
 
@@ -223,6 +221,8 @@ class UniMolLoss(Loss):
         token_target = label_dict["unimol_token_target"]
         xp = array_api_compat.array_namespace(token_target)
         masked = token_target != self.pad_idx
+        if mask is not None:
+            masked = masked & xp.astype(mask, xp.bool, copy=False)
         more_loss = {}
         loss = None
 

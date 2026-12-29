@@ -6,6 +6,7 @@ from collections.abc import (
 )
 from typing import (
     Any,
+    NamedTuple,
     NoReturn,
     Optional,
     Union,
@@ -30,6 +31,7 @@ from deepmd.dpmodel.array_api import (
     Array,
     xp_take_along_axis,
     xp_take_first_n,
+    xp_take_rows,
 )
 from deepmd.dpmodel.common import (
     cast_precision,
@@ -51,6 +53,14 @@ from deepmd.dpmodel.neighbor.env_mat import (
 )
 from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+    apply_pair_exclusion,
+    center_edge_pairs,
+    edge_env_mat,
+    segment_softmax,
+    segment_sum,
 )
 from deepmd.dpmodel.neighbor.update_sel import (
     UpdateSel,
@@ -94,20 +104,54 @@ from .make_base_descriptor import (
     GraphFeatures,
 )
 
+_ATTENTION_SHIFT = 20.0
 _DEGREE_GAIN_INIT_STD = 0.1
 
 
+class _GraphCompression(NamedTuple):
+    """Tabulated type gate and radial embedding for stripped edge features."""
+
+    type_table: Array
+    radial: Callable[[Array], Array]
+
+
 def np_softmax(x: Array, axis: int = -1) -> Array:
+    """Normalize attention logits, assigning zero weight to fully masked rows."""
     xp = array_api_compat.array_namespace(x)
-    # x = xp.nan_to_num(x)  # to avoid value warning
     x = xp.where(xp.isnan(x), xp.zeros_like(x), x)
-    e_x = xp.exp(x - xp.max(x, axis=axis, keepdims=True))
-    return e_x / xp.sum(e_x, axis=axis, keepdims=True)
+    maximum = xp.max(x, axis=axis, keepdims=True)
+    # An isolated center has only -inf keys. A finite shift gives each key
+    # zero mass, and a unit denominator keeps the backward pass finite.
+    empty = maximum == -xp.inf
+    shifted = x - xp.where(empty, xp.zeros_like(maximum), maximum)
+    weight = xp.exp(shifted)
+    total = xp.sum(weight, axis=axis, keepdims=True)
+    return weight / xp.where(empty, xp.ones_like(total), total)
 
 
 def np_normalize(x: Array, axis: int = -1) -> Array:
+    """Normalize nonzero attention projections and preserve zero vectors."""
     xp = array_api_compat.array_namespace(x)
-    return x / xp.linalg.vector_norm(x, axis=axis, keepdims=True)
+    # Small half-precision components can underflow when squared, even
+    # though the vector length itself is representable.
+    if x.dtype == getattr(xp, "float16", None):
+        values = xp.astype(x, xp.float32)
+        norm = safe_for_vector_norm(values, axis=axis, keepdims=True)
+        norm = xp.astype(norm, x.dtype)
+    else:
+        norm = safe_for_vector_norm(x, axis=axis, keepdims=True)
+    return x / xp.where(norm == 0, xp.ones_like(norm), norm)
+
+
+def _attention_direction(env: Array) -> Array:
+    """Normalize the three directional channels of each environment row."""
+    xp = array_api_compat.array_namespace(env)
+    direction = env[..., 1:4]
+    # Every nonzero float16 direction is longer than the 1e-12 floor.
+    if direction.dtype == getattr(xp, "float16", None):
+        return np_normalize(direction)
+    norm = safe_for_vector_norm(direction, axis=-1, keepdims=True)
+    return direction / xp.maximum(norm, xp.full_like(norm, 1e-12))
 
 
 def build_dpa1_moment_basis(
@@ -492,8 +536,6 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
         self.tebd_compress = False
         self.geo_compress = False
         self.compress = False
-        # When set, force the legacy dense lower even if the config would
-        # otherwise be graph-lower eligible (see ``disable_graph_lower``).
         self._graph_lower_disabled = False
 
     def get_rcut(self) -> float:
@@ -582,25 +624,17 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
         return self.se_atten.attn_layer
 
     def uses_graph_lower(self) -> bool:
-        """Returns whether this descriptor supports the graph-native lower.
+        """Return whether the descriptor uses full neighborhoods."""
+        return not self._graph_lower_disabled and self.supports_graph_lower()
 
-        The graph-native lower (``call_graph``) covers the factorizable path
-        and transformer attention (``attn_layer >= 0``) with concat or strip
-        type embedding. ``exclude_types`` is applied through
-        :func:`~deepmd.dpmodel.neighbor.graph.apply_pair_exclusion`.
-        Geo-compressed strip models
-        (``geo_compress=True``, ``attn_layer == 0``) are also graph-eligible;
-        tebd-only compression and compressed descriptors with descriptor-level
-        exclusions stay on the legacy dense path.
+    def supports_graph_lower(self) -> bool:
+        """Check the graph implementation for the active embedding weights.
 
-        Eligibility does NOT imply numerical interchangeability with the
-        dense route for every config: with ``smooth_type_embedding=True``
-        the carry-all graph attention is sel-independent by design and
-        differs from the dense lower by up to ~1e-4 (see the Notes of
-        :meth:`call_graph`).
+        Type-only compression and compressed descriptors with exclusions
+        require explicit neighbor slots. Smooth attention on a full graph
+        normalizes over physical keys, omitting the padding terms of an
+        explicit neighbor list.
         """
-        if self._graph_lower_disabled:
-            return False
         if self.compress:
             return (
                 self.geo_compress
@@ -638,17 +672,7 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
         return self.se_atten.attn_layer > 0
 
     def disable_graph_lower(self) -> None:
-        """Force the legacy dense lower for this descriptor.
-
-        This is an explicit opt-out knob used by contexts where the
-        graph-native lower is unsupported or undesirable (e.g. spin models,
-        whose carry-all routing diverges on sel-binding spin systems and
-        whose ``.pt2``/``.pte`` export trips a torch-inductor scatter/
-        atomic_add CPU codegen assertion).  After calling this,
-        :meth:`uses_graph_lower` returns ``False`` regardless of the
-        descriptor configuration.  The flag is not serialized; it is
-        re-derived structurally at spin-model construction/deserialization.
-        """
+        """Use explicit neighbor lists and persist this choice on serialization."""
         self._graph_lower_disabled = True
 
     def share_params(
@@ -745,188 +769,33 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
         comm_dict: dict | None = None,
         charge_spin: Array | None = None,
     ) -> Array:
-        """Compute the descriptor.
+        """Evaluate all slots of an explicit mixed neighbor list.
 
         Parameters
         ----------
         coord_ext
-            The extended coordinates of atoms. shape: nf x (nallx3)
+            Extended atomic coordinates with shape (nf, nall, 3) or (nf, nall * 3).
         atype_ext
-            The extended aotm types. shape: nf x nall
+            Extended atom types with shape (nf, nall).
         nlist
-            The neighbor list. shape: nf x nloc x nnei
+            Neighbor indices with shape (nf, nloc, nnei). Padding slots retain
+            their normalized environment rows.
         mapping
-            The index mapping from extended to local region. not used by this descriptor.
+            Optional ghost-to-local indices. This descriptor reads the extended
+            types directly and does not require the mapping.
 
         Returns
         -------
         descriptor
-            The descriptor. shape: nf x nloc x (ng x axis_neuron)
+            Invariants with shape (nf, nloc, dim_out).
         gr
-            The rotationally equivariant and permutationally invariant single particle
-            representation. shape: nf x nloc x ng x 3
-        g2
-            The rotationally invariant pair-partical representation.
-            this descriptor returns None
-        h2
-            The rotationally equivariant pair-partical representation.
-            this descriptor returns None
-        sw
-            The smooth switch function.
-        """
-        # The dense ``call`` always runs the legacy dense body -- it is the
-        # cross-backend consistency reference and must match the tf/pt/pd/jax
-        # dense descriptors bit-for-bit. It previously routed graph-eligible
-        # configs through ``_call_graph_adapter`` (decision #14), but the
-        # adapter is bit-exact ONLY in the trivial-statistics regime
-        # (``davg == 0``): the dense se_atten body leaks a phantom
-        # padding-neighbor ``-davg/dstd`` residual (``EnvMat.call`` subtracts
-        # ``davg`` AFTER the padding rows' geometry is weight-zeroed, and
-        # neither the empty ``exclude_types`` mask nor the attention layers
-        # re-mask it) that the graph path deliberately omits -- the graph
-        # output is the physically correct one, but ``call`` must reproduce
-        # the dense reference. The former gate also made ``mapping`` -- an
-        # argument that only enables ghost folding on graph routes -- silently
-        # change the numerics of a dense call. The graph-native route is
-        # reached exclusively through :meth:`call_graph` (pt_expt
-        # ``forward_atomic_graph`` and the graph ``.pt2``), never through
-        # ``call``. ``_call_graph_adapter`` is retained as the
-        # bit-exact-regime reference exercised by the adapter parity tests.
-        return self._call_dense(coord_ext, atype_ext, nlist)
-
-    def _call_graph_adapter(
-        self,
-        coord_ext: Array,
-        atype_ext: Array,
-        nlist: Array,
-        mapping: Array | None,
-    ) -> Array:
-        """Regime-1 dense->graph adapter.
-
-        Builds a NeighborGraph from the dense quartet with the SHAPE-STATIC
-        converter (``compact=False``, so this is jit/export-traceable -- no
-        ``nonzero``), runs :meth:`call_graph`, and reconstructs the dense-shaped
-        ``sw``. Preserves the dense 5-tuple ABI; masked invalid edges
-        contribute zero in ``call_graph``'s ``segment_sum``.
-
-        Bit-exact vs :meth:`_call_dense` **only in the trivial-statistics
-        regime** (``davg == 0``). For nonzero ``davg`` the dense body leaks a
-        phantom padding-neighbor ``-davg/dstd`` residual into every padding
-        slot (``EnvMat.call`` subtracts ``davg`` AFTER the padding geometry is
-        weight-zeroed; with empty ``exclude_types`` nothing re-masks it, at
-        any ``attn_layer``) that the graph path deliberately omits. The graph
-        kernel additionally applies the slot-0 statistics ``[:, 0, :]`` to
-        every edge -- exact for real stat-computed tables (slot-uniform by
-        construction), not for artificially slot-varying ones. This is why
-        the dense :meth:`call` does NOT route here: it is the cross-backend
-        consistency reference. This method is retained as the
-        bit-exact-regime reference exercised by the adapter parity tests; the
-        production graph route is :meth:`call_graph`.
-
-        Parameters
-        ----------
-        coord_ext
-            The extended coordinates of atoms. shape: nf x (nall x 3)
-        atype_ext
-            The extended atom types. shape: nf x nall
-        nlist
-            The neighbor list. shape: nf x nloc x nnei
-        mapping
-            The index mapping from extended to local region. shape: nf x nall.
-            ``None`` is allowed only when nall == nloc (identity mapping).
-
-        Returns
-        -------
-        descriptor
-            The descriptor. shape: nf x nloc x (ng x axis_neuron)
-        gr
-            The rotationally equivariant single-particle representation.
-            shape: nf x nloc x ng x 3
+            Equivariant rotation matrix with shape (nf, nloc, ng, 3).
         g2
             ``None`` for this descriptor.
         h2
             ``None`` for this descriptor.
         sw
-            The smooth switch function. shape: nf x nloc x nnei x 1
-        """
-        from deepmd.dpmodel.neighbor.graph import (
-            graph_from_dense_quartet,
-        )
-
-        xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)
-        nf, nloc, nnei = nlist.shape
-        # shape-static graph + flat local center types from the dense quartet
-        # (shared with the input-stat graph path, see graph_from_dense_quartet).
-        graph, atype_local = graph_from_dense_quartet(
-            coord_ext, atype_ext, nlist, mapping
-        )
-        features = self.call_graph(
-            graph,
-            atype_local,
-            type_embedding=self.type_embedding.call(),
-            # the adapter graph is shape-static center-major (compact=False):
-            # keep the attention pair enumeration nonzero-free (traceable)
-            static_nnei=nnei,
-        )
-        # call_graph returns flat (N, ...) node axis; reshape to (nf, nloc, ...)
-        # for the dense 5-tuple ABI -- this reshape is LOCAL to the adapter shim.
-        grrg_flat, rot_mat_flat = features.invariant, features.rot_mat
-        grrg = xp.reshape(grrg_flat, (nf, nloc, *grrg_flat.shape[1:]))
-        rot_mat = xp.reshape(rot_mat_flat, (nf, nloc, *rot_mat_flat.shape[1:]))
-        # reconstruct the dense-shaped sw the dense way (env_mat switch masked
-        # where nlist == -1 OR the neighbor pair is type-excluded, matching
-        # DescrptBlockSeAtten.call which erases excluded nlist entries to -1
-        # before computing sw). A dense-layout artifact tied to neighbor slots,
-        # which the graph does not carry.
-        _, _, sw = self.se_atten.env_mat.call(
-            coord_ext,
-            atype_ext,
-            nlist,
-            self.se_atten.mean[...],
-            self.se_atten.stddev[...],
-        )
-        nlist_mask = (nlist != -1)[:, :, :, None]
-        sw = xp.where(nlist_mask, sw, xp.zeros_like(sw))
-        if self.se_atten.exclude_types:
-            # additionally mask excluded type-pairs (mirrors the block's nlist
-            # erasure: excluded entries become -1 there, so sw is 0 for them).
-            exc_mask = self.se_atten.emask.build_type_exclude_mask(nlist, atype_ext)
-            exc_mask = xp.astype(exc_mask[:, :, :, None], sw.dtype)
-            sw = sw * exc_mask
-        sw = xp.reshape(sw, (nf, nloc, nnei, 1))
-        return grrg, rot_mat, None, None, sw
-
-    def _call_dense(
-        self,
-        coord_ext: Array,
-        atype_ext: Array,
-        nlist: Array,
-    ) -> Array:
-        """Legacy dense descriptor body (the ineligible ``call`` path:
-        compressed descriptors or the no-mapping ghost case).
-
-        Parameters
-        ----------
-        coord_ext
-            The extended coordinates of atoms. shape: nf x (nall x 3)
-        atype_ext
-            The extended atom types. shape: nf x nall
-        nlist
-            The neighbor list. shape: nf x nloc x nnei
-
-        Returns
-        -------
-        descriptor
-            The descriptor. shape: nf x nloc x (ng x axis_neuron)
-        gr
-            The rotationally equivariant single-particle representation.
-            shape: nf x nloc x ng x 3
-        g2
-            ``None`` for this descriptor.
-        h2
-            ``None`` for this descriptor.
-        sw
-            The smooth switch function. shape: nf x nloc x nnei x 1
+            Smooth switch values with shape (nf, nloc, nnei, 1).
         """
         xp = array_api_compat.array_namespace(coord_ext, atype_ext, nlist)
         nf, nloc = nlist.shape[:2]
@@ -939,7 +808,7 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
         )
         # nfnl x tebd_dim
         atype_embd = xp_take_first_n(atype_embd_ext, 1, nloc)
-        grrg, g2, h2, rot_mat, sw = self.se_atten(
+        grrg, _, _, rot_mat, sw = self.se_atten(
             nlist,
             coord_ext,
             atype_ext,
@@ -954,55 +823,41 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
             )
         return grrg, rot_mat, None, None, sw
 
+    def _graph_compression(self) -> _GraphCompression | None:
+        """The Array API full-neighborhood path evaluates the original network."""
+        return None
+
     def call_graph(
         self,
-        graph: Any,
+        graph: NeighborGraph,
         atype: Array,
         type_embedding: Array | None = None,
         static_nnei: int | None = None,
         comm_dict: dict | None = None,
     ) -> GraphFeatures:
-        """Descriptor-level graph-native forward.
+        """Evaluate the attention block and optional type features on a flat node axis.
 
-        Wraps the block kernel
-        :meth:`DescrptBlockSeAtten.call_graph`, adds the descriptor-level
-        ``concat_output_tebd`` step, and returns the outputs on the flat ``(N,
-        ...)`` node axis (ragged-native; no rectangular ``(nf, nloc)``
-        reshape).
-
-        This method is graph-native: it takes no dense quartet inputs and does
-        not produce the dense ``sw`` (that lives in the dense :meth:`call`
-        adapter, which has the ``nlist``/``coord_ext`` needed to build it).
+        The switch weights are internal to the graph calculation. Only an
+        explicit neighbor list exposes one switch value per slot.
 
         Notes
         -----
-        **Smooth attention is intentionally sel-independent on the graph
-        path.** For ``smooth_type_embedding=True`` the legacy dense attention
-        keeps the sel-padding slots in its softmax DENOMINATOR (phantom
-        ``exp(-attnw_shift)`` terms), which makes dense output depend on the
-        ``sel`` setting by up to ~1e-4 even for identical physical neighbors.
-        A carry-all graph has no padding slots, so its softmax runs over the
-        real neighbor pairs only: cleaner, sel-independent semantics that
-        deliberately DIFFER from the dense route for smooth models. The two
-        routes agree bit-tight only for ``smooth_type_embedding=False`` (at
-        non-binding ``sel``), or when this kernel is realized on a dense
-        layout via ``static_nnei`` (the dense :meth:`call` adapter), which
-        reproduces the phantom terms for exact backward compatibility.
+        A full graph attends over physical neighbors. A shape-static
+        layout includes padding keys explicitly. In smooth attention each
+        padding key contributes ``exp(-attnw_shift)`` to the denominator.
 
         Parameters
         ----------
         graph
             A :class:`~deepmd.dpmodel.neighbor.graph.NeighborGraph`.
         atype
-            (N,) flat LOCAL atom types where ``N = sum(n_node)``.
+            Local atom types with shape (N,), where ``N = sum(n_node)``.
         type_embedding
-            (ntypes_with_padding, tebd_dim) type-embedding table.
+            Type table with shape (ntypes_with_padding, tebd_dim).
+        static_nnei
+            Width of an explicitly padded, center-major graph when present.
         comm_dict
-            MPI communication metadata. Accepted for ABI parity with
-            :meth:`DescrptDPA2.call_graph` (uniform ``forward_atomic_graph``
-            call site), but UNUSED: a single se_atten descriptor has no
-            cross-rank message passing (``has_message_passing_across_ranks()``
-            is ``False``), so this is always ``None`` in practice.
+            Unused. A single attention block needs no cross-rank messages.
 
         Returns
         -------
@@ -1014,25 +869,24 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
 
         xp = array_api_compat.array_namespace(graph.edge_vec)
         dev = array_api_compat.device(graph.edge_vec)
-        # manual @cast_precision: the decorator casts array ARGUMENTS, but the
-        # graph's only float input (edge_vec) is inside the NeighborGraph
-        # dataclass, invisible to it. Cast edge_vec down to the descriptor
-        # precision on entry and the outputs back to the caller's dtype on
-        # exit (differentiable: grad still flows to the caller's edge_vec leaf).
+        # The edge vectors are nested in the graph and bypass @cast_precision.
+        # Evaluate them in the descriptor precision and restore the input dtype.
         in_dtype = graph.edge_vec.dtype
         prec = get_xp_precision(xp, self.precision)
         if in_dtype != prec:
             graph = dataclasses.replace(graph, edge_vec=xp.astype(graph.edge_vec, prec))
+        if type_embedding is None:
+            type_embedding = self.graph_type_embedding_table()
         grrg, rot_mat = self.se_atten.call_graph(
-            graph, atype, type_embedding=type_embedding, static_nnei=static_nnei
+            graph,
+            atype,
+            type_embedding=type_embedding,
+            static_nnei=static_nnei,
+            compression=self._graph_compression(),
         )
-        # FLAT node axis (N, ...): no (nf, nloc) reshape -- ragged-native, spec.
         if self.concat_output_tebd:
-            # Use type_embedding directly (mirrors the dense path's
-            # ``xp.take(type_embedding, ...)``): ``xp.asarray(..., device=dev)``
-            # DETACHES under torch, silently severing the type-embedding weight
-            # gradient so the tebd net never trains; type_embedding already lives
-            # on the model device, so the device cast was redundant anyway.
+            # The embedding table already resides on the model device.
+            # Converting it with xp.asarray would detach its gradients on Torch.
             atype_local = xp.asarray(atype, device=dev)
             atype_embd = take_type_embedding(type_embedding, atype_local)
             grrg = xp.concat([grrg, atype_embd], axis=-1)
@@ -1177,6 +1031,8 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
             "trainable": self.trainable,
             "spin": None,
         }
+        if self._graph_lower_disabled:
+            data["@variables"]["graph_lower_disabled"] = True
         if obj.lmax != 1:
             data["lmax"] = obj.lmax
             data["@variables"]["degree_gain_raw"] = to_numpy_array(
@@ -1227,19 +1083,16 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
         embeddings = data.pop("embeddings")
         type_embedding = data.pop("type_embedding")
         attention_layers = data.pop("attention_layers")
-        env_mat = data.pop("env_mat")
+        data.pop("env_mat")
         compress = data.pop("compress", None)
-        tebd_input_mode = data["tebd_input_mode"]
-        if tebd_input_mode in ["strip"]:
-            embeddings_strip = data.pop("embeddings_strip")
-        else:
-            embeddings_strip = None
-        # compat with version 1
-        if "use_tebd_bias" not in data:
-            data["use_tebd_bias"] = True
+        embeddings_strip = data.pop("embeddings_strip", None)
+        # Version 1 type embeddings always include the bias.
+        data.setdefault("use_tebd_bias", True)
         data.setdefault("lmax", 1)
         obj = cls(**data)
 
+        if variables.get("graph_lower_disabled", False):
+            obj.disable_graph_lower()
         obj.se_atten["davg"] = variables["davg"]
         obj.se_atten["dstd"] = variables["dstd"]
         if obj.se_atten.lmax > 1:
@@ -1248,7 +1101,9 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
                 dtype=PRECISION_DICT[obj.se_atten.precision],
             )
         obj.se_atten.embeddings = NetworkCollection.deserialize(embeddings)
-        if tebd_input_mode in ["strip"]:
+        if obj.se_atten.tebd_input_mode == "strip":
+            if embeddings_strip is None:
+                raise ValueError("Missing type embedding network for strip mode.")
             obj.se_atten.embeddings_strip = NetworkCollection.deserialize(
                 embeddings_strip
             )
@@ -1639,10 +1494,7 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
             The path to the stat file.
 
         """
-        # dpa1's forward computes its env matrix through the NeighborGraph
-        # (from_dense_quartet -> edge_env_mat); run the input stat through the
-        # SAME path so stat and forward share one env-matrix implementation.
-        # Bit-identical to the dense EnvMat (see test_env_mat_stat_graph.py).
+        # Statistics count vacant and excluded slots in each center's neighborhood.
         env_mat_stat = EnvMatStatSe(self, use_graph=True)
         if path is not None:
             path = path / env_mat_stat.get_hash()
@@ -1733,25 +1585,52 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
                 "embeddings_strip must be initialized for type embedding compression"
             )
 
-        full_embd = type_embedding_net.call()
-        xp = array_api_compat.array_namespace(full_embd)
-        nt, t_dim = full_embd.shape
-        if self.type_one_side:
-            embd_tensor = self.embeddings_strip[0].call(full_embd)
-        else:
-            type_embedding_nei = xp.tile(
-                xp.reshape(full_embd, (1, nt, t_dim)), (nt, 1, 1)
-            )
-            type_embedding_center = xp.tile(
-                xp.reshape(full_embd, (nt, 1, t_dim)), (1, nt, 1)
-            )
-            two_side_type_embedding = xp.reshape(
-                xp.concat([type_embedding_nei, type_embedding_center], axis=-1),
-                (-1, t_dim * 2),
-            )
-            embd_tensor = self.embeddings_strip[0].call(two_side_type_embedding)
-        self.type_embd_data = embd_tensor
+        self.type_embd_data = self.strip_type_table(type_embedding_net.call())
         self.tebd_compress = True
+
+    def strip_type_table(self, type_embedding: Array) -> Array:
+        """Evaluate the type gate with the neighbor type varying fastest."""
+        if self.type_one_side:
+            return self.cal_g_strip(type_embedding, 0)
+        xp = array_api_compat.array_namespace(type_embedding)
+        ntypes, dim = type_embedding.shape
+        shape = (ntypes, ntypes, dim)
+        neighbor = xp.broadcast_to(type_embedding[None, :, :], shape)
+        center = xp.broadcast_to(type_embedding[:, None, :], shape)
+        pairs = xp.reshape(xp.concat((neighbor, center), axis=-1), (-1, 2 * dim))
+        return self.cal_g_strip(pairs, 0)
+
+    def strip_type_index(
+        self, center_type: Array, nei_type: Array, ntypes: int
+    ) -> Array:
+        """Index the padded type table with the neighbor type varying fastest.
+
+        The center type broadcasts over the neighbor axis. The table width
+        ``ntypes`` includes the padding row for virtual atoms.
+        """
+        xp = array_api_compat.array_namespace(nei_type)
+        index = remap_atype_to_padding(nei_type, ntypes)
+        if not self.type_one_side:
+            center_type = remap_atype_to_padding(center_type, ntypes)
+            index = center_type * ntypes + index
+        return xp.astype(index, xp.int64, copy=False)
+
+    def strip_type_gate(
+        self,
+        center_type: Array,
+        nei_type: Array,
+        type_embedding: Array,
+        sw: Array,
+        table: Array | None = None,
+    ) -> Array:
+        """Gather type gates on either neighbor slots or a flat edge axis."""
+        xp = array_api_compat.array_namespace(nei_type)
+        index = self.strip_type_index(center_type, nei_type, type_embedding.shape[0])
+        if table is None:
+            table = self.strip_type_table(type_embedding)
+        gate = xp_take_rows(table, xp.reshape(index, (-1,)))
+        gate = xp.reshape(gate, (*nei_type.shape, table.shape[-1]))
+        return gate * sw if self.smooth else gate
 
     def _tabulate_fusion_se_atten(
         self,
@@ -1810,9 +1689,6 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         # nfnl x nnei x 1
         sw = xp.where(nlist_mask[:, :, None], sw, xp.full_like(sw, 0.0))
         nlist_masked = xp.where(nlist_mask, nlist, xp.zeros_like(nlist))
-        ng = self.neuron[-1]
-        nt = self.tebd_dim
-
         # Gather neighbor info using xp_take_along_axis along axis=1.
         # This avoids flat (nf*nall,) indexing that creates Ne(nall, nloc)
         # constraints in torch.export, breaking NoPbc (nall == nloc).
@@ -1826,11 +1702,12 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         moment_basis = rr
         if self.lmax > 1:
             diff_flat = xp.reshape(diff, (nf * nloc, nnei, 3))
-            radial_stddev = xp.take(
-                self.stddev,
-                xp.reshape(atype, (-1,)),
-                axis=0,
-            )[..., 0:1]
+            # Virtual centers have no statistics row. Their empty neighbor
+            # lists zero the higher moments independently of the scale.
+            center = xp.where(atype >= 0, atype, xp.zeros_like(atype))
+            radial_stddev = xp_take_rows(
+                self.stddev[..., :1], xp.reshape(center, (-1,))
+            )
             moment_basis = build_dpa1_moment_basis(
                 rr,
                 diff_flat,
@@ -1841,131 +1718,74 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
                 self.env_protection,
             )
         geo_gr = None
-        if self.tebd_input_mode in ["concat"]:
-            # nfnl x tebd_dim
-            atype_embd = xp.reshape(
-                xp_take_first_n(atype_embd_ext, 1, nloc), (nf * nloc, self.tebd_dim)
+        if self.tebd_input_mode == "concat":
+            # Gather the neighbor features before flattening the frame axis.
+            index = xp.broadcast_to(
+                nlist_2d[:, :, None], (nf, nloc * nnei, self.tebd_dim)
             )
-            # nfnl x nnei x tebd_dim
-            atype_embd_nnei = xp.tile(atype_embd[:, xp.newaxis, :], (1, nnei, 1))
-            # Gather neighbor type embeddings: (nf, nall, tebd_dim) -> (nf, nloc*nnei, tebd_dim)
-            nlist_idx_tebd = xp.tile(nlist_2d[:, :, xp.newaxis], (1, 1, self.tebd_dim))
-            atype_embd_nlist = xp_take_along_axis(
-                atype_embd_ext, nlist_idx_tebd, axis=1
-            )
-            # nfnl x nnei x tebd_dim
-            atype_embd_nlist = xp.reshape(
-                atype_embd_nlist, (nf * nloc, nnei, self.tebd_dim)
-            )
+            neighbor = xp_take_along_axis(atype_embd_ext, index, axis=1)
+            shape = (nf * nloc, nnei, self.tebd_dim)
+            features = [ss, xp.reshape(neighbor, shape)]
             if not self.type_one_side:
-                # nfnl x nnei x (1 + 2 * tebd_dim)
-                ss = xp.concat([ss, atype_embd_nlist, atype_embd_nnei], axis=-1)
-            else:
-                # nfnl x nnei x (1 + tebd_dim)
-                ss = xp.concat([ss, atype_embd_nlist], axis=-1)
-                # calculate gg
-                # nfnl x nnei x ng
-            gg = self.cal_g(ss, 0)
-        elif self.tebd_input_mode in ["strip"]:
-            ss_scalar = ss
-            assert self.embeddings_strip is not None
+                local = xp_take_first_n(atype_embd_ext, 1, nloc)
+                center = xp.reshape(local, (nf * nloc, 1, self.tebd_dim))
+                features.append(xp.broadcast_to(center, shape))
+            gg = self.cal_g(xp.concat(features, axis=-1), 0)
+        elif self.tebd_input_mode == "strip":
             assert type_embedding is not None
-            ntypes_with_padding = type_embedding.shape[0]
-            # Gather neighbor types: (nf, nall) -> (nf, nloc*nnei)
             nei_type = xp_take_along_axis(atype_ext, nlist_2d, axis=1)
-            nei_type = xp.reshape(nei_type, (-1,))  # (nf * nloc * nnei,)
-            nei_type = remap_atype_to_padding(nei_type, ntypes_with_padding)
-            # (nf x nl x nnei) x ng
-            nei_type_index = xp.tile(xp.reshape(nei_type, (-1, 1)), (1, ng))
-            if self.type_one_side:
-                if self.tebd_compress:
-                    tt_full = xp.asarray(
-                        self.type_embd_data[...],
-                        dtype=rr.dtype,
-                        device=array_api_compat.device(rr),
-                    )
-                else:
-                    tt_full = self.cal_g_strip(type_embedding, 0)
-                # (nf x nl x nnei) x ng
-                gg_t = xp_take_along_axis(tt_full, nei_type_index, axis=0)
-            else:
-                center_type = remap_atype_to_padding(atype, ntypes_with_padding)
-                idx_i = xp.reshape(
-                    xp.tile(
-                        (xp.reshape(center_type, (-1, 1)) * ntypes_with_padding),
-                        (1, nnei),
-                    ),
-                    (-1,),
+            table = None
+            if self.tebd_compress:
+                table = xp.asarray(
+                    self.type_embd_data[...],
+                    dtype=rr.dtype,
+                    device=array_api_compat.device(rr),
                 )
-                idx_j = xp.reshape(nei_type, (-1,))
-                # (nf x nl x nnei) x ng
-                idx = xp.tile(xp.reshape((idx_i + idx_j), (-1, 1)), (1, ng))
-                # Cast to int64 for PyTorch backend (take_along_dim requires Long indices)
-                idx = xp.astype(idx, xp.int64)
-                if self.tebd_compress:
-                    tt_full = xp.asarray(
-                        self.type_embd_data[...],
-                        dtype=rr.dtype,
-                        device=array_api_compat.device(rr),
-                    )
-                else:
-                    # (ntypes) * ntypes * nt
-                    type_embedding_nei = xp.tile(
-                        xp.reshape(type_embedding, (1, ntypes_with_padding, nt)),
-                        (ntypes_with_padding, 1, 1),
-                    )
-                    # ntypes * (ntypes) * nt
-                    type_embedding_center = xp.tile(
-                        xp.reshape(type_embedding, (ntypes_with_padding, 1, nt)),
-                        (1, ntypes_with_padding, 1),
-                    )
-                    # (ntypes * ntypes) * (nt+nt)
-                    two_side_type_embedding = xp.reshape(
-                        xp.concat([type_embedding_nei, type_embedding_center], axis=-1),
-                        (-1, nt * 2),
-                    )
-                    tt_full = self.cal_g_strip(two_side_type_embedding, 0)
-                # (nf x nl x nnei) x ng
-                gg_t = xp_take_along_axis(tt_full, idx, axis=0)
-            # (nf x nl) x nnei x ng
-            gg_t = xp.reshape(gg_t, (nf * nloc, nnei, ng))
-            if self.smooth:
-                gg_t = gg_t * xp.reshape(sw, (-1, self.nnei, 1))
+            gate = self.strip_type_gate(
+                xp.reshape(atype, (nf * nloc, 1)),
+                xp.reshape(nei_type, (nf * nloc, nnei)),
+                type_embedding,
+                sw,
+                table,
+            )
             if self.geo_compress:
                 geo_gr = self._tabulate_fusion_se_atten(
                     self.compress_data[0],
                     self.compress_info[0],
-                    ss_scalar,
+                    ss,
                     moment_basis,
-                    gg_t,
+                    gate,
                     self.filter_neuron[-1],
                 )
-                gg = None
             else:
-                # nfnl x nnei x ng
-                gg_s = self.cal_g(ss_scalar, 0)
-                gg = gg_s * gg_t + gg_s
+                radial = self.cal_g(ss, 0)
+                gg = radial * gate + radial
         else:
             raise NotImplementedError
 
         if geo_gr is None:
-            normed = safe_for_vector_norm(
-                xp.reshape(rr, (-1, nnei, 4))[:, :, 1:4], axis=-1, keepdims=True
-            )
-            input_r = xp.reshape(rr, (-1, nnei, 4))[:, :, 1:4] / xp.maximum(
-                normed,
-                xp.full_like(normed, 1e-12),
-            )
             gg = self.dpa1_attention(
-                gg, nlist_mask, input_r=input_r, sw=sw
-            )  # shape is [nframes*nloc, self.neei, out_size]
+                gg, nlist_mask, input_r=_attention_direction(rr), sw=sw
+            )
             # nfnl x ng x moment_dim
             gr = xp.sum(gg[:, :, :, None] * moment_basis[:, :, None, :], axis=1)
             g2 = xp.reshape(gg, (nf, nloc, self.nnei, self.filter_neuron[-1]))
         else:
             gr = xp.permute_dims(geo_gr, (0, 2, 1))
             g2 = None
-        gr /= self.nnei
+        invariant, rotation = self._contract_moments(gr, coord_ext.dtype)
+        return (
+            xp.reshape(invariant, (nf, nloc, invariant.shape[-1])),
+            g2,
+            xp.reshape(dmatrix, (nf, nloc, self.nnei, 4))[..., 1:],
+            xp.reshape(rotation, (nf, nloc, self.filter_neuron[-1], 3)),
+            xp.reshape(sw, (nf, nloc, nnei, 1)),
+        )
+
+    def _contract_moments(self, moments: Array, dtype: Any) -> tuple[Array, Array]:
+        """Normalize and contract the moments, retaining the degree-one rotation."""
+        xp = array_api_compat.array_namespace(moments)
+        gr = moments / self.nnei
         gr1 = gr[:, : self.axis_neuron, :]
         if self.lmax > 1:
             degree_weights = build_dpa1_degree_weights(
@@ -1974,107 +1794,61 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
                 gr,
             )
             gr1 = gr1 * degree_weights[None, None, :]
-        # nfnl x ng x ng1
-        # grrg = xp.einsum("lid,ljd->lij", gr, gr1)
-        grrg = xp.sum(gr[:, :, None, :] * gr1[:, None, :, :], axis=3)
-        # nf x nloc x (ng x ng1)
-        grrg = xp.astype(
-            xp.reshape(grrg, (nf, nloc, ng * self.axis_neuron)), coord_ext.dtype
-        )
-        return (
-            xp.reshape(grrg, (nf, nloc, self.filter_neuron[-1] * self.axis_neuron)),
-            g2,
-            xp.reshape(dmatrix, (nf, nloc, self.nnei, 4))[..., 1:],
-            xp.reshape(gr[..., 1:4], (nf, nloc, self.filter_neuron[-1], 3)),
-            xp.reshape(sw, (nf, nloc, nnei, 1)),
-        )
+        invariant = xp.sum(gr[:, :, None, :] * gr1[:, None, :, :], axis=3)
+        shape = (gr.shape[0], self.neuron[-1] * self.axis_neuron)
+        return xp.astype(xp.reshape(invariant, shape), dtype), gr[:, :, 1:4]
 
     def call_graph(
         self,
-        graph: Any,
+        graph: NeighborGraph,
         atype: Array,
         type_embedding: Array | None = None,
         static_nnei: int | None = None,
+        *,
+        compression: _GraphCompression | None = None,
     ) -> tuple[Array, Array]:
-        """Graph-native forward.
-
-        Bit-exact analogue of :meth:`call` on the SAME neighbor list, with the
-        neighbor-axis reduction replaced by a ``segment_sum`` over edge centers
-        (``dst``) and the dense ``(nnei, nnei)`` transformer attention replaced
-        by pairs of edges sharing a center (``center_edge_pairs`` +
-        ``segment_softmax``). Geometry enters only through ``graph.edge_vec``.
+        """Evaluate the neighbor attention block on a flat node axis.
 
         Parameters
         ----------
         graph
-            A :class:`~deepmd.dpmodel.neighbor.graph.NeighborGraph` whose
-            ``edge_index = [src, dst]`` (src = neighbor local owner, dst = center),
-            ``edge_vec = r_src - r_dst`` and ``edge_mask`` marks real edges.
+            Edge geometry with shape (E, 3) and local neighbor and center IDs.
         atype
-            (N,) flat node atom types (``N = sum(graph.n_node)``).
+            Node types with shape (N,).
         type_embedding
-            (ntypes_with_padding, tebd_dim) type-embedding table.
+            Type table including the padding row.
         static_nnei
-            When the graph uses the shape-static center-major layout
-            (``from_dense_quartet(compact=False)``, ``E = n_center * nnei``),
-            pass ``nnei`` so the attention edge-pair enumeration stays
-            jit/export-traceable (no ``nonzero``). ``None`` (carry-all /
-            compact graphs) selects the dynamic eager form.
+            Width of an explicitly padded, center-major graph when present.
+        compression
+            Precomputed type table and radial point evaluator.
 
         Returns
         -------
         grrg : Array
-            (N, ng * axis_neuron) per-node descriptor, matching the first output
-            of :meth:`call` flattened over the (nf, nloc) axes.
+            Invariants with shape (N, ng * axis_neuron).
         rot_mat : Array
-            (N, ng, 3) per-node equivariant single-particle representation,
-            matching ``gr[..., 1:]`` of :meth:`call` flattened over (nf, nloc).
-
-        Notes
-        -----
-        Known limitations:
-        - ``tebd_input_mode`` in {"concat", "strip"};
-        - ``exclude_types`` is applied graph-natively via ``apply_pair_exclusion``.
+            Equivariant moments with shape (N, ng, 3).
         """
-        from deepmd.dpmodel.neighbor.graph import (
-            apply_pair_exclusion,
-            edge_env_mat,
-            segment_sum,
-        )
-
-        if self.tebd_input_mode not in ["concat", "strip"]:
+        if self.tebd_input_mode not in ("concat", "strip"):
             raise NotImplementedError(
                 f"graph path does not support tebd_input_mode={self.tebd_input_mode!r}"
             )
         if type_embedding is None:
             raise ValueError("type_embedding is required for the graph path")
         xp = array_api_compat.array_namespace(graph.edge_vec)
-        dev = array_api_compat.device(graph.edge_vec)
-        # N == sum(graph.n_node) by contract (atype is (N,)); use the static shape
-        # value so the kernel stays jit/export-traceable (no concretize of n_node).
         n_total = atype.shape[0]
-        atype = xp.asarray(atype, device=dev)
-        # Padded embedding tables reserve their final row, whereas exclusion
-        # and normalization tables contain only real types. Keep both forms so
-        # each downstream lookup receives the sentinel convention it expects.
-        safe_real_atype = xp.where(atype >= 0, atype, xp.zeros_like(atype))
-        # descriptor-level pair exclusion: same canonical transform as the
-        # model-level ``pair_exclude_types`` (decision #18). Masked edges
-        # contribute zero to every segment_sum below; the dense path's
-        # nlist-erasure + env-mat zeroing is reproduced exactly.
-        # apply_pair_exclusion is a no-op when self.emask has no exclusions.
-        graph = apply_pair_exclusion(graph, safe_real_atype, self.emask)
+        atype = xp.asarray(atype, device=array_api_compat.device(graph.edge_vec))
+
+        # Statistics and exclusions only contain real types. The embedding
+        # table reserves a distinct final row for virtual atoms.
+        safe_atype = xp.where(atype >= 0, atype, xp.zeros_like(atype))
+        graph = apply_pair_exclusion(graph, safe_atype, self.emask)
         src = graph.edge_index[0, :]
         dst = graph.edge_index[1, :]
-        center_type = xp.take(atype, dst, axis=0)  # (E,)
-        nei_type = xp.take(atype, src, axis=0)  # (E,)
-        center_type_for_stats = xp.take(safe_real_atype, dst, axis=0)
-        # per-edge env-mat 4-vector, normalized by the center (dst) atom type.
-        # self.mean/self.stddev are slot-independent (ntypes, nnei, 4); slot 0 is
-        # the canonical per-type vector.
-        rr, sw_e = edge_env_mat(
+        center = xp_take_rows(safe_atype, dst)
+        env, sw = edge_env_mat(
             graph.edge_vec,
-            center_type_for_stats,
+            center,
             self.mean[:, 0, :],
             self.stddev[:, 0, :],
             self.rcut,
@@ -2082,190 +1856,60 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
             protection=self.env_protection,
             edge_mask=graph.edge_mask,
             return_sw=True,
-        )  # (E, 4), (E, 1) sw zeroed on padding
-        # radial channel
-        ss = rr[:, 0:1]  # (E, 1)
-        moment_basis = rr
+        )
+        basis = env
         if self.lmax > 1:
-            radial_stddev = xp.take(self.stddev[:, 0, 0:1], center_type, axis=0)
-            moment_basis = build_dpa1_moment_basis(
-                rr,
+            basis = build_dpa1_moment_basis(
+                env,
                 graph.edge_vec,
-                sw_e,
-                radial_stddev,
+                sw,
+                xp_take_rows(self.stddev[:, 0, 0:1], center),
                 graph.edge_mask,
                 self.lmax,
                 self.env_protection,
             )
+
+        center_type = xp_take_rows(atype, dst)
+        nei_type = xp_take_rows(atype, src)
+        ss = env[:, :1]
         if self.tebd_input_mode == "concat":
-            # neighbor / center type embeddings; ghost type == owner type so
-            # gathering by the LOCAL owner (src) reproduces the dense neighbor tebd.
-            # NB: do NOT wrap in ``xp.asarray(..., device=dev)`` -- that DETACHES
-            # under torch and severs the type-embedding weight gradient (the tebd
-            # net would never train); type_embedding already lives on the device.
-            tebd = type_embedding
-            atype_embd_nlist = take_type_embedding(tebd, nei_type)
+            # A periodic image and its local owner have the same embedding.
+            features = [ss, take_type_embedding(type_embedding, nei_type)]
             if not self.type_one_side:
-                atype_embd_nnei = take_type_embedding(tebd, center_type)
-                ss = xp.concat([ss, atype_embd_nlist, atype_embd_nnei], axis=-1)
-            else:
-                ss = xp.concat([ss, atype_embd_nlist], axis=-1)
-            # embedding net (same weights as the dense path); applies on last axis
-            gg = self.embeddings[0].call(ss)  # (E, ng)
-        else:  # strip: factorized gg_s*gg_t + gg_s (per-edge; no neighbor coupling)
-            gg = self._graph_edge_gg_strip(
-                ss, center_type, nei_type, type_embedding, sw_e
+                features.append(take_type_embedding(type_embedding, center_type))
+            gg = self.embeddings[0].call(xp.concat(features, axis=-1))
+        else:
+            table = compression.type_table if compression is not None else None
+            gate = self.strip_type_gate(
+                center_type, nei_type, type_embedding, sw, table
             )
-        # transformer attention over each center's edges — mirrors the dense
-        # self.dpa1_attention(gg, nlist_mask, input_r, sw), which also runs on
-        # the UNMASKED gg (padding rows are neutralized afterwards).
+            radial = (
+                compression.radial(ss)
+                if compression is not None
+                else self.embeddings[0].call(ss)
+            )
+            gg = radial * gate + radial
         if self.attn_layer > 0:
             gg = self._graph_attention(
-                gg, rr, dst, n_total, graph.edge_mask, sw_e, static_nnei
+                gg, env, dst, n_total, graph.edge_mask, sw, static_nnei
             )
-        # zero padding/guard edges BEFORE the segment sum
         gg = gg * xp.astype(graph.edge_mask[:, None], gg.dtype)
-        # outer product (replaces the dense neighbor-axis moment reduction)
-        outer = gg[:, :, None] * moment_basis[:, None, :]  # (E, ng, moment_dim)
-        # neighbor-axis reduction -> segment_sum over centers; divide by nnei
-        gr = segment_sum(outer, dst, n_total) / self.nnei
-        gr1 = gr[:, : self.axis_neuron, :]
-        if self.lmax > 1:
-            degree_weights = build_dpa1_degree_weights(
-                self.adam_degree_gain_raw,
-                self.lmax,
-                gr,
-            )
-            gr1 = gr1 * degree_weights[None, None, :]
-        # nf x nloc x (ng x ng1)
-        grrg = xp.sum(gr[:, :, None, :] * gr1[:, None, :, :], axis=3)  # (N, ng, ng1)
-        ng = self.neuron[-1]
-        grrg = xp.astype(
-            xp.reshape(grrg, (n_total, ng * self.axis_neuron)),
-            graph.edge_vec.dtype,
-        )
-        # equivariant single-particle representation, dense-ABI slice gr[..., 1:]
-        # (N, ng, 3); not cast, mirroring the dense block which leaves rot_mat in
-        # the working precision before the descriptor-level @cast_precision.
-        rot_mat = gr[:, :, 1:4]
-        return grrg, rot_mat
-
-    def _graph_edge_gg_strip(
-        self,
-        ss: Array,
-        center_type: Array,
-        nei_type: Array,
-        type_embedding: Array,
-        sw_e: Array,
-    ) -> Array:
-        """Per-edge stripped-tebd embedding, op-for-op vs the dense strip branch.
-
-        Mirrors the ``tebd_input_mode == "strip"`` block of :meth:`call`: the
-        geometric net runs on the radial channel only (``gg_s``), the stripped
-        type-embedding net produces a per-type(-pair) factor (``gg_t``,
-        optionally switch-smoothed), and the two combine as
-        ``gg_s * gg_t + gg_s``. The compression branches (geo/tebd) are NOT
-        reached on the graph route: :meth:`DescrptDPA1.uses_graph_lower`
-        excludes compressed descriptors, so this kernel assumes no compression.
-
-        Parameters
-        ----------
-        ss
-            (E, 1) per-edge radial channel (``rr[:, 0:1]``).
-        center_type
-            (E,) center (dst) LOCAL atom type of each edge.
-        nei_type
-            (E,) neighbor (src) LOCAL atom type of each edge.
-        type_embedding
-            (ntypes_with_padding, tebd_dim) type-embedding table.
-        sw_e
-            (E, 1) smooth switch, zeroed on padding edges.
-
-        Returns
-        -------
-        gg
-            (E, ng) per-edge embedding feeding the attention / segment_sum.
-        """
-        assert self.embeddings_strip is not None
-        xp = array_api_compat.array_namespace(ss)
-        nt = self.tebd_dim
-        ntypes_with_padding = type_embedding.shape[0]
-        center_type = remap_atype_to_padding(center_type, ntypes_with_padding)
-        nei_type = remap_atype_to_padding(nei_type, ntypes_with_padding)
-        # geometric net on the radial channel only (dense: gg_s = cal_g(ss_scalar))
-        gg_s = self.embeddings[0].call(ss)  # (E, ng)
-        if self.type_one_side:
-            # one-side strip table indexed by NEIGHBOR type only
-            tt_full = self.cal_g_strip(type_embedding, 0)  # (ntypes_pad, ng)
-            gg_t = xp.take(tt_full, nei_type, axis=0)  # (E, ng)
-        else:
-            # two-side type-pair table; row = center * ntypes_pad + nei
-            # (dense builds the same (ntypes_pad**2, 2*nt) table, nei-fastest).
-            type_embedding_nei = xp.tile(
-                xp.reshape(type_embedding, (1, ntypes_with_padding, nt)),
-                (ntypes_with_padding, 1, 1),
-            )
-            type_embedding_center = xp.tile(
-                xp.reshape(type_embedding, (ntypes_with_padding, 1, nt)),
-                (1, ntypes_with_padding, 1),
-            )
-            two_side_type_embedding = xp.reshape(
-                xp.concat([type_embedding_nei, type_embedding_center], axis=-1),
-                (-1, nt * 2),
-            )
-            tt_full = self.cal_g_strip(
-                two_side_type_embedding, 0
-            )  # (ntypes_pad**2, ng)
-            # int64 for torch take (take_along/take requires Long indices)
-            idx = xp.astype(center_type * ntypes_with_padding + nei_type, xp.int64)
-            gg_t = xp.take(tt_full, idx, axis=0)  # (E, ng)
-        if self.smooth:
-            # dense: gg_t = gg_t * sw (per-neighbor); sw_e is (E, 1), zeroed on padding
-            gg_t = gg_t * sw_e
-        return gg_s * gg_t + gg_s
+        moments = segment_sum(gg[:, :, None] * basis[:, None, :], dst, n_total)
+        return self._contract_moments(moments, graph.edge_vec.dtype)
 
     def _graph_attention(
         self,
         gg: Array,
-        rr: Array,
+        env: Array,
         dst: Array,
         n_total: int,
         edge_mask: Array,
-        sw_e: Array,
+        sw: Array,
         static_nnei: int | None,
     ) -> Array:
-        """Graph-native transformer attention over each center's edges.
-
-        Ragged reproduction of :class:`NeighborGatedAttention` /
-        :class:`GatedAttentionLayer`: edges sharing a center attend to each
-        other. The dense ``(nnei, nnei)`` square per center becomes the
-        edge-pair axis from ``center_edge_pairs(ordered=True,
-        include_self=True)``; softmax over the key axis becomes
-        ``segment_softmax`` grouped by the query edge.
-
-        Parameters
-        ----------
-        gg : (E, ng) per-edge embedding (UNMASKED, as in the dense path).
-        rr : (E, 4) per-edge env-mat vector (``rr[:, 1:4]`` carries direction).
-        dst : (E,) center of each edge.
-        n_total : number of centers.
-        edge_mask : (E,) real-vs-padding edge mask.
-        sw_e : (E, 1) smooth switch, zeroed on padding edges.
-        static_nnei : shape-static layout ``nnei`` or ``None`` (compact eager).
-        """
-        from deepmd.dpmodel.neighbor.graph import (
-            center_edge_pairs,
-        )
-
+        """Apply all layers to the same ordered pairs, including the diagonal."""
         xp = array_api_compat.array_namespace(gg)
-        # per-edge normalized direction (mirrors the dense input_r,
-        # rr[..., 1:4] / max(|rr[..., 1:4]|, 1e-12))
-        dir3 = rr[:, 1:4]
-        normed = safe_for_vector_norm(dir3, axis=-1, keepdims=True)
-        input_r = dir3 / xp.maximum(normed, xp.full_like(normed, 1e-12))  # (E, 3)
-        # transformer neighbor-pairs: full ordered square incl. the diagonal
-        # (q_m . k_n is not symmetric and self-attention keeps m == n)
-        q_e, k_e, pair_mask = center_edge_pairs(
+        query, key, valid = center_edge_pairs(
             dst,
             edge_mask,
             n_total,
@@ -2273,88 +1917,36 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
             ordered=True,
             static_nnei=static_nnei,
         )
-        for layer in self.dpa1_attention.attention_layers:
-            gg = self._graph_attention_one_layer(
-                layer, gg, input_r, sw_e, q_e, k_e, pair_mask
-            )
-        return gg
-
-    def _graph_attention_one_layer(
-        self,
-        layer: "NeighborGatedAttentionLayer",
-        gg: Array,
-        input_r: Array,
-        sw_e: Array,
-        q_e: Array,
-        k_e: Array,
-        pair_mask: Array,
-    ) -> Array:
-        """One residual attention layer, op-for-op vs the dense reference.
-
-        Mirrors ``NeighborGatedAttentionLayer.call`` (residual +
-        ``GatedAttentionLayer.call`` + LayerNorm). Structural translation:
-        per-center ``q @ k^T`` -> per-pair ``q_m . k_n``; softmax over the key
-        axis -> ``segment_softmax`` grouped by the query edge. The smooth
-        branch keeps padding pairs IN the softmax denominator with ``sw = 0``
-        (weight ``exp(-attnw_shift)``), exactly like the dense branch, which
-        replaces the ``-inf`` masking by the switch weighting.
-        """
-        from deepmd.dpmodel.neighbor.graph import (
-            segment_softmax,
-            segment_sum,
-        )
-
-        xp = array_api_compat.array_namespace(gg)
-        e_tot = gg.shape[0]
-        gal = layer.attention_layer  # GatedAttentionLayer
-        if gal.num_heads != 1:
-            raise NotImplementedError(
-                "graph attention assumes num_heads == 1 (dpa1 never exposes "
-                "num_heads; the dense head_dim QKV slicing relies on it)"
-            )
-        hd = gal.head_dim  # == hidden_dim for num_heads == 1
-        residual = gg
-        # in_proj -> Q, K, V; mirror the dense HEAD_DIM slicing exactly
-        qkv = gal.in_proj.call(gg)  # (E, 3 * hidden)
-        q = qkv[:, 0:hd]
-        k = qkv[:, hd : hd * 2]
-        v = qkv[:, hd * 2 : hd * 3]
-        if gal.normalize:
-            q = np_normalize(q, axis=-1)
-            k = np_normalize(k, axis=-1)
-            v = np_normalize(v, axis=-1)
-        q = q * gal.scaling
-        # per-pair logits q_m . k_n (num_heads == 1)
-        logits = xp.sum(
-            xp.take(q, q_e, axis=0) * xp.take(k, k_e, axis=0), axis=-1
-        )  # (P,)
-        if gal.smooth:
-            # (logits + shift) * sw_m * sw_n - shift, then softmax WITHOUT the
-            # pair mask: padding pairs stay in the denominator at exp(-shift),
-            # mirroring the dense smooth branch (sw already zeroed on padding).
-            attnw_shift = 20.0  # dense GatedAttentionLayer.call default
-            sw_flat = sw_e[:, 0]  # (E,)
-            sw_q = xp.take(sw_flat, q_e, axis=0)
-            sw_k = xp.take(sw_flat, k_e, axis=0)
-            logits = (logits + attnw_shift) * sw_q * sw_k - attnw_shift
-            w = segment_softmax(logits, q_e, e_tot)  # (P,)
-            w = w * sw_q * sw_k
-        else:
-            # non-smooth: dense masks padding keys to -inf pre-softmax ==
-            # excluding them from the softmax entirely
-            w = segment_softmax(logits, q_e, e_tot, mask=pair_mask)
-        if gal.dotr:
+        layers = self.dpa1_attention.attention_layers
+        angular = None
+        if any(layer.attention_layer.dotr for layer in layers):
+            direction = _attention_direction(env)
             angular = xp.sum(
-                xp.take(input_r, q_e, axis=0) * xp.take(input_r, k_e, axis=0),
-                axis=-1,
-            )  # (P,) = input_r_m . input_r_n
-            w = w * angular
-        # o_m = sum_n w[m, n] v[n] -> segment_sum over the query edge
-        wv = w[:, None] * xp.take(v, k_e, axis=0)  # (P, hd)
-        o = segment_sum(wv, q_e, e_tot)  # (E, hd)
-        out = gal.out_proj.call(o)  # (E, ng)
-        x = residual + out
-        return layer.attn_layer_norm.call(x)
+                xp_take_rows(direction, query) * xp_take_rows(direction, key), axis=-1
+            )
+        if any(layer.attention_layer.smooth for layer in layers):
+            sw_q = xp_take_rows(sw[:, 0], query)
+            sw_k = xp_take_rows(sw[:, 0], key)
+
+        for layer in layers:
+            attention = layer.attention_layer
+            if attention.num_heads != 1:
+                raise NotImplementedError("DPA1 graph attention requires a single head")
+            q, k, v = attention._split_qkv(attention.in_proj.call(gg))
+            logits = xp.sum(xp_take_rows(q, query) * xp_take_rows(k, key), axis=-1)
+            if attention.smooth:
+                # Static padding keys have zero switch but still participate
+                # in the softmax denominator at the fixed negative shift.
+                logits = (logits + _ATTENTION_SHIFT) * sw_q * sw_k - _ATTENTION_SHIFT
+                weights = segment_softmax(logits, query, gg.shape[0]) * sw_q * sw_k
+            else:
+                weights = segment_softmax(logits, query, gg.shape[0], mask=valid)
+            if attention.dotr:
+                weights = weights * angular
+            values = weights[:, None] * xp_take_rows(v, key)
+            output = attention.out_proj.call(segment_sum(values, query, gg.shape[0]))
+            gg = layer.attn_layer_norm.call(gg + output)
+        return gg
 
     def has_message_passing(self) -> bool:
         """Returns whether the descriptor block has message passing."""
@@ -2799,37 +2391,33 @@ class GatedAttentionLayer(NativeOP):
             trainable=trainable,
         )
 
+    def _split_qkv(self, projected: Array) -> tuple[Array, Array, Array]:
+        """Split, normalize and scale the projected attention vectors."""
+        width = self.head_dim
+        q = projected[..., :width]
+        k = projected[..., width : 2 * width]
+        v = projected[..., 2 * width : 3 * width]
+        if self.normalize:
+            q = np_normalize(q)
+            k = np_normalize(k)
+            v = np_normalize(v)
+        return q * self.scaling, k, v
+
     def call(
         self,
         query: Array,
         nei_mask: Array,
         input_r: Array | None = None,
         sw: Array | None = None,
-        attnw_shift: float = 20.0,
+        attnw_shift: float = _ATTENTION_SHIFT,
     ) -> tuple[Array, Array]:
         xp = array_api_compat.array_namespace(query, nei_mask)
-        # Linear projection
-        # q, k, v = xp.split(self.in_proj(query), 3, axis=-1)
-        _query = self.in_proj(query)
-        q = _query[..., 0 : self.head_dim]
-        k = _query[..., self.head_dim : self.head_dim * 2]
-        v = _query[..., self.head_dim * 2 : self.head_dim * 3]
-        # Reshape and normalize
-        # (nf x nloc) x num_heads x nnei x head_dim
-        q = xp.permute_dims(
-            xp.reshape(q, (-1, self.nnei, self.num_heads, self.head_dim)), (0, 2, 1, 3)
-        )
-        k = xp.permute_dims(
-            xp.reshape(k, (-1, self.nnei, self.num_heads, self.head_dim)), (0, 2, 1, 3)
-        )
-        v = xp.permute_dims(
-            xp.reshape(v, (-1, self.nnei, self.num_heads, self.head_dim)), (0, 2, 1, 3)
-        )
-        if self.normalize:
-            q = np_normalize(q, axis=-1)
-            k = np_normalize(k, axis=-1)
-            v = np_normalize(v, axis=-1)
-        q = q * self.scaling
+        q, k, v = self._split_qkv(self.in_proj(query))
+        # (nf * nloc, num_heads, nnei, head_dim)
+        shape = (-1, self.nnei, self.num_heads, self.head_dim)
+        q = xp.permute_dims(xp.reshape(q, shape), (0, 2, 1, 3))
+        k = xp.permute_dims(xp.reshape(k, shape), (0, 2, 1, 3))
+        v = xp.permute_dims(xp.reshape(v, shape), (0, 2, 1, 3))
         # Attention weights
         # (nf x nloc) x num_heads x nnei x nnei
         attn_weights = q @ xp.permute_dims(k, (0, 1, 3, 2))

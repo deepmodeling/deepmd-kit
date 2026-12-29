@@ -18,6 +18,9 @@ import torch
 from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
 )
+from deepmd.dpmodel.neighbor.graph.selection import (
+    type_slots,
+)
 from deepmd.dpmodel.neighbor.nlist import (
     build_neighbor_list,
     nlist_distinguish_types,
@@ -28,6 +31,9 @@ from deepmd.pt_expt.neighbor.nv_graph_builder import (
 from deepmd.pt_expt.neighbor.nv_nlist import (
     NvNeighborList,
     is_nv_available,
+)
+from deepmd.pt_expt.neighbor.ranked import (
+    build_ranked_graph,
 )
 
 
@@ -170,6 +176,24 @@ def test_nearest_per_type_is_independent_of_batch_capacity() -> None:
         _, types, nlist, _ = builder.build(coord, atype, None, rcut, sel)
         selected = nlist_distinguish_types(nlist, types, sel)
         torch.testing.assert_close(selected[:1], native)
+        graph = build_ranked_graph(
+            coord,
+            atype,
+            None,
+            rcut,
+            sel,
+            neighbor_list=builder,
+            mixed_types=False,
+            sort_neighbors=False,
+            pair_excl=None,
+            edge_dtype=coord.dtype,
+            coord_dtype=coord.dtype,
+        )
+        for species, slots in enumerate(type_slots(graph, atype.flatten(), sel)):
+            src, dst = graph.edge_index[:, slots.edges]
+            expected = native[0, :, species]
+            torch.testing.assert_close(dst[dst < 4], torch.where(expected >= 0)[0])
+            torch.testing.assert_close(src[dst < 4], expected[expected >= 0])
 
 
 def _graph_edges(graph) -> set:

@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Autograd assembly: graph energy -> force/virial/atom_virial via grad(E, edge_vec).
+"""Forces and virials from the geometry leaves of a graph energy.
 
-torch-only. The pure-array scatters (edge_force_virial, pair_force_virial) are
-shared with dpmodel; this module supplies the single backward pass that
-produces the gradient of the energy with respect to every geometry leaf: the
-edge vectors of the neighbor graph and the geometry leaves of the topologies.
+The array scatters are shared with dpmodel. One backward pass differentiates
+the energy with respect to every geometry leaf. Molecular and multihop
+atomic virials also require three projections of the atomic energies.
 """
 
 import dataclasses
 from collections.abc import (
+    Callable,
     Iterator,
     Sequence,
 )
@@ -28,6 +28,7 @@ from deepmd.dpmodel.neighbor.graph import (
     KGrid,
     MeshGrid,
     NeighborGraph,
+    NeighborSelection,
     PairGraph,
     edge_force_virial,
     expand_node_values,
@@ -54,6 +55,10 @@ from deepmd.pt_expt.kernels.utils import (
     fused_operators_enabled,
     triton_infer_level,
     use_cutile_infer,
+)
+from deepmd.pt_expt.model.coordinate_virial import (
+    CoordinateVirial,
+    coordinate_force_virial,
 )
 from deepmd.pt_expt.runtime import (
     env,
@@ -332,7 +337,7 @@ def cartesian_hessian(
         slots = mapping
     width = 3 * nloc
     if width == 0:
-        return force.new_zeros((nf, 0, 0))
+        return force.reshape(-1)[:0].reshape(nf, 0, 0)
     flat = force.reshape(-1, 3)
     blocks = []
     for directions in hessian_directions(slots, nloc, force.dtype):
@@ -358,30 +363,33 @@ def graph_hessian_products(
 ) -> torch.Tensor:
     """Pull back force projections through all active coordinate leaves.
 
-    For a local direction z, -d(F.z)/dR is H.z. Both factors of the
-    geometry Jacobian include edges, pair vectors and reciprocal-space
-    positions. Cell strain and spin stay fixed. Explicit probes give
-    (N, 3, K) products. A rectangular layout (node_index, nloc) requests
-    all basis directions and restores the padded Hessian of each frame.
+    For a local direction z, -d(F.z)/dR is H.z. Cartesian leaves give the
+    product directly. Relative vectors and additional topology leaves
+    require their coordinate pullbacks. Cell strain and spin stay fixed.
+    Explicit probes give products with shape (N, 3, K). A rectangular
+    layout (node_index, nloc) requests all basis directions and restores
+    the padded Hessian of each frame.
     """
     active, leaves = active_topology_leaves(topologies, compute_virial=False)
     n_node = graph.n_node
     count = force.shape[0]
 
     def products(directions: torch.Tensor) -> torch.Tensor:
-        if count == 0:
-            return force.new_zeros((0, 3, directions.shape[0]))
+        if graph.coord is not None:
+            (gradient,) = _force_vjp(force, (graph.coord,), directions, create_graph)
+            return -gradient.reshape(count, 3, directions.shape[0])
         edge, *other = _force_vjp(
             force, (graph.edge_vec, *leaves), directions, create_graph
         )
         values, _, _ = edge_force_virial(
-            edge,
+            edge.to(force.dtype),
             graph.edge_vec,
             graph.edge_index,
             graph.edge_mask,
             n_node,
             node_capacity=count,
             compute_virial=False,
+            ignore_self_force=graph.selection is not None,
         )
         if active:
             values, _, _ = topology_force_virial(
@@ -396,7 +404,7 @@ def graph_hessian_products(
     nf = n_node.shape[0]
     width = 3 * nloc
     if width == 0:
-        return force.new_zeros((nf, 0, 0))
+        return force.reshape(-1)[:0].reshape(nf, 0, 0)
     blocks = [
         products(directions)
         for directions in hessian_directions(node_index % nloc, nloc, force.dtype)
@@ -442,15 +450,15 @@ def edge_energy_deriv(
     n_local: torch.Tensor | None = None,
     node_mask: torch.Tensor | None = None,
     spin_leaf: torch.Tensor | None = None,
+    project: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    selection: NeighborSelection | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Return force, optional atomic and frame virials, and the optional spin gradient.
 
-    g_e = dE/d(edge_vec) via one torch.autograd.grad, then the shared
-    edge_force_virial scatter. At ``DP_CUDA_INFER >= 1`` (and with the C++
-    operator library loaded) the scatter runs through the fused
-    ``deepmd::edge_force_virial`` operator instead of the array-API kernel
-    chain; the routing is device-free so a CPU ``make_fx`` trace bakes the
-    operator into the exported graph.
+    A single backward pass gives g_e = dE/d(edge_vec). Full-neighborhood
+    inference can fuse the force and virial scatters on CSR inputs. Ranked
+    graphs use the shared array implementation to distinguish the force
+    and strain contributions of periodic images of the same atom.
 
     ``g_e`` is the gradient with respect to the fp64 ``edge_vec`` leaf, but the
     descriptor and fitting compute -- hence g_e's numerical content -- are in
@@ -484,15 +492,14 @@ def edge_energy_deriv(
     n_node
         (nf,) per-frame node counts.
     destination_order, source_order
-        (E,) destination/source-grouped edge permutations.
+        Destination/source-grouped edge permutations. The destination
+        permutation may be omitted for destination-major edges.
     destination_row_ptr, source_row_ptr
         (N + 1,) destination/source CSR offsets.
     destination_sorted
-        Whether the payload is already destination-major, which makes
-        ``destination_order`` the identity. The fused operator then receives an
-        empty permutation and indexes the rows directly, so a producer never
-        has to materialize it: at a production system size it is eight bytes
-        per edge of pure redundancy.
+        Whether the payload is already destination-major. CSR kernels
+        receive an empty permutation and index the rows directly without
+        materializing the identity.
     node_capacity
         Static node-axis size ``N``.  ``None`` (eager default) falls back to
         ``int(n_node.sum())``.  Pass a static value (e.g. ``atype.shape[0]``)
@@ -513,6 +520,10 @@ def edge_energy_deriv(
         (N,) mask selecting the owned nodes that share the cell virial.
     spin_leaf
         (N, 3) per-node native-spin autograd leaf of ``energy``, or ``None``.
+    project
+        Optional zero-sum redistribution of the atomic virial.
+    selection
+        Physical geometry for a distance-ranked neighborhood.
 
     Returns
     -------
@@ -539,6 +550,14 @@ def edge_energy_deriv(
         retain_graph=True,
     )
     g_spin = g_leaves.pop() if spin_leaf is not None else None
+    virial_precision = None
+    if selection is not None:
+        if selection.displacements is not None:
+            edge_vec = selection.displacements
+            g_e = g_e.to(edge_vec.dtype)
+            force_precision = edge_vec.dtype
+        virial_precision = env.GLOBAL_PT_ENER_FLOAT_PRECISION
+    correction = project(g_e) if do_atomic_virial and project is not None else None
     if (
         force_precision is not None
         and not create_graph
@@ -547,15 +566,19 @@ def edge_energy_deriv(
         g_e = g_e.to(force_precision)
         if compute_virial:
             edge_vec = edge_vec.to(force_precision)
-    # The fused inference operators assemble force and virial together.
+    # Fused CSR kernels use the same gradient and dtype for both reductions.
+    # Ranked graphs omit same-owner edges from forces but keep their virials.
     use_csr = (
         compute_virial
         and not create_graph
+        and selection is None
         and (destination_order is not None or destination_sorted)
         and destination_row_ptr is not None
         and source_order is not None
         and source_row_ptr is not None
     )
+    if use_csr and destination_sorted:
+        destination_order = edge_index.new_empty(0)
     use_cutile_assembly = use_csr and g_e.is_cuda and use_cutile_infer()
     if use_csr and fused_operators_enabled() and fused_scatter_available():
         n_cap = node_capacity if node_capacity is not None else int(n_node.sum())
@@ -564,7 +587,7 @@ def edge_energy_deriv(
             edge_vec,
             edge_index,
             edge_mask,
-            edge_index.new_empty(0) if destination_sorted else destination_order,
+            destination_order,
             destination_row_ptr,
             source_order,
             source_row_ptr,
@@ -573,11 +596,7 @@ def edge_energy_deriv(
             n_cap,
             do_atomic_virial,
         )
-    elif (
-        use_csr
-        and destination_order is not None
-        and (triton_infer_level() >= 1 or use_cutile_assembly)
-    ):
+    elif use_csr and (triton_infer_level() >= 1 or use_cutile_assembly):
         # Inference: assemble force and per-atom virial with two CSR segment
         # reductions instead of three ``index_add`` scatters (which serialize
         # on colliding edges) and a materialized ``(E, 9)`` outer product. The
@@ -614,7 +633,12 @@ def edge_energy_deriv(
             n_node,
             node_capacity=node_capacity,
             compute_virial=compute_virial,
+            virial_precision=virial_precision,
+            ignore_self_force=selection is not None,
         )
+    if correction is not None:
+        assert atom_virial is not None
+        atom_virial = atom_virial + correction.to(atom_virial.dtype)
     if topologies:
         force, atom_virial, virial = topology_force_virial(
             topologies,
@@ -722,15 +746,14 @@ def fit_output_to_model_output_graph(
     compute_virial: bool = True,
     hvp_probes: torch.Tensor | None = None,
     hessian_layout: tuple[torch.Tensor, int] | None = None,
+    coordinate_virial: CoordinateVirial | None = None,
 ) -> dict[str, torch.Tensor]:
     """Graph analogue of the dense pt_expt ``fit_output_to_model_output``.
 
     OUTPUT-AGNOSTIC: reduces EVERY reducible fitting output (cast to energy
     precision, summed/averaged per frame via ``segment_sum`` over ``frame_id``)
     and, for every reducible + ``r_differentiable`` output, assembles
-    per-component force / virial / (optional) atom-virial from
-    :func:`edge_energy_deriv` (one ``grad`` w.r.t. ``edge_vec`` per scalar
-    component, then the shared full-to-``src`` scatter).
+    per-component force and virials from the graph geometry.
 
     All per-atom outputs stay FLAT with leading dimension ``N = sum(n_node)``:
     ``<var>`` is ``(N, *shape)``, ``<var>_derv_r`` is ``(N, *shape, 3)``,
@@ -745,10 +768,9 @@ def fit_output_to_model_output_graph(
     fit_output_def
         The fitting output definition.
     graph
-        the :class:`~deepmd.dpmodel.neighbor.graph.NeighborGraph`. Its
-        ``edge_vec`` MUST be the autograd leaf for ``fit_ret`` (the force backward
-        differentiates the reduced energy w.r.t. it); ``edge_index``/``edge_mask``
-        define the scatter, ``n_node`` the node->frame map.
+        The geometry leaf of ``fit_ret`` is ``coord`` for complete molecules
+        and ``edge_vec`` for edge-based models. ``n_node`` defines the frame
+        of each node.
     do_atomic_virial
         Whether to also assemble the per-atom virial ``<var>_derv_c``.
     create_graph
@@ -777,8 +799,8 @@ def fit_output_to_model_output_graph(
         therefore force/virial/atom-virial) only carries owned-energy terms.
         The per-node output (``<var>``) itself stays FULL/unmasked (the C++
         caller slices owned rows itself; ghost partial forces are
-        reverse-commed by LAMMPS -- dpa1-MP precedent). ``None`` (default):
-        unchanged single-rank behavior.
+        reverse-commed by LAMMPS). Defaults to ``graph.n_local``, which
+        is ``None`` when all nodes are local.
     force_precision
         Compute precision (model dtype) in which to assemble the force / virial
         during inference, decoupled from the fp64 ``edge_vec`` leaf; see
@@ -801,6 +823,8 @@ def fit_output_to_model_output_graph(
         Cartesian directions with shape (N, 3, K) for scalar energy.
     hessian_layout
         Compact-to-rectangular indices and padded width for a full Hessian.
+    coordinate_virial
+        Projection of edge virials onto the atomic energy centers.
 
     Returns
     -------
@@ -825,6 +849,8 @@ def fit_output_to_model_output_graph(
         if node_capacity is not None
         else next(iter(fit_ret.values())).shape[0]
     )
+    if n_local is None:
+        n_local = graph.n_local
     geometry = () if topologies is None else tuple(topologies.values())
     # A force is an intermediate of either second derivative. Only
     # training retains the mixed derivatives of the final predictions.
@@ -854,6 +880,7 @@ def fit_output_to_model_output_graph(
             size *= ii
         # split the reduced output into ``size`` per-frame scalar components.
         svv = model_ret[kk_redu].reshape(nf, size)
+        atomic_virial = do_atomic_virial and vdef.c_differentiable
         ff_list: list[torch.Tensor] = []
         av_list: list[torch.Tensor] = []
         vir_list: list[torch.Tensor] = []
@@ -871,27 +898,51 @@ def fit_output_to_model_output_graph(
                 )
                 mag_list.append((-g_s).reshape(N, 1, 3))
                 continue
-            force, atom_vir, vir, g_s = edge_energy_deriv(
-                svv[:, c],
-                edge_vec,
-                edge_index,
-                edge_mask,
-                n_node,
-                graph.destination_order,
-                graph.destination_row_ptr,
-                graph.source_order,
-                graph.source_row_ptr,
-                node_capacity=N,
-                destination_sorted=graph.destination_sorted,
-                compute_virial=compute_virial,
-                do_atomic_virial=(vdef.c_differentiable and do_atomic_virial),
-                create_graph=force_graph,
-                force_precision=force_precision if not force_graph else None,
-                topologies=geometry,
-                n_local=n_local,
-                node_mask=mask,
-                spin_leaf=spin_leaf,
-            )
+            if graph.coord is not None:
+                force, atom_vir, vir = coordinate_force_virial(
+                    svv[:, c],
+                    graph.coord,
+                    n_node,
+                    atomic=fit_ret[kk].reshape(N, size)[:, c]
+                    if atomic_virial
+                    else None,
+                    compute_virial=compute_virial,
+                    create_graph=force_graph,
+                )
+                g_s = None
+            else:
+                force, atom_vir, vir, g_s = edge_energy_deriv(
+                    svv[:, c],
+                    edge_vec,
+                    edge_index,
+                    edge_mask,
+                    n_node,
+                    graph.destination_order,
+                    graph.destination_row_ptr,
+                    graph.source_order,
+                    graph.source_row_ptr,
+                    node_capacity=N,
+                    destination_sorted=graph.destination_sorted,
+                    compute_virial=compute_virial,
+                    do_atomic_virial=atomic_virial,
+                    create_graph=force_graph,
+                    force_precision=force_precision if not force_graph else None,
+                    topologies=geometry,
+                    n_local=n_local,
+                    node_mask=mask,
+                    spin_leaf=spin_leaf,
+                    selection=graph.selection,
+                    project=coordinate_virial.component(
+                        graph,
+                        fit_ret[kk],
+                        c,
+                        intensive=vdef.intensive,
+                        create_graph=force_graph,
+                        n_local=n_local,
+                    )
+                    if atomic_virial and coordinate_virial is not None
+                    else None,
+                )
             # force (N, 3) -> (N, 1, 3)  [flat; caller unravels at I/O boundary]
             if compute_force:
                 ff_list.append(force.reshape(N, 1, 3))

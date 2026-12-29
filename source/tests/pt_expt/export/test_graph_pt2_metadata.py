@@ -31,6 +31,7 @@ from deepmd.pt_expt.execution.capabilities import (
 )
 from deepmd.pt_expt.export.metadata import (
     Communication,
+    archive_metadata,
     communication,
 )
 from deepmd.pt_expt.export.serialization import (
@@ -382,6 +383,20 @@ def test_property_auto_export(tmp_path: Path, descriptor: str) -> None:
     assert serialize_from_file(str(converted_model))["lower_input_kind"] == "nlist"
 
 
+def test_virtual_spin_metadata() -> None:
+    """The virtual-site displacement scale belongs to the physical spin model."""
+    from ..model.test_dpa4_export import (
+        _VIRTUAL_SPIN_CONFIG,
+    )
+
+    config = copy.deepcopy(_VIRTUAL_SPIN_CONFIG)
+    config["spin"]["virtual_scale"] = [0.25, 0.125]
+    meta = archive_metadata(get_model(config), lower_kind="nlist")
+    assert meta["spin_scheme"] == "deepspin"
+    assert meta["use_spin"] == [True, False]
+    assert meta["virtual_scale"] == [0.25, 0.0]
+
+
 def test_native_spin_auto_pte_preserves_full_graph(tmp_path: Path) -> None:
     """A native-spin DPModel without lower metadata retains all in-cutoff pairs."""
     from deepmd.infer import (
@@ -441,11 +456,22 @@ def test_graph_trace_with_small_sel() -> None:
     cfg["descriptor"]["sel"] = 2
     data = _build_dpa1_data(cfg)
     assert resolve_export("model.pt2", data, None).lower_kind == "nlist"
+    # The same weights can evaluate all neighbors or only the nearest two.
+    bounded = {**data, "lower_input_kind": "nlist"}
+    full = {**data, "lower_input_kind": "graph"}
+    selected = resolve_export("model.pt2", bounded, "auto")
+    assert selected.lower_kind == "nlist"
+    assert resolve_export("model.pte", bounded, "graph").lower_kind == "graph"
+    disabled = {"model": selected.model.serialize(), "lower_input_kind": "nlist"}
+    with pytest.raises(ValueError, match="graph-eligible"):
+        resolve_export("model.pte", disabled, "graph")
+    assert resolve_export("model.pte", full, None).lower_kind == "graph"
     lower = trace_model(data, lower_kind="graph", aoti=True, do_atomic_virial=True)
     assert lower.metadata["lower_input_kind"] == "graph"
     assert lower.metadata["graph_edge_dtype"] == "float64"
     assert lower.metadata["graph_source_csr"] is True
     assert lower.metadata["full_neighbor_list"] is False
+    assert lower.metadata["bounded_neighbors"] is False
     assert "edge_capacity" not in lower.metadata
 
 

@@ -23,6 +23,8 @@ import array_api_compat
 
 from deepmd.dpmodel.array_api import (
     Array,
+    xp_scatter_sum,
+    xp_take_along_axis,
 )
 from deepmd.dpmodel.common import (
     NativeOP,
@@ -35,6 +37,9 @@ from deepmd.dpmodel.descriptor.unimol_nn import (
     GaussianLayer,
     NonLinearHead,
     TransformerEncoderWithPair,
+)
+from deepmd.dpmodel.math.safe_gradient import (
+    safe_for_sqrt,
 )
 from deepmd.dpmodel.nn.network import (
     NativeLayer,
@@ -60,6 +65,12 @@ UNIMOL_MASK_TOKEN = "[MASK]"
 def unimol_vocabulary() -> list[str]:
     """Return the 31 Uni-Mol tokens in checkpoint order."""
     return [*UNIMOL_SPECIAL_TOKENS, *UNIMOL_ELEMENTS, UNIMOL_MASK_TOKEN]
+
+
+def gather_atom_rows(values: Array, rows: Array) -> Array:
+    """Gather one row per atom in each frame, retaining all token columns."""
+    xp = array_api_compat.array_namespace(values)
+    return xp_take_along_axis(values, xp.broadcast_to(rows[..., None], values.shape), 1)
 
 
 @BaseDescriptor.register("unimol")
@@ -257,6 +268,10 @@ class DescrptUniMol(NativeOP, BaseDescriptor):
         """Width of the pair channel, which is the head count."""
         return self.encoder_attention_heads
 
+    def get_rotation_dim(self) -> int:
+        """The distance-based attention channels are invariant scalars."""
+        return 0
+
     def mixed_types(self) -> bool:
         """The neighbour list is not split by type."""
         return True
@@ -276,6 +291,14 @@ class DescrptUniMol(NativeOP, BaseDescriptor):
     def supports_edge_parallel(self) -> bool:
         """Global attention cannot be split across ranks."""
         return False
+
+    def requires_complete_frames(self) -> bool:
+        """Attention uses the coordinates of every atom in each molecule."""
+        return True
+
+    def min_frame_size(self) -> int:
+        """Each molecule needs at least one distinct atom pair."""
+        return 2
 
     def dense_lower_supports_comm(self) -> bool:
         """There is no ghost-communication path."""
@@ -323,65 +346,93 @@ class DescrptUniMol(NativeOP, BaseDescriptor):
     # ------------------------------------------------------------------
     # forward
     # ------------------------------------------------------------------
-    def build_tokens(self, coord_ext: Array, atype_ext: Array, nlist: Array) -> dict:
+    def build_tokens(
+        self, coord_ext: Array, atype_ext: Array, nlist: Array | None = None
+    ) -> dict[str, Array]:
         """Turn a padded deepmd frame into Uni-Mol's token sequence.
 
-        Real atoms are identified from the neighbour list rather than from
-        ``atype``: by the time a descriptor is called, virtual atoms have been
-        clamped to type 0 and are indistinguishable from a real first element,
-        whereas the neighbour list still shows them as empty rows.
+        Molecular frames use negative types for padding. The neighbour-list
+        interface clamps padded types to zero, so only there the mask comes
+        from the nonempty rows of the list.
 
         Returns
         -------
         dict
             ``tokens``, ``coord``, ``padding_mask``, ``real_mask`` and
-            ``n_real``; the sequence is ``[CLS] atoms [SEP] pad...``.
+            ``n_real`` describe the sequence ``[CLS] atoms [SEP] pad...``.
+            ``atom_rows`` maps input atoms to rows after dropping BOS.
         """
+        return self._pack_tokens(*self._frame_inputs(coord_ext, atype_ext, nlist))
+
+    def _frame_inputs(
+        self, coord_ext: Array, atype_ext: Array, nlist: Array | None
+    ) -> tuple[Array, Array, Array, Array, Array]:
+        """Recover the physical rows of an array-API frame before tokenization."""
         xp = array_api_compat.array_namespace(coord_ext)
         dev = array_api_compat.device(coord_ext)
-        nf, nloc = nlist.shape[0], nlist.shape[1]
+        nf, nloc = atype_ext.shape if nlist is None else nlist.shape[:2]
         coord = xp.reshape(coord_ext, (nf, -1, 3))
         nall = coord.shape[1]
         if nall != nloc:
             raise ValueError(
-                "the unimol descriptor needs every atom to be local: it attends "
-                "over all pairs, so it supports neither periodic images nor the "
-                "ghost-atom layout that freezing and parallel evaluation assume "
+                "Uni-Mol requires every atom to be local for all-pairs attention "
                 f"(got {nall} extended atoms for {nloc} local atoms)"
             )
 
-        real_mask = xp.any(nlist >= 0, axis=-1)
+        real_mask = atype_ext >= 0 if nlist is None else xp.any(nlist >= 0, axis=-1)
         n_real = xp.sum(xp.astype(real_mask, xp.int64), axis=-1)
-        if bool(xp.any(n_real < 2)):
+        if bool(xp.any(n_real < self.min_frame_size())):
             raise ValueError(
-                "the unimol descriptor needs at least two real atoms per frame; "
-                "single-atom frames cannot be told apart from padding"
+                "the unimol descriptor needs at least two real atoms per frame"
             )
 
-        real = xp.astype(real_mask, coord.dtype)
+        positions = xp.arange(nloc + 2, dtype=xp.int64, device=dev)
+        return coord, atype_ext, real_mask, n_real, positions
+
+    def _pack_tokens(
+        self,
+        coord: Array,
+        atype: Array,
+        real_mask: Array,
+        n_real: Array,
+        positions: Array,
+    ) -> dict[str, Array]:
+        """Place BOS and EOS around each molecule on the shared sequence axis."""
+        xp = array_api_compat.array_namespace(coord)
+        dev = array_api_compat.device(coord)
+        nf, nloc = atype.shape
+        # Real atoms precede padding, each in input order. At a padded
+        # position i, i - count is the number of preceding padding slots.
+        count = xp.cumulative_sum(xp.astype(real_mask, xp.int64), axis=1)
+        rows = xp.where(real_mask, count - 1, n_real[:, None] + positions[:-2] - count)
+        coord = xp_scatter_sum(
+            xp.zeros_like(coord),
+            1,
+            xp.broadcast_to(rows[..., None], coord.shape),
+            xp.where(real_mask[..., None], coord, 0.0),
+        )
         # BOS and EOS sit at the centroid of the real atoms, which keeps the
         # sequence translation invariant. Upstream centres the coordinates in
         # its data pipeline and then places both at the origin, so the two agree
         # whenever the data went through that transform.
         if self.virtual_token_position == "centroid":
-            centroid = (
-                xp.sum(coord * real[..., None], axis=1)
-                / xp.astype(n_real, coord.dtype)[:, None]
-            )
+            centroid = xp.sum(coord, axis=1) / xp.astype(n_real, coord.dtype)[:, None]
         else:
             centroid = xp.zeros((nf, 3), dtype=coord.dtype, device=dev)
 
         # The lookup table is plain integer data rather than a parameter, so it
         # does not travel with the module and has to be placed explicitly.
         token_table = xp.asarray(self.type_to_token, device=dev)
-        atom_tokens = xp.take(token_table, xp.reshape(atype_ext, (-1,)), axis=0)
+        types = xp.where(real_mask, atype, xp.zeros_like(atype))
+        atom_tokens = xp.take(token_table, xp.reshape(types, (-1,)), axis=0)
         atom_tokens = xp.reshape(atom_tokens, (nf, nloc))
-        atom_tokens = xp.where(
-            real_mask, atom_tokens, xp.full_like(atom_tokens, self.pad_idx)
+        atom_tokens = xp_scatter_sum(
+            xp.zeros_like(atom_tokens),
+            1,
+            rows,
+            xp.where(real_mask, atom_tokens, self.pad_idx),
         )
 
-        nt = nloc + 2
-        positions = xp.arange(nt, dtype=xp.int64, device=dev)[None, :]
         eos_at = (n_real + 1)[:, None]
         bos_row = xp.full((nf, 1), self.bos_idx, dtype=atom_tokens.dtype, device=dev)
         pad_row = xp.full((nf, 1), self.pad_idx, dtype=atom_tokens.dtype, device=dev)
@@ -405,19 +456,33 @@ class DescrptUniMol(NativeOP, BaseDescriptor):
             "coord": coord_full,
             "padding_mask": padding_mask,
             "real_mask": real_mask,
+            "atom_rows": rows,
             "n_real": n_real,
         }
 
-    @cast_precision
-    def forward_tokens(self, coord_ext: Array, atype_ext: Array, nlist: Array) -> dict:
+    def forward_tokens(
+        self, coord_ext: Array, atype_ext: Array, nlist: Array | None = None
+    ) -> dict[str, Array]:
         """Run the backbone and return everything at token resolution.
 
         The five-tuple of :meth:`call` cannot carry the two virtual tokens or
         the norm regularisers, which the pretraining heads need, so the
         pretraining path goes through here instead.
         """
-        xp = array_api_compat.array_namespace(coord_ext)
-        seq = self.build_tokens(coord_ext, atype_ext, nlist)
+        return self._encode_tokens(*self._frame_inputs(coord_ext, atype_ext, nlist))
+
+    @cast_precision
+    def _encode_tokens(
+        self,
+        coord: Array,
+        atype: Array,
+        real_mask: Array,
+        n_real: Array,
+        positions: Array,
+    ) -> dict[str, Array]:
+        """Compute all token and pair features of the padded molecular batch."""
+        xp = array_api_compat.array_namespace(coord)
+        seq = self._pack_tokens(coord, atype, real_mask, n_real, positions)
         tokens, coord, padding_mask = seq["tokens"], seq["coord"], seq["padding_mask"]
         nf, nt = tokens.shape
 
@@ -428,7 +493,9 @@ class DescrptUniMol(NativeOP, BaseDescriptor):
         emb = xp.astype(emb, coord.dtype)
 
         diff = coord[:, :, None, :] - coord[:, None, :, :]
-        dist = xp.sqrt(xp.sum(diff**2, axis=-1))
+        # Self pairs and the two coincident virtual tokens have identically
+        # zero distance. Their derivatives vanish at every order.
+        dist = safe_for_sqrt(xp.sum(diff**2, axis=-1))
         if self.single_precision_distance:
             # Upstream's data pipeline stores the distance matrix in fp32, and
             # the Gaussian basis is narrow enough for that rounding to matter.
@@ -473,8 +540,8 @@ class DescrptUniMol(NativeOP, BaseDescriptor):
         """
         del mapping, fparam, comm_dict, charge_spin
         out = self.forward_tokens(coord_ext, atype_ext, nlist)
-        nloc = nlist.shape[1]
-        return out["node_ebd"][:, 1 : nloc + 1, :], None, None, None, None
+        node = gather_atom_rows(out["node_ebd"][:, 1:-1, :], out["atom_rows"])
+        return node, None, None, None, None
 
     # ------------------------------------------------------------------
     # serialization

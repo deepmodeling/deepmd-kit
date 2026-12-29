@@ -9,8 +9,14 @@ import numpy as np
 import torch
 
 from deepmd.dpmodel.model.model import get_model as get_model_dp
+from deepmd.dpmodel.model.transform_output import (
+    communicate_extended_output,
+)
 from deepmd.pt_expt.model.spin_ener_model import (
     SpinEnergyModel,
+)
+from deepmd.pt_expt.neighbor.virtual import (
+    site_indices,
 )
 from deepmd.pt_expt.runtime import (
     env,
@@ -147,6 +153,61 @@ class TestSpinEnerModelOutputKeys(unittest.TestCase):
         self.assertTrue(torch.all(result["atom_energy"][~real_atom] == 0.0))
         self.assertTrue(torch.all(result["force"][~real_atom] == 0.0))
         self.assertTrue(torch.all(result["force_mag"][~real_atom] == 0.0))
+
+    def test_flat_site_layout(self) -> None:
+        """Local, ghost and padding blocks keep separate pairs in a flat batch."""
+        rows = torch.arange(7)
+        index = site_indices(torch.tensor([3, 0, 2]), torch.tensor([1, 0, 2]), 7)
+        packed = index.pack(rows, rows + 7)
+        torch.testing.assert_close(
+            packed, torch.tensor([0, 7, 1, 2, 8, 9, 3, 4, 10, 11, 5, 6, 12, 13])
+        )
+        torch.testing.assert_close(packed[index.real], rows)
+        torch.testing.assert_close(packed[index.virtual], rows + 7)
+
+    def test_signed_spin_image_derivatives(self) -> None:
+        """Both sites of an image contribute to its owner's force and virial."""
+        config = copy.deepcopy(SPIN_DATA)
+        config["spin"]["virtual_scale"] = [-0.314]
+        model = SpinEnergyModel.deserialize(get_model_dp(config).serialize()).cpu()
+        coord = torch.tensor([[[1.0, 2.0, 3.0], [7.0, 2.0, 3.0]]], dtype=dtype)
+        atype = torch.tensor([[0, 1]])
+        spin = coord.new_tensor([[[1.0, 0.5, -0.3], [0.0, 0.0, 0.0]]]).requires_grad_()
+        cell = 8.0 * torch.eye(3, dtype=dtype)[None]
+        reference = model(coord, atype, spin, cell, do_atomic_virial=True)
+        grad = torch.autograd.grad(reference["energy"].sum(), spin)[0]
+        self.assertGreater(grad.abs().max().item(), 0.0)
+        torch.testing.assert_close(reference["force_mag"], -grad)
+        torch.testing.assert_close(reference["mask_mag"], (atype == 0)[..., None])
+
+        # Only the nearest periodic image of the other atom is in range.
+        mapping = torch.tensor([[0, 1, 1, 0]])
+        images = coord[:, mapping[0]]
+        images[0, 2:, 0] += coord.new_tensor([-8.0, 8.0])
+        for atomic in (False, True):
+            raw = model.call_common_lower(
+                images,
+                atype[:, mapping[0]],
+                spin.detach()[:, mapping[0]],
+                torch.tensor([[[2], [3]]]),
+                mapping,
+                do_atomic_virial=atomic,
+            )
+            self.assertEqual(raw["energy_derv_c"].shape, (1, 4, 1, 9))
+            local = communicate_extended_output(
+                raw, model.model_output_def(), mapping, do_atomic_virial=atomic
+            )
+            torch.testing.assert_close(
+                local["energy_derv_c_redu"][:, 0], reference["virial"]
+            )
+            torch.testing.assert_close(local["mask_mag"], reference["mask_mag"])
+            torch.testing.assert_close(
+                local["energy_derv_r_mag"][:, :, 0], reference["force_mag"]
+            )
+            if atomic:
+                torch.testing.assert_close(
+                    local["energy_derv_c"][:, :, 0], reference["atom_virial"]
+                )
 
     def test_compiled_virtual_neighbors(self) -> None:
         """Real-center distances cannot bound the displaced sites' selection."""

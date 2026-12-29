@@ -20,6 +20,36 @@ from deepmd.dpmodel.common import (
 Array = np.ndarray | Any  # Any to support JAX, PyTorch, etc. arrays
 
 
+def xp_nonempty_count(size: int, count: int) -> int:
+    """Return ``count`` for a nonempty axis and zero for an empty axis.
+
+    Comparing a symbolic extent with zero can specialize the shape in
+    ``torch.export``. For nonnegative sizes, integer division of one by
+    ``size + 1`` gives one exactly when the extent is zero.
+    """
+    return count * (1 - 1 // (size + 1))
+
+
+def xp_index_iota(value: Array) -> Array:
+    """Return ``[0, ..., value.shape[0] - 1]`` without an avoidable scan.
+
+    Eager backends expose the data-dependent length as a concrete Python
+    integer, so ``arange`` avoids allocating an all-ones temporary and running a
+    cumulative sum over the full candidate stream.  Traced backends can carry a
+    symbolic length that ``arange`` can not consume portably; retain the scan
+    construction there to preserve TensorFlow and torch.export compatibility.
+    """
+    xp = array_api_compat.array_namespace(value)
+    length = value.shape[0]
+    if isinstance(length, int):
+        return xp.arange(
+            length,
+            dtype=xp.int64,
+            device=array_api_compat.device(value),
+        )
+    return xp.cumulative_sum(xp.ones_like(value)) - 1
+
+
 def xp_asarray_nodetach(
     xp: Any,
     obj: Any,
@@ -83,11 +113,23 @@ def xp_swapaxes(a: Array, axis1: int, axis2: int) -> Array:
     return a
 
 
+def xp_take_rows(values: Array, indices: Array) -> Array:
+    """Gather rows with a one-dimensional array of nonnegative indices.
+
+    PyTorch can index the leading axis directly without remapping negative
+    indices or expanding the index across the feature dimensions.
+    """
+    if array_api_compat.is_torch_array(values):
+        return values.index_select(0, indices)
+    xp = array_api_compat.array_namespace(values)
+    return xp.take(values, indices, axis=0)
+
+
 def xp_take_along_axis(arr: Array, indices: Array, axis: int) -> Array:
     xp = array_api_compat.array_namespace(arr)
-    # torch.take_along_dim requires int64 indices
+    # Keep broadcast indices as views when they already have the gather dtype.
     if array_api_compat.is_torch_array(indices):
-        indices = xp.astype(indices, xp.int64)
+        indices = xp.astype(indices, xp.int64, copy=False)
     if array_api_compat.is_torch_array(arr):
         # Use torch.gather directly for torch.export dynamic shape compatibility.
         # array_api_compat's take_along_axis / torch.take_along_dim specializes

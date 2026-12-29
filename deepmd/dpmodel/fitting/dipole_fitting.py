@@ -3,8 +3,6 @@ from typing import (
     Any,
 )
 
-import array_api_compat
-
 from deepmd.dpmodel import (
     DEFAULT_PRECISION,
 )
@@ -28,6 +26,7 @@ from deepmd.utils.version import (
 
 from .general_fitting import (
     GeneralFitting,
+    require_rotation_matrix,
 )
 
 
@@ -243,10 +242,7 @@ class DipoleFitting(GeneralFitting):
             ``middle_output`` key.
 
         """
-        xp = array_api_compat.array_namespace(descriptor, atype)
-        nframes, nloc, _ = descriptor.shape
-        assert gr is not None, "Must provide the rotation matrix for dipole fitting."
-        # (nframes, nloc, m1)
+        gr = require_rotation_matrix(gr, descriptor, self.embedding_width)
         results = self._call_common(
             descriptor,
             atype,
@@ -257,13 +253,7 @@ class DipoleFitting(GeneralFitting):
             aparam,
             return_middle_output=return_middle_output,
         )
-        out = results[self.var_name]
-        # (nframes * nloc, 1, m1)
-        out = xp.reshape(out, (-1, 1, self.embedding_width))
-        # (nframes * nloc, m1, 3)
-        gr = xp.reshape(gr, (nframes * nloc, -1, 3))
-        # (nframes, nloc, 3)
-        # out = np.einsum("bim,bmj->bij", out, gr).squeeze(-2).reshape(nframes, nloc, 3)
-        out = out @ gr
-        results[self.var_name] = xp.reshape(out, (nframes, nloc, 3))
+        # Project each local row vector onto the three Cartesian components.
+        coefficients = results[self.var_name]
+        results[self.var_name] = (coefficients[..., None, :] @ gr)[..., 0, :]
         return results

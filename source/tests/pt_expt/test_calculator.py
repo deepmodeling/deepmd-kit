@@ -538,7 +538,7 @@ def _assert_pt_expt_freeze_handoff(
     )
     data = exporter.call_args.args[1]
     assert data["model_def_script"] == selected["params"]
-    model = deserialize_export_model(data["model"])
+    model = deserialize_export_model(data)
     torch.testing.assert_close(model.get_out_bias(), selected["bias"])
     assert checkpoint.with_name("model-ase_single.pt2").read_bytes() == b"export"
 

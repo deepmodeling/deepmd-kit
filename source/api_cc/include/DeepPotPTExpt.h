@@ -621,6 +621,11 @@ class DeepPotPTExpt : public DeepPotBackend, public ModelCitations {
       const std::vector<double>& box,
       const std::vector<at::Tensor>& comm = {});
 
+  // Whole-frame models constrain the cell and the partition of the frame.
+  void check_frame_domain(const std::vector<double>& box,
+                          int ghosts = 0,
+                          int ranks = 1) const;
+
   /**
    * @brief Check the cell given to a model with a long-range module.
    *

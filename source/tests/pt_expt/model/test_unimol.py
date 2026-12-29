@@ -411,37 +411,30 @@ class TestUniMolPtExpt(unittest.TestCase):
         self.assertGreater(gap, 1e-12)
 
     def test_objective_matches_upstream(self) -> None:
-        coord, atype, nlist = self.inputs()
+        coord, atype, _ = self.inputs()
         nloc = coord.shape[1]
         model = self.build_torch_model(nloc)
-        ret = model.forward_lower(
-            torch.as_tensor(coord.reshape(len(self.n_real), -1)),
-            torch.as_tensor(atype),
-            torch.as_tensor(nlist),
-            None,
-        )
-        ncol = model.atomic_model.fitting_net.max_atoms + 2
-        nf = len(self.n_real)
+        atoms = slice(1, nloc + 1)
         labels = {
-            "unimol_token_target": torch.zeros((nf, nloc), dtype=torch.int64),
-            "unimol_coord_target": torch.zeros((nf, nloc, 3), dtype=torch.float64),
-            "unimol_dist_target": torch.zeros((nf, nloc, ncol), dtype=torch.float64),
-            "unimol_token_mask": torch.zeros((nf, ncol), dtype=torch.int64),
+            "unimol_token_target": torch.tensor(
+                self.golden["target/tokens_target"][:, atoms], dtype=torch.int64
+            ),
+            "unimol_coord_target": torch.tensor(
+                self.golden["target/coord_target"][:, atoms], dtype=torch.float64
+            ),
         }
-        for f in range(nf):
-            n = int(self.n_real[f])
-            labels["unimol_token_target"][f, :n] = torch.as_tensor(
-                self.golden["target/tokens_target"][f, 1 : n + 1].astype(np.int64)
-            )
-            labels["unimol_coord_target"][f, :n] = torch.as_tensor(
-                self.golden["target/coord_target"][f, 1 : n + 1].astype(np.float64)
-            )
-            labels["unimol_dist_target"][f, :n, : n + 2] = torch.as_tensor(
-                self.golden["target/distance_target"][f, 1 : n + 1, : n + 2].astype(
-                    np.float64
-                )
-            )
-            labels["unimol_token_mask"][f, : n + 2] = 1
+        coord, atype = torch.as_tensor(coord), torch.as_tensor(atype)
+        padding = torch.arange(nloc) >= torch.as_tensor(self.n_real)[:, None]
+        coord[padding] = torch.nan
+        atype[padding] = -1
+        # Atom rows follow the input order. Distance columns index the compact
+        # sequence even when padding separates two atoms in the same molecule.
+        frame = int(self.n_real.argmin())
+        gap = nloc - int(self.n_real[frame])
+        self.assertGreater(gap, 0)
+        for rows in (coord, atype, *labels.values()):
+            rows[frame, 1:] = rows[frame, 1:].roll(gap, dims=0)
+        ret = model(coord, atype)
         labels = {k: v.to(ret["token_logits"].device) for k, v in labels.items()}
 
         total, more = UniMolLoss().call(1.0, 0, ret, labels)
@@ -550,6 +543,47 @@ class TestUniMolPtExpt(unittest.TestCase):
                 torch.as_tensor(atype[:1, :small]),
                 box.to(next(model.parameters()).device),
             )
+
+    def test_coordinate_derivatives(self) -> None:
+        """Self pairs and coincident virtual tokens have zero distance derivatives."""
+        config = self.config(4, single_precision_basis=False)
+        config["model"]["descriptor"]["seed"] = 1
+        config["model"]["fitting_net"] = {
+            "type": "ener",
+            "neuron": [8],
+            "precision": "float64",
+            "seed": 2,
+        }
+        model = get_model(normalize(config)["model"]).eval()
+        device = next(model.parameters()).device
+        coord = torch.tensor(
+            [[[0.4, 0.0, 0.2], [1.1, 1.0, 0.5], [0.0, 0.0, -0.8]]],
+            dtype=torch.float64,
+            device=device,
+        )
+        atype = torch.tensor([[0, 1, 2]], device=device)
+        pred = model(coord, atype, do_atomic_virial=True)
+        torch.testing.assert_close(pred["atom_virial"].sum(1), pred["virial"])
+        torch.testing.assert_close(model(coord, atype)["virial"], pred["virial"])
+        padded = model(
+            torch.nn.functional.pad(coord, (0, 0, 0, 1), value=torch.nan),
+            torch.nn.functional.pad(atype, (0, 1), value=-1),
+            do_atomic_virial=True,
+        )
+        torch.testing.assert_close(padded["virial"], pred["virial"])
+        for name in ("force", "atom_virial"):
+            torch.testing.assert_close(
+                padded[name], torch.nn.functional.pad(pred[name], (0, 0, 0, 1))
+            )
+        eps = 1e-5
+        # Only atom 1 has nonzero y, so a zy shear moves it along z by eps.
+        delta = torch.zeros_like(coord)
+        delta[..., 2] = eps * coord[..., 1]
+        plus = model(coord + delta, atype)
+        minus = model(coord - delta, atype)
+        derivative = ((minus["energy"] - plus["energy"]) / (2 * eps)).squeeze()
+        for value in (pred["force"][0, 1, 2], pred["virial"][0, 7]):
+            torch.testing.assert_close(value, derivative, atol=1e-8, rtol=1e-6)
 
     def test_gradients_flow(self) -> None:
         coord, atype, nlist = self.inputs()

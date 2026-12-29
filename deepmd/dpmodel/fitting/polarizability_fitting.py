@@ -36,6 +36,7 @@ from deepmd.utils.version import (
 
 from .general_fitting import (
     GeneralFitting,
+    require_rotation_matrix,
 )
 
 
@@ -329,11 +330,7 @@ class PolarFitting(GeneralFitting):
 
         """
         xp = array_api_compat.array_namespace(descriptor, atype)
-        nframes, nloc, _ = descriptor.shape
-        assert gr is not None, (
-            "Must provide the rotation matrix for polarizability fitting."
-        )
-        # (nframes, nloc, _net_out_dim)
+        gr = require_rotation_matrix(gr, descriptor, self.embedding_width)
         results = self._call_common(
             descriptor,
             atype,
@@ -345,7 +342,6 @@ class PolarFitting(GeneralFitting):
             return_middle_output=return_middle_output,
         )
         out = results.pop(self.var_name)
-        # out = out * self.scale[atype, ...]
         # Scale and diagonal shifts are serialized as NumPy arrays. Keep that
         # portable representation, but gather them on the prediction backend
         # so direct dpmodel use does not depend on eager wrapper conversion.
@@ -354,51 +350,29 @@ class PolarFitting(GeneralFitting):
             dtype=out.dtype,
             device=array_api_compat.device(out),
         )
-        scale_atype = xp.reshape(
-            xp.take(scale, xp.reshape(atype, (-1,)), axis=0),
-            (*atype.shape, 1),
-        )
+        types = xp.reshape(atype, (-1,))
+        scale_atype = xp.reshape(xp.take(scale, types, axis=0), (*atype.shape, 1))
         out = out * scale_atype
-        # (nframes * nloc, m1, 3)
-        gr = xp.reshape(gr, (nframes * nloc, -1, 3))
 
+        # Contract R^T P R on each node. Diagonal P scales the rows of R.
         if self.fit_diag:
-            out = xp.reshape(out, (-1, self.embedding_width))
-            # out = np.einsum("ij,ijk->ijk", out, gr)
-            out = out[:, :, None] * gr
+            out = out[..., None] * gr
         else:
-            out = xp.reshape(out, (-1, self.embedding_width, self.embedding_width))
+            out = xp.reshape(
+                out, (*atype.shape, self.embedding_width, self.embedding_width)
+            )
             out = (out + xp.matrix_transpose(out)) / 2
-            # out = np.einsum("bim,bmj->bij", out, gr)  # (nframes * nloc, m1, 3)
             out = out @ gr
-        # out = np.einsum(
-        #     "bim,bmj->bij", np.transpose(gr, axes=(0, 2, 1)), out
-        # )  # (nframes * nloc, 3, 3)
         out = xp.matrix_transpose(gr) @ out
-        out = xp.reshape(out, (nframes, nloc, 3, 3))
         if self.shift_diag:
-            # bias = self.constant_matrix[atype]
             constant_matrix = xp.asarray(
                 self.constant_matrix,
                 dtype=out.dtype,
                 device=array_api_compat.device(out),
             )
-            bias = xp.reshape(
-                xp.take(
-                    constant_matrix,
-                    xp.reshape(atype, (-1,)),
-                    axis=0,
-                ),
-                (nframes, nloc),
-            )
-            # (nframes, nloc, 1)
+            bias = xp.reshape(xp.take(constant_matrix, types, axis=0), atype.shape)
             bias = bias[..., None] * scale_atype
-            eye = xp.eye(
-                3, dtype=descriptor.dtype, device=array_api_compat.device(descriptor)
-            )
-            eye = xp.tile(eye, (nframes, nloc, 1, 1))
-            # (nframes, nloc, 3, 3)
-            bias = bias[..., None] * eye
-            out = out + bias
+            eye = xp.eye(3, dtype=out.dtype, device=array_api_compat.device(out))
+            out = out + bias[..., None] * eye
         results["polarizability"] = out
         return results

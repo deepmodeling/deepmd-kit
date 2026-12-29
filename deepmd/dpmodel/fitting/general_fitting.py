@@ -69,6 +69,18 @@ from .base_fitting import (
 )
 
 
+def require_rotation_matrix(gr: Array | None, descriptor: Array, width: int) -> Array:
+    """Validate the descriptor basis and match the fitting precision."""
+    expected = (*descriptor.shape[:-1], width, 3)
+    if gr is None or gr.shape != expected:
+        raise ValueError(
+            f"Expected a descriptor rotation matrix with shape {expected}, "
+            f"got {None if gr is None else gr.shape}."
+        )
+    xp = array_api_compat.array_namespace(descriptor)
+    return xp.astype(gr, descriptor.dtype, copy=False)
+
+
 class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
     r"""General fitting class.
 
@@ -417,10 +429,9 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
                 else flat(xx_vac)
             )
             outs = outs - self._run_expert_net(reference, route)[1]
-        return (
-            None if middle is None else xp.reshape(middle, (nf, nloc, -1)),
-            xp.reshape(outs, (nf, nloc, -1)),
-        )
+        if middle is not None:
+            middle = xp.reshape(middle, (nf, nloc, middle.shape[-1]))
+        return middle, xp.reshape(outs, (nf, nloc, outs.shape[-1]))
 
     def compute_input_stats(
         self,
@@ -1346,85 +1357,75 @@ class GeneralFitting(ExpertComponent, NativeOP, BaseFitting):
         return_middle_output: bool = False,
         condition: ExpertCondition | None = None,
     ) -> dict[str, Array]:
-        """Graph-native (flat node axis) fitting forward.
+        """Evaluate the fitting on flat nodes with node-aligned conditions.
 
-        The node axis is flat ``(N,)``. This reuses the dense forward by treating
-        the node axis as ``nf'=N`` single-atom frames (``nloc'=1``) -- an internal,
-        encapsulated workaround, verified bit-identical to the dense call.
+        Each node is evaluated independently. A singleton atom axis lets
+        both layouts share conditioning, reference subtraction and output
+        projections.
 
         Parameters
         ----------
         descriptor
-            input descriptor. N x nd
+            Node features with shape (N, nd).
         atype
-            the atom type. N
+            Atom types with shape (N,).
         gr
-            equivariant single-particle representation. N x ng x 3
+            Descriptor rotation matrices with shape (N, ng, 3).
         g2
-            the rotationally invariant pair-partical representation.
-            unused by this fitting; passed through to the dense call.
+            Invariant pair features passed through to the fitting.
         h2
-            the rotationally equivariant pair-partical representation.
-            unused by this fitting; passed through to the dense call.
+            Equivariant pair features passed through to the fitting.
         fparam
-            NODE-level frame parameter (already gathered by frame_id). N x nfp
+            Frame parameters gathered by node with shape (N, nfp).
         aparam
-            atomic parameter. N x nap
+            Atomic parameters with shape (N, nap).
         vacuum_descriptor
-            the descriptor of an isolated atom of every type, required by
-            ``vacuum_ref``. ntypes x nd, or N x 1 x nd for references that
-            follow the nodes
+            Isolated-atom descriptors with shape (ntypes, nd) for a shared
+            table or (N, 1, nd) for node-specific references.
         return_middle_output
-            whether this call also returns the input of the output layer under
-            the ``middle_output`` key: the activation after the last hidden
-            layer, or the fitting input for a fitting without hidden layers.
+            Whether to return the input of the output layer under
+            ``middle_output``. With no hidden layers this is the fitting input.
         condition
-            conditions of the frames of the nodes, by which an MoE fitting
-            finds the frames of the merge-aware training (MAT).
+            Frame conditions used by a mixture of experts during merge-aware
+            training.
 
         Returns
         -------
-        result_dict
-            the fitting result on the flat node axis. each value N x *shape
-
+        dict[str, Array]
+            Each output has shape (N, *shape) on the flat node axis.
         """
-        import array_api_compat
-
         xp = array_api_compat.array_namespace(descriptor, atype)
-        n, nd = descriptor.shape
-        d1 = xp.reshape(descriptor, (n, 1, nd))
-        a1 = xp.reshape(atype, (n, 1))
-        g1 = None if gr is None else xp.reshape(gr, (n, 1, gr.shape[-2], 3))
-        if aparam is not None and len(aparam.shape) != 2:
-            # enforce the flat contract loudly: a rectangular (nf, nloc, nda)
-            # aparam with nf*nloc == N would silently reshape into the right
-            # element order here but hand torch.export an unprovable
-            # N == nf*nloc relation (and misalign rows for any other layout).
+        if aparam is not None and aparam.ndim != 2:
             raise ValueError(
                 "graph-route aparam must be flat (N, nda) on the node axis; "
-                f"got a rank-{len(aparam.shape)} array of shape {aparam.shape}"
+                f"got a rank-{aparam.ndim} array of shape {aparam.shape}"
             )
-        ap1 = None if aparam is None else xp.reshape(aparam, (n, 1, aparam.shape[-1]))
-        # fparam: dense API expects (nf, nfp); here nf'=N single-atom frames, so the
-        # node-level (N, nfp) IS the per-(pseudo)frame param -- tiled over nloc'=1.
-        # Only referencing fittings take the keyword; it travels with a table.
-        vacuum_kwargs = (
-            {}
-            if vacuum_descriptor is None
-            else {"vacuum_descriptor": vacuum_descriptor}
-        )
-        middle_kwargs = {"return_middle_output": True} if return_middle_output else {}
+        # Graph features can retain the descriptor precision independently
+        # of the interface precision. Project both predictions and embeddings
+        # with the same network inputs, including the isolated-atom reference.
+        dtype = get_xp_precision(xp, self.precision)
+        descriptor = xp.astype(descriptor, dtype, copy=False)
+        if fparam is not None:
+            fparam = xp.astype(fparam, dtype, copy=False)
+        if aparam is not None:
+            aparam = xp.astype(aparam, dtype, copy=False)
+        kwargs: dict[str, Any] = {}
+        if vacuum_descriptor is not None:
+            kwargs["vacuum_descriptor"] = xp.astype(
+                vacuum_descriptor, dtype, copy=False
+            )
+        if return_middle_output:
+            kwargs["return_middle_output"] = True
         if condition is not None:
-            middle_kwargs["condition"] = condition
-        ret = self.__call__(
-            d1,
-            a1,
-            gr=g1,
+            kwargs["condition"] = condition
+        ret = self(
+            xp.expand_dims(descriptor, axis=1),
+            xp.expand_dims(atype, axis=1),
+            gr=None if gr is None else xp.expand_dims(gr, axis=1),
             g2=g2,
             h2=h2,
             fparam=fparam,
-            aparam=ap1,
-            **vacuum_kwargs,
-            **middle_kwargs,
+            aparam=None if aparam is None else xp.expand_dims(aparam, axis=1),
+            **kwargs,
         )
-        return {kk: xp.reshape(vv, (n, *vv.shape[2:])) for kk, vv in ret.items()}
+        return {name: xp.squeeze(value, axis=1) for name, value in ret.items()}

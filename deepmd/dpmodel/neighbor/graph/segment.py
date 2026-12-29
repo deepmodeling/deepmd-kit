@@ -219,6 +219,8 @@ def segment_softmax(
     phantom_count: Array | None = None,
     phantom_logit: float = 0.0,
     slot_weight: Array | None = None,
+    *,
+    vacant_count: Array | None = None,
 ) -> Array:
     """Softmax over entries sharing a segment id, numerically stable.
 
@@ -244,7 +246,7 @@ def segment_softmax(
         output rows are produced for them). Negative counts express the
         sel-free carry-all convention beyond ``sel`` -- see Notes.
     phantom_logit
-        The raw logit of every phantom entry.
+        The raw logit of each vacant or phantom entry.
     slot_weight
         Per-entry smooth slot weight (the cutoff envelope ``sw``), with
         shape ``(n,)``. REQUIRED whenever ``phantom_count`` is given: it
@@ -252,6 +254,11 @@ def segment_softmax(
         strictly positive and cutoff-continuous (see Notes). Must vanish
         exactly when the entry's logit reaches ``phantom_logit`` at the
         cutoff (the smooth-envelope invariant of every caller).
+    vacant_count
+        Nonnegative number of vacant keys with shape ``(num_segments,)``,
+        or ``(num_segments, *f)`` when each column represents a separate
+        query. Each vacancy contributes one denominator term without
+        computing soft occupancy. Mutually exclusive with ``phantom_count``.
 
     Returns
     -------
@@ -261,7 +268,7 @@ def segment_softmax(
     Raises
     ------
     ValueError
-        If ``phantom_count`` is given without ``slot_weight``.
+        If both counts are supplied or ``phantom_count`` lacks ``slot_weight``.
 
     Notes
     -----
@@ -318,13 +325,14 @@ def segment_softmax(
         data_for_max = data
     seg_max = segment_max(data_for_max, segment_ids, num_segments)
     ph_b = None
-    if phantom_count is not None:
+    if vacant_count is not None and phantom_count is not None:
+        raise ValueError("Specify only one of vacant_count and phantom_count.")
+    count = phantom_count if vacant_count is None else vacant_count
+    if count is not None:
         # phantom entries participate in the max exactly like dense's padding
         # slots do in np_softmax's row max (dense: m = max(real, -shift));
         # this also guards exp-overflow when every real logit < phantom_logit.
-        ph_b = xp.reshape(
-            phantom_count, phantom_count.shape + (1,) * (seg_max.ndim - 1)
-        )
+        ph_b = xp.reshape(count, count.shape + (1,) * (seg_max.ndim - count.ndim))
         seg_max = xp.where(
             ph_b > 0,
             xp.maximum(seg_max, xp.full_like(seg_max, phantom_logit)),
@@ -343,7 +351,7 @@ def segment_softmax(
         # defensive no-op after the -inf shift (exp(-inf) == 0); kept so the
         # zero-weight guarantee never depends on the shift implementation
         ex = ex * xp.astype(mask_b, ex.dtype)
-    if ph_b is not None:
+    if phantom_count is not None:
         if slot_weight is None:
             raise ValueError(
                 "segment_softmax: phantom_count requires slot_weight (the "
@@ -446,6 +454,11 @@ def segment_softmax(
         denom = denom + xp.reshape(free, free.shape + (1,) * (denom.ndim - 1)) * ph_term
     else:
         denom = segment_sum(ex, segment_ids, num_segments)
+        if ph_b is not None:
+            # A full row can have every logit far below the vacant logit.
+            # Exclude its absent term before exponentiation to avoid 0 * inf.
+            shift = xp.where(ph_b > 0, phantom_logit - seg_max, xp.zeros_like(seg_max))
+            denom = denom + xp.astype(ph_b, ex.dtype) * xp.exp(shift)
     denom_e = xp.take(denom, segment_ids, axis=0)
     safe = xp.where(denom_e > 0, denom_e, xp.ones_like(denom_e))
     return ex / safe

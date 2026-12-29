@@ -32,6 +32,7 @@ from deepmd.dpmodel.compression.tables import (
 )
 from deepmd.dpmodel.compression.tabulate import (
     tabulate_fusion,
+    tabulate_points,
 )
 from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
@@ -140,6 +141,8 @@ class DescrptSeR(NativeOP, BaseDescriptor):
     """
 
     _update_sel_cls = UpdateSel
+    _tabulate_points = staticmethod(tabulate_points)
+    _rescale = 1.0 / 5.0
 
     def __init__(
         self,
@@ -246,6 +249,10 @@ class DescrptSeR(NativeOP, BaseDescriptor):
         """Returns the embedding (g2) dimension of this descriptor."""
         raise NotImplementedError
 
+    def get_rotation_dim(self) -> int:
+        """Radial invariants provide no rotation matrix."""
+        return 0
+
     def get_rcut(self) -> float:
         """Returns cutoff radius."""
         return self.rcut
@@ -255,7 +262,7 @@ class DescrptSeR(NativeOP, BaseDescriptor):
         return self.rcut_smth
 
     def get_sel(self) -> list[int]:
-        """Returns cutoff radius."""
+        """Return the neighbor capacity of each species."""
         return self.sel
 
     def mixed_types(self) -> bool:
@@ -530,12 +537,13 @@ class DescrptSeR(NativeOP, BaseDescriptor):
                 tr = rr[:, :, sec[tt] : sec[tt + 1], :]
                 tr = tr * xp.astype(mm[:, :, :, None], tr.dtype)
                 gg = self.cal_g(tr, tt)
-                gg = xp.mean(gg, axis=2)
-                # nf x nloc x ng x 1
-                xyz_scatter += gg * (self.sel[tt] / self.nnei)
+                # An empty block has a zero sum and no mean. Reducing it
+                # keeps the zero gradients of its embedding parameters.
+                width = self.sel[tt]
+                mean = xp.mean(gg, axis=2) if width else xp.sum(gg, axis=2)
+                xyz_scatter += mean * (width / self.nnei)
 
-        res_rescale = 1.0 / 5.0
-        res = xyz_scatter * res_rescale
+        res = xyz_scatter * self._rescale
         res = xp.reshape(res, (nf, nloc, ng))
         return res, None, None, None, ww
 

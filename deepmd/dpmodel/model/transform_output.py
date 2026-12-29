@@ -112,194 +112,81 @@ def get_leading_dims(
     return list(vshape[: (len(vshape) - len(vdef.shape))])
 
 
+def _sum_to_local(
+    derivative: Array, mapping: Array, nloc: int, *, axis: int = 1
+) -> Array:
+    """Sum image contributions along one atom axis in the derivative's dtype.
+
+    The derivative has the precision of the differentiated input, which
+    can differ from the precision of the atomic prediction. The owner map
+    has shape (nf, nall) and broadcasts over all other output dimensions.
+    """
+    xp = array_api_compat.array_namespace(derivative)
+    shape = list(derivative.shape)
+    shape[axis] = nloc
+    local = xp.zeros(
+        tuple(shape), dtype=derivative.dtype, device=array_api_compat.device(derivative)
+    )
+    index_shape = [1] * derivative.ndim
+    index_shape[0], index_shape[axis] = mapping.shape
+    index = xp.broadcast_to(xp.reshape(mapping, tuple(index_shape)), derivative.shape)
+    return xp_scatter_sum(local, axis, index, derivative)
+
+
 def communicate_extended_output(
     model_ret: dict[str, Array],
     model_output_def: ModelOutputDef,
-    mapping: Array,  # nf x nall
+    mapping: Array,
     do_atomic_virial: bool = False,
 ) -> dict[str, Array]:
-    """Transform the output of the model network defined on
-    local and ghost (extended) atoms to local atoms.
-
-    """
+    """Return derivatives of local and ghost atoms to their local owners."""
     xp = array_api_compat.get_namespace(mapping)
-    device = array_api_compat.device(mapping)
-    mapping_ = mapping
-    new_ret = {}
-    for kk in model_output_def.keys_outp():
-        vv = model_ret[kk]
-        vdef = model_output_def[kk]
-        new_ret[kk] = vv
-        if vdef.reducible:
-            kk_redu = get_reduce_name(kk)
-            new_ret[kk_redu] = model_ret[kk_redu]
-            kk_derv_r, kk_derv_c = get_deriv_name(kk)
-            mldims = list(mapping_.shape)
-            vldims = get_leading_dims(vv, vdef)
-            if vdef.r_differentiable:
-                if model_ret.get(kk_derv_r) is not None:
-                    derv_r_ext_dims = list(vdef.shape) + [3]  # noqa:RUF005
-                    mapping = xp.reshape(
-                        mapping_, tuple(mldims + [1] * len(derv_r_ext_dims))
-                    )
-                    mapping = xp.tile(mapping, [1] * len(mldims) + derv_r_ext_dims)
-                    force = xp.zeros(
-                        vldims + derv_r_ext_dims, dtype=vv.dtype, device=device
-                    )
-                    force = xp_scatter_sum(
-                        force,
-                        1,
-                        mapping,
-                        model_ret[kk_derv_r],
-                    )
-                    new_ret[kk_derv_r] = force
-                    if vdef.magnetic:
-                        kk_derv_r_mag = get_deriv_name_mag(kk)[0]
-                        if model_ret.get(kk_derv_r_mag) is not None:
-                            force_mag = xp.zeros(
-                                vldims + derv_r_ext_dims,
-                                dtype=vv.dtype,
-                                device=device,
-                            )
-                            force_mag = xp_scatter_sum(
-                                force_mag,
-                                1,
-                                mapping,
-                                model_ret[kk_derv_r_mag],
-                            )
-                            new_ret[kk_derv_r_mag] = force_mag
-                else:
-                    # name holders
-                    new_ret[kk_derv_r] = None
-                if vdef.r_hessian:
-                    kk_hess = get_hessian_name(kk)
-                    if model_ret.get(kk_hess) is not None:
-                        # [nf, *def, nall, 3, nall, 3]
-                        hess_ = model_ret[kk_hess]
-                        def_ndim = len(vdef.shape)
-                        # [nf, nall1, nall2, *def, 3(1), 3(2)]
-                        hess_1 = xp.permute_dims(
-                            hess_,
-                            (
-                                0,
-                                def_ndim + 1,
-                                def_ndim + 3,
-                                *range(1, def_ndim + 1),
-                                def_ndim + 2,
-                                def_ndim + 4,
-                            ),
-                        )
-                        nall = hess_1.shape[1]
-                        # (1) -> [nf, nloc1, nall2, *def, 3(1), 3(2)]
-                        hessian1 = xp.zeros(
-                            [*vldims, nall, *vdef.shape, 3, 3],
-                            dtype=vv.dtype,
-                            device=device,
-                        )
-                        mapping_hess = xp.reshape(
-                            mapping_, (mldims + [1] * (len(vdef.shape) + 3))
-                        )
-                        mapping_hess = xp.tile(
-                            mapping_hess,
-                            [1] * len(mldims) + [nall, *vdef.shape, 3, 3],
-                        )
-                        hessian1 = xp_scatter_sum(
-                            hessian1,
-                            1,
-                            mapping_hess,
-                            hess_1,
-                        )
-                        # [nf, nall2, nloc1, *def, 3(1), 3(2)]
-                        hessian1 = xp.permute_dims(
-                            hessian1,
-                            (0, 2, 1, *range(3, def_ndim + 5)),
-                        )
-                        nloc = hessian1.shape[2]
-                        # (2) -> [nf, nloc2, nloc1, *def, 3(1), 3(2)]
-                        hessian = xp.zeros(
-                            [*vldims, nloc, *vdef.shape, 3, 3],
-                            dtype=vv.dtype,
-                            device=device,
-                        )
-                        mapping_hess = xp.reshape(
-                            mapping_, (mldims + [1] * (len(vdef.shape) + 3))
-                        )
-                        mapping_hess = xp.tile(
-                            mapping_hess,
-                            [1] * len(mldims) + [nloc, *vdef.shape, 3, 3],
-                        )
-                        hessian = xp_scatter_sum(
-                            hessian,
-                            1,
-                            mapping_hess,
-                            hessian1,
-                        )
-                        # -> [nf, *def, nloc1, 3(1), nloc2, 3(2)]
-                        hessian = xp.permute_dims(
-                            hessian,
-                            (
-                                0,
-                                *range(3, def_ndim + 3),
-                                2,
-                                def_ndim + 3,
-                                1,
-                                def_ndim + 4,
-                            ),
-                        )
-                        # -> [nf, *def nloc1 * 3, nloc2 * 3]
-                        hessian = xp.reshape(
-                            hessian,
-                            (hessian.shape[0], *vdef.shape, nloc * 3, nloc * 3),
-                        )
+    local = {}
+    for name in model_output_def.keys_outp():
+        value = model_ret[name]
+        definition = model_output_def[name]
+        local[name] = value
+        if not definition.reducible:
+            continue
+        reduced = get_reduce_name(name)
+        local[reduced] = model_ret[reduced]
+        if not definition.r_differentiable:
+            continue
 
-                        new_ret[kk_hess] = hessian
-                    else:
-                        new_ret[kk_hess] = None
-            if vdef.c_differentiable:
-                assert vdef.r_differentiable
-                if model_ret.get(kk_derv_c) is not None:
-                    derv_c_ext_dims = list(vdef.shape) + [9]  # noqa:RUF005
-                    # A virial-only request has no force mapping to reuse.
-                    mapping = xp.reshape(
-                        mapping_, tuple(mldims + [1] * len(derv_c_ext_dims))
-                    )
-                    mapping = xp.tile(mapping, [1] * len(mldims) + derv_c_ext_dims)
-                    virial = xp.zeros(
-                        vldims + derv_c_ext_dims,
-                        dtype=vv.dtype,
-                        device=device,
-                    )
-                    virial = xp_scatter_sum(
-                        virial,
-                        1,
-                        mapping,
-                        model_ret[kk_derv_c],
-                    )
-                    new_ret[kk_derv_c] = virial
-                    new_ret[kk_derv_c + "_redu"] = xp.sum(new_ret[kk_derv_c], axis=1)
-                    if vdef.magnetic:
-                        kk_derv_c_mag = get_deriv_name_mag(kk)[1]
-                        if model_ret.get(kk_derv_c_mag) is not None:
-                            virial_mag = xp.zeros(
-                                vldims + derv_c_ext_dims,
-                                dtype=vv.dtype,
-                                device=device,
-                            )
-                            virial_mag = xp_scatter_sum(
-                                virial_mag,
-                                1,
-                                mapping,
-                                model_ret[kk_derv_c_mag],
-                            )
-                            new_ret[kk_derv_c_mag] = virial_mag
-                else:
-                    new_ret[kk_derv_c] = None
-                    new_ret[kk_derv_c + "_redu"] = None
-                if not do_atomic_virial:
-                    # pop atomic virial, because it is not correctly calculated.
-                    new_ret.pop(kk_derv_c)
-    # Slice mask_mag from extended to local atoms
+        nloc = get_leading_dims(value, definition)[1]
+        force, virial = get_deriv_name(name)
+        fields = (force, virial) if definition.c_differentiable else (force,)
+        for index, field in enumerate(fields):
+            derivative = model_ret.get(field)
+            if derivative is None:
+                local[field] = None
+                continue
+            local[field] = _sum_to_local(derivative, mapping, nloc)
+            if definition.magnetic:
+                magnetic = get_deriv_name_mag(name)[index]
+                magnetic_derivative = model_ret.get(magnetic)
+                if magnetic_derivative is not None:
+                    local[magnetic] = _sum_to_local(magnetic_derivative, mapping, nloc)
+
+        if definition.r_hessian:
+            key = get_hessian_name(name)
+            hessian = model_ret.get(key)
+            if hessian is not None:
+                # Both atom axes of (nf, *shape, nall, 3, nall, 3) map
+                # independently before the Cartesian components are flattened.
+                for axis in (hessian.ndim - 4, hessian.ndim - 2):
+                    hessian = _sum_to_local(hessian, mapping, nloc, axis=axis)
+                hessian = xp.reshape(hessian, (*hessian.shape[:-4], nloc * 3, nloc * 3))
+            local[key] = hessian
+        if definition.c_differentiable:
+            atomic = local[virial]
+            local[get_reduce_name(virial)] = (
+                xp.sum(atomic, axis=1) if atomic is not None else None
+            )
+            if not do_atomic_virial:
+                del local[virial]
+
     if "mask_mag" in model_ret:
-        nloc = new_ret[next(iter(model_output_def.keys_outp()))].shape[1]
-        new_ret["mask_mag"] = model_ret["mask_mag"][:, :nloc]
-    return new_ret
+        nloc = local[next(iter(model_output_def.keys_outp()))].shape[1]
+        local["mask_mag"] = model_ret["mask_mag"][:, :nloc]
+    return local

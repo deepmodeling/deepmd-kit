@@ -17,6 +17,9 @@ from typing import (
 
 import torch
 
+from deepmd.dpmodel.model.base_model import (
+    graph_model,
+)
 from deepmd.dpmodel.model.expert_merge import (
     learned_atomic_models,
 )
@@ -72,10 +75,13 @@ class _TraceKey(NamedTuple):
     path: str
     request: frozenset[str] | None
     precision: tuple[torch.dtype | None, torch.dtype | None, str]
-    geometry: torch.dtype
+    device: torch.device
     method: str | None
     atomic_virial: bool
-    optional_inputs: tuple[torch.dtype | None, ...]
+    input_dtypes: tuple[torch.dtype | None, ...]
+    selection: tuple[int, bool] | None = None
+    destination_sorted: bool = False
+    input_precision: torch.dtype | None = None
     topologies: tuple[str, ...] = ()
     mesh_regime: str | None = None
     hessian_width: int | None = None
@@ -94,7 +100,9 @@ def forward_eager(
     """Preserve the public input layout when calling the original model."""
     if n_node is None:
         return model(coord, atype, request=request, **kwargs)
-    return model.forward_ragged(coord, atype, n_node, request=request, **kwargs)
+    return graph_model(model).forward_ragged(
+        coord, atype, n_node, request=request, **kwargs
+    )
 
 
 class ModelExecutor:
@@ -115,6 +123,7 @@ class ModelExecutor:
         buffers: tuple[TaskBuffer, ...] | None = None,
         graphs: dict[_TraceKey, torch.nn.Module] | None = None,
     ) -> None:
+        model = graph_model(model)
         self.model = model
         self.compile_eval = compile_eval
         self._task_key = task_key
@@ -298,15 +307,16 @@ class ModelExecutor:
     ) -> dict[str, torch.Tensor]:
         """Evaluate the caller's neighbor list and fold derivatives to local atoms."""
         nloc = nlist.shape[1]
+        arguments = (ext_atype, ext_spin, nlist, mapping, fparam, aparam, charge_spin)
         key = _TraceKey(
-            self.model.training,
-            "neighbor-list",
-            request,
-            trace_precision(ext_coord.device),
-            ext_coord.dtype,
-            hvp_method(),
-            do_atomic_virial,
-            input_dtypes(fparam, aparam, charge_spin, ext_spin),
+            training=self.model.training,
+            path="neighbor-list",
+            request=request,
+            precision=trace_precision(ext_coord.device),
+            device=ext_coord.device,
+            method=hvp_method(),
+            atomic_virial=do_atomic_virial,
+            input_dtypes=input_dtypes(ext_coord, *arguments),
             hessian_width=nloc if compute_hessian else None,
         )
         compiled_lower = self._graphs.get(key)
@@ -338,15 +348,7 @@ class ModelExecutor:
         # ops baked into the graph itself.
         with nullcontext() if self.model.training else torch.no_grad():
             result = compiled_lower(
-                ext_coord,
-                ext_atype,
-                ext_spin,
-                nlist,
-                mapping,
-                fparam,
-                aparam,
-                charge_spin,
-                *task_buffer_values(self._task_buffers),
+                ext_coord, *arguments, *task_buffer_values(self._task_buffers)
             )
         self._report_pending_compile(ext_coord.device)
 
@@ -362,29 +364,24 @@ class ModelExecutor:
         request: frozenset[str] | None = None,
         hessian_layout: tuple[torch.Tensor, int] | None = None,
         do_atomic_virial: bool = False,
+        input_precision: torch.dtype | None = None,
+        n_global: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Compile the graph once for each derivative contract and execution mode."""
         model = self.model
-        if not model.training and not self.compile_eval:
-            return inputs.evaluate(
+        full_neighborhood = inputs.selection is None and inputs.coord is None
+        route = None
+        if full_neighborhood and n_global is None:
+            route = resolve_training_engine(
                 model,
-                topologies,
-                probes,
-                destination_sorted=graph.destination_sorted,
-                request=request,
-                hessian_layout=hessian_layout,
+                device=inputs.edge_vec.device,
+                spin=inputs.spin,
+                fparam=inputs.fparam,
+                aparam=inputs.aparam,
+                topologies=topologies,
+                second_derivatives=probes is not None or hessian_layout is not None,
                 do_atomic_virial=do_atomic_virial,
             )
-        route = resolve_training_engine(
-            model,
-            device=inputs.edge_vec.device,
-            spin=inputs.spin,
-            fparam=inputs.fparam,
-            aparam=inputs.aparam,
-            topologies=topologies,
-            second_derivatives=probes is not None or hessian_layout is not None,
-            do_atomic_virial=do_atomic_virial,
-        )
         if route is not None:
             if self._subgraph is None and route.scope is not CompileScope.NONE:
                 self._subgraph = CompiledRegion(model, self._compile_opts)
@@ -401,7 +398,9 @@ class ModelExecutor:
                 compiler=self._subgraph,
             )
             return model._translate_eager_call(result, inputs.atype, request=request)
-        num_probes = 0 if probes is None else probes.shape[-1]
+        arguments = inputs.tensor_args()
+        topology_vals = topology_inputs(topologies)
+        counts = () if n_global is None else (n_global,)
         path = "neighbor-graph"
         directions = ()
         if hessian_layout is not None:
@@ -424,18 +423,26 @@ class ModelExecutor:
         elif probes is not None:
             directions = (probes,)
             path = "hvp"
+        selection = inputs.selection
         key = _TraceKey(
-            model.training,
-            path,
-            request,
-            trace_precision(inputs.edge_vec.device),
-            inputs.edge_vec.dtype,
-            hvp_method(),
-            do_atomic_virial,
-            input_dtypes(inputs.fparam, inputs.aparam, inputs.charge_spin, inputs.spin),
-            tuple(topologies),
-            pme_mesh_regime(topologies),
-            num_probes=num_probes,
+            training=model.training,
+            path=path,
+            request=request,
+            precision=trace_precision(inputs.edge_vec.device),
+            device=inputs.edge_vec.device,
+            method=hvp_method(),
+            atomic_virial=do_atomic_virial,
+            input_dtypes=input_dtypes(
+                *arguments, *topology_vals, n_global, *directions
+            ),
+            destination_sorted=graph.destination_sorted,
+            selection=(selection.limit, selection.preserve_holes)
+            if selection is not None
+            else None,
+            input_precision=input_precision,
+            topologies=tuple(topologies),
+            mesh_regime=pme_mesh_regime(topologies),
+            num_probes=0 if probes is None else probes.shape[-1],
         )
         compiled_lower = self._graphs.get(key)
         if compiled_lower is None:
@@ -443,13 +450,12 @@ class ModelExecutor:
                 key,
                 lambda: compile_graph(
                     model,
-                    inputs.fparam,
-                    inputs.aparam,
-                    inputs.charge_spin,
-                    inputs.spin,
-                    num_probes=num_probes,
+                    inputs,
+                    probes=probes,
                     request=request,
-                    dtype=inputs.edge_vec.dtype,
+                    input_precision=input_precision,
+                    n_global=n_global,
+                    destination_sorted=graph.destination_sorted,
                     compute_hessian=hessian_layout is not None,
                     do_atomic_virial=do_atomic_virial,
                     topology_names=key.topologies,
@@ -459,14 +465,10 @@ class ModelExecutor:
                 ),
             )
 
-        topology_vals = topology_inputs(topologies)
+        data = (*arguments, *topology_vals, *counts)
+        buffers = task_buffer_values(self._task_buffers)
         with nullcontext() if model.training else torch.no_grad():
-            result = compiled_lower(
-                *inputs,
-                *topology_vals,
-                *directions,
-                *task_buffer_values(self._task_buffers),
-            )
+            result = compiled_lower(*data, *directions, *buffers)
         if hessian_layout is not None:
             result["hessian"] = assemble_hessian(
                 result["hessian"], index, inputs.n_node.shape[0], width

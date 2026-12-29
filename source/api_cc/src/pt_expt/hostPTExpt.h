@@ -77,7 +77,8 @@ struct FrameOutputs {
       // Isolated phantom sites may carry a constant energy bias.
       energy.assign(1, 0);
     } else if (graph && distributed) {
-      copy_field(energy, values.at("atom_energy").narrow(0, 0, owned).sum());
+      copy_field(energy,
+                 values.at("atom_energy").narrow(0, 0, owned).sum(at::kDouble));
     } else {
       copy_field(energy, values.at(graph ? "energy" : "energy_redu"));
     }
@@ -297,30 +298,6 @@ inline void check_reciprocal_nlist(const std::vector<std::vector<int>>& nlist,
           "each edge must have a reverse edge with opposite displacement");
     }
     begin = end;
-  }
-}
-
-// Resolve retained atoms in model order. Masked local slots preceding a
-// ghost-only partition map to themselves and shift all physical indices.
-inline void map_owners(std::vector<std::int64_t>& owners,
-                       const int* mapping,
-                       const std::vector<int>& selected,
-                       const std::vector<int>& original,
-                       int phantoms = 0) {
-  owners.resize(original.size() + phantoms);
-  if (!mapping) {
-    std::iota(owners.begin(), owners.end(), 0);
-    return;
-  }
-  std::iota(owners.begin(), owners.begin() + phantoms, 0);
-  for (std::size_t i = 0; i < original.size(); ++i) {
-    const auto owner = mapping[original[i]];
-    if (owner < 0 || static_cast<std::size_t>(owner) >= selected.size()) {
-      throw deepmd_exception("Invalid owner index " + std::to_string(owner) +
-                             " for extended atom " +
-                             std::to_string(original[i]));
-    }
-    owners[i + phantoms] = selected[owner] + phantoms;
   }
 }
 
@@ -580,7 +557,8 @@ struct StandaloneFrame {
                   int ntypes,
                   double rcut,
                   const T* spin = nullptr,
-                  const double* virtual_scale = nullptr)
+                  const double* virtual_scale = nullptr,
+                  bool preserve_position = false)
       : size(atype.size()) {
     if (!size || positions.size() != size * 3) {
       throw deepmd_exception(
@@ -632,6 +610,19 @@ struct StandaloneFrame {
         }
       }
     }
+    // A zero cutoff retains the input coordinates without an image search.
+    if (rcut == 0) {
+      coord = std::move(xyz);
+      types = original.empty() ? atype : std::move(real_types);
+      owners.resize(owned);
+      std::iota(owners.begin(), owners.end(), 0);
+      if (original.empty()) {
+        mapping.assign(owners.begin(), owners.end());
+      } else {
+        mapping = std::move(original);
+      }
+      return;
+    }
     std::vector<double> cell(box.begin(), box.end());
     if (cell.empty()) {
       // A cutoff on each side isolates the cluster from its periodic images.
@@ -680,8 +671,7 @@ struct StandaloneFrame {
     }
     std::vector<int> cells, ghosts;
     copy_coord(coord, types, mapping, cells, ghosts, xyz,
-               original.empty() ? atype : real_types, static_cast<float>(rcut),
-               region);
+               original.empty() ? atype : real_types, rcut, region);
     // The model indexes the compact node axis. Host fields and outputs
     // index the original slots, including for periodic images.
     owners.assign(mapping.begin(), mapping.end());
@@ -699,6 +689,12 @@ struct StandaloneFrame {
     std::vector<std::vector<int>> outer;
     build_nlist(neighbors, outer, coord, owned, rcut, rcut, start, cells, begin,
                 end, region, cells);
+    if (preserve_position && box.empty()) {
+      // The open-frame search has no contributing periodic images.
+      for (int i = 0; i < owned; ++i) {
+        std::copy_n(positions.data() + 3 * mapping[i], 3, coord.data() + 3 * i);
+      }
+    }
   }
 
   // Local rows precede their images in the owner map. Unpadded frames
@@ -716,10 +712,14 @@ struct StandaloneFrame {
     return storage;
   }
 
+  SkinTopology skin() const {
+    return buildSkinTopology(neighbors, owners, owned,
+                             static_cast<int>(types.size()), owned, nullptr,
+                             /*fold_to_local=*/true);
+  }
+
   GraphTensorPack graph(const HostGraph& model, const torch::Device& device) {
-    const auto topology = buildSkinTopology(
-        neighbors, owners, owned, static_cast<int>(types.size()), owned,
-        nullptr, /*fold_to_local=*/true);
+    const auto topology = skin();
     const auto nodes =
         torch::full({1}, owned, torch::dtype(torch::kInt64).device(device));
     return model.assemble(topology, coord, types, nodes, nodes);
@@ -727,8 +727,7 @@ struct StandaloneFrame {
 };
 
 // The selected atom order is shared by coordinates, types, atomic
-// parameters, the neighbor list, and the output scatter. A virtual-spin
-// program can prepend isolated local sites on a ghost-only rank.
+// parameters, the neighbor list, and the output scatter.
 template <typename T>
 struct ExternalFrame {
   std::vector<T> coord, aparam;
@@ -758,8 +757,10 @@ struct ExternalFrame {
                             /*aparam_nall=*/false);
   }
 
-  void pad_ghost_partition(std::size_t width) {
-    if (owned == 0 && ghosts > 0) {
+  // The dense program requires a nonempty local axis. Even ranks
+  // without ghosts participate in the forward and reverse halo exchanges.
+  void pad_empty_partition(std::size_t width) {
+    if (owned == 0) {
       phantoms = 2;
       coord.insert(coord.begin(), phantoms * 3, T{});
       types.insert(types.begin(), phantoms, 0);
@@ -774,7 +775,74 @@ struct ExternalFrame {
                const InputNlist& list,
                int nghost,
                std::vector<std::int64_t>& owners,
-               bool need_owners) const {
+               bool local_features) const {
+    rebuild_rows(rows, list, nghost);
+    map_owners(owners, list.mapping, local_features ? owned : total);
+  }
+
+  // A single-domain program can exchange features through local owners
+  // while evaluating image coordinates and returning separate image forces.
+  at::Tensor owner_index(const InputNlist& list,
+                         const torch::Device& device) const {
+    std::vector<std::int64_t> owners;
+    map_owners(owners, list.mapping, owned);
+    return torch::tensor(owners, torch::kInt64).to(device);
+  }
+
+  SkinTopology skin(const InputNlist& list,
+                    int nghost,
+                    bool reciprocal,
+                    bool fold = true) const {
+    const bool local = fold && list.nprocs <= 1;
+    NeighborListData rows;
+    rebuild_rows(rows, list, nghost);
+    std::vector<std::int64_t> owners;
+    if (local) {
+      map_owners(owners, list.mapping, owned);
+    }
+    auto topology = buildSkinTopology(rows.jlist, owners, owned, total,
+                                      local ? owned : total, nullptr, local);
+    if (reciprocal && local) {
+      check_reciprocal_nlist(rows.jlist, rows.ilist, owners, coord, owned,
+                             total);
+    }
+    return topology;
+  }
+
+ private:
+  // The owner must survive atom selection and belong to the requested node
+  // axis. An explicit image axis permits identity mapping for dense lists.
+  void map_owners(std::vector<std::int64_t>& owners,
+                  const int* mapping,
+                  int nodes) const {
+    owners.resize(total);
+    if (!mapping) {
+      if (total > nodes) {
+        throw deepmd_exception(
+            "Single-rank inference with ghosts requires 'atom_modify map yes' "
+            "or an explicit InputNlist.mapping to resolve their local owners.");
+      }
+      std::iota(owners.begin(), owners.end(), 0);
+      return;
+    }
+    std::iota(owners.begin(), owners.begin() + phantoms, 0);
+    for (std::size_t i = 0; i < original.size(); ++i) {
+      const int owner = mapping[original[i]];
+      if (owner < 0 || static_cast<std::size_t>(owner) >= selected.size() ||
+          selected[owner] < 0 || selected[owner] + phantoms >= nodes) {
+        throw deepmd_exception(
+            "Invalid owner index " + std::to_string(owner) +
+            " for extended atom " + std::to_string(original[i]) +
+            ". Expected a retained atom in the feature table of size " +
+            std::to_string(nodes) + ".");
+      }
+      owners[i + phantoms] = selected[owner] + phantoms;
+    }
+  }
+
+  void rebuild_rows(NeighborListData& rows,
+                    const InputNlist& list,
+                    int nghost) const {
     // InputNlist rows may be permuted or omit local atoms. Dense programs
     // index rows by selected center, and graph programs use the same order
     // for their destination offsets. An omitted center has an empty row.
@@ -801,24 +869,6 @@ struct ExternalFrame {
         }
       }
     }
-    if (need_owners) {
-      map_owners(owners, list.mapping, selected, original, phantoms);
-    }
-  }
-
-  SkinTopology skin(const InputNlist& list, int nghost, bool reciprocal) const {
-    const bool distributed = list.nprocs > 1;
-    NeighborListData rows;
-    std::vector<std::int64_t> owners;
-    rebuild(rows, list, nghost, owners, !distributed);
-    auto topology =
-        buildSkinTopology(rows.jlist, owners, owned, total,
-                          distributed ? total : owned, nullptr, !distributed);
-    if (reciprocal && !distributed) {
-      check_reciprocal_nlist(rows.jlist, rows.ilist, owners, coord, owned,
-                             total);
-    }
-    return topology;
   }
 };
 

@@ -17,6 +17,7 @@ from deepmd.dpmodel.array_api import (
     Array,
     xp_take_along_axis,
     xp_take_first_n,
+    xp_take_rows,
 )
 from deepmd.dpmodel.common import (
     to_numpy_array,
@@ -29,6 +30,14 @@ from deepmd.dpmodel.neighbor.env_mat import (
 )
 from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    NeighborGraph,
+    apply_pair_exclusion,
+    center_edge_pairs,
+    edge_env_mat,
+    segment_softmax,
+    segment_sum,
 )
 from deepmd.dpmodel.nn.network import (
     LayerNorm,
@@ -53,6 +62,7 @@ from deepmd.utils.version import (
 
 from .descriptor import (
     DescriptorBlock,
+    FeatureMapping,
 )
 from .dpa1 import (
     np_softmax,
@@ -492,104 +502,51 @@ class DescrptBlockRepformers(NativeOP, DescriptorBlock):
     def _exchange_ghosts(
         self,
         g1: Array,
-        mapping_tiled: Array | None,
+        feature_mapping: FeatureMapping | None,
         comm_dict: dict | None,
         nall: int,
         nloc: int,
     ) -> Array:
-        """Build g1_ext (the ghost-aware single-atom embedding) for the
-        per-layer loop.
-
-        Default: array-api gather via the pre-tiled ``mapping_tiled``.
-        ``comm_dict``, ``nall``, ``nloc`` are unused in this default impl;
-        they exist so the pt_expt subclass can perform the per-layer MPI
-        ghost exchange (``deepmd_export::border_op``) when ``comm_dict is
-        not None``.
-        """
+        """Refresh periodic images or delegate inter-rank exchange to the backend."""
         del comm_dict, nall, nloc
-        if mapping_tiled is None:
-            raise ValueError(
-                "`mapping` is required by the default `_exchange_ghosts` "
-                "implementation; pass a valid mapping or override the method "
-                "for parallel comm handling."
-            )
-        xp = array_api_compat.array_namespace(g1, mapping_tiled)
-        mapping_mask = mapping_tiled >= 0
-        mapping_tiled = xp.where(
-            mapping_mask, mapping_tiled, xp.zeros_like(mapping_tiled)
+        if feature_mapping is None:
+            raise ValueError("Extended feature rows require a local atom mapping.")
+        return feature_mapping.gather(g1)
+
+    def uses_edge_pairs(self) -> bool:
+        """Only layers updating edge channels can require attention pairs."""
+        return any(layer.update_g2_has_attn or layer.update_h2 for layer in self.layers)
+
+    @staticmethod
+    def _exchange_ghosts_graph(rows: Array, comm_dict: dict) -> Array:
+        """Refresh halo rows of a single frame before a message-passing layer."""
+        raise NotImplementedError(
+            "Graph communication requires a backend with halo exchange."
         )
-        g1_ext = xp_take_along_axis(g1, mapping_tiled, axis=1)
-        return xp.where(mapping_mask, g1_ext, xp.zeros_like(g1_ext))
-
-    def _exchange_ghosts_graph(
-        self,
-        g1: Array,
-        comm_dict: dict | None,
-        n_total: int,
-    ) -> Array:
-        """Per-layer node-channel refresh on the graph path.
-
-        Ghost-free graphs (Python single-rank; src IS the local owner) and
-        extended single-process graphs need NO exchange -- identity. The
-        pt_expt subclass overrides this to overwrite ghost rows via
-        ``deepmd_export::border_op`` when ``comm_dict`` is provided (C++
-        multi-rank extended-region graphs).
-
-        Parameters
-        ----------
-        g1
-            Flat node-wise atomic invariant rep, with shape [n_total, ng1].
-        comm_dict
-            MPI communication metadata; must be ``None`` on this (dpmodel)
-            path.
-        n_total
-            Total number of nodes (unused here; the pt_expt override needs
-            it).
-
-        Returns
-        -------
-        g1 : Array
-            The (unchanged) node channel, with shape [n_total, ng1].
-
-        Raises
-        ------
-        NotImplementedError
-            If ``comm_dict`` is not ``None``.
-        """
-        del n_total
-        if comm_dict is not None:
-            raise NotImplementedError(
-                "comm_dict on the dpmodel graph path requires the pt_expt "
-                "_exchange_ghosts_graph override (MPI border_op)"
-            )
-        return g1
 
     def call_graph(
         self,
-        graph: Any,
+        graph: NeighborGraph,
         atype: Array,
         g1_input: Array,
         comm_dict: dict | None = None,
         static_nnei: int | None = None,
     ) -> tuple[Array, Array, Array, Array, Array]:
-        """Graph twin of :meth:`call` on the flat node/edge axes.
+        """Update node and edge features on the graph.
 
         Parameters
         ----------
         graph
             A :class:`~deepmd.dpmodel.neighbor.graph.NeighborGraph` whose
-            ``edge_index = [src, dst]`` (src = neighbor local owner, dst = center),
+            ``edge_index = [src, dst]`` (src = neighbor or halo, dst = center),
             ``edge_vec = r_src - r_dst`` and ``edge_mask`` marks real edges.
         atype
             (N,) flat node atom types (``N = sum(graph.n_node)``).
         g1_input
-            (N, g1_dim) node channel BEFORE the block activation -- the flat
-            twin of the dense ``atype_embd`` (``atype_embd_ext`` sliced to the
-            first ``nloc`` atoms); the block applies ``self.act`` to it, exactly
-            like the dense body.
+            Node features before activation with shape (N, g1_dim).
         comm_dict
-            MPI communication metadata forwarded to :meth:`_exchange_ghosts_graph`.
-            ``None`` for non-parallel inference (dpmodel default: identity).
+            Local owner indices or a single-frame inter-rank exchange plan.
+            Omit when edges address local owners directly.
         static_nnei
             When the graph uses the shape-static center-major layout
             (``graph_from_dense_quartet`` / ``from_dense_quartet(compact=False)``,
@@ -611,72 +568,71 @@ class DescrptBlockRepformers(NativeOP, DescriptorBlock):
         sw : Array
             (E,) smooth switch, zeroed on padding edges.
         """
-        from deepmd.dpmodel.neighbor.graph import (
-            apply_pair_exclusion,
-            center_edge_pairs,
-            edge_env_mat,
-        )
-
         xp = array_api_compat.array_namespace(graph.edge_vec, atype)
         n_total = atype.shape[0]
-        # descriptor-block exclude_types: same canonical transform as dense
-        # nlist erasure (repformers.call:541-543)
         graph = apply_pair_exclusion(graph, atype, self.emask)
-        src = graph.edge_index[0, :]
-        dst = graph.edge_index[1, :]
-        center_type = xp.take(atype, dst, axis=0)
+        src, dst = graph.edge_index[0, :], graph.edge_index[1, :]
+        edge_mask = graph.edge_mask
         rr, sw_e = edge_env_mat(
             graph.edge_vec,
-            center_type,
+            xp.take(atype, dst, axis=0),
             self.mean[:, 0, :],
             self.stddev[:, 0, :],
             self.rcut,
             self.rcut_smth,
             protection=self.env_protection,
-            edge_mask=graph.edge_mask,
+            edge_mask=edge_mask,
             return_sw=True,
-        )  # (E, 4), (E, 1)
-        sw = sw_e[:, 0]  # (E,), zeroed on padding
+        )
+        sw = sw_e[:, 0]
         g1 = self.act(g1_input)  # (N, g1_dim)
-        if not self.direct_dist:
-            g2, h2 = rr[:, :1], rr[:, 1:]
+        if self.direct_dist:
+            length = safe_for_vector_norm(graph.edge_vec, axis=-1, keepdims=True)
+            g2, h2 = length / self.rcut, graph.edge_vec / self.rcut
         else:
-            g2 = safe_for_vector_norm(graph.edge_vec, axis=-1, keepdims=True)
-            g2 = g2 / self.rcut
-            h2 = graph.edge_vec / self.rcut
+            g2, h2 = rr[:, :1], rr[:, 1:]
         g2 = self.act(self.g2_embd(g2))  # (E, ng2)
         pairs = None
-        # DescrptBlockRepformers has no block-wide `update_chnnl_2` (that flag
-        # lives per-layer: the last layer always sets it False, see __init__'s
-        # `update_chnnl_2=(ii != nlayers - 1)`). Precompute the shared
-        # (topology-only) edge pairs iff ANY layer actually consumes them.
-        if any(ll.update_g2_has_attn or ll.update_h2 for ll in self.layers):
+        # All attention layers share the ordered pairs, including the diagonal.
+        if self.uses_edge_pairs():
             pairs = center_edge_pairs(
                 dst,
-                graph.edge_mask,
+                edge_mask,
                 n_total,
-                include_self=True,
-                ordered=True,
                 static_nnei=static_nnei,
+                presorted=graph.destination_sorted,
             )
+        # A static width at most sel guarantees a nonnegative vacancy count.
+        # Compact graphs can exceed sel and require signed compensation.
+        vacant_count = None
+        if (
+            static_nnei is not None
+            and static_nnei <= self.nnei
+            and self.smooth
+            and (pairs is not None or self.update_g1_has_attn)
+        ):
+            degree = segment_sum(xp.astype(edge_mask, xp.int64), dst, n_total)
+            vacant_count = self.nnei - degree
         for ll in self.layers:
-            g1 = self._exchange_ghosts_graph(g1, comm_dict, n_total)
+            if comm_dict is not None:
+                g1 = self._exchange_ghosts_graph(g1, comm_dict)
             g1, g2, h2 = ll.call_graph(
                 g1,
                 g2,
                 h2,
                 src,
                 dst,
-                graph.edge_mask,
+                edge_mask,
                 sw,
                 n_total,
                 self.nnei,
                 pairs,
+                vacant_count=vacant_count,
             )
         h2g2 = _cal_hg_graph(
             g2,
             h2,
-            graph.edge_mask,
+            edge_mask,
             sw,
             dst,
             n_total,
@@ -733,27 +689,14 @@ class DescrptBlockRepformers(NativeOP, DescriptorBlock):
         # set all padding positions to index of 0
         # if a neighbor is real or not is indicated by nlist_mask
         nlist = xp.where(nlist == -1, xp.zeros_like(nlist), nlist)
-        # nall computed for the pt_expt parallel-mode override (uses nall to
-        # size the pad before MPI ghost exchange). dpmodel default ignores it.
-        nall = xp.reshape(coord_ext, (nf, -1)).shape[1] // 3
-        # nf x nall x ng1 (pre-tiled mapping reused across layers when not
-        # using comm_dict). Skip the tile when mapping is None — pt_expt's
-        # parallel-mode override consults comm_dict instead.
-        mapping_tiled = (
-            xp.tile(xp.expand_dims(mapping, axis=-1), (1, 1, self.g1_dim))
+        nall = atype_ext.shape[1]
+        feature_mapping = (
+            FeatureMapping.from_mapping(mapping, self.g1_dim)
             if mapping is not None
             else None
         )
-        for idx, ll in enumerate(self.layers):
-            # g1:     nf x nloc x ng1
-            # g1_ext: nf x nall x ng1
-            g1_ext = self._exchange_ghosts(
-                g1,
-                mapping_tiled,
-                comm_dict,
-                nall,
-                nloc,
-            )
+        for ll in self.layers:
+            g1_ext = self._exchange_ghosts(g1, feature_mapping, comm_dict, nall, nloc)
             g1, g2, h2 = ll.call(
                 g1_ext,
                 g2,
@@ -1154,8 +1097,7 @@ def _cal_hg_graph(
     n_total
         Total number of nodes.
     nnei
-        The block sel (the smooth-branch normalization constant, spec
-        decision #9: sel = normalization only).
+        The block width used for smooth normalization.
     smooth
         Whether to use the smooth (sw-weighted, sel-normalized) branch.
     epsilon
@@ -1168,10 +1110,6 @@ def _cal_hg_graph(
     hg : Array
         Transposed rotation matrix per node, with shape [n_total, 3, ng].
     """
-    from deepmd.dpmodel.neighbor.graph import (
-        segment_sum,
-    )
-
     xp = array_api_compat.array_namespace(g, h)
     g = g * xp.astype(edge_mask[:, None], g.dtype)
     if not smooth:
@@ -1270,6 +1208,49 @@ def symmetrization_op_graph(
     return _cal_grrg_graph(hg, axis_neuron)
 
 
+def _smooth_attention(
+    logits: Array,
+    query: Array,
+    mask: Array,
+    n_queries: int,
+    sel: int,
+    shift: float,
+    key_switch: Array,
+    vacant_count: Array | None,
+    query_switch: Array | None = None,
+) -> Array:
+    """Weight keys by the cutoff envelope before and after normalization.
+
+    Edge queries also carry an envelope, constant across the keys in their
+    row. At a vanishing key envelope the logit reaches ``-shift``, the
+    contribution of one vacant key to the softmax.
+    """
+    xp = array_api_compat.array_namespace(logits)
+    logits = logits + shift
+    if query_switch is not None:
+        logits = logits * query_switch[:, None]
+    logits = logits * key_switch[:, None] - shift
+    # Only full neighborhoods can exceed sel. Their signed count requires
+    # the key envelope to keep the denominator positive and continuous.
+    phantom_count = None
+    if vacant_count is None:
+        degree = segment_sum(xp.astype(mask, logits.dtype), query, n_queries)
+        phantom_count = sel - degree
+    weights = segment_softmax(
+        logits,
+        query,
+        n_queries,
+        mask=mask,
+        phantom_count=phantom_count,
+        phantom_logit=-shift,
+        slot_weight=key_switch if vacant_count is None else None,
+        vacant_count=vacant_count,
+    )
+    if query_switch is not None:
+        weights = weights * query_switch[:, None]
+    return weights * key_switch[:, None]
+
+
 class Atten2Map(NativeOP):
     r"""Masked and smoothed angular attention map.
 
@@ -1348,20 +1329,15 @@ class Atten2Map(NativeOP):
         g2qk = self.mapqk(g2)
         g2qk = xp.reshape(g2qk, (nf, nloc, nnei, nd, nh * 2))
         # nf x nloc x (nh x 2) x nnei x nd
-        # g2qk = xp.transpose(g2qk, (0, 1, 4, 2, 3))
         g2qk = xp_transpose_01423(g2qk)
         # nf x nloc x nh x nnei x nd
-        # g2q, g2k = xp.split(g2qk, [nh], axis=2)
         g2q = g2qk[:, :, :nh, :, :]
         g2k = g2qk[:, :, nh:, :, :]
-        # g2q = np.linalg.norm(g2q, axis=-1)
-        # g2k = np.linalg.norm(g2k, axis=-1)
         # nf x nloc x nh x nnei x nnei
         attnw = xp.matmul(g2q, xp.matrix_transpose(g2k)) / nd**0.5
+        h2h2t = xp.matmul(h2, xp.matrix_transpose(h2))
         if self.has_gate:
-            gate = xp.matmul(h2, xp.matrix_transpose(h2))
-            gate = xp.reshape(gate, (nf, nloc, 1, nnei, nnei))
-            attnw = attnw * gate
+            attnw = attnw * h2h2t[:, :, None, :, :]
         # mask the attenmap, nf x nloc x 1 x 1 x nnei
         attnw_mask = ~xp.expand_dims(xp.expand_dims(nlist_mask, axis=2), axis=2)
         # mask the attenmap, nf x nloc x 1 x nnei x 1
@@ -1378,15 +1354,8 @@ class Atten2Map(NativeOP):
         attnw = xp.where(attnw_mask_c, xp.zeros_like(attnw), attnw)
         if self.smooth:
             attnw = attnw * sw[:, :, None, :, None] * sw[:, :, None, None, :]
-        # nf x nloc x nnei x nnei
-        h2h2t = xp.matmul(h2, xp.matrix_transpose(h2)) / 3.0**0.5
-        # nf x nloc x nh x nnei x nnei
-        ret = attnw * h2h2t[:, :, None, :, :]
-        # ret = np.exp(g2qk - np.max(g2qk, axis=-1, keepdims=True))
-        # nf x nloc x nnei x nnei x nh
-        # ret = xp.transpose(ret, (0, 1, 3, 4, 2))
-        ret = xp_transpose_01342(ret)
-        return ret
+        # The same angular product gates logits and weights the output.
+        return xp_transpose_01342(attnw * (h2h2t[:, :, None, :, :] / 3.0**0.5))
 
     def call_graph(
         self,
@@ -1398,6 +1367,8 @@ class Atten2Map(NativeOP):
         pair_mask: Array,
         e_tot: int,
         sel: int,
+        *,
+        vacant_count: Array | None = None,
     ) -> Array:
         """Graph twin of :meth:`call`: per-pair attention map over edges sharing a center.
 
@@ -1426,6 +1397,8 @@ class Atten2Map(NativeOP):
         sel
             The block sel: the fixed dense softmax width used for the
             phantom-count compensation of the smooth branch.
+        vacant_count
+            Vacant keys per query edge for a bounded neighborhood.
 
         Returns
         -------
@@ -1434,22 +1407,10 @@ class Atten2Map(NativeOP):
 
         Notes
         -----
-        The smooth branch reproduces dense's FIXED-WIDTH softmax denominator
-        exactly: dense keeps every one of its ``sel`` key slots in the
-        denominator, the non-real ones each at ``exp(-attnw_shift)``. Here the
-        masked pairs are excluded from the softmax and replaced by
-        ``sel - n_real`` SIGNED phantom denominator terms per query edge, so
-        the phantom COUNT is geometry-independent. Without this, one phantom
-        per PRESENT pair would make the denominator term count change when an
-        edge enters/leaves the graph at the model cutoff -- an
-        ``O(exp(-attnw_shift))`` energy/force discontinuity -- and differ from
-        dense by ``O(sel * exp(-attnw_shift))``.
+        Smooth attention includes every vacant key in the denominator at
+        ``exp(-attnw_shift)``. Full neighborhoods use signed counts to
+        preserve continuity when an edge crosses the cutoff beyond ``sel``.
         """
-        from deepmd.dpmodel.neighbor.graph import (
-            segment_softmax,
-            segment_sum,
-        )
-
         xp = array_api_compat.array_namespace(g2, h2)
         e_ax = g2.shape[0]
         nd, nh = self.hidden_dim, self.head_num
@@ -1462,48 +1423,26 @@ class Atten2Map(NativeOP):
             xp.sum(xp.take(g2q, q_e, axis=0) * xp.take(g2k, k_e, axis=0), axis=1)
             / nd**0.5
         )  # (P, nh)
+        h2h2t = xp.sum(xp.take(h2, q_e, axis=0) * xp.take(h2, k_e, axis=0), axis=-1)
         if self.has_gate:
-            gate = xp.sum(
-                xp.take(h2, q_e, axis=0) * xp.take(h2, k_e, axis=0), axis=-1
-            )  # (P,)
-            attnw = attnw * gate[:, None]
-        sw_q = xp.take(sw, q_e, axis=0)  # (P,)
-        sw_k = xp.take(sw, k_e, axis=0)
+            attnw = attnw * h2h2t[:, None]
         if self.smooth:
-            attnw = (attnw + self.attnw_shift) * sw_q[:, None] * sw_k[
-                :, None
-            ] - self.attnw_shift
-            # dense-width phantom compensation (see docstring): real pairs per
-            # query edge, then sel - n_real phantoms at exp(-shift)
-            pm = xp.astype(pair_mask, attnw.dtype)
-            n_real = segment_sum(pm, q_e, e_tot)  # (e_tot,)
-            # SIGNED count: beyond sel it subtracts the excess phantom-level
-            # terms, so the boundary-pair denominator increment vanishes for
-            # ARBITRARY degree (a clamped count left a finite
-            # exp(-attnw_shift) step at the cutoff whenever n_real > sel).
-            phantom = sel - n_real
-            attnw = segment_softmax(
+            sw_q = xp.take(sw, q_e, axis=0)
+            sw_k = xp.take(sw, k_e, axis=0)
+            attnw = _smooth_attention(
                 attnw,
                 q_e,
+                pair_mask,
                 e_tot,
-                mask=pair_mask,
-                phantom_count=phantom,
-                phantom_logit=-self.attnw_shift,
-                # per-pair slot weight: the KEY edge's envelope (the pair's
-                # logit reaches -attnw_shift when the key edge exits; sw_q
-                # is constant within the segment and applied post-softmax)
-                slot_weight=sw_k,
+                sel,
+                self.attnw_shift,
+                sw_k,
+                vacant_count,
+                query_switch=sw_q,
             )
         else:
             attnw = segment_softmax(attnw, q_e, e_tot, mask=pair_mask)
-        attnw = attnw * xp.astype(pair_mask[:, None], attnw.dtype)
-        if self.smooth:
-            attnw = attnw * sw_q[:, None] * sw_k[:, None]
-        h2h2t = (
-            xp.sum(xp.take(h2, q_e, axis=0) * xp.take(h2, k_e, axis=0), axis=-1)
-            / 3.0**0.5
-        )  # (P,)
-        return attnw * h2h2t[:, None]  # (P, nh)
+        return attnw * (h2h2t[:, None] / 3.0**0.5)
 
     def serialize(self) -> dict:
         """Serialize the networks to a dict.
@@ -1631,10 +1570,6 @@ class Atten2MultiHeadApply(NativeOP):
         g2_new : Array
             Attention-updated edge channel, with shape [n_edge, ng2].
         """
-        from deepmd.dpmodel.neighbor.graph import (
-            segment_sum,
-        )
-
         xp = array_api_compat.array_namespace(AA, g2)
         e_ax, ng2 = g2.shape
         nh = self.head_num
@@ -1763,10 +1698,6 @@ class Atten2EquiVarApply(NativeOP):
             Attention-updated equivariant edge channel, with shape
             [n_edge, 3].
         """
-        from deepmd.dpmodel.neighbor.graph import (
-            segment_sum,
-        )
-
         xp = array_api_compat.array_namespace(AA, h2)
         contrib = AA[:, None, :] * xp.take(h2, k_e, axis=0)[:, :, None]  # (P, 3, nh)
         ret = segment_sum(contrib, q_e, e_tot)  # (E, 3, nh)
@@ -1927,6 +1858,8 @@ class LocalAtten(NativeOP):
         dst: Array,
         n_total: int,
         sel: int,
+        *,
+        vacant_count: Array | None = None,
     ) -> Array:
         """Graph twin of :meth:`call`: per-center attention over its edges.
 
@@ -1952,6 +1885,8 @@ class LocalAtten(NativeOP):
         sel
             The block sel: the fixed dense softmax width used for the
             phantom-count compensation of the smooth branch.
+        vacant_count
+            Vacant keys per center for a bounded neighborhood.
 
         Returns
         -------
@@ -1960,18 +1895,9 @@ class LocalAtten(NativeOP):
 
         Notes
         -----
-        The smooth branch uses the dense-width phantom compensation (see
-        :meth:`Atten2Map.call_graph`): masked edges are excluded from the
-        softmax and ``sel - n_real`` SIGNED phantom denominator terms at
-        ``exp(-attnw_shift)`` are added per center, keeping the denominator
-        term count geometry-independent (continuous at the cutoff, and equal
-        to the dense softmax at non-binding ``sel``).
+        The denominator follows :meth:`Atten2Map.call_graph`, with one
+        query per center.
         """
-        from deepmd.dpmodel.neighbor.graph import (
-            segment_softmax,
-            segment_sum,
-        )
-
         xp = array_api_compat.array_namespace(g1, gg1)
         ni, nd, nh = self.input_dim, self.hidden_dim, self.head_num
         g1q = xp.reshape(self.mapq(g1), (n_total, nd, nh))
@@ -1980,27 +1906,11 @@ class LocalAtten(NativeOP):
         gg1v = gg1kv[:, nd:, :]  # (E, ni, nh)
         attnw = xp.sum(xp.take(g1q, dst, axis=0) * gg1k, axis=1) / nd**0.5  # (E, nh)
         if self.smooth:
-            attnw = (attnw + self.attnw_shift) * sw[:, None] - self.attnw_shift
-            em = xp.astype(edge_mask, attnw.dtype)
-            n_real = segment_sum(em, dst, n_total)  # (n_total,)
-            # SIGNED count: see Atten2Map.call_graph -- beyond sel the excess
-            # is subtracted so the boundary-edge denominator increment
-            # vanishes for arbitrary degree.
-            phantom = sel - n_real
-            attnw = segment_softmax(
-                attnw,
-                dst,
-                n_total,
-                mask=edge_mask,
-                phantom_count=phantom,
-                phantom_logit=-self.attnw_shift,
-                slot_weight=sw,
+            attnw = _smooth_attention(
+                attnw, dst, edge_mask, n_total, sel, self.attnw_shift, sw, vacant_count
             )
         else:
             attnw = segment_softmax(attnw, dst, n_total, mask=edge_mask)
-        attnw = attnw * xp.astype(edge_mask[:, None], attnw.dtype)
-        if self.smooth:
-            attnw = attnw * sw[:, None]
         # out[n, h, :] = sum_{e in n} w[e, h] v[e, :, h]  (head-major, dense order)
         contrib = attnw[:, :, None] * xp.matrix_transpose(gg1v)  # (E, nh, ni)
         ret = segment_sum(contrib, dst, n_total)  # (N, nh, ni)
@@ -2469,10 +2379,6 @@ class RepformerLayer(NativeOP):
         g1_conv : Array
             Convolution-updated node channel, with shape [n_total, ng1].
         """
-        from deepmd.dpmodel.neighbor.graph import (
-            segment_sum,
-        )
-
         xp = array_api_compat.array_namespace(gg1, g2, edge_mask, sw)
         assert self.proj_g1g2 is not None
         if not self.g1_out_conv:
@@ -2715,6 +2621,8 @@ class RepformerLayer(NativeOP):
         n_total: int,
         nnei: int,
         pairs: tuple[Array, Array, Array] | None = None,
+        *,
+        vacant_count: Array | None = None,
     ) -> tuple[Array, Array, Array]:
         """Graph twin of :meth:`call`. One residual update of (g1, g2, h2) on
         the flat node/edge axes; the neighbor axis of every dense reduction is
@@ -2750,6 +2658,8 @@ class RepformerLayer(NativeOP):
             ``(q_e, k_e, pair_mask)`` from
             :func:`~deepmd.dpmodel.neighbor.graph.center_edge_pairs`.
             Required iff ``self.update_g2_has_attn or self.update_h2``.
+        vacant_count
+            Vacant keys per center for smooth attention in bounded neighborhoods.
 
         Returns
         -------
@@ -2795,7 +2705,19 @@ class RepformerLayer(NativeOP):
                 )
                 q_e, k_e, pair_mask = pairs
                 AAg = self.attn2g_map.call_graph(
-                    g2, h2, sw, q_e, k_e, pair_mask, e_tot, nnei
+                    g2,
+                    h2,
+                    sw,
+                    q_e,
+                    k_e,
+                    pair_mask,
+                    e_tot,
+                    nnei,
+                    vacant_count=(
+                        xp_take_rows(vacant_count, dst)
+                        if vacant_count is not None
+                        else None
+                    ),
                 )  # (P, nh)
                 if self.update_g2_has_attn:
                     assert self.attn2_mh_apply is not None
@@ -2860,7 +2782,16 @@ class RepformerLayer(NativeOP):
             assert gg1 is not None
             assert self.loc_attn is not None
             g1_update.append(
-                self.loc_attn.call_graph(g1, gg1, edge_mask, sw, dst, n_total, nnei)
+                self.loc_attn.call_graph(
+                    g1,
+                    gg1,
+                    edge_mask,
+                    sw,
+                    dst,
+                    n_total,
+                    nnei,
+                    vacant_count=vacant_count,
+                )
             )
 
         if self.update_chnnl_2:

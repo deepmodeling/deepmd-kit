@@ -24,14 +24,12 @@ from deepmd.dpmodel.model.base_model import (
     BaseModel,
     model_output_kind,
 )
-from deepmd.dpmodel.model.make_model import (
-    Model,
-)
 from deepmd.dpmodel.output_def import (
     ModelOutputDef,
     OutputVariableDef,
 )
 from deepmd.dpmodel.serialization import (
+    deserialize_model,
     load_dp_model,
 )
 from deepmd.infer.deep_eval import DeepEval as DeepEvalWrapper
@@ -81,25 +79,9 @@ class DeepEval(DeepEvalBackend):
         self.output_def = output_def
         self.model_path = model_file
 
-        model_data = load_dp_model(model_file)
-        self.dp = BaseModel.deserialize(model_data["model"])
-        kind = model_data.get("lower_input_kind")
-        if kind in ("graph", "dpa_canonical"):
-            if neighbor_list is not None:
-                raise ValueError(
-                    "A model saved with a full cutoff graph cannot be combined "
-                    "with an external neighbor_list."
-                )
-            # A wrapper can delegate attributes to a graph-capable backbone
-            # while its own call still requires a bounded neighbor list.
-            if not isinstance(self.dp, Model):
-                raise ValueError(f"{type(self.dp).__name__} has no graph interface.")
-            self.dp.neighbor_graph_method = self.dp._resolve_graph_method("dense")
-        elif kind not in (None, "auto", "nlist"):
-            raise ValueError(f"Unsupported lower_input_kind {kind!r}.")
-        elif kind == "nlist" or neighbor_list is not None:
-            self.dp.atomic_model.check_nlist_lower()
-        self.dp.model_def_script = json.dumps(model_data.get("model_def_script", {}))
+        self.dp = deserialize_model(
+            load_dp_model(model_file), external_neighbors=neighbor_list is not None
+        )
         self.rcut = self.dp.get_rcut()
         self.type_map = self.dp.get_type_map()
         if isinstance(auto_batch_size, bool):

@@ -1,15 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""DPTabulate for the pt_expt backend.
-
-Inherits the shared Array API tabulation math from
-``deepmd.dpmodel.compression.tables.DPTabulate`` and overrides backend
-selection, tensor conversion, and descriptor type detection.
-No dependency on the pt backend.
-"""
+"""Build frozen tabulation parameters for PT-expt descriptors."""
 
 from typing import (
     Any,
 )
+
+import torch
 
 from deepmd.dpmodel.compression.tables import DPTabulate as DPTabulateBase
 
@@ -44,7 +40,6 @@ class DPTabulate(DPTabulateBase):
         exclude_types: list[list[int]] | None = None,
         activation_fn_name: str = "tanh",
     ) -> None:
-        exclude_types = [] if exclude_types is None else exclude_types
         super().__init__(
             descrpt,
             neuron,
@@ -53,27 +48,67 @@ class DPTabulate(DPTabulateBase):
             activation_fn_name=activation_fn_name,
         )
 
-    def _get_descrpt_type(self) -> str:
-        """Determine descriptor type from serialized data."""
-        data = self.descrpt.serialize()
-        type_str = data.get("type", "")
-        type_map = {
-            "se_e2_a": "A",
-            "se_r": "R",
-            "se_e3": "T",
-            "se_e3_tebd": "T_TEBD",
-            "dpa1": "Atten",
-            "se_atten_v2": "Atten",
-        }
-        descrpt_type = type_map.get(type_str)
-        if descrpt_type is None:
-            raise RuntimeError(f"Unsupported descriptor type: {type_str}")
-        return descrpt_type
+    def _table_keys(self) -> list[str | None]:
+        """Return table names in the embedding network's checkpoint order."""
+        if self.descrpt_type in ("Atten", "T_TEBD"):
+            return ["filter_net"]
+        if self.type_one_side:
+            return [f"filter_-1_net_{j}" for j in range(self.ntypes)]
+        # The first type varies fastest in NetworkCollection. SE-T retains
+        # empty slots for the unused half of the symmetric type pairs.
+        return [
+            f"filter_{i}_net_{j}" if self.descrpt_type != "T" or i <= j else None
+            for j in range(self.ntypes)
+            for i in range(self.ntypes)
+        ]
+
+    def build_parameters(
+        self,
+        min_nbor_dist: float,
+        extrapolate: float,
+        stride_1: float,
+        stride_2: float,
+        check_frequency: int,
+        *,
+        dtype: torch.dtype,
+        training: bool,
+    ) -> tuple[torch.nn.ParameterList, torch.nn.ParameterList]:
+        """Build spline coefficients and host grid metadata in descriptor order.
+
+        Both lists keep their checkpoint keys and follow the owning descriptor's
+        training mode. The parameters themselves remain frozen in either mode.
+        """
+        if self.descrpt_type in ("T", "T_TEBD"):
+            # Angular embeddings use a tenfold grid spacing.
+            stride_1 *= 10
+            stride_2 *= 10
+        lower, upper = self.build(min_nbor_dist, extrapolate, stride_1, stride_2)
+        data = torch.nn.ParameterList()
+        info = torch.nn.ParameterList()
+        for key in self._table_keys():
+            if key is None:
+                coefficients = torch.empty(0, dtype=dtype, device="cpu")
+                bounds = torch.zeros(6, dtype=dtype, device="cpu")
+            else:
+                coefficients = self.data[key].to(dtype=dtype)
+                bounds = torch.as_tensor(
+                    [
+                        lower[key],
+                        upper[key],
+                        upper[key] * extrapolate,
+                        stride_1,
+                        stride_2,
+                        check_frequency,
+                    ],
+                    dtype=dtype,
+                    device="cpu",
+                )
+            data.append(torch.nn.Parameter(coefficients, requires_grad=False))
+            info.append(torch.nn.Parameter(bounds, requires_grad=False))
+        return data.train(training), info.train(training)
 
     def _get_math_backend_sample(self) -> Any:
         """Run shared tabulation math on the pt_expt torch device."""
-        import torch
-
         from deepmd.pt_expt.kernels.utils import (
             parameter_device,
         )
@@ -82,12 +117,9 @@ class DPTabulate(DPTabulateBase):
 
     def _convert_numpy_to_tensor(self) -> None:
         """Convert self.data from np.ndarray to torch.Tensor."""
-        import torch
-
         from deepmd.pt_expt.kernels.utils import (
             parameter_device,
         )
 
-        self._convert_numpy_float_to_int()
         for ii in self.data:
             self.data[ii] = torch.tensor(self.data[ii], device=parameter_device())  # pylint: disable=no-explicit-dtype

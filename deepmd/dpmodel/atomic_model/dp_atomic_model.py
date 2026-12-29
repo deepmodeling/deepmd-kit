@@ -31,6 +31,7 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.common import (
     GLOBAL_NP_FLOAT_PRECISION,
     PRECISION_DICT,
+    get_xp_precision,
     to_numpy_array,
 )
 from deepmd.dpmodel.descriptor.base_descriptor import (
@@ -200,10 +201,7 @@ class DPAtomicModel(BaseAtomicModel):
         # ``supports_native_spin`` capability method declared on
         # ``BaseDescriptor`` (concrete default ``False``; DPA4 overrides).
         self._supports_native_spin: bool = self.descriptor.supports_native_spin()
-        # Same capability method as ``supports_native_spin`` above, for the
-        # frame-level ``charge_spin`` FiLM kwarg: only DPA4's ``call_graph``
-        # declares it; other descriptors' ``call_graph`` would ``TypeError``
-        # on an unconditional ``charge_spin=`` kwarg.
+        # Only descriptors with electronic conditioning accept charge_spin.
         self.supports_charge_spin: bool = self.descriptor.supports_charge_spin()
         self.add_spin_ebd: bool = (
             self._supports_native_spin and self.descriptor.use_spin is not None
@@ -378,9 +376,48 @@ class DPAtomicModel(BaseAtomicModel):
         """Delegate the neighbor requirement to the descriptor."""
         return self.descriptor.requires_full_neighbor_list()
 
+    @property
+    def uses_neighbor_slots(self) -> bool:
+        """Read the effective neighborhood after loading or sharing the descriptor."""
+        return self.descriptor.uses_neighbor_slots
+
     def uses_graph_lower(self) -> bool:
         """Delegates to this model's own descriptor."""
         return bool(self.descriptor.uses_graph_lower())
+
+    def supports_graph_lower(self) -> bool:
+        """Query the descriptor independently of the selected neighborhood."""
+        return self.descriptor.supports_graph_lower()
+
+    def uses_fused_csr(self) -> bool:
+        """Request CSR for a tabulated full-neighborhood descriptor."""
+        return self.uses_graph_lower() and self.descriptor.get_geo_compress()
+
+    def supports_ranked_graph(self) -> bool:
+        """Require both a selected neighborhood and a flat fitting interface."""
+        return self.descriptor.supports_ranked_graph() and callable(
+            getattr(type(self.fitting_net), "call_graph", None)
+        )
+
+    def supports_ranked_export(self) -> bool:
+        """Whether the descriptor and fitting support a ranked graph program."""
+        return self.supports_ranked_graph() and self.descriptor.supports_ranked_export()
+
+    def ranked_edge_precision(self) -> str | None:
+        """Return the endpoint precision of the descriptor."""
+        return self.descriptor.ranked_edge_precision()
+
+    def uses_multihop_geometry(self) -> bool:
+        """Report the spatial reach of an atomic prediction."""
+        return self.descriptor.uses_multihop_geometry()
+
+    def min_frame_size(self) -> int:
+        """Minimum number of valid atoms per frame."""
+        return self.descriptor.min_frame_size()
+
+    def requires_complete_frames(self) -> bool:
+        """Delegate the molecular geometry requirement to the descriptor."""
+        return self.descriptor.requires_complete_frames()
 
     def observe_contacts(self, graph: Any, atype: Array) -> None:
         """Delegates to the contact clamp of this model's own descriptor, if any."""
@@ -837,6 +874,10 @@ class DPAtomicModel(BaseAtomicModel):
 
     def _vacuum_descriptor_and_energy(self) -> tuple[Array, Array | None]:
         """Evaluate vacuum descriptor and optional additive site energy for every type."""
+        if self.requires_complete_frames():
+            raise ValueError(
+                "A molecular descriptor cannot evaluate isolated reference atoms."
+            )
         bias = self.fitting_net.bias_atom_e
         xp = array_api_compat.array_namespace(bias)
         device = array_api_compat.device(bias)
@@ -846,21 +887,48 @@ class DPAtomicModel(BaseAtomicModel):
             name: xp.asarray(table, dtype=bias.dtype, device=device)
             for name, table in self.vacuum_conditions().items()
         }
-        if self.uses_graph_lower() and self.descriptor.supports_graph_vacuum():
+        # Tabulation and dynamic empty-row enumeration must follow the
+        # descriptor implementation serving the physical input. Portable
+        # uncompressed models also serve as CPU references for bias folding.
+        ranked = self.descriptor.supports_ranked_graph() and (
+            array_api_compat.is_torch_array(bias)
+            or (
+                array_api_compat.is_numpy_array(bias)
+                and not getattr(self.descriptor, "compress", False)
+            )
+        )
+        if ranked or (
+            self.uses_graph_lower() and self.descriptor.supports_graph_vacuum()
+        ):
             from deepmd.dpmodel.neighbor.graph import (
                 NeighborGraph,
+                NeighborSelection,
             )
 
-            # One isolated node per frame, with the same two masked guard
-            # edges as the graph builders. Never size this graph from sel:
-            # graph-only descriptors may report an unbounded sentinel there.
-            # The graph interface also carries native spin, which the dense
-            # compatibility adapters need not support.
+            # Each reference is a separate frame. The physical neighborhood
+            # may be unbounded even when the reference uses vacant slots.
+            selection = None
+            dtype = bias.dtype
+            if ranked:
+                precision = self.ranked_edge_precision()
+                if precision is not None:
+                    dtype = get_xp_precision(xp, precision)
+                selection = NeighborSelection(
+                    self.descriptor.get_nsel(),
+                    xp.zeros((ntypes, 3), dtype=bias.dtype, device=device),
+                    None,
+                    sources=xp.zeros((0, 3), dtype=dtype, device=device)
+                    if precision is None
+                    else None,
+                )
+            guards = 0 if ranked else 2
             graph = NeighborGraph(
                 n_node=xp.ones((ntypes,), dtype=xp.int64, device=device),
-                edge_index=xp.zeros((2, 2), dtype=xp.int64, device=device),
-                edge_vec=xp.zeros((2, 3), dtype=bias.dtype, device=device),
-                edge_mask=xp.zeros((2,), dtype=xp.bool, device=device),
+                edge_index=xp.zeros((2, guards), dtype=xp.int64, device=device),
+                edge_vec=xp.zeros((guards, 3), dtype=dtype, device=device),
+                edge_mask=xp.zeros((guards,), dtype=xp.bool, device=device),
+                destination_sorted=True,
+                selection=selection,
             )
             with self._descriptor_amp_context(self.descriptor):
                 features = self.descriptor.call_graph(
@@ -1206,7 +1274,7 @@ class DPAtomicModel(BaseAtomicModel):
         charge_spin
             frame-level charge/spin conditioning, forwarded to the
             descriptor's ``call_graph`` only when
-            ``self.supports_charge_spin`` (currently DPA4 only); ignored (not
+            ``self.supports_charge_spin``; ignored (not
             forwarded, never a ``TypeError``) for descriptors without that
             capability, keeping the interface stable for all of them.
         spin
@@ -1241,6 +1309,23 @@ class DPAtomicModel(BaseAtomicModel):
         )
 
         xp = array_api_compat.array_namespace(graph.edge_vec)
+        self.check_graph_selection(graph)
+        if graph.selection is not None:
+            precision = self.ranked_edge_precision()
+            dtype = get_xp_precision(xp, precision) if precision is not None else None
+            if dtype is not None and graph.edge_vec.dtype != dtype:
+                raise ValueError(
+                    f"Ranked displacements require endpoints in descriptor precision "
+                    f"{dtype}, got {graph.edge_vec.dtype}."
+                )
+            if (
+                comm_dict is not None
+                and "owner_index" not in comm_dict
+                and graph.n_node.shape[0] != 1
+            ):
+                raise ValueError(
+                    "A domain-decomposed neighborhood requires a single frame."
+                )
         n_real = atype.shape[0]
         # === Step 1. Conditioning of the real nodes ===
         fparam_node = None

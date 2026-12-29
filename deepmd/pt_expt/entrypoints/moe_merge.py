@@ -73,8 +73,9 @@ def moe_merge(
     from deepmd.pt_expt.checkpoint import (
         CheckpointPath,
     )
-    from deepmd.pt_expt.model import (
-        BaseModel,
+    from deepmd.pt_expt.export.serialization import (
+        deserialize_model,
+        serialize_model,
     )
     from deepmd.pt_expt.model.checkpoint import (
         restore_checkpoint,
@@ -116,7 +117,8 @@ def moe_merge(
         charge_spin=charge_spin,
         elements=ALL_ELEMENTS if elements == [ALL_ELEMENTS] else tuple(elements),
     )
-    merged = BaseModelDP.deserialize(selected.model.serialize())
+    record = serialize_model(selected.model, selected.params)
+    merged = BaseModelDP.deserialize(record["model"])
     merge_experts(merged, scenario)
 
     # === Step 3. Build the merged model from its parameters ===
@@ -124,9 +126,8 @@ def moe_merge(
     if selected.head is not None:
         params["task"] = selected.head
     result = get_model(deepcopy(params)).to(env.DEVICE)
-    result.load_state_dict(
-        BaseModel.deserialize(merged.serialize()).to(env.DEVICE).state_dict()
-    )
+    record["model"] = merged.serialize()
+    result.load_state_dict(deserialize_model(record).state_dict())
     torch.save({"model": ModelState(result, model_params=params).state_dict()}, output)
     kept = "no element" if not elements else " ".join(elements)
     log.info("Saved the merged model to %s (weights of their own: %s)", output, kept)

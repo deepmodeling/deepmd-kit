@@ -307,6 +307,20 @@ class TestAseCarryAll(unittest.TestCase):
         np.testing.assert_array_equal(neighbors, [[[1], [0]]])
         self.assertEqual(nl.nupdates, builds)
 
+        # Evaluators supply Cartesian positions even when the caller configured
+        # ASE for fractional coordinates.
+        scaled = NewPrimitiveNeighborList(2.0, skin=0.1, use_scaled_positions=True)
+        pair = np.array([[[1.0, 0.0, 0.0], [1.8, 0.0, 0.0]]])
+        neighbors = builder.build_ase(scaled, pair, np.eye(3)[None] * 5, types)[2]
+        np.testing.assert_array_equal(neighbors, [[[1], [0]]])
+
+        # With fewer pairs than atoms, ASE sorting may interleave centers.
+        sparse = np.zeros((1, 8, 3))
+        sparse[0, :, 0] = [0, 5, 5.25, 15, 20, 25, 30, 0.25]
+        nl = NewPrimitiveNeighborList(2.0, sorted=True)
+        neighbors = builder.build_ase(nl, sparse, None, np.zeros((1, 8), dtype=int))[2]
+        np.testing.assert_array_equal(neighbors[0, :, 0], [7, 2, 1, -1, -1, -1, -1, 0])
+
 
 @pytest.mark.parametrize("packed", [False, True])
 def test_periodic_cell_gradient(packed):

@@ -25,6 +25,9 @@ from typing import (
 
 import torch
 
+from deepmd.dpmodel.neighbor.graph.selection import (
+    rank_candidate_rows,
+)
 from deepmd.dpmodel.neighbor.neighbor_list import (
     EdgeNeighborList,
     NeighborList,
@@ -34,7 +37,9 @@ if TYPE_CHECKING:
     from deepmd.dpmodel.neighbor.exclusions import PairExcludeMask
 from deepmd.pt_expt.neighbor.edge_list import (
     edge_schema_from_ij_shifts,
+    image_offsets,
     merge_frame_edge_schemas,
+    real_atom_edge_mask,
 )
 from deepmd.pt_expt.neighbor.vesin_search import (
     VesinNeighborSearch,
@@ -150,7 +155,7 @@ class VesinNeighborList(NeighborList):
                 atype_t[ff],
                 rcut,
                 sel,
-                self._search,
+                self,
                 ff,
             )
             for ff in range(nframes)
@@ -195,6 +200,50 @@ class VesinNeighborList(NeighborList):
             )
         return extended_coord, extended_atype, nlist, mapping
 
+    def candidates(
+        self,
+        positions: torch.Tensor,
+        cell: torch.Tensor | None,
+        atype: torch.Tensor,
+        rcut: float,
+        frame: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return centers, owners, shifted edge IDs and their image coordinates."""
+        # Vesin requires a non-null array of points.
+        if not positions.shape[0]:
+            empty = positions.new_empty((0,), dtype=torch.int64)
+            return empty, empty, empty, positions
+        ii, jj, ss = self._search.compute(positions, cell, rcut, frame=frame)
+        # Phantom endpoints cannot contribute to the candidate width. That
+        # width participates in the backend's ordering of equidistant images.
+        (real,) = torch.where(real_atom_edge_mask(atype, jj, ii))
+        ii, jj = ii[real], jj[real]
+        if cell is None:
+            return ii, jj, jj[:0], positions[:0]
+        ss = ss[real]
+        (shifted,) = torch.where(torch.any(ss != 0, dim=1))
+        images = positions[jj[shifted]] + image_offsets(ss[shifted], cell)
+        return ii, jj, shifted, images
+
+
+@torch.no_grad()
+def select_vesin_rows(
+    positions: torch.Tensor,
+    dst: torch.Tensor,
+    source: torch.Tensor,
+    rcut: float,
+    limit: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return selected Vesin edge IDs and their slots in center order."""
+    # Vesin may interleave rows. The stable grouping preserves the search
+    # order within each row, including each distinct image of a single owner.
+    counts = torch.bincount(dst, minlength=positions.shape[0])
+    group = torch.argsort(dst, stable=True)
+    distance = torch.linalg.vector_norm(source - positions[dst], dim=-1)
+    distance = torch.where(distance <= rcut, distance, torch.inf)
+    ids, slot = rank_candidate_rows(distance[group], counts, limit, rcut)
+    return group[ids], slot
+
 
 def _build_single(
     positions: torch.Tensor,
@@ -202,7 +251,7 @@ def _build_single(
     atype: torch.Tensor,
     rcut: float,
     sel: list[int],
-    search: VesinNeighborSearch,
+    strategy: VesinNeighborList,
     frame: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Single-frame ``(i,j,S)`` -> minimal-extended conversion.
@@ -215,45 +264,10 @@ def _build_single(
     nsel = sum(sel)
     nloc = positions.shape[0]
 
-    # Empty system: vesin rejects an empty `points` array ("NULL pointer").
-    # Return an empty extended representation directly, matching the native
-    # builder's handling of a zero-atom frame.
-    if nloc == 0:
-        return (
-            positions,
-            atype,
-            torch.full((0, nsel), -1, dtype=torch.int64, device=device),
-            torch.zeros((0,), dtype=torch.int64, device=device),
-        )
-
-    periodic = cell is not None
-    box = (
-        cell if periodic else torch.zeros((3, 3), dtype=positions.dtype, device=device)
+    ii, jj, shifted, out_coords = strategy.candidates(
+        positions, cell, atype, rcut, frame
     )
-
-    ii, jj, ss = search.compute(positions, cell, rcut, frame=frame)
-    # Phantom atoms (atype < 0) pad a mixed-nloc batch and have no physical
-    # site; the geometric search above cannot know that. Their pairs are
-    # dropped before the ``sum(sel)`` truncation below, so that a phantom can
-    # never displace a genuine neighbor from a real atom's list. Compacting
-    # the pair list, rather than marking the pairs empty, also keeps them out
-    # of the ``max_nn`` that sizes the dense candidate matrix.
-    real_pair = (atype[ii] >= 0) & (atype[jj] >= 0)
-    ii, jj, ss = ii[real_pair], jj[real_pair], ss[real_pair]
-    # ss is int64 from the helper; cast to the coordinate dtype for the image sum.
-    ss = ss.to(positions.dtype)
-
-    # ghost atoms: neighbors reached through a non-zero periodic shift.  Rebuild
-    # their coordinates from the grad-carrying `positions`/`box` so autograd for
-    # forces/virials flows through the extended coordinates unchanged.  The image
-    # offset ``S @ box`` is a broadcast multiply-reduce, not a matmul: the
-    # (n_ghost, 3) @ (3, 3) product otherwise dispatches to a full fp64 GEMM
-    # kernel whose length-3 contraction is catastrophically inefficient
-    # (measured ~2 ms vs ~30 us for the reduce on a 4k-atom cell), while
-    # remaining bit-identical.
-    out_mask = torch.any(ss != 0, dim=1)
-    out_idx = jj[out_mask]
-    out_coords = positions[out_idx] + (ss[out_mask][:, :, None] * box).sum(1)
+    out_idx = jj[shifted]
     nghost = int(out_idx.shape[0])
 
     extended_coord = torch.cat([positions, out_coords], dim=0)
@@ -264,43 +278,15 @@ def _build_single(
 
     # remap neighbor column indices: ghosts -> [nloc, nloc + nghost)
     neigh_idx = jj.clone()
-    neigh_idx[out_mask] = torch.arange(
+    neigh_idx[shifted] = torch.arange(
         nloc, nloc + nghost, dtype=torch.int64, device=device
     )
 
-    # group pairs by center atom (vesin does not guarantee CSR ordering)
-    counts = torch.bincount(ii, minlength=nloc)
-    max_nn = int(counts.max()) if counts.numel() > 0 else 0
-    order = torch.argsort(ii, stable=True)
-    rows = ii[order]
-    cols = torch.arange(ii.shape[0], dtype=torch.int64, device=device) - (
-        torch.repeat_interleave(torch.cumsum(counts, 0) - counts, counts)
+    ids, slot = select_vesin_rows(
+        positions, ii, extended_coord.detach()[neigh_idx], rcut, nsel
     )
-    dense_idx = torch.full((nloc, max_nn), -1, dtype=torch.int64, device=device)
-    if ii.shape[0] > 0:
-        dense_idx[rows, cols] = neigh_idx[order]
-
-    # sort candidates by distance, keep the nsel nearest within rcut, pad with -1
-    valid = dense_idx >= 0
-    lookup = torch.where(valid, dense_idx, torch.zeros_like(dense_idx))
-    dists = torch.linalg.norm(
-        extended_coord.detach()[lookup] - positions.detach()[:, None, :], dim=-1
-    )
-    valid &= dists <= rcut
-    dists = torch.where(valid, dists, torch.full_like(dists, float("inf")))
-    sort_order = torch.argsort(dists, dim=-1)
-    sorted_idx = torch.take_along_dim(dense_idx, sort_order, dim=-1)
-    sorted_valid = torch.take_along_dim(valid, sort_order, dim=-1)
-
     nlist = torch.full((nloc, nsel), -1, dtype=torch.int64, device=device)
-    keep = min(nsel, max_nn)
-    if keep > 0:
-        nlist[:, :keep] = torch.where(
-            sorted_valid[:, :keep],
-            sorted_idx[:, :keep],
-            torch.full_like(sorted_idx[:, :keep], -1),
-        )
-
+    nlist[ii[ids], slot] = neigh_idx[ids]
     return extended_coord, extended_atype, nlist, mapping
 
 

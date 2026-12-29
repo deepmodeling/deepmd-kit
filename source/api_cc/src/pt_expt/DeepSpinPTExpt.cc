@@ -39,19 +39,18 @@ void DeepSpinPTExpt::init(const std::string& model,
 }
 
 void DeepSpinPTExpt::load_package(ptexpt::ModelPackage& package) {
+  if (package.program.spin_scheme != ptexpt::SpinScheme::Virtual) {
+    throw deepmd_exception(
+        "DeepSpinPTExpt requires a model with spin_scheme 'deepspin'.");
+  }
   if (package.program.kind != "nlist") {
     throw deepmd_exception(
-        "a native-spin graph archive is served by the native-spin backend, "
-        "which DeepSpin selects from its spin_scheme metadata.");
+        "DeepSpinPTExpt requires a physical neighbor list program.");
   }
   package.load(*this, /*single_threaded=*/false);
   package.load_spin(*this);
   const auto scale =
       package.metadata.at("virtual_scale").get<std::vector<double>>();
-  if (scale.size() != static_cast<std::size_t>(ntypes)) {
-    throw deepmd_exception(
-        "A virtual-site scale is required for each atom type.");
-  }
   virtual_scale_ = torch::tensor(scale, torch::kFloat64);
 
   package.load_comm(*this);
@@ -98,10 +97,17 @@ void DeepSpinPTExpt::compute(ENERGYVTYPE& ener,
   const bool exchange = ptexpt::use_communication(
       lmp_list, frame.ghosts, has_message_passing_, false, has_comm_artifact_,
       with_comm_loader != nullptr);
-  frame.pad_ghost_partition(daparam);
+  if (!frame.total && !exchange) {
+    ptexpt::check_fparam_size(fparam, default_fparam_, dfparam);
+    return ptexpt::FrameOutputs::zero(atype.size(), ener, force, virial,
+                                      atom_energy, atom_virial, atomic,
+                                      &force_mag);
+  }
+  frame.pad_empty_partition(daparam);
   if (ago == 0) {
     std::vector<std::int64_t> owners;
-    frame.rebuild(nlist_data, lmp_list, nghost, owners, true);
+    frame.rebuild(nlist_data, lmp_list, nghost, owners,
+                  has_message_passing_ && !exchange);
     std::tie(mapping_tensor, firstneigh_tensor) = ptexpt::dense_topology(
         nlist_data.jlist, owners, nnei, device, frame.phantoms);
   }
@@ -212,9 +218,8 @@ void DeepSpinPTExpt::compute(ENERGYVTYPE& ener,
   std::vector<VALUETYPE> local_aparam;
   const auto& params =
       frame.local_field("aparam", aparam, daparam, local_aparam);
-  const auto fparam_tensor =
-      ptexpt::make_fparam_tensor(fparam, default_fparam_, dfparam, device);
   if (!frame.owned) {
+    ptexpt::check_fparam_size(fparam, default_fparam_, dfparam);
     return ptexpt::FrameOutputs::zero(atype.size(), ener, force, virial,
                                       atom_energy, atom_virial, atomic,
                                       &force_mag);
@@ -227,7 +232,7 @@ void DeepSpinPTExpt::compute(ENERGYVTYPE& ener,
       *loader, ptexpt::cartesian_tensor(frame.coord, device),
       ptexpt::type_tensor(frame.types, frame.types.size(), device),
       ptexpt::cartesian_tensor(moments, device), neighbors, mapping, {}, ntypes,
-      fparam_tensor,
+      ptexpt::make_fparam_tensor(fparam, default_fparam_, dfparam, device),
       ptexpt::make_aparam_tensor(params, frame.owned, daparam, device),
       ptexpt::make_chg_spin_tensor(
           charge_spin.empty() ? default_chg_spin_ : charge_spin, dchgspin,

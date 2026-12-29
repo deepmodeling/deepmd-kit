@@ -18,20 +18,21 @@ from deepmd.dpmodel.common import (
 )
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
+    ModelOutputDef,
+    OutputVariableDef,
 )
 
 from .base_model import (
     BaseModel,
+    graph_model,
 )
 
 
 class FrozenModel(NativeOP, BaseModel):
     """Load model from a frozen model file, which cannot be trained.
 
-    The frozen model delegates all operations to the deserialized inner
-    model.  ``serialize()`` returns the inner model's data, and
-    ``deserialize()`` dispatches to the appropriate model class via
-    ``BaseModel.deserialize``.
+    Predictions and output definitions come from the restored model.
+    Serialization stores the inner model's data independently of its path.
 
     Parameters
     ----------
@@ -42,20 +43,52 @@ class FrozenModel(NativeOP, BaseModel):
     def __init__(self, model_file: str, **kwargs: Any) -> None:
         super().__init__()
         self.model_file = model_file
+        self.model = self._load_model(model_file)
+
+    @staticmethod
+    def _load_model(model_file: str) -> Any:
+        """Restore the inner model directly in the evaluating backend."""
         from deepmd.backend.backend import (
             Backend,
         )
+        from deepmd.dpmodel.serialization import (
+            deserialize_model,
+        )
 
-        data = Backend.read_model(model_file, training=False)
-        self.model = BaseModel.deserialize(data["model"])
+        return deserialize_model(Backend.read_model(model_file, training=False))
+
+    @property
+    def graph_model(self) -> BaseModel:
+        """Return the model that owns the input layout and output definitions."""
+        return graph_model(self.model)
 
     def call(self, *args: Any, **kwargs: Any) -> Any:
         """Forward pass."""
         return self.model(*args, **kwargs)
 
     def fitting_output_def(self) -> FittingOutputDef:
-        """Get the output def of developer implemented atomic models."""
-        return self.model.fitting_output_def()
+        """Return the fitted quantities before masks and derivatives."""
+        return self.graph_model.atomic_model.fitting_output_def()
+
+    def model_output_def(self) -> ModelOutputDef:
+        """Return the physical outputs, including reductions and derivatives."""
+        return self.model.model_output_def()
+
+    def translated_output_def(self) -> dict[str, OutputVariableDef]:
+        """The selected head owns the public output names and axes."""
+        return self.graph_model.translated_output_def()
+
+    def get_var_name(self) -> str | None:
+        return self.graph_model.get_var_name()
+
+    def get_task_dim(self) -> int:
+        return self.graph_model.get_task_dim()
+
+    def get_intensive(self) -> bool:
+        return self.graph_model.get_intensive()
+
+    def get_numb_dos(self) -> int:
+        return self.graph_model.get_numb_dos()
 
     def get_rcut(self) -> float:
         """Get the cut-off radius."""
@@ -72,6 +105,24 @@ class FrozenModel(NativeOP, BaseModel):
     def get_dim_fparam(self) -> int:
         """Get the number (dimension) of frame parameters of this atomic model."""
         return self.model.get_dim_fparam()
+
+    def has_default_fparam(self) -> bool:
+        return self.graph_model.has_default_fparam()
+
+    def get_default_fparam(self) -> list[float] | None:
+        return self.graph_model.get_default_fparam()
+
+    def has_spin(self) -> bool:
+        return self.graph_model.has_spin()
+
+    def has_chg_spin_ebd(self) -> bool:
+        return self.graph_model.has_chg_spin_ebd()
+
+    def get_dim_chg_spin(self) -> int:
+        return self.graph_model.get_dim_chg_spin()
+
+    def get_default_chg_spin(self) -> list | None:
+        return self.graph_model.get_default_chg_spin()
 
     def get_dim_aparam(self) -> int:
         """Get the number (dimension) of atomic parameters of this atomic model."""
@@ -128,7 +179,7 @@ class FrozenModel(NativeOP, BaseModel):
         """Returns the total number of selected neighboring atoms in the cut-off radius."""
         return self.model.get_nsel()
 
-    def model_output_type(self) -> str:
+    def model_output_type(self) -> list[str]:
         """Get the output type for the model."""
         return self.model.model_output_type()
 

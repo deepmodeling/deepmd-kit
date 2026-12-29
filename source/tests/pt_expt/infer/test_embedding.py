@@ -43,10 +43,12 @@ from deepmd.pt.model.model import get_model as pt_get_model
 from deepmd.pt.train.wrapper import ModelWrapper as PtModelWrapper
 from deepmd.pt_expt.export.serialization import (
     deserialize_to_file,
+    serialize_model,
 )
 from deepmd.pt_expt.infer.auto_batch_size import (
     AutoBatchSize,
 )
+from deepmd.pt_expt.infer.deep_eval import DeepEval as PtExptDeepEval
 from deepmd.pt_expt.kernels.dpa4c import (
     graph_compress,
 )
@@ -476,6 +478,46 @@ _DPA2_DESCRIPTOR = {
 
 
 @pytest.mark.parametrize(
+    "descriptor", [_DPA1_DESCRIPTOR, _DPA2_DESCRIPTOR], ids=["dpa1", "dpa2"]
+)
+def test_bounded_embedding_round_trip(descriptor: dict, tmp_path: Path) -> None:
+    """Selecting a finite neighborhood preserves the source model's features."""
+    params = _normalize_model(
+        {
+            "type_map": ["O", "H"],
+            "descriptor": descriptor,
+            "fitting_net": {"neuron": [8], "seed": 1},
+        }
+    )
+    model = get_model(copy.deepcopy(params)).eval()
+    output_def = model.model_output_def()
+    record = serialize_model(model, params)
+    record.update(lower_input_kind="nlist", bounded_neighbors=True)
+    # Periodic images in the smaller cell exceed the selection limits.
+    args = (_COORDS[:1] / 2, _CELLS[:1] / 2, _ATYPES[0])
+    original = PtExptDeepEval(record, output_def)
+    expected = original.eval_embedding(*args, dtype="native")
+    full = PtExptDeepEval(model, output_def).eval_descriptor(*args)
+    assert not np.allclose(expected[0], full)
+    snapshot = original.eager_record()
+    path = str(tmp_path / "bounded.pte")
+    deserialize_to_file(path, snapshot, with_comm=False)
+    for source in (snapshot, path):
+        restored = PtExptDeepEval(source, output_def)
+        assert restored.metadata["lower_input_kind"] == "nlist"
+        assert restored.metadata["bounded_neighbors"]
+        _assert_embeddings_close(
+            restored.eval_embedding(*args, dtype="native"), expected
+        )
+
+    model.get_descriptor().disable_graph_lower()
+    disabled = PtExptDeepEval(serialize_model(model, params), output_def)
+    np.testing.assert_allclose(disabled.eval_descriptor(*args), expected[0])
+    with pytest.raises(NotImplementedError, match="neighbor-graph"):
+        disabled.eval_embedding(*args)
+
+
+@pytest.mark.parametrize(
     ("descriptor", "fitting_type"),
     [
         pytest.param(_DPA2_DESCRIPTOR, "ener", id="dpa2-energy"),
@@ -517,6 +559,7 @@ def test_graph_descriptors_and_tensor_fittings_match_pt_backend(
     kwargs = {"mixed_type": True, "dtype": "fp64"}
     expected = DeepEval(pt_path).eval_embedding(_COORDS, _CELLS, _ATYPES, **kwargs)
     actual = DeepEval(pt_expt_path).eval_embedding(_COORDS, _CELLS, _ATYPES, **kwargs)
+    assert all(value.dtype == np.float64 for value in actual)
     real = _ATYPES >= 0
     for name, aa, ee in zip(
         ("descriptor", "atomic_feature"), actual[:2], expected[:2], strict=True
@@ -524,7 +567,9 @@ def test_graph_descriptors_and_tensor_fittings_match_pt_backend(
         np.testing.assert_allclose(
             aa[real], ee[real], rtol=1e-10, atol=1e-12, err_msg=name
         )
+        np.testing.assert_array_equal(aa[~real], 0.0, err_msg=name)
     np.testing.assert_allclose(actual[2], expected[2], rtol=1e-10, atol=1e-12)
+    np.testing.assert_allclose(actual[2], actual[1].sum(axis=1), rtol=1e-12, atol=1e-12)
 
 
 class TestDPA4CEmbedding:

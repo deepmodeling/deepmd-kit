@@ -109,12 +109,15 @@ def test_freeze_missing_neighbor_statistics_explains_compression_command(
     assert not output.exists()
 
 
-@pytest.mark.parametrize(("disabled", "compress"), [(True, False), (False, True)])
+@pytest.mark.parametrize(
+    ("disabled", "compress", "lower_kind"),
+    [(True, False, "auto"), (False, True, "auto"), (False, True, "nlist")],
+)
 @pytest.mark.cpu_ci
 def test_freeze_preserves_dpa1_neighborhood(
-    tmp_path: Path, disabled: bool, compress: bool
+    tmp_path: Path, disabled: bool, compress: bool, lower_kind: str
 ) -> None:
-    """A checkpoint opt-out and an untraceable table both preserve the source layout."""
+    """Compression preserves the neighborhood selected by the checkpoint or caller."""
     config = _config("dpa1")
     config["descriptor"].update(tebd_input_mode="strip", sel=1, precision="float64")
     model = get_model(config)
@@ -127,10 +130,15 @@ def test_freeze_preserves_dpa1_neighborhood(
     output = str(tmp_path / "model.pt2")
 
     with mock.patch("deepmd.pt_expt.export.package.compile_programs", return_value={}):
-        entrypoints.freeze(str(checkpoint), output, compress=compress)
+        entrypoints.freeze(
+            str(checkpoint), output, compress=compress, lower_kind=lower_kind
+        )
     record = serialization.serialize_from_file(output)
-    assert record["lower_input_kind"] == ("nlist" if disabled else "graph")
+    bounded = disabled or lower_kind == "nlist"
+    assert record["lower_input_kind"] == ("nlist" if bounded else "graph")
+    assert record["bounded_neighbors"] is bounded
     assert ("compress" in record["model"]["descriptor"]) is compress
+    assert record.get("auxiliary_tables", False) is compress
 
 
 @pytest.mark.parametrize("compress", [False, True])

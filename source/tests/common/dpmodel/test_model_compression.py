@@ -8,6 +8,12 @@ from pathlib import (
 
 import numpy as np
 
+from deepmd.dpmodel.compression.tables import (
+    DPTabulate,
+)
+from deepmd.dpmodel.compression.tabulate import (
+    tabulate_points,
+)
 from deepmd.dpmodel.descriptor.dpa1 import (
     DescrptDPA1,
 )
@@ -16,6 +22,12 @@ from deepmd.dpmodel.descriptor.se_e2_a import (
 )
 from deepmd.dpmodel.descriptor.se_r import (
     DescrptSeR,
+)
+from deepmd.dpmodel.descriptor.se_t import (
+    DescrptSeT,
+)
+from deepmd.dpmodel.descriptor.se_t_tebd import (
+    DescrptSeTTebd,
 )
 from deepmd.dpmodel.entrypoints.compress import (
     enable_compression,
@@ -241,6 +253,69 @@ class TestDPModelCompression(unittest.TestCase):
 
         np.testing.assert_allclose(actual, expected_out, rtol=0.0, atol=1e-12)
 
+    def test_angular_tables_cover_all_center_types(self) -> None:
+        """Every angular table covers all centers and keeps the origin on the grid."""
+        neuron = [4, 8]
+        se_t = DescrptSeT(
+            4.0, 3.5, [1, 1], neuron=neuron, precision="float32", seed=1234
+        )
+        tebd = DescrptSeTTebd(
+            4.0, 3.5, 2, 2, neuron=neuron, tebd_input_mode="strip", seed=1234
+        )
+        for descriptor, key, network in (
+            (se_t, "filter_0_net_0", se_t.embeddings[(0, 0)]),
+            (tebd, "filter_net", tebd.se_ttebd.embeddings[0]),
+        ):
+            with self.subTest(descriptor=type(descriptor).__name__):
+                mean, std = descriptor.get_stat_mean_and_stddev()
+                std[..., 0] = 0.1
+                # A unit vector along z in the second slot of a type-1
+                # center has normalized length (1 + 0.25) / 0.25 = 5.
+                mean[1, 1, 3] = -0.25
+                std[1, 1, 3] = 0.25
+                tables = DPTabulate(descriptor, neuron, type_one_side=False)
+                lower, upper = tables.build(1.0, 5, 0.1, 1.0)
+                self.assertEqual(set(lower.values()), {-25})
+                self.assertEqual(set(upper.values()), {25})
+                info = np.array([-25, 25, 125, 0.1, 1.0, -1], dtype=std.dtype)
+                points = np.array([[0.0], [1.0], [25.0]], dtype=std.dtype)
+                actual = tabulate_points(
+                    [tables.data[key]], [info], points, angular=True
+                )
+                np.testing.assert_allclose(actual, network.call(points), atol=1e-6)
+
+    def test_angular_interpolation_at_grid_transitions(self) -> None:
+        """Fine and coarse knots agree even when strides do not divide the range."""
+        descriptor = DescrptSeT(4.0, 3.5, [1], neuron=[4, 8], seed=1234)
+        key = "filter_0_net_0"
+        # Sample interval midpoints on the dense grid and exact knots on
+        # wider grids to distinguish misplaced rows from interpolation error.
+        for fine, coarse, offset in (
+            (0.01, 0.1, 0.5),
+            (0.3, 3.0, 1.0),
+            (0.16, 1.6, 1.0),
+            (0.08, 0.5, 1.0),
+        ):
+            with self.subTest(fine=fine, coarse=coarse):
+                tables = DPTabulate(descriptor, descriptor.neuron, type_one_side=False)
+                lower, upper = tables.build(1.0, 5, fine, coarse)
+                lo, hi = lower[key], upper[key]
+                info = np.array([lo, hi, 5 * hi, fine, coarse, -1])
+                points = np.array(
+                    [
+                        [lo - offset * coarse],
+                        [lo + offset * fine],
+                        [0.0],
+                        [hi - offset * fine],
+                        [hi + offset * coarse],
+                    ]
+                )
+                expected = descriptor.embeddings[(0, 0)].call(points)
+                actual = tabulate_points(
+                    [tables.data[key]], [info], points, angular=True
+                )
+                np.testing.assert_allclose(actual, expected, rtol=0.0, atol=1e-9)
+
     def test_se_e2_a_enable_compression(self) -> None:
         for type_one_side, exclude_types in (
             (True, []),
@@ -278,6 +353,19 @@ class TestDPModelCompression(unittest.TestCase):
                         np.testing.assert_allclose(
                             reloaded_item, expected_item, rtol=0.0, atol=1e-10
                         )
+
+    def test_se_r_compression_with_excluded_species(self) -> None:
+        """Vacant and masked slots both contribute through a biased network."""
+        descriptor = DescrptSeR(
+            4.0, 3.5, [1, 0], neuron=[4, 8], exclude_types=[(0, 0), (0, 1)], seed=1234
+        )
+        descriptor.davg[...] = 0.25
+        nlist = self.nlist[..., :1].copy()
+        nlist[:, 0, :] = -1
+        expected = descriptor.call(self.coord, self.atype, nlist)[0]
+        descriptor.enable_compression(1.0)
+        actual = descriptor.call(self.coord, self.atype, nlist)[0]
+        np.testing.assert_allclose(actual, expected, rtol=0.0, atol=1e-10)
 
     def test_se_e2_r_enable_compression(self) -> None:
         descriptor = DescrptSeR(

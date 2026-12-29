@@ -36,6 +36,12 @@ from deepmd.dpmodel.neighbor.region import (
 from deepmd.pt_expt.descriptor.dpa1 import (
     DescrptDPA1,
 )
+from deepmd.pt_expt.execution.graph import (
+    forward_hessian,
+)
+from deepmd.pt_expt.execution.model import (
+    ModelExecutor,
+)
 from deepmd.pt_expt.export.graph import (
     trace_graph,
 )
@@ -51,6 +57,9 @@ from deepmd.pt_expt.runtime import (
 
 from ...seed import (
     GLOBAL_SEED,
+)
+from ..compile_utils import (
+    REQUIRES_SUPPORTED_COMPILE,
 )
 from ..export_helpers import (
     graph_example,
@@ -304,6 +313,25 @@ class TestDpa1GraphLower:
         torch.testing.assert_close(
             out["virial"], ref["energy_derv_c_redu"].reshape(out["virial"].shape), **tol
         )
+
+    @REQUIRES_SUPPORTED_COMPILE
+    def test_compiled_attention_hessian(self) -> None:
+        """Reuse a Cartesian pullback as the number of attention pairs changes."""
+        model = self._make_model(attn_layer=1).cpu().eval()
+        runner = ModelExecutor(model, compile_eval=True)
+        atype = self.atype[:, -3:].cpu()
+        # The end atoms cross the cutoff while both remain near the middle one.
+        coord = torch.tensor(
+            [[[0.0, 0.0, 0.0], [1.5, 0.2, 0.0], [3.4, -0.1, 0.05]]],
+            dtype=torch.float64,
+            device=atype.device,
+        )
+        for positions in (coord, coord * 1.3):
+            expected = forward_hessian(model, positions, atype)["hessian"]
+            with torch.inference_mode():
+                actual = runner(positions, atype, compute_hessian=True)["hessian"]
+            assert len(runner._graphs) == 1
+            torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)
 
     def test_smooth_attention_divergence_pinned(self) -> None:
         """End-to-end: the pt_expt DEFAULT route (carry-all graph) diverges

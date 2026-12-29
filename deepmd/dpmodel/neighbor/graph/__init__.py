@@ -4,9 +4,10 @@
 The unified edge/graph neighbor-list contract and its supporting machinery:
 ``graph`` (the ``NeighborGraph``/``GraphLayout`` contract + derived node-validity
 + edge padding), ``csr`` (backend-agnostic CSR construction and canonicalization),
-``builder`` (the carry-all ``build_neighbor_graph`` dispatcher + the
-``from_dense_quartet`` legacy converter), ``pair_graph`` (the complete
-intra-frame pair topology of interactions without a cutoff),
+``builder`` (complete and bounded searches and conversion of dense lists),
+``selection`` (distance ranks, type-specific slots and vacancies),
+``env`` (edge and slot environment matrices), ``pairs`` (centered edge products),
+``pair_graph`` (complete intra-frame pairs for interactions without a cutoff),
 ``reciprocal_graph`` (the reciprocal-space topologies of periodic frames),
 ``topology`` (building and laying out the topologies a model declares),
 ``segment`` (mask-aware segment-reduction toolkit), and ``derivatives`` (edge
@@ -26,6 +27,7 @@ from .ase_builder import (
     build_neighbor_graph_ase,
 )
 from .builder import (
+    build_bounded_graph,
     build_neighbor_graph,
     from_dense_quartet,
     graph_from_dense_quartet,
@@ -48,6 +50,7 @@ from .from_ijs import (
 from .graph import (
     GraphLayout,
     NeighborGraph,
+    NeighborSelection,
     append_isolated_frames,
     apply_pair_exclusion,
     compact_nodes,
@@ -107,6 +110,7 @@ __all__ = [
     "KGrid",
     "MeshGrid",
     "NeighborGraph",
+    "NeighborSelection",
     "PairGraph",
     "angle_padding_fraction",
     "angle_to_edge_sum",
@@ -116,6 +120,7 @@ __all__ = [
     "attach_angles",
     "attach_edge_csr",
     "build_angle_index",
+    "build_bounded_graph",
     "build_edge_csr",
     "build_fixed_k_grid",
     "build_k_grid",

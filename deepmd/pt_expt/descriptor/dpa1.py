@@ -1,19 +1,31 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import dataclasses
+from functools import (
+    partial,
+)
 from types import (
     ModuleType,
 )
 from typing import (
     Any,
+    NamedTuple,
 )
 
 import torch
+from typing_extensions import (
+    Self,
+)
 
 from deepmd.dpmodel.common import (
     cast_precision,
 )
+from deepmd.dpmodel.descriptor.dpa1 import (
+    DescrptBlockSeAtten,
+)
 from deepmd.dpmodel.descriptor.dpa1 import DescrptDPA1 as DescrptDPA1DP
 from deepmd.dpmodel.descriptor.dpa1 import (
+    _attention_direction,
+    _GraphCompression,
     build_dpa1_degree_weights,
     build_dpa1_moment_basis,
 )
@@ -45,6 +57,10 @@ from deepmd.pt_expt.kernels.cuda.dpa1.graph_descriptor import (
 )
 from deepmd.pt_expt.kernels.cuda.dpa1.graph_descriptor import (
     op_available as cuda_descriptor_available,
+)
+from deepmd.pt_expt.kernels.tabulate_ops import (
+    host_table_info,
+    tabulate_points,
 )
 from deepmd.pt_expt.kernels.triton.dpa1.activation import (
     ACT_CODES,
@@ -90,39 +106,33 @@ _DUAL_CSR_FIELDS = (
 )
 
 
-# ======================================================================
-# Fused Triton environment convolution (attn-free inference path)
-#
-# The prologue / epilogue below are module-level free functions taking the
-# descriptor as ``desc``: pure computation shared by the tabulated
-# (:meth:`DescrptDPA1._call_compressed`) and Triton
-# (:meth:`DescrptDPA1._call_triton`) entry methods, across both tebd-input
-# modes. ``_env_mat`` is the shared environment-matrix prologue; strip adds the
-# type-pair gate through ``_strip_pair_index`` while concat folds the type
-# feature into the embedding input through ``_concat_embedding_input``. The
-# entry methods and the eligibility test live on the descriptor (and are
-# delegated by ``DescrptSeAttenV2``), keeping the acceleration paths symmetric.
-# Routing is device-free (decided from ``triton_infer_level`` and the layer
-# configuration, never a tensor's device), so a CPU ``make_fx`` trace bakes the
-# ``se_conv`` operator into the exported graph for the pt_expt ``.pt2``.
-# ======================================================================
+class _DenseEnvironment(NamedTuple):
+    """Flattened environment rows and the masks used by the attention blocks."""
+
+    rr: torch.Tensor
+    basis: torch.Tensor
+    sw: torch.Tensor
+    indices: torch.Tensor
+    allowed: torch.Tensor
+    occupied: torch.Tensor
+
+
 def _env_mat(
-    desc: Any,
+    se: DescrptBlockSeAtten,
     coord_ext: torch.Tensor,
     atype_ext: torch.Tensor,
     nlist: torch.Tensor,
-) -> tuple:
-    """Environment-matrix prologue shared by every fused path (strip / concat).
+    *,
+    use_triton: bool,
+) -> _DenseEnvironment:
+    """Build the moment basis and safe neighbor indices for dense kernels.
 
-    Returns ``(nf, nloc, nnei, ng, nfnl, rr, moment_basis, ss, sw,
-    nlist_masked, type_embedding)``. ``rr`` is the four-component environment
-    matrix, while ``moment_basis`` has four or nine components according to
-    ``lmax``. Excluded and padding edges are zeroed in both tensors.
+    Descriptor exclusions zero normalized rows. An unoccupied slot can retain
+    a nonzero normalized row when the mean is nonzero. Its switch is zero.
     """
-    se = desc.se_atten
     nf, nloc, nnei = nlist.shape
     atype_ext_for_env = atype_ext.clamp_min(0)
-    if not desc.training and triton_infer_level() >= 1:
+    if use_triton:
         # Inference-only env-matrix operator, captured opaquely under the pt_expt
         # trace and resolving to the Triton kernel at CUDA runtime; identical
         # outputs to the array-API ``EnvMat.call`` below.
@@ -142,8 +152,6 @@ def _env_mat(
         rr, diff, sw = se.env_mat.call(
             coord_ext, atype_ext_for_env, nlist, se.mean[...], se.stddev[...]
         )
-    nf, nloc, nnei, _ = rr.shape
-    ng = se.neuron[-1]
     nfnl = nf * nloc
 
     exclude_mask = (
@@ -151,9 +159,8 @@ def _env_mat(
         .view(nfnl, nnei)
         .to(torch.bool)
     )
-    nlist = nlist.view(nfnl, nnei)
-    nlist = torch.where(exclude_mask, nlist, torch.full_like(nlist, -1))
-    nlist_mask = nlist != -1
+    nlist = nlist.reshape(nfnl, nnei)
+    nlist_mask = exclude_mask & (nlist != -1)
     nlist_masked = torch.where(nlist_mask, nlist, torch.zeros_like(nlist))
     sw = torch.where(
         nlist_mask[:, :, None],
@@ -161,7 +168,6 @@ def _env_mat(
         torch.zeros(nfnl, nnei, 1, dtype=sw.dtype, device=sw.device),
     )
     rr = rr.view(nfnl, nnei, 4) * exclude_mask[:, :, None].to(rr.dtype)
-    ss = rr[:, :, :1]
     moment_basis = rr
     if se.lmax > 1:
         diff = diff.view(nfnl, nnei, 3)
@@ -178,146 +184,84 @@ def _env_mat(
             se.env_protection,
         )
 
-    type_embedding = desc.type_embedding.call()
-    return (
-        nf,
-        nloc,
-        nnei,
-        ng,
-        nfnl,
+    return _DenseEnvironment(
         rr,
         moment_basis,
-        ss,
         sw,
-        nlist_masked,
-        type_embedding,
+        nlist_masked.reshape(nf, nloc, nnei),
+        exclude_mask,
+        nlist_mask,
     )
 
 
-def _strip_pair_index(
-    desc: Any,
+def _dense_pair_types(
     atype_ext: torch.Tensor,
-    nlist_masked: torch.Tensor,
-    type_embedding: torch.Tensor,
-    nf: int,
-    nloc: int,
-    nnei: int,
-) -> torch.Tensor:
-    """Strip-mode per-edge row index into the type-pair embedding table.
-
-    One-side uses the neighbor type; two-side folds the ``(center, neighbor)``
-    pair into a flat index, mirroring the dense reference. Shape ``(nfnl*nnei,)``.
-    """
-    se = desc.se_atten
-    ntypes_with_padding = type_embedding.shape[0]
-    nlist_index = nlist_masked.view(nf, nloc * nnei)
-    nei_type = torch.gather(atype_ext, dim=1, index=nlist_index)
-    nei_type = remap_atype_to_padding(nei_type, ntypes_with_padding)
-    if se.type_one_side:
-        return nei_type.reshape(-1).to(torch.long)
-    atype = remap_atype_to_padding(atype_ext[:, :nloc], ntypes_with_padding)
-    idx_i = torch.tile(atype.reshape(-1, 1) * ntypes_with_padding, [1, nnei]).view(-1)
-    return (idx_i + nei_type.reshape(-1)).to(torch.long)
+    indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather neighbor types and keep a broadcast dimension for center types."""
+    nf, nloc, nnei = indices.shape
+    neighbor = torch.gather(atype_ext, dim=1, index=indices.reshape(nf, nloc * nnei))
+    return atype_ext[:, :nloc].reshape(nf * nloc, 1), neighbor.view(nf * nloc, nnei)
 
 
 def _concat_embedding_input(
-    desc: Any,
-    ss: torch.Tensor,
-    atype_ext: torch.Tensor,
-    nlist_masked: torch.Tensor,
+    se: DescrptBlockSeAtten,
+    radial: torch.Tensor,
+    center_type: torch.Tensor,
+    neighbor_type: torch.Tensor,
     type_embedding: torch.Tensor,
-    nf: int,
-    nloc: int,
-    nnei: int,
 ) -> torch.Tensor:
-    """Concat-mode embedding input: radial channel concatenated with the
-    neighbor (and, two-side, center) type embeddings.
-
-    Returns ``(nfnl, nnei, 1 + k * tebd_dim)`` with ``k in {1, 2}`` (one-side /
-    two-side), matching the dense concat reference exactly.
-    """
-    se = desc.se_atten
-    tebd_dim = desc.tebd_dim
-    nfnl = nf * nloc
-    atype_embd_ext = type_embedding[atype_ext.reshape(-1)].view(
-        nf, atype_ext.shape[1], tebd_dim
-    )
-    # neighbor type embedding, gathered per edge
-    nlist_index = nlist_masked.view(nf, nloc * nnei)
-    idx = nlist_index[:, :, None].expand(-1, -1, tebd_dim)
-    nlist_tebd = torch.gather(atype_embd_ext, dim=1, index=idx).view(
-        nfnl, nnei, tebd_dim
-    )
+    """Concatenate the radial channel and the neighbor and optional center features."""
+    ntypes = type_embedding.shape[0]
+    neighbor = type_embedding[remap_atype_to_padding(neighbor_type, ntypes)]
     if se.type_one_side:
-        return torch.cat([ss, nlist_tebd], dim=-1)
-    # center type embedding, broadcast over neighbors
-    atype_embd = atype_embd_ext[:, :nloc, :].reshape(nfnl, 1, tebd_dim)
-    atype_tebd = atype_embd.expand(-1, nnei, -1)
-    return torch.cat([ss, nlist_tebd, atype_tebd], dim=-1)
+        return torch.cat([radial, neighbor], dim=-1)
+    center = type_embedding[remap_atype_to_padding(center_type, ntypes)]
+    return torch.cat([radial, neighbor, center.expand_as(neighbor)], dim=-1)
+
+
+def _embedding_preactivation(
+    se: DescrptBlockSeAtten, emb_in: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
+    """Prepare the final embedding layer for the dense and graph Triton kernels."""
+    *head, last = se.embeddings[0].layers
+    h = emb_in
+    for layer in head:
+        h = layer.call(h)
+    z2 = embed_last_gemm(h, last.w, last.b)
+    h1_dim, out_dim = last.w.shape
+    if last.resnet and out_dim == 2 * h1_dim:
+        resnet_mult = 2
+    elif last.resnet and out_dim == h1_dim:
+        resnet_mult = 1
+    else:
+        resnet_mult = 0
+    idt = (
+        last.idt
+        if last.idt is not None
+        else torch.ones(out_dim, dtype=z2.dtype, device=z2.device)
+    )
+    act = ACT_CODES[str(last.activation_function).lower()]
+    return z2, h, idt, resnet_mult, act
 
 
 def _grrg_from_moment(
-    desc: Any,
-    xyz_scatter: torch.Tensor,
-    type_embedding: torch.Tensor,
-    coord_ext: torch.Tensor,
-    atype_ext: torch.Tensor,
-    nf: int,
-    nloc: int,
-    nnei: int,
-    ng: int,
-    sw: torch.Tensor,
-) -> Any:
-    """Strip-mode epilogue: symmetry-invariant contraction of the moment.
-
-    Consumes the unnormalized moment, applies the ``1 / nnei`` normalization,
-    forms the ``G^T G`` descriptor and the rotation matrix, and appends the
-    center type embedding when ``concat_output_tebd``.
-    """
-    se = desc.se_atten
-    xyz_scatter = xyz_scatter / se.nnei
-    xyz_scatter_1 = xyz_scatter.permute(0, 2, 1)
-    rot_mat = xyz_scatter_1[:, :, 1:4]
-    xyz_scatter_2 = xyz_scatter[:, :, 0 : se.axis_neuron]
+    se: DescrptBlockSeAtten,
+    moment: torch.Tensor,
+    node_shape: tuple[int, ...],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Normalize the moment and contract its degree-weighted Gram matrix."""
+    moment = moment / se.nnei
+    gr = moment.permute(0, 2, 1)
+    axis = moment[:, :, : se.axis_neuron]
     if se.lmax > 1:
-        degree_weights = build_dpa1_degree_weights(
-            se.adam_degree_gain_raw,
-            se.lmax,
-            xyz_scatter,
-        )
-        xyz_scatter_2 = xyz_scatter_2 * degree_weights.view(1, -1, 1)
-    result = torch.matmul(xyz_scatter_1, xyz_scatter_2)
-    result = result.view(nf, nloc, ng * se.axis_neuron)
-    rot_mat = rot_mat.view(nf, nloc, ng, 3)
-    if desc.concat_output_tebd:
-        nall = coord_ext.view(nf, -1).shape[1] // 3
-        atype_embd_ext = type_embedding[atype_ext.reshape(-1)].view(
-            nf, nall, desc.tebd_dim
-        )
-        atype_embd = atype_embd_ext[:, :nloc, :]
-        result = torch.cat([result, atype_embd.view(nf, nloc, desc.tebd_dim)], dim=-1)
-    return result, rot_mat, None, None, sw.view(nf, nloc, nnei, 1)
-
-
-def _type_pair_table(desc: Any, type_embedding: torch.Tensor) -> torch.Tensor:
-    """Type-pair embedding table (P, ng) gathered per edge by ``tebd_idx``.
-
-    One-side keeps the neighbor-type rows; two-side forms every
-    ``(neighbor, center)`` pair, mirroring the dense reference.
-    """
-    se = desc.se_atten
-    if se.type_one_side:
-        return se.cal_g_strip(type_embedding, 0)
-    nt = type_embedding.shape[1]
-    ntypes_with_padding = type_embedding.shape[0]
-    nei = type_embedding.view(1, ntypes_with_padding, nt).expand(
-        ntypes_with_padding, ntypes_with_padding, nt
+        weights = build_dpa1_degree_weights(se.adam_degree_gain_raw, se.lmax, moment)
+        axis = axis * weights.view(1, -1, 1)
+    result = torch.matmul(gr, axis)
+    ng = se.neuron[-1]
+    return result.view(*node_shape, ng * se.axis_neuron), gr[:, :, 1:4].view(
+        *node_shape, ng, 3
     )
-    center = type_embedding.view(ntypes_with_padding, 1, nt).expand(
-        ntypes_with_padding, ntypes_with_padding, nt
-    )
-    two_side = torch.cat([nei, center], dim=-1).reshape(-1, nt * 2)
-    return se.cal_g_strip(two_side, 0)
 
 
 def _without_magnetic_force(
@@ -343,10 +287,104 @@ def _without_magnetic_force(
     return (*output, output[2].new_empty(0))
 
 
-@BaseDescriptor.register("se_atten")
-@BaseDescriptor.register("dpa1")
-@torch_module
-class DescrptDPA1(GraphLowerState, DescrptDPA1DP):
+class AttentionCompression(GraphLowerState):
+    """Descriptor-owned embedding tables shared by DPA1 and DPA2 RepInit."""
+
+    def _load_compress_data(self, compress: dict) -> None:
+        """Restore tables once on the descriptor, as in ``enable_compression``."""
+        variables = compress["@variables"]
+        self.type_embd_data = variables["type_embd_data"]
+        self.geo_compress = compress.get("geo_compress", False)
+        if self.geo_compress:
+            self.compress_data = variables["compress_data"]
+            self.compress_info = variables["compress_info"]
+            self.compress_data.requires_grad_(False)
+            self.compress_info.requires_grad_(False)
+        self.compress = True
+
+    def _restore_uncompressed_embedding(self) -> None:
+        """Recover a traced embedding network when its source also stores tables."""
+        if self.geo_compress:
+            del self.compress_data, self.compress_info
+        self.type_embd_data = None
+        self.geo_compress = False
+        self.compress = False
+
+    def _compress_attention(
+        self,
+        block: DescrptBlockSeAtten,
+        min_nbor_dist: float,
+        table_extrapolate: float,
+        table_stride_1: float,
+        table_stride_2: float,
+        check_frequency: int,
+    ) -> None:
+        """Precompute the type gates and tabulate attention-free radial embeddings."""
+        from deepmd.pt_expt.export.tabulate import (
+            DPTabulate,
+        )
+
+        with torch.no_grad():
+            gates = block.strip_type_table(self.type_embedding.call())
+        if block.attn_layer == 0:
+            table = DPTabulate(
+                block,
+                block.neuron,
+                block.type_one_side,
+                block.exclude_types,
+                block.activation_function,
+            )
+            self.compress_data, self.compress_info = table.build_parameters(
+                min_nbor_dist,
+                table_extrapolate,
+                table_stride_1,
+                table_stride_2,
+                check_frequency,
+                dtype=block.mean.dtype,
+                training=self.training,
+            )
+
+        register_buffer_replacing_slot(self, "type_embd_data", gates)
+        self.geo_compress = block.attn_layer == 0
+        self.compress = True
+
+    def _compressed_moment(
+        self,
+        block: DescrptBlockSeAtten,
+        env: _DenseEnvironment,
+        atype_ext: torch.Tensor,
+        type_embedding: torch.Tensor,
+        attention_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Accumulate strip-mode moments with precomputed type gates."""
+        center, neighbor = _dense_pair_types(atype_ext, env.indices)
+        gate = block.strip_type_gate(
+            center, neighbor, type_embedding, env.sw, self.type_embd_data
+        )
+        ng = block.neuron[-1]
+        radial = env.rr[:, :, :1]
+        if self.geo_compress:
+            return torch.ops.deepmd.tabulate_fusion_se_atten(
+                self.compress_data[0].contiguous(),
+                host_table_info(self.compress_info)[0],
+                radial.reshape(-1, 1).contiguous(),
+                env.basis.contiguous(),
+                gate.reshape(-1, ng).contiguous(),
+                ng,
+                not block.exclude_types,
+            )[0]
+
+        embedding = block.embeddings[0].call(radial)
+        direction = _attention_direction(env.rr)
+        features = block.dpa1_attention(
+            embedding * gate + embedding, attention_mask, input_r=direction, sw=env.sw
+        )
+        return torch.matmul(env.basis.permute(0, 2, 1), features)
+
+
+class DPA1Common(AttentionCompression):
+    """PT-expt execution and state for DPA1 and the stripped attention descriptor."""
+
     _update_sel_cls = UpdateSel
     supports_fused_energy_only = True
 
@@ -380,10 +418,22 @@ class DescrptDPA1(GraphLowerState, DescrptDPA1DP):
         return canonical
 
     @classmethod
-    def deserialize(cls, data: dict) -> "DescrptDPA1":
+    def deserialize(cls, data: dict) -> Self:
         obj = super().deserialize(data)
         obj._promote_degree_gain()
         return obj
+
+    def _load_from_state_dict(
+        self, state_dict: dict[str, Any], prefix: str, *args: Any, **kwargs: Any
+    ) -> None:
+        # Some portable-model round trips register the same table on both the
+        # descriptor and its attention block. Both names refer to one parameter.
+        if self.geo_compress:
+            for name in ("compress_data.0", "compress_info.0"):
+                alias = prefix + "se_atten." + name
+                if alias in state_dict:
+                    state_dict.setdefault(prefix + name, state_dict.pop(alias))
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def share_params(
         self,
@@ -433,10 +483,6 @@ class DescrptDPA1(GraphLowerState, DescrptDPA1DP):
         check_frequency
             The overflow check frequency
         """
-        from deepmd.pt_expt.export.tabulate import (
-            DPTabulate,
-        )
-
         if self.compress:
             raise ValueError("Compression is already enabled.")
         if self.se_atten.tebd_input_mode != "strip":
@@ -446,90 +492,14 @@ class DescrptDPA1(GraphLowerState, DescrptDPA1DP):
                 "Model compression error: descriptor resnet_dt must be false!"
             )
 
-        data = self.serialize()
-        self.table = DPTabulate(
-            self,
-            data["neuron"],
-            data["type_one_side"],
-            data["exclude_types"],
-            data["activation_function"],
-        )
-        self.table_config = [
+        self._compress_attention(
+            self.se_atten,
+            min_nbor_dist,
             table_extrapolate,
             table_stride_1,
             table_stride_2,
             check_frequency,
-        ]
-
-        # Precompute type embedding data
-        self._store_type_embd_data()
-
-        if self.se_atten.attn_layer == 0:
-            # Build geometric embedding table
-            self.lower, self.upper = self.table.build(
-                min_nbor_dist, table_extrapolate, table_stride_1, table_stride_2
-            )
-            self._store_compress_data()
-            self.geo_compress = True
-        else:
-            self.geo_compress = False
-
-        self.compress = True
-
-    def _store_compress_data(self) -> None:
-        """Store tabulated data as buffers for the compressed geometric embedding."""
-        table_data = self.table.data
-        table_config = self.table_config
-        lower = self.lower
-        upper = self.upper
-        prec = self.se_atten.mean.dtype
-
-        net_key = "filter_net"
-        info = torch.as_tensor(
-            [
-                lower[net_key],
-                upper[net_key],
-                upper[net_key] * table_config[0],
-                table_config[1],
-                table_config[2],
-                table_config[3],
-            ],
-            dtype=prec,
-            device="cpu",
         )
-        tensor_data = table_data[net_key].to(dtype=prec)
-        self.compress_data = torch.nn.ParameterList(
-            [torch.nn.Parameter(tensor_data, requires_grad=False)]
-        )
-        self.compress_info = torch.nn.ParameterList(
-            [torch.nn.Parameter(info, requires_grad=False)]
-        )
-
-    def _store_type_embd_data(self) -> None:
-        """Precompute type embedding outputs and store as a buffer."""
-        with torch.no_grad():
-            # type_embedding.call() returns (ntypes+1) x tebd_dim (with padding)
-            full_embd = self.type_embedding.call()
-            nt, t_dim = full_embd.shape
-
-            if self.se_atten.type_one_side:
-                # One-side: only neighbor types
-                # (ntypes+1) x tebd_dim -> (ntypes+1) x ng
-                embd_tensor = self.se_atten.embeddings_strip[0].call(full_embd).detach()
-            else:
-                # Two-side: all (ntypes+1)^2 type pair combinations
-                # Build [neighbor, center] combinations
-                embd_nei = full_embd.view(1, nt, t_dim).expand(nt, nt, t_dim)
-                embd_center = full_embd.view(nt, 1, t_dim).expand(nt, nt, t_dim)
-                two_side_embd = torch.cat([embd_nei, embd_center], dim=-1).reshape(
-                    -1, t_dim * 2
-                )
-                # ((ntypes+1)^2) x ng
-                embd_tensor = (
-                    self.se_atten.embeddings_strip[0].call(two_side_embd).detach()
-                )
-
-            register_buffer_replacing_slot(self, "type_embd_data", embd_tensor)
 
     @cast_precision
     def call(
@@ -557,6 +527,15 @@ class DescrptDPA1(GraphLowerState, DescrptDPA1DP):
             self, coord_ext, atype_ext, nlist, mapping
         )
 
+    def _graph_compression(self) -> _GraphCompression | None:
+        """Substitute the tabulated radial network in the shared graph calculation."""
+        if not self.geo_compress:
+            return None
+        return _GraphCompression(
+            self.type_embd_data,
+            partial(tabulate_points, self.compress_data, self.compress_info),
+        )
+
     def call_graph(
         self,
         graph: Any,
@@ -565,27 +544,14 @@ class DescrptDPA1(GraphLowerState, DescrptDPA1DP):
         static_nnei: int | None = None,
         comm_dict: dict | None = None,
     ) -> GraphFeatures:
-        """Graph-native forward, routed through the fused edge kernel when eligible.
+        """Evaluate a full neighborhood with the eligible graph kernel.
 
-        Concat and strip attention-free blocks are all graph-eligible. A
-        geometrically compressed descriptor takes the tabulated route
-        (:meth:`_call_graph_cuda_compress` at ``DP_CUDA_INFER >= 1``, the
-        original fused table operator through
-        :meth:`_call_graph_compress_reference` at level 0); an uncompressed
-        descriptor takes the embedding route (:meth:`_call_graph_cuda` mega
-        kernel, the Triton edge convolution for concat, or the dpmodel
-        reference). ``static_nnei`` is the shape-static neighbor count the dense
-        :meth:`call` adapter supplies for the attention edge-pair enumeration;
-        it is forwarded to the dpmodel reference and unused by the
-        attention-free fused paths.
-
-        Unlike the dense :meth:`call`, the graph lower is not
-        ``@cast_precision``-wrapped: ``edge_vec`` arrives in the model-agnostic
-        fp64 ``.pt2`` ABI. The fused CUDA kernels consume it in that leaf dtype
-        directly (casting to the model precision in-kernel); the Triton and
-        reference paths need the Python-side alignment below so their
-        environment matrix runs at the model precision. Force / virial precision
-        is decided downstream by the model output transform, not here.
+        Full-neighborhood kernels use a single statistics row per type. CUDA
+        kernels accept the incoming edge precision directly, while the Triton
+        convolution and reference implementations evaluate the environment in
+        the statistics precision. Attention-free models use the tabulated path
+        for geometric compression and the embedding network otherwise.
+        ``static_nnei`` gives the width for fixed-shape attention pairs.
         """
         # Fused kernels apply to inference with a type embedding; backend
         # capability is decided by :meth:`_fused_eligible`, and this method only
@@ -629,12 +595,7 @@ class DescrptDPA1(GraphLowerState, DescrptDPA1DP):
             and self._fused_eligible("triton")
         ):
             return self._call_graph_triton(graph, atype, type_embedding)
-        # Reference: the tabulated table operator for a compressed descriptor
-        # (level 0 / trace-time / CPU fallback), else the dpmodel array API.
-        if self.geo_compress:
-            return self._call_graph_compress_reference(graph, atype, type_embedding)
-        return DescrptDPA1DP.call_graph(
-            self,
+        return super().call_graph(
             graph,
             atype,
             type_embedding=type_embedding,
@@ -643,7 +604,7 @@ class DescrptDPA1(GraphLowerState, DescrptDPA1DP):
         )
 
     def supports_graph_export(self) -> bool:
-        """Only the CUDA graph operator can trace the geometric tables."""
+        """Geometric table export requires the fused CUDA graph operator."""
         return not self.geo_compress or (
             backend_device_type() == "cuda" and self._fused_eligible("cuda")
         )
@@ -756,60 +717,33 @@ class DescrptDPA1(GraphLowerState, DescrptDPA1DP):
         Composes under ``make_fx`` / ``torch.export`` so the operator is baked
         into the pt_expt ``.pt2``.
         """
-        (
-            nf,
-            nloc,
-            nnei,
-            ng,
-            nfnl,
-            rr,
-            moment_basis,
-            ss,
-            sw,
-            nlist_masked,
-            type_embedding,
-        ) = _env_mat(self, coord_ext, atype_ext, nlist)
         se = self.se_atten
+        nf, nloc, nnei = nlist.shape
+        nfnl = nf * nloc
+        ng = se.neuron[-1]
+        env = _env_mat(se, coord_ext, atype_ext, nlist, use_triton=True)
+        ss = env.rr[:, :, :1]
+        type_embedding = self.type_embedding.call()
+        center, neighbor = _dense_pair_types(atype_ext, env.indices)
         strip = se.tebd_input_mode == "strip"
         # Embedding-net input: the radial channel (strip) or the radial-plus-
         # type-embedding concatenation (concat).
         if strip:
             emb_in = ss
         else:
-            emb_in = _concat_embedding_input(
-                self, ss, atype_ext, nlist_masked, type_embedding, nf, nloc, nnei
-            )
+            emb_in = _concat_embedding_input(se, ss, center, neighbor, type_embedding)
 
         # Evaluate the embedding net through its penultimate layer (cuBLAS) and
         # fold the final layer's pre-activation into se_conv.
-        *head, last = se.embeddings[0].layers
-        h = emb_in
-        for layer in head:
-            h = layer.call(h)
-        z2 = embed_last_gemm(h, last.w, last.b)
-        h1_dim, out_dim = last.w.shape
-        if last.resnet and out_dim == 2 * h1_dim:
-            resnet_mult = 2
-        elif last.resnet and out_dim == h1_dim:
-            resnet_mult = 1
-        else:
-            resnet_mult = 0
-        idt = (
-            last.idt
-            if last.idt is not None
-            else torch.ones(out_dim, dtype=z2.dtype, device=z2.device)
-        )
-        act = ACT_CODES[str(last.activation_function).lower()]
+        z2, h, idt, resnet_mult, act = _embedding_preactivation(se, emb_in)
         if strip:
             gated = 1
-            tt_full = _type_pair_table(self, type_embedding)
-            tebd_idx = _strip_pair_index(
-                self, atype_ext, nlist_masked, type_embedding, nf, nloc, nnei
-            )
+            tt_full = se.strip_type_table(type_embedding)
+            tebd_idx = se.strip_type_index(
+                center, neighbor, type_embedding.shape[0]
+            ).reshape(-1)
             sw_eff = (
-                sw.view(nfnl, nnei)
-                if se.smooth
-                else torch.ones(nfnl, nnei, dtype=rr.dtype, device=rr.device)
+                env.sw.view(nfnl, nnei) if se.smooth else env.rr.new_ones((nfnl, nnei))
             )
         else:
             # Concat folds the type feature into ``emb_in``; the gate inputs are
@@ -824,23 +758,12 @@ class DescrptDPA1(GraphLowerState, DescrptDPA1DP):
             tt_full,
             tebd_idx,
             sw_eff,
-            moment_basis,
+            env.basis,
             resnet_mult,
             act,
             gated,
         )
-        return _grrg_from_moment(
-            self,
-            xyz_scatter,
-            type_embedding,
-            coord_ext,
-            atype_ext,
-            nf,
-            nloc,
-            nnei,
-            ng,
-            sw,
-        )
+        return self._dense_output(xyz_scatter, atype_ext, type_embedding, env)
 
     def _call_compressed(
         self,
@@ -848,185 +771,38 @@ class DescrptDPA1(GraphLowerState, DescrptDPA1DP):
         atype_ext: torch.Tensor,
         nlist: torch.Tensor,
     ) -> Any:
-        """Compressed forward for DPA1 descriptor (strip only)."""
-        (
-            nf,
-            nloc,
-            nnei,
-            ng,
-            nfnl,
-            rr,
-            moment_basis,
-            ss,
-            sw,
-            nlist_masked,
-            type_embedding,
-        ) = _env_mat(self, coord_ext, atype_ext, nlist)
-        tebd_idx = _strip_pair_index(
-            self, atype_ext, nlist_masked, type_embedding, nf, nloc, nnei
-        )
-        # (nf x nl) x nnei x ng, gathered from the precomputed type-pair table.
-        gg_t = self.type_embd_data[tebd_idx].view(nfnl, nnei, ng)
-        if self.se_atten.smooth:
-            gg_t = gg_t * sw.view(nfnl, self.se_atten.nnei, 1)
-
-        if self.geo_compress:
-            is_sorted = len(self.se_atten.exclude_types) == 0
-            xyz_scatter = torch.ops.deepmd.tabulate_fusion_se_atten(
-                self.compress_data[0].contiguous(),
-                self.compress_info[0].cpu().contiguous(),
-                ss.reshape(-1, 1).contiguous(),
-                moment_basis.contiguous(),
-                gg_t.reshape(-1, gg_t.size(-1)).contiguous(),
-                self.se_atten.neuron[-1],
-                is_sorted,
-            )[0]
-        else:
-            # No geometric compression: run embedding net + attention.
-            gg_s = self.se_atten.embeddings[0].call(ss)
-            gg = gg_s * gg_t + gg_s
-            nlist_mask = (
-                self.se_atten.emask.build_type_exclude_mask(nlist, atype_ext)
-                .view(nfnl, nnei)
-                .to(torch.bool)
-            )
-            input_r = torch.nn.functional.normalize(
-                rr.view(-1, self.se_atten.nnei, 4)[:, :, 1:4], dim=-1
-            )
-            gg = self.se_atten.dpa1_attention(gg, nlist_mask, input_r=input_r, sw=sw)
-            xyz_scatter = torch.matmul(moment_basis.permute(0, 2, 1), gg)
-
-        return _grrg_from_moment(
-            self,
-            xyz_scatter,
-            type_embedding,
+        """Compute the stripped attention descriptor with precomputed tables."""
+        env = _env_mat(
+            self.se_atten,
             coord_ext,
             atype_ext,
-            nf,
-            nloc,
-            nnei,
-            ng,
-            sw,
+            nlist,
+            use_triton=not self.training and triton_infer_level() >= 1,
         )
+        type_embedding = self.type_embedding.call()
+        # DPA1 type-only compression masks descriptor exclusions in attention.
+        # Vacant slots still participate in the softmax and query updates.
+        moment = self._compressed_moment(
+            self.se_atten, env, atype_ext, type_embedding, env.allowed
+        )
+        return self._dense_output(moment, atype_ext, type_embedding, env)
 
-    def _call_graph_compress_reference(
+    def _dense_output(
         self,
-        graph: Any,
-        atype: torch.Tensor,
+        moment: torch.Tensor,
+        atype_ext: torch.Tensor,
         type_embedding: torch.Tensor,
-    ) -> GraphFeatures:
-        """Reference geo-compressed strip descriptor on the edge stream (attn-free).
-
-        The ``DP_CUDA_INFER == 0`` graph path and the CPU / trace-time fallback.
-        Evaluates the tabulated geometric embedding with the original fused
-        table operator ``deepmd::tabulate_fusion_se_atten``, treating each edge
-        as a one-neighbor block (``nloc = E``, ``nnei = 1``) so the operator
-        returns the per-edge moment outer product with four or nine basis
-        rows; a
-        ``segment_sum`` over edge centers then forms the per-node moment. This
-        matches the dense :meth:`DescrptDPA1._call_compressed` (same table, same
-        gate) to the fp32 summation-order floor, and composes under autograd so
-        the force / virial assembly differentiates through it. Not
-        ``make_fx``-traceable (the table operator has no meta kernel); the
-        exportable graph is the level >= 1 CUDA kernel.
-
-        Parameters
-        ----------
-        graph : NeighborGraph
-            Lowered neighbor graph; ``edge_vec`` is in the model precision.
-        atype : torch.Tensor
-            Flat node atom types with shape (N,), int64.
-        type_embedding : torch.Tensor
-            Type embedding table with shape (ntypes + 1, tebd_dim).
-
-        Returns
-        -------
-        grrg : torch.Tensor
-            Descriptor with shape (N, ng * axis [+ tebd_dim]).
-        rot_mat : torch.Tensor
-            Equivariant rotation matrix with shape (N, ng, 3).
-        """
-        se = self.se_atten
-        ng = int(se.neuron[-1])
-        n_total = atype.shape[0]
-        src, dst = graph.edge_index[0], graph.edge_index[1]
-        center_type, nei_type = atype[dst], atype[src]
-
-        # === Step 1. Per-edge environment matrix (canonical statistics slot) ===
-        ev = graph.edge_vec
-        length = ev.norm(dim=-1, keepdim=True)
-        # Padding edges enter the switch at |r| + 1 so the 1/q factors stay
-        # finite; their moment weight is zeroed by the edge mask below.
-        length = length + (~graph.edge_mask[:, None]).to(length.dtype)
-        q = length + se.env_protection
-        u = ((length - se.rcut_smth) / (se.rcut - se.rcut_smth)).clamp(0.0, 1.0)
-        sw = u**3 * (-6 * u**2 + 15 * u - 10) + 1.0
-        em = torch.cat([sw / q, ev * (sw / q**2)], dim=-1)
-        center_type_for_stats = center_type.clamp_min(0)
-        rr = (em - se.mean[:, 0, :][center_type_for_stats]) / se.stddev[:, 0, :][
-            center_type_for_stats
-        ]
-        moment_basis = rr
-        if se.lmax > 1:
-            moment_basis = build_dpa1_moment_basis(
-                rr,
-                ev,
-                sw,
-                se.stddev[:, 0, 0:1][center_type_for_stats],
-                graph.edge_mask,
-                se.lmax,
-                se.env_protection,
-            )
-
-        # === Step 2. Strip type-pair gate from the precomputed table ===
-        ntypes = type_embedding.shape[0]
-        center_type = remap_atype_to_padding(center_type, ntypes)
-        nei_type = remap_atype_to_padding(nei_type, ntypes)
-        pair_idx = nei_type if se.type_one_side else center_type * ntypes + nei_type
-        gate = self.type_embd_data[pair_idx]
-        if se.smooth:
-            gate = gate * sw
-
-        # === Step 3. Tabulated embedding and per-edge moment outer product ===
-        # Each edge is a one-neighbor block, so the operator's neighbor sum is
-        # the identity and it returns the per-edge outer product em (x) g.
-        is_sorted = len(se.exclude_types) == 0
-        outer = torch.ops.deepmd.tabulate_fusion_se_atten(
-            self.compress_data[0].contiguous(),
-            self.compress_info[0].cpu().contiguous(),
-            rr[:, 0:1].contiguous(),
-            moment_basis.reshape(-1, 1, moment_basis.shape[-1]).contiguous(),
-            gate.contiguous(),
-            ng,
-            is_sorted,
-        )[0]
-
-        # === Step 4. Moment reduction and G^T G contraction ===
-        outer = outer * graph.edge_mask[:, None, None].to(outer.dtype)
-        gr = torch.zeros(
-            n_total,
-            moment_basis.shape[-1],
-            ng,
-            dtype=outer.dtype,
-            device=outer.device,
-        )
-        gr.index_add_(0, dst, outer)
-        gr = gr / se.nnei
-        gr_perm = gr.permute(0, 2, 1)
-        rot_mat = gr_perm[:, :, 1:4]
-        gr_sub = gr[:, :, : se.axis_neuron]
-        if se.lmax > 1:
-            degree_weights = build_dpa1_degree_weights(
-                se.adam_degree_gain_raw,
-                se.lmax,
-                gr,
-            )
-            gr_sub = gr_sub * degree_weights.view(1, -1, 1)
-        grrg = torch.matmul(gr_perm, gr_sub).reshape(n_total, ng * se.axis_neuron)
-        grrg = grrg.to(graph.edge_vec.dtype)
+        env: _DenseEnvironment,
+    ) -> Any:
+        """Contract the moment and optionally concatenate the local type features."""
+        nf, nloc, nnei = env.indices.shape
+        result, rot_mat = _grrg_from_moment(self.se_atten, moment, (nf, nloc))
         if self.concat_output_tebd:
-            grrg = torch.cat([grrg, type_embedding[atype]], dim=-1)
-        return GraphFeatures(grrg, rot_mat)
+            centers = remap_atype_to_padding(
+                atype_ext[:, :nloc], type_embedding.shape[0]
+            )
+            result = torch.cat([result, type_embedding[centers]], dim=-1)
+        return result, rot_mat, None, None, env.sw.view(nf, nloc, nnei, 1)
 
     def _call_graph_cuda_compress(
         self,
@@ -1240,16 +1016,10 @@ class DescrptDPA1(GraphLowerState, DescrptDPA1DP):
             # pair (two-side) or the neighbor type (one-side); ``sw`` is the
             # switch when smooth, else ones (matching the dense path).
             emb_in = ss
-            tt = _type_pair_table(self, type_embedding)
-            ntypes_with_padding = type_embedding.shape[0]
-            center_type = remap_atype_to_padding(center_type, ntypes_with_padding)
-            nei_type = remap_atype_to_padding(nei_type, ntypes_with_padding)
-            if se.type_one_side:
-                gate_idx = nei_type.to(torch.long)
-            else:
-                gate_idx = center_type.to(
-                    torch.long
-                ) * ntypes_with_padding + nei_type.to(torch.long)
+            tt = se.strip_type_table(type_embedding)
+            gate_idx = se.strip_type_index(
+                center_type, nei_type, type_embedding.shape[0]
+            )
             sw_gate = (
                 sw_e.reshape(-1)
                 if se.smooth
@@ -1257,70 +1027,41 @@ class DescrptDPA1(GraphLowerState, DescrptDPA1DP):
             )
             gated = 1
         else:
-            # concat embedding input: radial channel plus the neighbor (and, two-
-            # side, center) type embeddings. Ghost type == owner type, so
-            # gathering by the local owner reproduces the dense neighbor tebd.
-            ntypes_with_padding = type_embedding.shape[0]
-            center_type = remap_atype_to_padding(center_type, ntypes_with_padding)
-            nei_type = remap_atype_to_padding(nei_type, ntypes_with_padding)
-            nlist_tebd = type_embedding[nei_type]  # (E, tebd_dim)
-            if se.type_one_side:
-                emb_in = torch.cat([ss, nlist_tebd], dim=-1)
-            else:
-                center_tebd = type_embedding[center_type]  # (E, tebd_dim)
-                emb_in = torch.cat([ss, nlist_tebd, center_tebd], dim=-1)
+            emb_in = _concat_embedding_input(
+                se, ss, center_type, nei_type, type_embedding
+            )
             tt, gate_idx, sw_gate = edge_concat_gate_placeholders(rr, ng)
             gated = 0
 
         # Embedding net through the penultimate layer (cuBLAS); fold the final
         # layer's pre-activation into edge_conv.
-        *head, last = se.embeddings[0].layers
-        h = emb_in
-        for layer in head:
-            h = layer.call(h)
-        z2 = embed_last_gemm(h, last.w, last.b)
-        h1_dim, out_dim = last.w.shape
-        if last.resnet and out_dim == 2 * h1_dim:
-            resnet_mult = 2
-        elif last.resnet and out_dim == h1_dim:
-            resnet_mult = 1
-        else:
-            resnet_mult = 0
-        idt = (
-            last.idt
-            if last.idt is not None
-            else torch.ones(out_dim, dtype=z2.dtype, device=z2.device)
+        z2, h, idt, resnet_mult, act = _embedding_preactivation(se, emb_in)
+        moment = edge_conv(
+            z2.contiguous(),
+            h.contiguous(),
+            idt,
+            tt.contiguous(),
+            gate_idx.contiguous(),
+            sw_gate.contiguous(),
+            rr.contiguous(),
+            dst,
+            graph.edge_mask,
+            n_total,
+            resnet_mult,
+            act,
+            gated,
         )
-        act = ACT_CODES[str(last.activation_function).lower()]
-        # Unnormalized moment (N, 4, ng); apply the 1 / nnei normalization here.
-        gr = (
-            edge_conv(
-                z2.contiguous(),
-                h.contiguous(),
-                idt,
-                tt.contiguous(),
-                gate_idx.contiguous(),
-                sw_gate.contiguous(),
-                rr.contiguous(),
-                dst,
-                graph.edge_mask,
-                n_total,
-                resnet_mult,
-                act,
-                gated,
-            )
-            / se.nnei
-        )
-        ng = se.neuron[-1]
-        # G^T G contraction over the 4-axis (mirrors the dense _grrg_from_moment
-        # on the (N, 4, ng) moment): permute to (N, ng, 4), contract the first
-        # ``axis_neuron`` channels.
-        gr_perm = gr.permute(0, 2, 1)  # (N, ng, 4)
-        rot_mat = gr_perm[:, :, 1:4]  # (N, ng, 3)
-        gr_sub = gr[:, :, : se.axis_neuron]  # (N, 4, axis)
-        grrg = torch.matmul(gr_perm, gr_sub)  # (N, ng, axis)
-        grrg = grrg.reshape(n_total, ng * se.axis_neuron).to(graph.edge_vec.dtype)
+        grrg, rot_mat = _grrg_from_moment(se, moment, (n_total,))
+        grrg = grrg.to(graph.edge_vec.dtype)
         if self.concat_output_tebd:
-            atype_embd = type_embedding[atype]  # (N, tebd_dim)
+            centers = remap_atype_to_padding(atype, type_embedding.shape[0])
+            atype_embd = type_embedding[centers]
             grrg = torch.cat([grrg, atype_embd], dim=-1)
         return GraphFeatures(grrg, rot_mat)
+
+
+@BaseDescriptor.register("se_atten")
+@BaseDescriptor.register("dpa1")
+@torch_module
+class DescrptDPA1(DPA1Common, DescrptDPA1DP):
+    """DPA1 descriptor with PT-expt graph and tabulated embedding kernels."""

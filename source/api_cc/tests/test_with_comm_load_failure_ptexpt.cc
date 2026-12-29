@@ -9,9 +9,9 @@
 //
 // Expectations:
 //   * init() succeeds (the loader logs and falls back instead of aborting).
-//   * Single-rank dispatch (nswap == 0) keeps working through the regular
+//   * Single-rank dispatch (nprocs == 1) keeps working through the regular
 //     forward_lower artifact.
-//   * Multi-rank dispatch (nswap > 0) throws a deepmd::deepmd_exception
+//   * Multi-rank dispatch (nprocs > 1) throws a deepmd::deepmd_exception
 //     instead of silently dropping the MPI ghost-embedding exchange.
 #include <gtest/gtest.h>
 
@@ -63,12 +63,27 @@ TEST(TestDeepPotPTExptCommunication, local_mapping_without_ghosts) {
       model.compute(energy, force, virial, coord, types, {}, 0, list, 0),
       deepmd::deepmd_exception);
 
+  // Even a rank with no ghosts must supply the exchange communicator.
+  deepmd::DeepPot distributed("../../tests/infer/deeppot_dpa3_mpi.pt2");
+  ASSERT_EQ(list.world, nullptr);
+  EXPECT_THROW(
+      distributed.compute(energy, force, virial, coord, types, {}, 0, list, 0),
+      deepmd::deepmd_exception);
+
   // A discarded ghost needs no owner on a single rank.
   list.nprocs = 1;
   coord.insert(coord.end(), {1.2, 1, 1});
   types.push_back(-1);
   model.compute(energy, force, virial, coord, types, {}, 1, list, 0);
   EXPECT_NEAR(energy, reference, 1e-10);
+
+  // A retained image must address an owned feature row on this rank.
+  types.back() = 0;
+  int owners[] = {0, 1, 2, 3};
+  list.mapping = owners;
+  EXPECT_THROW(
+      model.compute(energy, force, virial, coord, types, {}, 1, list, 0),
+      deepmd::deepmd_exception);
 }
 
 // ============================================================================

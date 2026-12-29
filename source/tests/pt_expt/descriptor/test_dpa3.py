@@ -264,8 +264,42 @@ class TestDescrptDPA3(TestCaseSingleFrameWithNlist):
         )
         torch.export.export(dd0, inputs)
 
-    @pytest.mark.parametrize("messages", [1, 2])
-    def test_make_fx(self, messages: int) -> None:
+    def test_empty_angular_prefix(self) -> None:
+        """A zero-width prefix gives the same biased projection as no eligible pairs."""
+        coord = torch.tensor(self.coord_ext, device=self.device, requires_grad=True)
+        atype = torch.tensor(self.atype_ext, device=self.device)
+        nlist = torch.tensor(self.nlist, device=self.device)
+        mapping = torch.tensor(self.mapping, device=self.device)
+
+        def features(a_sel: int) -> tuple[torch.Tensor, ...]:
+            repflow = RepFlowArgs(
+                n_dim=8,
+                e_dim=6,
+                a_dim=4,
+                nlayers=2,
+                e_rcut=self.rcut,
+                e_rcut_smth=self.rcut_smth,
+                e_sel=self.nlist.shape[-1],
+                a_rcut=0.9,
+                a_rcut_smth=0.8,
+                a_sel=a_sel,
+                smooth_edge_update=True,
+                use_dynamic_sel=True,
+            )
+            model = DescrptDPA3(
+                self.nt, repflow=repflow, precision="float64", seed=GLOBAL_SEED
+            ).to(self.device)
+            nodes, rotation, edges, _, _ = model(coord, atype, nlist, mapping)
+            grad = torch.autograd.grad(nodes.sum() + rotation.sum(), coord)[0]
+            return nodes, rotation, edges, grad
+
+        # All edges are at least one distance unit long.
+        torch.testing.assert_close(features(0), features(2), rtol=0, atol=self.atol)
+
+    @pytest.mark.parametrize(
+        ("messages", "dynamic"), [(1, False), (2, False), (2, True)]
+    )
+    def test_make_fx(self, messages: int, dynamic: bool) -> None:
         prec = "float64"
         rng = np.random.default_rng(GLOBAL_SEED)
         nf, nloc, nnei = self.nlist.shape
@@ -294,6 +328,7 @@ class TestDescrptDPA3(TestCaseSingleFrameWithNlist):
             update_style="res_residual",
             update_residual_init="const",
             smooth_edge_update=True,
+            use_dynamic_sel=dynamic,
         )
 
         dd0 = DescrptDPA3(
@@ -337,7 +372,7 @@ class TestDescrptDPA3(TestCaseSingleFrameWithNlist):
         # --- symbolic trace + export + .pte round-trip ---
         dynamic_shapes = make_descriptor_dynamic_shapes(has_mapping=True)
         inputs = (coord_ext, atype_ext, nlist, mapping)
-        export_save_load_and_compare(
+        loaded = export_save_load_and_compare(
             fn,
             inputs,
             (rd_eager, grad_eager),
@@ -345,6 +380,10 @@ class TestDescrptDPA3(TestCaseSingleFrameWithNlist):
             rtol=rtol,
             atol=atol,
         )
+
+        if dynamic:
+            empty = (coord_ext, atype_ext, torch.full_like(nlist, -1), mapping)
+            torch.testing.assert_close(loaded(*empty), fn(*empty), rtol=rtol, atol=atol)
 
     @pytest.mark.parametrize("shared_level", [0, 1])  # sharing level
     def test_share_params(self, shared_level) -> None:

@@ -1262,7 +1262,7 @@ class TestPtExptLoadPtMultiTask(unittest.TestCase):
         self.assertEqual(
             data["model_def_script"], self.model_params["model_dict"]["head_b"]
         )
-        model = deserialize_export_model(data["model"]).to(DEVICE)
+        model = deserialize_export_model(data).to(DEVICE)
         torch.testing.assert_close(
             model.state_dict(), self.model_b.state_dict(), rtol=0, atol=0
         )

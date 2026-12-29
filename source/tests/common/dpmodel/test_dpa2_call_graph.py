@@ -1,14 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Block-level parity between the graph-native
-``DescrptBlockRepformers.call_graph`` (the repformer block kernel: per-edge
-env-mat, g2 embedding, layer loop with the ghost-exchange seam, final
-``rot_mat``) and the legacy dense ``DescrptBlockRepformers.call`` on the SAME
-neighbor list.
+"""Repformer and DPA2 descriptor parity on periodic systems.
 
-The graph path is ghost-free (``src`` is always a LOCAL owner), so the
-per-layer ``_exchange_ghosts_graph`` seam is identity in dpmodel (the pt_expt
-MPI override lives elsewhere); the dense path builds a genuine periodic
-system with ghosts to also exercise its own (mapping-based) ``_exchange_ghosts``.
+The graph addresses local owners directly. The dense path maps ghost
+atoms to their local owners at each message-passing layer.
 """
 
 import numpy as np
@@ -29,6 +23,7 @@ from deepmd.dpmodel.model.ener_model import (
     EnergyModel,
 )
 from deepmd.dpmodel.neighbor.graph import (
+    build_neighbor_graph,
     from_dense_quartet,
     graph_from_dense_quartet,
     node_ownership_mask,
@@ -99,10 +94,8 @@ def _dense_and_graph_call(block: DescrptBlockRepformers, seed: int = 7):
 
     rng = np.random.default_rng(seed + 1)
     g1_local = rng.normal(size=(nf, nloc, block.g1_dim))
-    # only the first `nloc` slots of atype_embd_ext are read by the dense
-    # `call` (see repformers.py:559, `xp_take_first_n(atype_embd_ext, 1, nloc)`);
-    # the ghost portion is never touched (ghosts are re-derived per layer via
-    # `_exchange_ghosts`+`mapping`), so it is safe to leave it zero.
+    # Only local features initialize the block. The per-layer gather
+    # supplies each image with the features of its current owner.
     atype_embd_ext = np.zeros((nf, nall, block.g1_dim), dtype=np.float64)
     atype_embd_ext[:, :nloc, :] = g1_local
 
@@ -202,6 +195,14 @@ class TestRepformersBlockCallGraphParity:
         block = _make_block(exclude_types=[[0, 1]])
         _assert_block_parity(block)
 
+    def test_graph_requires_backend_for_exchange(self) -> None:
+        block = _make_block()
+        coord, atype, box = _block_system()
+        graph = build_neighbor_graph(coord, atype, box, block.get_rcut())
+        g1 = np.zeros((atype.size, block.g1_dim))
+        with pytest.raises(NotImplementedError, match="halo exchange"):
+            block.call_graph(graph, atype.reshape(-1), g1, comm_dict={})
+
 
 class TestRepformersBlockCallGraphTorch:
     def test_call_graph_torch_smoke(self):
@@ -261,26 +262,6 @@ class TestRepformersBlockSlotIndependence:
             np.testing.assert_array_equal(stddev[:, i, :], stddev[:, 0, :])
 
 
-class TestExchangeGhostsGraphSeam:
-    def test_identity_when_no_comm_dict(self):
-        block = _make_block()
-        g1 = np.random.default_rng(0).normal(size=(5, block.g1_dim))
-        out = block._exchange_ghosts_graph(g1, None, n_total=5)
-        assert out is g1
-
-    def test_raises_notimplemented_with_comm_dict(self):
-        block = _make_block()
-        g1 = np.random.default_rng(0).normal(size=(5, block.g1_dim))
-        with pytest.raises(NotImplementedError):
-            block._exchange_ghosts_graph(g1, {"some": "dict"}, n_total=5)
-
-
-# ---------------------------------------------------------------------------
-# Descriptor-level (Task 7): DescrptDPA2.uses_graph_lower / call_graph /
-# _call_graph_adapter / the call() routing gate.
-# ---------------------------------------------------------------------------
-
-
 def _make_dpa2(
     repinit_rcut: float = 4.0,
     repinit_nsel: int = 200,
@@ -289,6 +270,7 @@ def _make_dpa2(
     use_three_body: bool = False,
     ntypes: int = 2,
     repformer_attn: bool = True,
+    g1_dim: int = 6,
     **kwargs,
 ) -> DescrptDPA2:
     repinit_kwargs = {
@@ -317,7 +299,7 @@ def _make_dpa2(
         rcut_smth=0.5,
         nsel=repformer_nsel,
         nlayers=2,
-        g1_dim=6,
+        g1_dim=g1_dim,
         g2_dim=4,
         axis_neuron=2,
         update_g1_has_attn=repformer_attn,
@@ -362,8 +344,10 @@ class TestDPA2UsesGraphLowerGates:
     def test_disable_graph_lower(self) -> None:
         descr = _make_dpa2()
         assert descr.uses_graph_lower() is True
+        assert DescrptDPA2.deserialize(descr.serialize()).uses_graph_lower()
         descr.disable_graph_lower()
         assert descr.uses_graph_lower() is False
+        assert not DescrptDPA2.deserialize(descr.serialize()).uses_graph_lower()
 
     def test_compress_gate(self) -> None:
         descr = _make_dpa2()
@@ -372,37 +356,19 @@ class TestDPA2UsesGraphLowerGates:
         assert descr.uses_graph_lower() is False
 
 
-class TestDPA2AdapterBitExact:
-    """The money test: the dense->graph adapter must be BIT-EXACT vs the
-    dense body for ANY sel, including a deliberately BINDING repformer sel
-    (the slot mask in ``call_graph``'s ``_block_graph`` replicates
-    ``build_multiple_neighbor_list``'s ``nlist[:, :, :ns]`` slicing).
-    """
-
+class TestDPA2StaticGraph:
     @pytest.mark.parametrize(
         "repformer_nsel,box_size,nloc,seed",
-        [
-            (
-                150,
-                6.0,
-                8,
-                21,
-            ),  # non-binding: repformer sel comfortably covers all neighbors
-            (3, 3.0, 12, 22),  # binding: dense cluster, repformer rcut truncates hard
-        ],
+        [(150, 6.0, 8, 21), (3, 3.0, 12, 22)],
     )
-    def test_adapter_bitexact_any_sel(
-        self, repformer_nsel, box_size, nloc, seed
+    def test_block_prefix(
+        self, repformer_nsel: int, box_size: float, nloc: int, seed: int
     ) -> None:
+        """The static graph takes the same prefix as the Repformer sublist."""
         descr = _make_dpa2(repinit_nsel=200, repformer_nsel=repformer_nsel)
         coord, atype, box = _system(seed=seed, nloc=nloc, box_size=box_size)
         ext_coord, ext_atype, mapping, nlist = _dense_quartet(descr, coord, atype, box)
-        nf, n_loc, nnei = nlist.shape
-
-        # confirm the "binding" case actually truncates (otherwise the test
-        # would vacuously pass without exercising the slot mask): count real
-        # neighbors within the repformer rcut among ALL nnei outer slots and
-        # compare against the configured repformer nsel.
+        nnei = nlist.shape[-1]
         rc = descr.repformers.get_rcut()
         ns = descr.repformers.get_nsel()
         full_sub = build_multiple_neighbor_list(ext_coord, nlist, [rc], [nnei])[
@@ -412,139 +378,51 @@ class TestDPA2AdapterBitExact:
         binds = bool(np.any(real_counts > ns))
         assert binds == (repformer_nsel == 3)
 
-        dense = descr._call_dense(ext_coord, ext_atype, nlist, mapping=mapping)
-        adapter = descr._call_graph_adapter(ext_coord, ext_atype, nlist, mapping)
-
-        dense_g1, dense_rot_mat, dense_g2, dense_h2, dense_sw = dense
-        adapter_g1, adapter_rot_mat, adapter_g2, adapter_h2, adapter_sw = adapter
-
-        np.testing.assert_allclose(adapter_g1, dense_g1, rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(
-            adapter_rot_mat, dense_rot_mat, rtol=1e-12, atol=1e-12
+        dense = descr.call(ext_coord, ext_atype, nlist, mapping=mapping)
+        graph, local_types = graph_from_dense_quartet(
+            ext_coord, ext_atype, nlist, mapping
         )
-        assert adapter_g2 is None
-        assert adapter_h2 is None
-        assert adapter_sw.shape == dense_sw.shape == (nf, n_loc, ns)
-        np.testing.assert_allclose(adapter_sw, dense_sw, rtol=1e-12, atol=1e-12)
-        assert not np.any(np.isnan(adapter_g1))
-        assert not np.any(np.isnan(adapter_rot_mat))
+        features = descr.call_graph(graph, local_types, static_nnei=nnei)
+        for actual, expected in zip(
+            (features.invariant, features.rot_mat), dense[:2], strict=True
+        ):
+            assert np.all(np.isfinite(actual))
+            np.testing.assert_allclose(
+                actual.reshape(expected.shape), expected, rtol=1e-12, atol=1e-12
+            )
 
-    def test_adapter_divergence_davg_nonzero_documented(self) -> None:
-        """Pin the ONE known bit-exactness exception (see the ``Notes``
-        block on :meth:`DescrptDPA2.call_graph`'s docstring): when
-        ``set_davg_zero=False`` (nonzero ``repinit.mean``) AND
-        ``exclude_types == []``, the dense
-        ``DescrptBlockSeAtten.call`` (``attn_layer == 0``, always the case
-        for DPA2's ``repinit``) leaks a padding-slot residual into its
-        output -- ``PairExcludeMask.build_type_exclude_mask`` short-circuits
-        to all-ones when nothing is excluded, so real nlist padding is never
-        zeroed out of ``rr`` before it reaches ``gr``, and once
-        ``mean != 0`` the (masked-to-zero-then-mean-subtracted) padding rows
-        become nonzero garbage that depends on the padding COUNT (i.e. on
-        ``sel``, not on real physics). The graph path masks padding/excluded
-        edges out before every ``segment_sum`` and does not reproduce this
-        leak -- its result is the physically correct one. This regime is
-        NOT covered by ``test_adapter_bitexact_any_sel``'s bit-exactness
-        guarantee, and is not fixed here (pre-existing dense-body bug, see
-        ``.superpowers/sdd/task-7-report.md``'s "Known limitation").
-
-        This test does not attempt to reproduce the "atom-at-extended-
-        index-0" framing verbatim -- the leak is triggered by ANY real nlist
-        padding once ``mean != 0``, independent of where index 0 physically
-        sits (verified empirically: the same small, non-clustered system
-        used elsewhere in this file already has padding, since
-        ``repinit_nsel=200`` comfortably exceeds each atom's real neighbor
-        count). What matters, and what this test pins, is: (a) with
-        ``mean == 0`` (the ``set_davg_zero=True``-equivalent control) the
-        adapter stays 1e-12 bit-exact vs dense, exactly like
-        ``test_adapter_bitexact_any_sel``; (b) with ``mean != 0`` and
-        ``exclude_types == []`` and real padding present, the adapter and
-        dense DIVERGE by a non-trivial amount -- a deliberate, documented
-        record of the dense-side bug, not a regression in the adapter.
-        """
-        repinit_nsel = 200
-        descr = _make_dpa2(repinit_nsel=repinit_nsel, repformer_nsel=150)
+    def test_nonzero_mean_padding(self) -> None:
+        """Only the neighbor-list RepInit accumulates normalized vacant rows."""
+        descr = _make_dpa2()
         assert descr.repinit.exclude_types == []
-        coord, atype, box = _system(seed=41, nloc=8, box_size=6.0)
+        coord, atype, box = _system(seed=41)
         ext_coord, ext_atype, mapping, nlist = _dense_quartet(descr, coord, atype, box)
-
-        # self-check: real nlist padding is actually exercised (otherwise
-        # this test would be vacuous -- no padding, nothing to leak).
-        real_counts = (nlist != -1).sum(axis=-1)
-        assert bool(np.any(real_counts < repinit_nsel))
-
-        # control: mean == 0 (fresh descriptor's default, i.e. the
-        # set_davg_zero=True-equivalent state) -> bit-exact, as elsewhere.
-        dense0 = descr._call_dense(ext_coord, ext_atype, nlist, mapping=mapping)
-        adapter0 = descr._call_graph_adapter(ext_coord, ext_atype, nlist, mapping)
-        np.testing.assert_allclose(adapter0[0], dense0[0], rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(adapter0[1], dense0[1], rtol=1e-12, atol=1e-12)
-
-        # set repinit's mean to a nonzero constant (mirrors how other tests
-        # in this file assign davg/dstd directly; slot-independent per
-        # TestRepformersBlockSlotIndependence's proven invariant).
-        nnei_repinit = descr.repinit.get_nsel()
-        descr.repinit.mean = np.full(
-            (descr.ntypes, nnei_repinit, 4), 0.3, dtype=np.float64
+        assert (nlist == -1).any()
+        graph, local_types = graph_from_dense_quartet(
+            ext_coord, ext_atype, nlist, mapping
         )
-
-        dense1 = descr._call_dense(ext_coord, ext_atype, nlist, mapping=mapping)
-        adapter1 = descr._call_graph_adapter(ext_coord, ext_atype, nlist, mapping)
-        max_abs_diff = float(np.max(np.abs(adapter1[0] - dense1[0])))
-        # divergence documented, not a regression: dense leaks a
-        # padding-count-dependent residual that the graph correctly excludes.
-        assert max_abs_diff > 1e-6
-        assert not np.any(np.isnan(adapter1[0]))
-        assert not np.any(np.isnan(adapter1[1]))
+        for mean in (0.0, 0.3):
+            descr.repinit.mean.fill(mean)
+            dense = descr.call(ext_coord, ext_atype, nlist, mapping=mapping)
+            features = descr.call_graph(graph, local_types, static_nnei=nlist.shape[-1])
+            invariant = features.invariant.reshape(dense[0].shape)
+            assert np.all(np.isfinite(invariant))
+            assert np.all(np.isfinite(features.rot_mat))
+            if mean:
+                assert np.max(np.abs(invariant - dense[0])) > 1e-6
+            else:
+                np.testing.assert_allclose(invariant, dense[0], rtol=1e-12, atol=1e-12)
+                np.testing.assert_allclose(
+                    features.rot_mat.reshape(dense[1].shape),
+                    dense[1],
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
 
 
 class TestDPA2BlockMaskReplicatesMultipleNlist:
-    def test_block_mask_formula_replicates_multiple_nlist(self) -> None:
-        """Standalone re-implementation of the ``_block_graph`` mask formula
-        (dist filter + slot cap) -- kept as a cheap, fast sanity check of the
-        FORMULA, but it never calls the shipped code, so it cannot catch a
-        regression in ``_block_graph``'s actual slicing/masking. See
-        ``test_block_graph_seam_matches_dense_sub_nlist`` below for the test
-        that exercises the real shipped code path.
-        """
-        descr = _make_dpa2(repinit_nsel=200, repformer_nsel=5)
-        coord, atype, box = _system(seed=31, nloc=12, box_size=3.0)
-        ext_coord, ext_atype, mapping, nlist = _dense_quartet(descr, coord, atype, box)
-        nf, nloc, nnei = nlist.shape
-
-        graph, _ = graph_from_dense_quartet(ext_coord, ext_atype, nlist, mapping)
-        dist = np.linalg.norm(np.asarray(graph.edge_vec), axis=-1)
-        edge_mask = np.asarray(graph.edge_mask)
-
-        rc = descr.repformers.get_rcut()
-        ns = descr.repformers.get_nsel()
-        e_ax = edge_mask.shape[0]
-        slot = np.arange(e_ax) % nnei
-        # graph analogue of DescrptDPA2.call_graph's ``_block_graph``: dist
-        # mask always, slot mask when static_nnei (== nnei here) is set.
-        block_mask = edge_mask & (dist <= rc) & (slot < ns)
-        block_mask = block_mask.reshape(nf, nloc, nnei)
-
-        # binding-sel sanity: without the slot cap, more than `ns` neighbors
-        # survive the dist filter for at least one center (otherwise this
-        # test would not exercise the slot mask at all).
-        dist_only_mask = (edge_mask & (dist <= rc)).reshape(nf, nloc, nnei)
-        assert np.any(dist_only_mask.sum(axis=-1) > ns)
-
-        sub_nlist = build_multiple_neighbor_list(ext_coord, nlist, [rc], [ns])[
-            get_multiple_nlist_key(rc, ns)
-        ]
-        expected = np.zeros((nf, nloc, nnei), dtype=bool)
-        expected[:, :, :ns] = sub_nlist >= 0
-        np.testing.assert_array_equal(block_mask, expected)
-
-    def test_block_graph_seam_matches_dense_sub_nlist(self) -> None:
-        """The dense adapter and graph lower use the same truncated repformer graph.
-
-        The independent block evaluation selects neighbors with the dense
-        sub-list builder. The descriptor must reproduce its node features
-        and the adapter must preserve its per-edge switch.
-        """
+    def test_repformer_sublist(self) -> None:
+        """Compare block features and switches with an independent sublist."""
         import dataclasses
 
         descr = _make_dpa2(repinit_nsel=200, repformer_nsel=5)
@@ -568,10 +446,10 @@ class TestDPA2BlockMaskReplicatesMultipleNlist:
         )
 
         features = descr.call_graph(graph, atype_local, static_nnei=nnei)
-        sw_full = descr._call_graph_adapter(ext_coord, ext_atype, nlist, mapping)[4]
+        sw_full = descr.call(ext_coord, ext_atype, nlist, mapping)[4]
+        assert sw_full.shape == (nf, nloc, ns)
 
-        # 2) replay repinit via the same public call the shipped code makes
-        # (mask-only fast path: repinit's own nsel >= the outer static_nnei).
+        # RepInit covers the full outer width.
         tebd_table = descr.type_embedding.call()
         dist = np.linalg.norm(np.asarray(graph.edge_vec), axis=-1)
         repinit_mask = np.asarray(graph.edge_mask) & (dist <= descr.repinit.get_rcut())
@@ -581,8 +459,7 @@ class TestDPA2BlockMaskReplicatesMultipleNlist:
         )
         g1_repinit = descr.g1_shape_tranform(g1_repinit)
 
-        # 3) hand-pre-truncate to the dense sub-nlist's kept entries, and run
-        # the repformer BLOCK's own public call_graph on it directly.
+        # Restrict the independent Repformer graph at neighbor-list construction.
         sub_nlist = build_multiple_neighbor_list(ext_coord, nlist, [rc], [ns])[
             get_multiple_nlist_key(rc, ns)
         ]
@@ -599,43 +476,29 @@ class TestDPA2BlockMaskReplicatesMultipleNlist:
             g1_inp = np.asarray(tebd_table)[np.asarray(atype_local)]
             g1_ref = np.concatenate([np.asarray(g1_ref), g1_inp], axis=-1)
 
-        # the shipped internal slice+mask must have selected EXACTLY the
-        # edges the dense sub-nlist keeps -- bit-identical, not just close.
         np.testing.assert_allclose(features.invariant, g1_ref, rtol=0.0, atol=0.0)
         np.testing.assert_allclose(features.rot_mat, rot_mat_ref, rtol=0.0, atol=0.0)
         np.testing.assert_allclose(sw_full.reshape(-1), sw_ref, rtol=0.0, atol=0.0)
 
 
-@pytest.mark.parametrize("three_body", [False, True])
-def test_call_uses_dense_body(three_body: bool) -> None:
-    """The public dense reference is independent of graph eligibility."""
-    descr = _make_dpa2(use_three_body=three_body)
+@pytest.mark.parametrize("three_body,g1_dim", [(False, 6), (True, 24), (True, 28)])
+def test_dense_roundtrip(three_body: bool, g1_dim: int) -> None:
+    """RepInit contributes 24 channels and the optional three-body block adds 4."""
+    descr = _make_dpa2(use_three_body=three_body, g1_dim=g1_dim)
     assert descr.uses_graph_lower() is not three_body
+    restored = DescrptDPA2.deserialize(descr.serialize())
+    assert restored.uses_graph_lower() is not three_body
     coord, atype, box = _system(seed=42 if three_body else 41)
     ext_coord, ext_atype, mapping, nlist = _dense_quartet(descr, coord, atype, box)
-    called = descr.call(ext_coord, ext_atype, nlist, mapping=mapping)
-    dense = descr._call_dense(ext_coord, ext_atype, nlist, mapping=mapping)
-    for actual, expected in zip(called, dense, strict=True):
-        if expected is None:
-            assert actual is None
-        else:
-            np.testing.assert_array_equal(actual, expected)
+    expected = descr.call(ext_coord, ext_atype, nlist, mapping=mapping)
+    actual = restored.call(ext_coord, ext_atype, nlist, mapping=mapping)
+    for result, reference in zip(actual, expected, strict=True):
+        np.testing.assert_array_equal(result, reference)
 
 
 def _make_energy_model(
     repinit_nsel: int = 200, repformer_nsel: int = 150
 ) -> EnergyModel:
-    # repformer_attn=False: mirrors test_dpa1_graph_model_energy.py's own
-    # choice of attn_layer=0 for its carry-all parity fixture. The
-    # CARRY-ALL graph builder has no padding slots, so smooth attention's
-    # softmax there is genuinely sel-independent (real neighbors only) --
-    # by design DIFFERENT from the dense body, which keeps sel-padding
-    # slots in its softmax denominator (see DescrptDPA1.call_graph's
-    # Notes). That divergence is intentional and orthogonal to what this
-    # test checks (non-attention carry-all/dense parity at non-binding
-    # sel); the shape-static adapter path (_call_graph_adapter, covered by
-    # TestDPA2AdapterBitExact) is the one that reproduces the dense
-    # attention exactly, including with attention enabled.
     ds = _make_dpa2(
         repinit_nsel=repinit_nsel, repformer_nsel=repformer_nsel, repformer_attn=False
     )

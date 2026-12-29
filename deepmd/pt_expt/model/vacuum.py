@@ -20,6 +20,9 @@ from deepmd.dpmodel.atomic_model.dp_atomic_model import (
 from deepmd.dpmodel.common import (
     PRECISION_DICT,
 )
+from deepmd.dpmodel.serialization import (
+    network_record,
+)
 from deepmd.pt_expt.common import (
     cached_inference_weights,
 )
@@ -42,26 +45,6 @@ def uses_fp64_vacuum(atomic: Any) -> bool:
     )
 
 
-def _fp64_record(value: Any) -> Any:
-    """Promote both layer specifications and weights of a portable record."""
-    if isinstance(value, dict):
-        record = {
-            key: _fp64_record(item)
-            for key, item in value.items()
-            if key != "compress" or value.get("@class") != "Descriptor"
-        }
-        if "precision" in record:
-            record["precision"] = "float64"
-        if "use_amp" in record:
-            record["use_amp"] = False
-        return record
-    if isinstance(value, list):
-        return [_fp64_record(item) for item in value]
-    if isinstance(value, np.ndarray) and value.dtype in (np.float16, np.float32):
-        return value.astype(np.float64)
-    return value
-
-
 def static_vacuum_bias(atomic: Any) -> torch.Tensor:
     """Return the folded fitting bias on its original device, with shape (ntypes, dim_out).
 
@@ -72,10 +55,10 @@ def static_vacuum_bias(atomic: Any) -> torch.Tensor:
     """
     reference = DPAtomicModel(
         descriptor=DPAtomicModel.base_descriptor_cls.deserialize(
-            _fp64_record(atomic.descriptor.serialize())
+            network_record(atomic.descriptor.serialize(), fp64=True)
         ),
         fitting=DPAtomicModel.base_fitting_cls.deserialize(
-            _fp64_record(atomic.fitting_net.serialize())
+            network_record(atomic.fitting_net.serialize(), fp64=True)
         ),
         type_map=atomic.type_map,
         preset_out_bias=atomic.preset_out_bias,

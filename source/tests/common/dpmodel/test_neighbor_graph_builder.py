@@ -14,15 +14,26 @@ import itertools
 import unittest
 
 import numpy as np
+import pytest
 
 from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
 from deepmd.dpmodel.neighbor.graph import (
     GraphLayout,
+    append_isolated_frames,
     apply_pair_exclusion,
+    attach_edge_csr,
+    build_bounded_graph,
     build_neighbor_graph,
+    compact_nodes,
     from_dense_quartet,
+)
+from deepmd.dpmodel.neighbor.graph.selection import (
+    mixed_slots,
+    rank_candidate_rows,
+    ranked_graph_view,
+    type_slots,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
@@ -82,6 +93,25 @@ def graph_neighbor_sets_frame(ng, frame, nloc):
         if off <= dst < off + nloc:
             sets[dst - off].add((src - off, tuple(np.round(ev[k], 6))))
     return sets
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_candidate_ranking_uses_original_width(backend: str) -> None:
+    """Compact ranking follows the native sort of the untrimmed rows."""
+    xp = np if backend == "numpy" else pytest.importorskip("torch")
+    width = 512
+    counts = np.array([33, 0, 4])
+    rows = np.full((3, width), np.inf)
+    rows[0, : counts[0]] = 1 + np.arange(counts[0]) % 2
+    rows[2, : counts[2]] = [1, 1, 2, 1]
+    distance = rows[np.arange(width) < counts[:, None]]
+    ids, slots = rank_candidate_rows(
+        xp.asarray(distance), xp.asarray(counts), 3, 1.0, width=width
+    )
+    order = np.asarray(xp.argsort(xp.asarray(rows), axis=-1))
+    expected = np.concatenate((order[0, :3], order[2, :3] + counts[0]))
+    np.testing.assert_array_equal(ids, expected)
+    np.testing.assert_array_equal(slots, [0, 1, 2, 0, 1, 2])
 
 
 class TestNeighborGraphBuilder(unittest.TestCase):
@@ -198,6 +228,53 @@ class TestNeighborGraphBuilder(unittest.TestCase):
         # the truncated converter loses edges; the carry-all search recovers them all
         self.assertLess(n_trunc, n_all)
         self.assertEqual(n_all, n_oracle)
+
+        ranked = build_bounded_graph(
+            self.coord, self.atype, box, self.rcut, 2, edge_dtype=self.coord.dtype
+        )
+        np.testing.assert_array_equal(
+            ranked.edge_index, ng_trunc.edge_index[:, ng_trunc.edge_mask]
+        )
+        np.testing.assert_array_equal(
+            ranked.edge_vec, ng_trunc.edge_vec[ng_trunc.edge_mask]
+        )
+
+    def test_ranked_slots_and_exclusions(self) -> None:
+        """The mixed limit binds before species assignment or pair exclusions."""
+        coord = np.zeros((1, 4, 3))
+        coord[0, :, 0] = [0, 1, -1, 1.5]
+        atype = np.array([[0, 1, 1, 0]])
+        graph = build_bounded_graph(coord, atype, None, 2.0, 2, edge_dtype=np.float64)
+        np.testing.assert_array_equal(graph.edge_index[0, :2], [1, 2])
+        a, b = type_slots(graph, atype[0], [1, 1])
+        self.assertEqual((a.count[0], b.count[0]), (0, 1))
+
+        masked = apply_pair_exclusion(graph, atype[0], PairExcludeMask(2, [(0, 1)]))
+        slots = mixed_slots(masked, 4, preserve_holes=True)
+        self.assertEqual(slots.count[0], 0)
+        self.assertEqual(slots.slot[0], 1)
+        np.testing.assert_array_equal(masked.edge_index, graph.edge_index)
+        csr = attach_edge_csr(masked, 4, destination_sorted=masked.destination_sorted)
+        active = np.flatnonzero(masked.edge_mask)
+        np.testing.assert_array_equal(csr.destination_order[: len(active)], active)
+        np.testing.assert_array_equal(np.diff(csr.destination_row_ptr), slots.count)
+
+    def test_ranked_geometry_follows_nodes_and_edges(self) -> None:
+        graph = build_bounded_graph(
+            self.coord, self.atype, None, 4.0, 2, edge_dtype=np.float32, with_csr=True
+        )
+        extended = append_isolated_frames(graph, 4, 1)
+        self.assertEqual(extended.selection.centers.shape, (5, 3))
+        masked = ranked_graph_view(
+            extended, 2, precision="float32", prefix=False, rcut=0.5
+        )
+        self.assertFalse(masked.edge_mask.any())
+        self.assertIsNone(masked.destination_row_ptr)
+        self.assertIsNone(masked.source_row_ptr)
+        empty, _ = compact_nodes(masked, np.zeros(5, dtype=bool))
+        self.assertEqual(empty.edge_vec.shape, (0, 3))
+        self.assertEqual(empty.selection.displacements.shape, (0, 3))
+        self.assertEqual(empty.selection.centers.shape, (0, 3))
 
     def test_multiframe_per_frame_neighbor_sets(self) -> None:
         # TWO DIFFERENT frames -> different per-frame EDGE counts. (Node counts are

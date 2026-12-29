@@ -181,7 +181,7 @@ def trace_lower(
             prefer_deferred_runtime_asserts_over_guards=True,
         )
 
-    if snapshot.graph or snapshot.spin_scheme:
+    if not metadata["bounded_neighbors"] or metadata["is_spin"]:
         for module in program.graph_module.modules():
             if isinstance(module, torch.fx.GraphModule):
                 _relax_shape_guards(module)

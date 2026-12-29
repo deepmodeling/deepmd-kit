@@ -1,31 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Python-side fake / autograd registration for the C++-defined opaque
-``deepmd_export::border_op`` and ``deepmd_export::border_op_backward``.
+"""Exchange node features using the physical atom communication plan.
 
-The op schemas and concrete CPU/CUDA implementations are defined in
-``source/op/pt/comm/ops.cc`` (registered under explicit dispatch keys so
-``torch.export`` records them as opaque external calls instead of
-decomposing into the C++ kernel — which would hit ``data_ptr()`` on
-FakeTensors and fail).  Defining the schema in C++ also means a
-``.pt2`` archive loaded by a pure-C++ process (LAMMPS via
-``DeepPotPTExpt``) can dispatch through the registered op without
-needing a Python interpreter.
-
-This module adds the Python-only metadata that the ops still need:
-    * ``register_fake`` so ``make_fx`` / ``torch.export`` can trace
-      through them with FakeTensor inputs.
-    * ``register_autograd`` so ``torch.autograd.grad`` (used inside
-      ``forward_common_lower_exportable_with_comm``) flows gradients
-      through the forward op back to its inputs.
-
-Registration constraints:
-    1. Both directions exchange a private contiguous copy in ``comm/ops.cc``.
-       Other branches may reuse the input features or upstream gradient.
-    2. The fake kernel matches the contiguous output layout, dtype and device.
-    3. ``register_autograd`` makes the forward op differentiable; the
-       backward callback dispatches to the opaque
-       ``deepmd_export::border_op_backward`` op so ``make_fx`` tracing
-       through ``autograd.grad`` also sees a black box.
+The CPU and CUDA kernels in ``source/op/pt/comm/ops.cc`` exchange a private
+contiguous copy in both directions. Fake and autograd kernels keep each
+direction opaque to tracing and allow a C++ process to run the exported
+program without a Python interpreter.
 """
 
 from __future__ import (
@@ -34,7 +13,106 @@ from __future__ import (
 
 import torch
 
+from deepmd.pt_expt.neighbor.canonical_graph import (
+    BorderPlan,
+)
+from deepmd.pt_expt.neighbor.virtual import (
+    concat_switch_virtual,
+)
+
 _registered: bool = False
+
+
+def _exchange_rows(
+    rows: torch.Tensor, comm_dict: dict[str, torch.Tensor]
+) -> torch.Tensor:
+    """Exchange one row per physical atom, with owned atoms first per frame."""
+    owners = comm_dict.get("owner_index")
+    if owners is not None:
+        mapped = rows.index_select(0, owners)
+        if rows.shape[0] == owners.shape[0]:
+            return mapped
+        # Isolated reference nodes follow the physical rows and remain local.
+        return torch.cat((mapped, rows[owners.shape[0] :]), dim=0)
+
+    ensure_comm_registered()
+    return torch.ops.deepmd_export.border_op(
+        comm_dict["send_list"],
+        comm_dict["send_proc"],
+        comm_dict["recv_proc"],
+        comm_dict["send_num"],
+        comm_dict["recv_num"],
+        rows,
+        comm_dict["communicator"],
+        comm_dict["nlocal"],
+        comm_dict["nghost"],
+    )
+
+
+def exchange_graph_rows(
+    rows: torch.Tensor, comm_dict: dict[str, torch.Tensor] | BorderPlan
+) -> torch.Tensor:
+    """Refresh halo features in graph node order.
+
+    Parameters
+    ----------
+    rows
+        Node features with shape (N, W), including halo sites and any
+        isolated reference nodes.
+    comm_dict
+        A device border plan or a dictionary of communication tensors.
+        Local images use an ``owner_index`` mapping every physical row to
+        its owner on the flat batch axis. MPI uses the send and receive
+        lists of one frame. For paired sites, ``site_index`` with shape
+        (M, 2) gives the real and virtual node of each physical atom.
+
+    Returns
+    -------
+    torch.Tensor
+        Features in the original site order with halo rows from their owners.
+    """
+    if isinstance(comm_dict, BorderPlan):
+        return comm_dict.exchange(rows.contiguous())
+    if "has_spin" in comm_dict:
+        raise NotImplementedError("Graph exchange does not accept dense spin metadata.")
+    site_index = comm_dict.get("site_index")
+    if site_index is None:
+        return _exchange_rows(rows, comm_dict)
+
+    # Exchange both channels together so the reverse exchange accumulates
+    # each site's gradients on the corresponding site of its owner. Isolated
+    # vacuum references after the halo remain local in both directions.
+    sites = site_index.flatten()
+    packed = rows.index_select(0, sites).reshape(site_index.shape[0], 2 * rows.shape[1])
+    received = _exchange_rows(packed, comm_dict).reshape(sites.shape[0], rows.shape[1])
+    return rows.index_copy(0, sites, received)
+
+
+def exchange_extended_rows(
+    local: torch.Tensor, comm_dict: dict[str, torch.Tensor], nall: int, nloc: int
+) -> torch.Tensor:
+    """Extend local features to the neighbor-list atom axis.
+
+    The input has shape (1, nloc, W) and the result has shape (1, nall, W).
+    With virtual spin, both counts include the virtual sites. Real and
+    virtual rows share one physical exchange and retain their separate
+    local and ghost blocks in the result.
+    """
+    if local.shape[0] != 1:
+        raise RuntimeError(
+            f"Exchange with comm_dict only supports nf=1 (got nf={local.shape[0]})."
+        )
+    rows = local[0]
+    has_spin = "has_spin" in comm_dict
+    if has_spin:
+        nloc, nall = nloc // 2, nall // 2
+        rows = torch.cat(rows.split([nloc, nloc]), dim=1)
+    padded = torch.nn.functional.pad(rows, (0, 0, 0, nall - nloc))
+    exchanged = _exchange_rows(padded, comm_dict).unsqueeze(0)
+    if has_spin:
+        real, virtual = exchanged.split([local.shape[-1], local.shape[-1]], dim=2)
+        return concat_switch_virtual(real, virtual, nloc)
+    return exchanged
 
 
 def _check_underlying_ops_loaded() -> None:
@@ -47,11 +125,6 @@ def _check_underlying_ops_loaded() -> None:
             "torch.ops.deepmd_export.{border_op,border_op_backward} "
             "are not registered. Build libdeepmd_op_pt.so with the communication operators."
         )
-
-
-# ---------------------------------------------------------------------------
-# Fake (meta) impls — let make_fx / torch.export trace through.
-# ---------------------------------------------------------------------------
 
 
 def _border_op_fake(
@@ -68,143 +141,36 @@ def _border_op_fake(
     return rows.new_empty(rows.shape)
 
 
-# ---------------------------------------------------------------------------
-# Autograd: route the forward op's backward through the backward op so
-# ``make_fx`` tracing through ``torch.autograd.grad`` records both as
-# opaque external calls.
-# ---------------------------------------------------------------------------
-
-
 def _border_op_setup_context(
     ctx: torch.autograd.function.FunctionCtx,
     inputs: tuple,
     output: torch.Tensor,
 ) -> None:
-    (
-        sendlist,
-        sendproc,
-        recvproc,
-        sendnum,
-        recvnum,
-        _g1,
-        communicator,
-        nlocal,
-        nghost,
-    ) = inputs
-    ctx.save_for_backward(
-        sendlist,
-        sendproc,
-        recvproc,
-        sendnum,
-        recvnum,
-        communicator,
-        nlocal,
-        nghost,
-    )
+    # Both directions are linear in the feature rows (argument 5). Their
+    # adjoints need only the communication plan, independent of row width.
+    ctx.save_for_backward(*inputs[:5], *inputs[6:])
 
 
 def _border_op_backward(
     ctx: torch.autograd.function.FunctionCtx,
     grad_output: torch.Tensor,
 ) -> tuple:
-    (sendlist, sendproc, recvproc, sendnum, recvnum, communicator, nlocal, nghost) = (
-        ctx.saved_tensors
-    )
+    """Sum ghost gradients into the corresponding owner rows."""
+    plan = ctx.saved_tensors
     grad_in = torch.ops.deepmd_export.border_op_backward(
-        sendlist,
-        sendproc,
-        recvproc,
-        sendnum,
-        recvnum,
-        grad_output,
-        communicator,
-        nlocal,
-        nghost,
+        *plan[:5], grad_output, *plan[5:]
     )
-    return (
-        None,
-        None,
-        None,
-        None,
-        None,  # sendlist..recvnum
-        grad_in,  # g1
-        None,
-        None,
-        None,  # communicator, nlocal, nghost
-    )
-
-
-def _border_op_backward_grad_setup_context(
-    ctx: torch.autograd.function.FunctionCtx,
-    inputs: tuple,
-    output: torch.Tensor,
-) -> None:
-    (
-        sendlist,
-        sendproc,
-        recvproc,
-        sendnum,
-        recvnum,
-        _grad_g1,
-        communicator,
-        nlocal,
-        nghost,
-    ) = inputs
-    ctx.save_for_backward(
-        sendlist,
-        sendproc,
-        recvproc,
-        sendnum,
-        recvnum,
-        communicator,
-        nlocal,
-        nghost,
-    )
+    return None, None, None, None, None, grad_in, None, None, None
 
 
 def _border_op_backward_grad(
     ctx: torch.autograd.function.FunctionCtx,
     grad_output: torch.Tensor,
 ) -> tuple:
-    """Gradient of the reverse-accumulate: the forward broadcast.
-
-    ``border_op_backward`` is the exact transpose of ``border_op`` as a
-    linear map over node rows, so its vector-Jacobian product IS
-    ``border_op``'s forward walk, which closes the autograd loop of a
-    per-node quantity completed across ranks.
-    """
-    (
-        sendlist,
-        sendproc,
-        recvproc,
-        sendnum,
-        recvnum,
-        communicator,
-        nlocal,
-        nghost,
-    ) = ctx.saved_tensors
-    grad_in = torch.ops.deepmd_export.border_op(
-        sendlist,
-        sendproc,
-        recvproc,
-        sendnum,
-        recvnum,
-        grad_output,
-        communicator,
-        nlocal,
-        nghost,
-    )
-    return (
-        None,
-        None,
-        None,
-        None,
-        None,  # sendlist..recvnum
-        grad_in,  # grad_g1
-        None,
-        None,
-        None,  # communicator, nlocal, nghost
-    )
+    """The adjoint of reverse accumulation broadcasts the owner rows."""
+    plan = ctx.saved_tensors
+    grad_in = torch.ops.deepmd_export.border_op(*plan[:5], grad_output, *plan[5:])
+    return None, None, None, None, None, grad_in, None, None, None
 
 
 def ensure_comm_registered() -> None:
@@ -213,26 +179,16 @@ def ensure_comm_registered() -> None:
     if _registered:
         return
     _check_underlying_ops_loaded()
-    try:
-        torch.library.register_fake("deepmd_export::border_op")(_border_op_fake)
-    except RuntimeError as e:
-        if "already has" not in str(e) and "already registered" not in str(e):
-            raise
-    try:
-        torch.library.register_fake("deepmd_export::border_op_backward")(
-            _border_op_fake
+    for op, backward in (
+        ("deepmd_export::border_op", _border_op_backward),
+        ("deepmd_export::border_op_backward", _border_op_backward_grad),
+    ):
+        try:
+            torch.library.register_fake(op)(_border_op_fake)
+        except RuntimeError as e:
+            if "already has" not in str(e) and "already registered" not in str(e):
+                raise
+        torch.library.register_autograd(
+            op, backward, setup_context=_border_op_setup_context
         )
-    except RuntimeError as e:
-        if "already has" not in str(e) and "already registered" not in str(e):
-            raise
-    torch.library.register_autograd(
-        "deepmd_export::border_op",
-        _border_op_backward,
-        setup_context=_border_op_setup_context,
-    )
-    torch.library.register_autograd(
-        "deepmd_export::border_op_backward",
-        _border_op_backward_grad,
-        setup_context=_border_op_backward_grad_setup_context,
-    )
     _registered = True

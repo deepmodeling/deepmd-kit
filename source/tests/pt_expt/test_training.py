@@ -966,9 +966,10 @@ class TestGetData(unittest.TestCase):
                 trainer = get_trainer(config)
                 input_dict, label_dict = trainer.get_data(is_train=True)
 
-                # A batch is plain data: the wrapper marks the coordinates
-                # for the force computation inside its forward.
+                # Differentiating the energy must leave the input batch detached.
                 self.assertIsInstance(input_dict["coord"], torch.Tensor)
+                self.assertFalse(input_dict["coord"].requires_grad)
+                trainer.wrapper(**input_dict, label=label_dict, cur_lr=1e-3)
                 self.assertFalse(input_dict["coord"].requires_grad)
 
                 # atype should be an integer tensor

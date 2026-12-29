@@ -279,9 +279,10 @@ class DPTabulate(BaseTabulate):
         super().__init__(descrpt, neuron, type_one_side, exclude_types)
 
         self.descrpt_type = self._get_descrpt_type()
-        self.neuron = neuron
-        self.type_one_side = type_one_side
-        self.exclude_types = exclude_types
+        # Serialized SE networks are complete. Exclusions mask real
+        # neighbors, but vacant slots still use these same networks.
+        if self.descrpt_type in ("A", "R"):
+            self.exclude_types = []
         self.suffix = suffix
         self.activation_fn = activation_fn
         self.functype = ACTIVATION_TO_FUNCTYPE.get(activation_fn, -1)
@@ -496,103 +497,30 @@ class DPTabulate(BaseTabulate):
         return descrpt_type
 
     def _get_layer_size(self) -> int:
-        layer_size = 0
-        basic_size = 0
-        if self.type_one_side:
-            basic_size = len(self.embedding_net_nodes) * len(self.neuron)
-        else:
-            basic_size = (
-                len(self.embedding_net_nodes)
-                * len(self.embedding_net_nodes[0])
-                * len(self.neuron)
-            )
-        if self.descrpt_type in ("Atten", "T_TEBD"):
-            layer_size = len(self.embedding_net_nodes[0]["layers"])
-        elif self.descrpt_type == "A":
-            layer_size = len(self.embedding_net_nodes[0]["layers"])
-            if self.type_one_side:
-                layer_size = basic_size // (self.ntypes - self._n_all_excluded)
-        elif self.descrpt_type == "T":
-            layer_size = len(self.embedding_net_nodes[0]["layers"])
-        elif self.descrpt_type == "R":
-            layer_size = basic_size // (
-                self.ntypes * self.ntypes - len(self.exclude_types)
-            )
-            if self.type_one_side:
-                layer_size = basic_size // (self.ntypes - self._n_all_excluded)
-        else:
-            raise RuntimeError("Unsupported descriptor")
-        return layer_size
+        """Return the depth of an embedding network."""
+        return len(self.embedding_net_nodes[0]["layers"])
 
-    def _get_network_variable(self, var_name: str) -> dict:
-        """Get network variables (weights or biases) for all layers."""
-        result = {}
-        for layer in range(1, self.layer_size + 1):
-            result["layer_" + str(layer)] = []
-            if self.descrpt_type == "Atten":
-                node = self.embedding_net_nodes[0]["layers"][layer - 1]["@variables"][
-                    var_name
-                ]
-                result["layer_" + str(layer)].append(node)
-            elif self.descrpt_type == "A":
-                if self.type_one_side:
-                    for ii in range(self.ntypes):
-                        if not self._all_excluded(ii):
-                            node = self.embedding_net_nodes[ii]["layers"][layer - 1][
-                                "@variables"
-                            ][var_name]
-                            result["layer_" + str(layer)].append(node)
-                        else:
-                            result["layer_" + str(layer)].append(np.array([]))
-                else:
-                    for ii in range(self.ntypes * self.ntypes):
-                        if (
-                            ii // self.ntypes,
-                            ii % self.ntypes,
-                        ) not in self.exclude_types:
-                            node = self.embedding_net_nodes[
-                                (ii % self.ntypes) * self.ntypes + ii // self.ntypes
-                            ]["layers"][layer - 1]["@variables"][var_name]
-                            result["layer_" + str(layer)].append(node)
-                        else:
-                            result["layer_" + str(layer)].append(np.array([]))
-            elif self.descrpt_type == "T":
-                for ii in range(self.ntypes):
-                    for jj in range(ii, self.ntypes):
-                        node = self.embedding_net_nodes[jj * self.ntypes + ii][
-                            "layers"
-                        ][layer - 1]["@variables"][var_name]
-                        result["layer_" + str(layer)].append(node)
-            elif self.descrpt_type == "T_TEBD":
-                node = self.embedding_net_nodes[0]["layers"][layer - 1]["@variables"][
-                    var_name
-                ]
-                result["layer_" + str(layer)].append(node)
-            elif self.descrpt_type == "R":
-                if self.type_one_side:
-                    for ii in range(self.ntypes):
-                        if not self._all_excluded(ii):
-                            node = self.embedding_net_nodes[ii]["layers"][layer - 1][
-                                "@variables"
-                            ][var_name]
-                            result["layer_" + str(layer)].append(node)
-                        else:
-                            result["layer_" + str(layer)].append(np.array([]))
-                else:
-                    for ii in range(self.ntypes * self.ntypes):
-                        if (
-                            ii // self.ntypes,
-                            ii % self.ntypes,
-                        ) not in self.exclude_types:
-                            node = self.embedding_net_nodes[
-                                (ii % self.ntypes) * self.ntypes + ii // self.ntypes
-                            ]["layers"][layer - 1]["@variables"][var_name]
-                            result["layer_" + str(layer)].append(node)
-                        else:
-                            result["layer_" + str(layer)].append(np.array([]))
-            else:
-                raise RuntimeError("Unsupported descriptor")
-        return result
+    def _get_network_variable(self, var_name: str) -> dict[str, list[np.ndarray]]:
+        """Collect each layer in the network order used to construct the tables."""
+        networks = self.embedding_net_nodes
+        if self.descrpt_type == "T" or (
+            self.descrpt_type in ("A", "R") and not self.type_one_side
+        ):
+            # NetworkCollection varies the first index fastest. Table
+            # construction traverses the second index first and uses
+            # only the upper triangle for symmetric pairs of neighbors.
+            networks = [
+                networks[j * self.ntypes + i]
+                for i in range(self.ntypes)
+                for j in range(self.ntypes)
+                if self.descrpt_type != "T" or i <= j
+            ]
+        return {
+            f"layer_{layer + 1}": [
+                net["layers"][layer]["@variables"][var_name] for net in networks
+            ]
+            for layer in range(self.layer_size)
+        }
 
     def _get_bias(self) -> Any:
         return self._get_network_variable("b")
@@ -603,8 +531,3 @@ class DPTabulate(BaseTabulate):
     def _convert_numpy_to_tensor(self) -> None:
         """No-op: data stays as numpy arrays."""
         pass
-
-    @cached_property
-    def _n_all_excluded(self) -> int:
-        """The number of types excluding all types."""
-        return sum(int(self._all_excluded(ii)) for ii in range(self.ntypes))

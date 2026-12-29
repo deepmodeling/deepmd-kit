@@ -5,7 +5,6 @@ The descriptor selects the graph lower through ``uses_graph_lower()``.
 Repformer layers refresh ghost features through ``deepmd_export::border_op``.
 """
 
-import numpy as np
 import pytest
 import torch
 
@@ -22,7 +21,12 @@ from deepmd.pt_expt.execution.graph import (
 from deepmd.pt_expt.export.graph import (
     trace_graph,
 )
+from deepmd.pt_expt.export.serialization import (
+    deserialize_model,
+    serialize_model,
+)
 from deepmd.pt_expt.fitting import (
+    EnergyFittingNet,
     InvarFitting,
 )
 from deepmd.pt_expt.model import (
@@ -53,8 +57,9 @@ def _make_dpa2_descriptor(
     nlayers: int = 2,
     g1_dim: int = 8,
     g2_dim: int = 4,
+    repinit_zero_mean: bool = True,
 ) -> DescrptDPA2:
-    """Build a graph-eligible DPA2 descriptor with optional repformer attention."""
+    """Build a DPA2 descriptor with optional Repformer attention."""
     repinit = RepinitArgs(
         rcut=repinit_rcut,
         rcut_smth=0.5,
@@ -62,6 +67,7 @@ def _make_dpa2_descriptor(
         neuron=[3, 6],
         axis_neuron=2,
         tebd_dim=4,
+        set_davg_zero=repinit_zero_mean,
     )
     repformer = RepformerArgs(
         rcut=repformer_rcut,
@@ -118,12 +124,14 @@ class TestDpa2GraphLower:
         repinit_nsel: int = 200,
         repformer_attn: bool = False,
         numb_fparam: int = 0,
+        repinit_zero_mean: bool = True,
     ) -> EnergyModel:
         ds = _make_dpa2_descriptor(
             ntypes=self.nt,
             repinit_nsel=repinit_nsel,
             repformer_nsel=repformer_nsel,
             repformer_attn=repformer_attn,
+            repinit_zero_mean=repinit_zero_mean,
         ).to(self.device)
         ft = InvarFitting(
             "energy",
@@ -278,69 +286,9 @@ class TestDpa2GraphLower:
                 box=box,
             )
 
-    def test_disable_graph_lower_escape_hatch(self) -> None:
-        """``descriptor.disable_graph_lower()`` is the documented legacy-dense
-        escape hatch: it flips ``uses_graph_lower()`` to ``False`` so the
-        default (``neighbor_graph_method=None``) eager forward takes the DENSE
-        route -- bit-identical to explicitly requesting ``"legacy"``.
-
-        Uses a BINDING repformer sel so graph and dense genuinely differ: with
-        the hatch engaged, the default must match dense (not graph), which a
-        binding sel makes an unambiguous (non-bit-tight) distinction.
-        """
-        generator = torch.Generator(device=self.device).manual_seed(GLOBAL_SEED)
-        nloc = 12
-        box_size = 3.0
-        coord = (
-            torch.rand(
-                [nloc, 3], dtype=torch.float64, device=self.device, generator=generator
-            )
-            * box_size
-        ).unsqueeze(0)
-        atype = torch.tensor(
-            [[ii % self.nt for ii in range(nloc)]],
-            dtype=torch.int64,
-            device=self.device,
-        )
-        box = (
-            torch.eye(3, dtype=torch.float64, device=self.device) * box_size
-        ).reshape(1, 9)
-
-        model = self._make_model(repformer_nsel=3, repformer_attn=True)
-        model.eval()
-        assert model.atomic_model.descriptor.uses_graph_lower() is True
-
-        # engage the escape hatch
-        model.atomic_model.descriptor.disable_graph_lower()
-        assert model.atomic_model.descriptor.uses_graph_lower() is False
-
-        default_after = model.forward_common(
-            coord.clone().requires_grad_(True), atype, box
-        )
-        legacy = model.forward_common(
-            coord.clone().requires_grad_(True),
-            atype,
-            box,
-            neighbor_graph_method="legacy",
-        )
-        # With the hatch on, default (None) takes the same dense path as legacy,
-        # so the energy is bit-identical. The force goes through a scatter/index_add
-        # in the backward, which is non-deterministic on CUDA across two separate
-        # passes, so it matches only to reduction-order noise (~1e-18), far below
-        # any real route divergence (>=1e-8, cf. test_binding_sel_diverges).
-        torch.testing.assert_close(
-            default_after["energy_redu"], legacy["energy_redu"], rtol=0, atol=0
-        )
-        torch.testing.assert_close(
-            default_after["energy_derv_r"],
-            legacy["energy_derv_r"],
-            rtol=1e-10,
-            atol=1e-12,
-        )
-
     @pytest.mark.parametrize("attention", [False, True])
     def test_binding_sel_diverges(self, attention: bool) -> None:
-        """Graph execution retains in-cutoff neighbors beyond the dense selection."""
+        """Disabling graph execution restores the Repformer neighbor limit."""
         generator = torch.Generator(device=self.device).manual_seed(GLOBAL_SEED)
         nloc = 12
         box_size = 3.0
@@ -362,6 +310,7 @@ class TestDpa2GraphLower:
         model = self._make_model(repformer_nsel=3, repformer_attn=attention)
         model.eval()
 
+        assert model.atomic_model.descriptor.uses_graph_lower()
         graph = model.forward_common(coord.clone().requires_grad_(True), atype, box)
         legacy = model.forward_common(
             coord.clone().requires_grad_(True),
@@ -374,6 +323,17 @@ class TestDpa2GraphLower:
             scale = legacy[key].abs().max().item()
             bound = scale if key == "energy_redu" else max(scale, 1.0)
             assert 1e-8 < diff < bound, (key, diff, bound)
+
+        model.atomic_model.descriptor.disable_graph_lower()
+        assert not model.atomic_model.descriptor.uses_graph_lower()
+        bounded = model.forward_common(coord.clone().requires_grad_(True), atype, box)
+        torch.testing.assert_close(
+            bounded["energy_redu"], legacy["energy_redu"], rtol=0, atol=0
+        )
+        # CUDA scatter reductions in the backward pass may reorder additions.
+        torch.testing.assert_close(
+            bounded["energy_derv_r"], legacy["energy_derv_r"], rtol=1e-10, atol=1e-12
+        )
 
     def test_graph_lower_symbolic_trace(self) -> None:
         """Repformer attention computes the segment sizes from runtime data."""
@@ -410,8 +370,6 @@ class TestDpa2GraphLower:
         model = self._make_model(repinit_nsel=10, repformer_nsel=6).to("cpu")
         model.eval()
 
-        compiled_lower = compile_graph(model, None, None, None, None)
-
         sample = graph_example(
             model,
             capacity=97,
@@ -420,7 +378,9 @@ class TestDpa2GraphLower:
             dtype=torch.float64,
             device=torch.device("cpu"),
         )
-        compiled_out = compiled_lower(*GraphInputs(**sample.named()))
+        inputs = GraphInputs(**sample.named())
+        compiled_lower = compile_graph(model, inputs, destination_sorted=True)
+        compiled_out = compiled_lower(*inputs.tensor_args())
         eager = model.forward_common_lower_graph(
             **sample.named(), destination_sorted=True, do_atomic_virial=False
         )
@@ -437,92 +397,65 @@ class TestDpa2GraphLower:
             **tol,
         )
 
-    def test_graph_lower_hatch_state_dict_roundtrip_and_backcompat(self) -> None:
-        """``disable_graph_lower()`` is persisted state: it round-trips a
-        ``state_dict`` save/load (the ``graph_lower_disabled`` buffer), and a
-        PRE-knob checkpoint (no buffer key) still strict-loads, defaulting to
-        the graph route.
-        """
-        model = self._make_model()
+    def test_checkpoint_and_portable_selection(self) -> None:
+        """Recover the same neighborhood with a binding Repformer quota."""
+
+        def build() -> EnergyModel:
+            descriptor = _make_dpa2_descriptor(repformer_nsel=1)
+            fitting = EnergyFittingNet(
+                self.nt,
+                descriptor.get_dim_out(),
+                neuron=[8],
+                mixed_types=True,
+                precision="float64",
+                seed=GLOBAL_SEED,
+            )
+            return (
+                EnergyModel(descriptor, fitting, type_map=self.type_map)
+                .to(self.device)
+                .eval()
+            )
+
+        model = build()
+        coord = self.coord * 0.15
+        full = model(coord, self.atype)
         model.atomic_model.descriptor.disable_graph_lower()
-        sd = model.state_dict()
-        assert any("graph_lower_disabled" in k for k in sd), (
-            "the hatch must ride the state_dict"
-        )
+        bounded = model(coord, self.atype)
+        assert not torch.allclose(full["force"], bounded["force"], rtol=1e-7, atol=1e-9)
 
-        fresh = self._make_model()
-        assert fresh.atomic_model.descriptor.uses_graph_lower() is True
-        fresh.load_state_dict(sd)
-        assert fresh.atomic_model.descriptor.uses_graph_lower() is False, (
-            "restored buffer must re-disable the graph route"
+        state = model.state_dict()
+        target = build()
+        target.load_state_dict(state, strict=True)
+        restored = (
+            deserialize_model(serialize_model(model, None)).to(self.device).eval()
         )
+        for recovered in (target, restored):
+            assert not recovered.atomic_model.descriptor.uses_graph_lower()
+            torch.testing.assert_close(
+                recovered(coord, self.atype), bounded, rtol=1e-12, atol=1e-12
+            )
 
-        # back-compat: a checkpoint written before the knob was persisted
-        # lacks the buffer key -- the strict load must still succeed and
-        # keep the default (graph) route.
-        old_sd = {
-            k: v
-            for k, v in self._make_model().state_dict().items()
-            if "graph_lower_disabled" not in k
-        }
-        fresh2 = self._make_model()
-        fresh2.load_state_dict(old_sd)
-        assert fresh2.atomic_model.descriptor.uses_graph_lower() is True
+        # A checkpoint without an explicit preference uses the target layout.
+        del state["atomic_model.descriptor.graph_lower_disabled"]
+        target = build()
+        target.load_state_dict(state, strict=True)
+        torch.testing.assert_close(
+            target(coord, self.atype), full, rtol=1e-12, atol=1e-12
+        )
 
     def test_nonzero_mean_stays_on_legacy_route(self) -> None:
-        """Only the dense path includes the nonzero mean of padded neighbors."""
-
-        def _build(set_davg_zero: bool) -> EnergyModel:
-            repinit = RepinitArgs(
-                rcut=4.0,
-                rcut_smth=0.5,
-                nsel=12,  # NON-binding for the 6-atom fixture
-                neuron=[3, 6],
-                axis_neuron=2,
-                tebd_dim=4,
-                set_davg_zero=set_davg_zero,
-            )
-            repformer = RepformerArgs(
-                rcut=2.0,
-                rcut_smth=0.5,
-                nsel=8,  # NON-binding
-                nlayers=2,
-                g1_dim=8,
-                g2_dim=4,
-                axis_neuron=2,
-                update_g1_has_attn=False,
-                update_g2_has_attn=False,
-            )
-            ds = DescrptDPA2(
-                ntypes=self.nt,
-                repinit=repinit,
-                repformer=repformer,
-                precision="float64",
-                seed=GLOBAL_SEED,
-            ).to(self.device)
-            ft = InvarFitting(
-                "energy",
-                self.nt,
-                ds.get_dim_out(),
-                1,
-                mixed_types=ds.mixed_types(),
-                precision="float64",
-                seed=GLOBAL_SEED,
-            ).to(self.device)
-            return EnergyModel(ds, ft, type_map=self.type_map).to(self.device)
-
-        model = _build(set_davg_zero=False)
-        # NORMAL computed statistics (not a hand-written mean).
+        """Bounded neighborhoods preserve the nonzero mean of vacant slots."""
+        model = self._make_model(
+            repinit_nsel=12, repformer_nsel=8, repinit_zero_mean=False
+        )
         sample = {
             "coord": self.coord.clone(),
             "atype": self.atype.clone(),
             "box": self.cell.clone(),
         }
         model.atomic_model.descriptor.compute_input_stats([sample])
-        davg = np.asarray(model.atomic_model.descriptor.repinit.mean.detach().cpu())
-        assert np.abs(davg).max() > 0, "computed statistics must be nonzero"
+        assert torch.any(model.atomic_model.descriptor.repinit.mean != 0)
 
-        # 1. the gate: nonzero-mean configs stay on the legacy route.
         assert model.atomic_model.descriptor.uses_graph_lower() is False
         model.eval()
         box = self.cell.reshape(1, 9)
@@ -539,17 +472,10 @@ class TestDpa2GraphLower:
             out_default["energy_redu"], out_legacy["energy_redu"], rtol=0.0, atol=0.0
         )
 
-        # 2. anti-vacuity: transplant the computed stats into a graph-eligible
-        # twin -- the graph route genuinely diverges from dense at NON-binding
-        # sel once davg != 0, which is what the gate protects against.
-        twin = _build(set_davg_zero=True)
-        twin.load_state_dict(model.state_dict(), strict=False)
-        twin.atomic_model.descriptor.repinit.mean = (
-            model.atomic_model.descriptor.repinit.mean
-        )
-        twin.atomic_model.descriptor.repinit.stddev = (
-            model.atomic_model.descriptor.repinit.stddev
-        )
+        # With identical nonzero statistics the graph omits normalized vacant
+        # slots, even when every real neighbor fits inside the selection.
+        twin = self._make_model(repinit_nsel=12, repformer_nsel=8)
+        twin.load_state_dict(model.state_dict(), strict=True)
         assert twin.atomic_model.descriptor.uses_graph_lower() is True
         twin.eval()
         out_graph = twin.forward_common(
@@ -564,11 +490,8 @@ class TestDpa2GraphLower:
             box,
             neighbor_graph_method="legacy",
         )
-        diff = float((out_graph["energy_redu"] - out_dense["energy_redu"]).abs().max())
-        assert diff > 1e-8, (
-            f"expected a genuine graph-vs-dense divergence for nonzero davg "
-            f"(the reason for the gate); got {diff:.3e}"
-        )
+        diff = (out_graph["energy_redu"] - out_dense["energy_redu"]).abs().max()
+        assert diff > 1e-8
 
     def test_compiled_graph_property(self) -> None:
         """The compiled property loss updates both the descriptor and the head."""
@@ -681,42 +604,54 @@ class TestDpa2GraphLower:
             out["virial"], ref["energy_derv_c_redu"].reshape(out["virial"].shape), **tol
         )
 
-        compiled_lower = compile_graph(model, fp, None, None, None)
-        compiled_out = compiled_lower(*GraphInputs(**sample.named()))
+        inputs = GraphInputs(**sample.named())
+        compiled_lower = compile_graph(model, inputs, destination_sorted=True)
+        compiled_out = compiled_lower(*inputs.tensor_args())
         ctol = {"rtol": 1e-10, "atol": 1e-10}
         torch.testing.assert_close(compiled_out["energy"], ref["energy_redu"], **ctol)
 
-    def test_graph_exchange_border_op_self_communication(self) -> None:
-        """A live border exchange gathers ghost rows from their local owners."""
+    @pytest.mark.parametrize("paired", [False, True])
+    @pytest.mark.parametrize("local", [False, True])
+    def test_graph_exchange(self, paired: bool, local: bool) -> None:
+        """Each real or virtual ghost returns its gradient to its own site."""
         from deepmd.pt_expt.execution.communication import (
-            ensure_comm_registered,
+            exchange_graph_rows,
         )
 
-        ensure_comm_registered()
-        block = _make_dpa2_descriptor().repformers.to(self.device)
-        nlocal, nghost = 4, 3
-        n_total = nlocal + nghost
-        dim = block.get_dim_out()
-        g1_local = torch.rand([nlocal, dim], dtype=torch.float64, device=self.device)
-        g1_ghost_junk = torch.full(
-            [nghost, dim], -999.0, dtype=torch.float64, device=self.device
+        if local:
+            comm = {"owner_index": torch.tensor([0, 1, 1, 0, 1], device=self.device)}
+        else:
+            owners = torch.tensor([1, 0, 1], dtype=torch.int32, device="cpu")
+            comm = _self_comm_dict(owners, nlocal=2)
+        if paired:
+            # Owned real, owned virtual, ghost real, ghost virtual.
+            comm["site_index"] = torch.tensor(
+                [[0, 2], [1, 3], [4, 7], [5, 8], [6, 9]], device=self.device
+            )
+            source = [0, 1, 2, 3, 1, 0, 1, 3, 2, 3]
+        else:
+            source = [0, 1, 1, 0, 1]
+        # Isolated vacuum references follow the halo and stay on this rank.
+        source.extend([len(source), len(source) + 1])
+        rows = torch.arange(
+            len(source) * 4, dtype=torch.float64, device=self.device
+        ).reshape(-1, 4)
+        rows.requires_grad_()
+        actual = exchange_graph_rows(rows, comm)
+        expected = rows[source]
+        torch.testing.assert_close(actual, expected)
+        upstream = rows.detach()
+        torch.testing.assert_close(
+            torch.autograd.grad(actual, rows, upstream),
+            torch.autograd.grad(expected, rows, upstream),
         )
-        g1 = torch.cat([g1_local, g1_ghost_junk], dim=0)
-
-        owners = torch.tensor([1, 0, 2], dtype=torch.int32, device="cpu")
-        comm_dict = _self_comm_dict(owners, nlocal)
-        out = block._exchange_ghosts_graph(g1, comm_dict, n_total)
-
-        torch.testing.assert_close(out[:nlocal], g1_local)
-        expected_ghosts = g1_local[owners.to(self.device, dtype=torch.int64)]
-        torch.testing.assert_close(out[nlocal:], expected_ghosts)
 
     def test_graph_exchange_rejects_spin_comm(self) -> None:
-        """A ``comm_dict`` describing a spin system raises ``NotImplementedError``
-        -- spin models never route the graph lower (``disable_graph_lower``),
-        so a ``has_spin`` comm_dict reaching the graph exchange seam is a
-        programming error, not a supported configuration.
-        """
+        """A physical atom exchange plan alone cannot address virtual sites."""
+        from deepmd.pt_expt.execution.communication import (
+            exchange_graph_rows,
+        )
+
         block = _make_dpa2_descriptor().repformers.to(self.device)
         g1 = torch.rand(
             [self.natoms, block.get_dim_out()],
@@ -725,7 +660,7 @@ class TestDpa2GraphLower:
         )
         comm_dict = {"has_spin": torch.ones(1)}
         with pytest.raises(NotImplementedError):
-            block._exchange_ghosts_graph(g1, comm_dict, self.natoms)
+            exchange_graph_rows(g1, comm_dict)
 
 
 class TestOwnedNodeMaskEnergyReduction:

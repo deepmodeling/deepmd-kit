@@ -1,9 +1,49 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from collections.abc import (
+    Sequence,
+)
+
 import array_api_compat
 
 from deepmd.dpmodel.array_api import (
     Array,
 )
+
+
+def tabulate_points(
+    tables: Sequence[Array],
+    table_info: Sequence[Array],
+    x: Array,
+    *,
+    index: int = 0,
+    angular: bool = False,
+) -> Array:
+    """Evaluate tabulated embeddings for a flat stream of edges or edge pairs.
+
+    Parameters
+    ----------
+    tables
+        Quintic coefficient tables, each with shape (nspline, width * 6).
+    table_info
+        Interpolation bounds and strides in the same network order.
+    x
+        Scalar inputs with shape (npoints,) or (npoints, 1).
+    index
+        Embedding network index.
+    angular
+        Whether the table includes coarse intervals below the fine grid.
+
+    Returns
+    -------
+    Array
+        Embeddings with shape (npoints, width).
+    """
+    xp = array_api_compat.array_namespace(x)
+    points = xp.reshape(x, (x.shape[0], 1))
+    table = tables[index]
+    return tabulate_fusion(
+        table, table_info[index], points, table.shape[1] // 6, angular=angular
+    )[:, 0, :]
 
 
 def tabulate_fusion(
@@ -12,6 +52,8 @@ def tabulate_fusion(
     em_x: Array,
     last_layer_size: int,
     reference: Array | None = None,
+    *,
+    angular: bool = False,
 ) -> Array:
     """Evaluate tabulated embedding-net values with C1 extrapolation."""
     if reference is None:
@@ -31,45 +73,30 @@ def tabulate_fusion(
     stride0 = table_info[3]
     stride1 = table_info[4]
 
-    zeros = xp.zeros(xx.shape, dtype=xp.int64, device=device)
-    nspline = table.shape[0]
-    last_idx = xp.full(xx.shape, nspline - 1, dtype=xp.int64, device=device)
-    first_stride = xp.astype(xp.floor((upper - lower) / stride0), xp.int64)
-    first_stride_value = xp.astype(first_stride, reference.dtype)
+    # The fine grid starts at the first row for radial tables. Angular
+    # tables prepend a coarse grid from -table_max to lower.
+    table_min = -table_max if angular else lower
+    lower_idx = xp.astype(xp.floor((lower - table_min) / stride1), xp.int64)
+    upper_idx = lower_idx + xp.astype(xp.floor((upper - lower) / stride0), xp.int64)
+    start = xp.where(xx < upper, lower, upper)
+    stride = xp.where(xx < upper, stride0, stride1)
+    offset = xp.where(xx < upper, lower_idx, upper_idx)
+    if angular:
+        start = xp.where(xx < lower, table_min, start)
+        stride = xp.where(xx < lower, stride1, stride)
+        offset = xp.where(xx < lower, xp.zeros_like(offset), offset)
 
-    first_idx = xp.astype(xp.floor((xx - lower) / stride0), xp.int64)
-    second_idx = first_stride + xp.astype(xp.floor((xx - upper) / stride1), xp.int64)
-    table_idx = xp.where(
-        xx < lower,
-        zeros,
-        xp.where(
-            xx < upper,
-            first_idx,
-            xp.where(xx < table_max, second_idx, last_idx),
-        ),
+    # Extrapolation uses the tangent of the interval containing the endpoint.
+    # A partial coarse interval can end before the final stored row because
+    # the grid offsets count whole intervals in each region separately.
+    bounded = xp.where(
+        xx < table_min, table_min, xp.where(xx < table_max, xx, table_max)
     )
-    table_idx = xp.minimum(xp.maximum(table_idx, zeros), last_idx)
-
-    table_idx_value = xp.astype(table_idx, reference.dtype)
-    dx_first = xx - (table_idx_value * stride0 + lower)
-    dx_second = xx - ((table_idx_value - first_stride_value) * stride1 + upper)
-    dx_high = table_max - (
-        (xp.astype(last_idx, reference.dtype) - first_stride_value) * stride1 + upper
-    )
-    dx = xp.where(
-        xx < lower,
-        xp.zeros_like(xx),
-        xp.where(
-            xx < upper,
-            dx_first,
-            xp.where(xx < table_max, dx_second, dx_high),
-        ),
-    )
-    extrapolate_delta = xp.where(
-        xx < lower,
-        xx - lower,
-        xp.where(xx >= table_max, xx - table_max, xp.zeros_like(xx)),
-    )
+    last_idx = xp.full(xx.shape, table.shape[0] - 1, dtype=xp.int64, device=device)
+    table_idx = offset + xp.astype(xp.floor((bounded - start) / stride), xp.int64)
+    table_idx = xp.minimum(table_idx, last_idx)
+    dx = bounded - (xp.astype(table_idx - offset, reference.dtype) * stride + start)
+    extrapolate_delta = xx - bounded
 
     coeff = xp.take(table, xp.reshape(table_idx, (-1,)), axis=0)
     coeff = xp.reshape(coeff, (nloc, nnei, last_layer_size, 6))

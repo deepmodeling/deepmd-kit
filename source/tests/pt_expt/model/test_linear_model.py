@@ -299,6 +299,58 @@ class TestLinearEnerWeights(unittest.TestCase):
                         rtol=1e-10,
                     )
 
+    def test_molecular_and_local_terms(self) -> None:
+        """Only the local term separates a four-atom molecule into nearest pairs."""
+        molecule = get_model(
+            {
+                **_sub_model_1,
+                "type_map": _type_map,
+                "descriptor": {
+                    "type": "unimol",
+                    "encoder_layers": 1,
+                    "encoder_embed_dim": 8,
+                    "encoder_ffn_embed_dim": 8,
+                    "encoder_attention_heads": 2,
+                    "max_atoms": 4,
+                    "single_precision_basis": False,
+                    "seed": GLOBAL_SEED,
+                },
+            }
+        ).eval()
+        local = get_model(
+            {
+                **_sub_model_2,
+                "type_map": _type_map[::-1],
+                "descriptor": {**_sub_model_2["descriptor"], "sel": 1},
+            }
+        ).eval()
+        model = LinearEnergyModel(
+            models=[molecule.atomic_model, local.atomic_model], type_map=_type_map
+        )
+        model.to(self.device).eval()
+        self.assertTrue(model.atomic_model.requires_complete_frames())
+        self.assertEqual(model.atomic_model.min_frame_size(), 2)
+        self.assertTrue(model.atomic_model.uses_neighbor_slots)
+        self.assertEqual(
+            model.atomic_model.ranked_edge_precision(),
+            local.atomic_model.ranked_edge_precision(),
+        )
+
+        coord = self.coord.new_zeros((1, 4, 3))
+        coord[0, :, 0] = coord.new_tensor([0.0, 0.75, 2.25, 3.25])
+        coord.requires_grad_(True)
+        types = self.atype.new_tensor([[0, 1, 0, 1]])
+        whole = molecule(coord, types)
+        pairs = local(
+            coord.reshape(2, 2, 3),
+            1 - types.reshape(2, 2),
+            neighbor_list=DefaultNeighborList(),
+        )
+        actual = model(coord, types)
+        for key in ("atom_energy", "force"):
+            expected = 0.5 * (whole[key] + pairs[key].reshape_as(whole[key]))
+            torch.testing.assert_close(actual[key], expected)
+
 
 class TestLinearEnergyInputs(unittest.TestCase):
     def test_rejects_non_energy_fittings(self) -> None:

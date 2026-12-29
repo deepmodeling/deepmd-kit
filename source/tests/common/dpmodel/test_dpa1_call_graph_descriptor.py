@@ -1,15 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Full 5-tuple ABI parity between ``DescrptDPA1._call_graph_adapter``
-(``from_dense_quartet -> call_graph``) and the legacy dense descriptor
-output, for binding AND non-binding ``sel``.
-
-The public ``dd.call`` does NOT route through the adapter (it is the
-cross-backend dense reference; the adapter is bit-exact only in the
-trivial-statistics regime these fresh models are in), so the adapter is
-exercised directly. The dense reference is reconstructed by calling the
-BLOCK directly (``dd.se_atten.call``) and applying the descriptor-level
-``concat_output_tebd`` step by hand (mirroring dpa1.py).
-"""
+"""DPA1 descriptor outputs on explicit, padded and full neighborhoods."""
 
 import numpy as np
 import pytest
@@ -17,12 +7,62 @@ import pytest
 from deepmd.dpmodel.descriptor.dpa1 import (
     DescrptDPA1,
 )
+from deepmd.dpmodel.neighbor.env_mat import (
+    compute_smooth_weight,
+)
 from deepmd.dpmodel.neighbor.graph import (
-    from_dense_quartet,
+    build_neighbor_graph,
+    graph_from_dense_quartet,
 )
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
+
+
+def _assert_static_features(
+    dd: DescrptDPA1,
+    coord: np.ndarray,
+    atype: np.ndarray,
+    box: np.ndarray | None = None,
+) -> None:
+    """Compare a padded graph against the same explicit neighbor list."""
+    ext_coord, ext_atype, mapping, nlist = extend_input_and_build_neighbor_list(
+        coord, atype, dd.get_rcut(), dd.get_sel(), mixed_types=True, box=box
+    )
+    dense = dd.call(ext_coord, ext_atype, nlist, mapping)
+    invariant, rotation, g2, h2, sw = dense
+    assert g2 is None and h2 is None
+    if box is not None:
+        assert ext_atype.shape[1] > atype.shape[1]
+        np.testing.assert_array_equal(ext_atype, np.take_along_axis(atype, mapping, 1))
+        without_mapping = dd.call(ext_coord, ext_atype, nlist)
+        for index in (0, 1, 4):
+            np.testing.assert_array_equal(dense[index], without_mapping[index])
+
+    # Only the explicit list exposes a switch for every slot.
+    xyz = ext_coord.reshape(*ext_atype.shape, 3)
+    neighbors = xyz[np.arange(len(xyz))[:, None, None], nlist]
+    distance = np.linalg.norm(neighbors - xyz[:, : atype.shape[1], None], axis=-1)
+    valid = (nlist >= 0) & dd.se_atten.emask.build_type_exclude_mask(nlist, ext_atype)
+    expected = compute_smooth_weight(distance, dd.get_rcut_smth(), dd.get_rcut())
+    np.testing.assert_allclose(sw[..., 0], expected * valid, rtol=1e-12, atol=1e-12)
+
+    graph, local = graph_from_dense_quartet(ext_coord, ext_atype, nlist, mapping)
+    features = dd.call_graph(graph, local, static_nnei=nlist.shape[2])
+    np.testing.assert_allclose(
+        features.invariant,
+        invariant.reshape(atype.size, -1),
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=False,
+    )
+    np.testing.assert_allclose(
+        features.rot_mat,
+        rotation.reshape(atype.size, -1, 3),
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=False,
+    )
 
 
 class TestDpa1DescriptorCallGraph:
@@ -36,216 +76,73 @@ class TestDpa1DescriptorCallGraph:
             attn_layer=0,
             axis_neuron=2,
             neuron=[6, 12],
+            seed=2,
         )
 
     def setup_method(self) -> None:
         rng = np.random.default_rng(2)
-        self.nloc = 4
-        self.coord = rng.normal(size=(1, self.nloc, 3)) * 1.5
+        self.coord = rng.normal(size=(1, 4, 3)) * 1.5
         self.atype = np.array([[0, 1, 0, 1]], dtype=np.int64)
-
-    def _dense_reference(self, dd, ext_coord, ext_atype, nlist):
-        """Reconstruct the original dense descriptor 5-tuple (pre-swap)."""
-        tebd = dd.type_embedding.call()
-        nf, nall = ext_atype.shape
-        atype_embd_ext = np.reshape(
-            np.take(tebd, np.reshape(ext_atype, (-1,)), axis=0),
-            (nf, nall, dd.tebd_dim),
-        )
-        grrg, g2, h2, rot_mat, sw = dd.se_atten.call(
-            nlist,
-            ext_coord,
-            ext_atype,
-            atype_embd_ext=atype_embd_ext,
-            mapping=None,
-            type_embedding=tebd,
-        )
-        nloc = nlist.shape[1]
-        # descriptor-level concat_output_tebd (mirror dpa1.py)
-        atype_embd = atype_embd_ext[:, :nloc, :]
-        if dd.concat_output_tebd:
-            grrg = np.concatenate(
-                [grrg, np.reshape(atype_embd, (nf, nloc, dd.tebd_dim))], axis=-1
-            )
-        return grrg, rot_mat, None, None, sw
 
     @pytest.mark.parametrize(
         "sel,exclude_types", [([30], []), ([1], []), ([30], [(0, 1)])]
     )
-    def test_descriptor_graph_equals_dense_full_tuple(
+    def test_descriptor_graph_equals_dense(
         self, sel: list[int], exclude_types: list
     ) -> None:
-        """Check the full tuple for truncated, padded and pair-excluded rows."""
+        """Check truncated, padded and pair-excluded rows."""
         dd = self._make(sel, exclude_types)
         assert dd.uses_graph_lower()
-        (
-            ext_coord,
-            ext_atype,
-            mapping,
-            nlist,
-        ) = extend_input_and_build_neighbor_list(
-            self.coord,
-            self.atype,
-            dd.get_rcut(),
-            dd.get_sel(),
-            mixed_types=dd.mixed_types(),
-            box=None,
-        )
-        # dense reference captured via the block
-        ref = self._dense_reference(dd, ext_coord, ext_atype, nlist)
-        out = dd._call_graph_adapter(ext_coord, ext_atype, nlist, mapping)
-        assert len(out) == 5
-        # grrg
-        np.testing.assert_allclose(out[0], ref[0], rtol=1e-12, atol=1e-12)
-        # rot_mat
-        np.testing.assert_allclose(out[1], ref[1], rtol=1e-12, atol=1e-12)
-        # positions [2], [3] are always None for this descriptor
-        assert out[2] is None
-        assert out[3] is None
-        # sw
-        np.testing.assert_allclose(out[4], ref[4], rtol=1e-12, atol=1e-12)
+        _assert_static_features(dd, self.coord, self.atype)
 
-        if exclude_types:
-            graph = from_dense_quartet(ext_coord, nlist, mapping, compact=False)
-            features = dd.call_graph(
-                graph, self.atype.reshape(-1), type_embedding=dd.type_embedding.call()
-            )
-            assert np.isfinite(features.invariant).all()
-
-    def test_eligible_no_mapping_with_ghosts_falls_back(self) -> None:
-        """An eligible (concat) attn_layer=0 descriptor called with mapping=None
-        on a PERIODIC system (nall > nloc ghosts) must run the dense body and
-        match it (the public ``call`` is unconditionally dense; under the old
-        routing gate this pinned the mapping-less fallback, since the graph
-        path requires an explicit ghost mapping).
-        """
-        dd = self._make([30])
+    def test_periodic_mapping_and_slot_statistics(self) -> None:
+        """Periodic owners preserve types and explicit lists ignore the mapping."""
         box = np.eye(3, dtype=np.float64)[None] * 6.0
-        ext_coord, ext_atype, mapping, nlist = extend_input_and_build_neighbor_list(
-            self.coord,
-            self.atype,
-            dd.get_rcut(),
-            dd.get_sel(),
-            mixed_types=dd.mixed_types(),
-            box=box,
-        )
-        assert ext_atype.shape[1] > self.nloc  # ghosts present
-        ref = self._dense_reference(dd, ext_coord, ext_atype, nlist)
-        out = dd.call(ext_coord, ext_atype, nlist, mapping=None)  # must not IndexError
-        np.testing.assert_allclose(out[0], ref[0], rtol=1e-12, atol=1e-12)
+        dd = self._make([30])
+        _assert_static_features(dd, self.coord, self.atype, box)
 
-    def test_call_is_mapping_insensitive_with_nontrivial_stats(self) -> None:
-        """``call(..., mapping)`` == ``call(..., None)`` == ``_call_dense`` with
-        NONZERO ``davg`` and ghosts present.
-
-        Regression for the removed graph-adapter routing gate: ``mapping`` only
-        enables ghost folding on graph routes and must never change the dense
-        numerics. Under the old gate, passing ``mapping`` silently switched an
-        eligible ``call`` to ``_call_graph_adapter``, whose output differs from
-        the dense reference whenever ``davg != 0`` (the dense phantom
-        padding-slot ``-davg/dstd`` leak the graph path deliberately omits) --
-        so the same physical system gave different descriptors depending on
-        whether the caller supplied ``mapping``. Nonzero stats are injected
-        precisely because the fresh-model default (``davg == 0``) is the one
-        regime where the two routes coincide and the bug is invisible.
-        """
+        # Slot-dependent statistics distinguish the explicit list from
+        # a graph normalized using only the first statistics row.
         rng = np.random.default_rng(7)
-        dd = self._make([30])
-        nnei = sum(dd.get_sel())
-        dd.se_atten.mean = rng.normal(size=(2, nnei, 4))
-        dd.se_atten.stddev = 0.1 + np.abs(rng.normal(size=(2, nnei, 4)))
-        box = np.eye(3, dtype=np.float64)[None] * 6.0
-        ext_coord, ext_atype, mapping, nlist = extend_input_and_build_neighbor_list(
+        shape = (2, dd.get_nsel(), 4)
+        dd.set_stat_mean_and_stddev(
+            rng.normal(size=shape), 0.1 + np.abs(rng.normal(size=shape))
+        )
+        coord, atype, mapping, nlist = extend_input_and_build_neighbor_list(
             self.coord,
             self.atype,
             dd.get_rcut(),
             dd.get_sel(),
-            mixed_types=dd.mixed_types(),
+            mixed_types=True,
             box=box,
         )
-        assert ext_atype.shape[1] > self.nloc  # ghosts present
-        with_mapping = dd.call(ext_coord, ext_atype, nlist, mapping=mapping)
-        without_mapping = dd.call(ext_coord, ext_atype, nlist, mapping=None)
-        dense = dd._call_dense(ext_coord, ext_atype, nlist)
-        np.testing.assert_allclose(
-            with_mapping[0], without_mapping[0], rtol=0.0, atol=0.0
-        )
-        np.testing.assert_allclose(with_mapping[0], dense[0], rtol=0.0, atol=0.0)
-
-    def test_single_rank_extension_keeps_type_invariant(self) -> None:
-        """The ghost-free graph types a neighbor as ``atype[mapping[neighbor]]``
-        (its local owner). This is correct because a real single-rank extension
-        is type-consistent: ``extend_coord_with_ghosts`` tiles the local atype, so
-        ``atype_ext[k] == atype[mapping[k]]`` for every extended atom -- a ghost is
-        a periodic image of its owner and shares its type. This test pins that
-        invariant (an inconsistent ``mapping`` like the universal fixture's old
-        buggy permutation is NOT a valid single-rank extension) and confirms the
-        graph adapter matches dense on the resulting quartet.
-        """
-        dd = self._make([30])
-        box = np.eye(3, dtype=np.float64)[None] * 6.0
-        ext_coord, ext_atype, mapping, nlist = extend_input_and_build_neighbor_list(
-            self.coord,
-            self.atype,
-            dd.get_rcut(),
-            dd.get_sel(),
-            mixed_types=dd.mixed_types(),
-            box=box,
-        )
-        assert ext_atype.shape[1] > self.nloc  # ghosts present
-        # the single-rank type invariant the ghost-free graph relies on
-        nf, nall = ext_atype.shape
-        for f in range(nf):
-            np.testing.assert_array_equal(
-                ext_atype[f], ext_atype[f][mapping[f]]
-            )  # atype_ext[k] == atype[mapping[k]]
-        ref = self._dense_reference(dd, ext_coord, ext_atype, nlist)
-        out = dd._call_graph_adapter(ext_coord, ext_atype, nlist, mapping)
-        np.testing.assert_allclose(out[0], ref[0], rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(out[1], ref[1], rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(out[4], ref[4], rtol=1e-12, atol=1e-12)
+        with_mapping = dd.call(coord, atype, nlist, mapping)
+        without_mapping = dd.call(coord, atype, nlist)
+        for index in (0, 1, 4):
+            np.testing.assert_array_equal(with_mapping[index], without_mapping[index])
 
     def test_call_graph_returns_flat_node_axis(self) -> None:
-        """call_graph output lives on the flat (N,) node axis, not (nf, nloc)."""
+        """Full neighborhoods return one feature and rotation per local atom."""
         dd = self._make([30])
-        ext_coord, ext_atype, mapping, nlist = extend_input_and_build_neighbor_list(
-            self.coord,
-            self.atype,
-            dd.get_rcut(),
-            dd.get_sel(),
-            mixed_types=dd.mixed_types(),
-            box=None,
-        )
-        graph = from_dense_quartet(ext_coord, nlist, mapping, compact=True)
-        atype_local = self.atype.reshape(-1)
-        features = dd.call_graph(
-            graph, atype_local, type_embedding=dd.type_embedding.call()
-        )
-        grrg, rot_mat = features.invariant, features.rot_mat
-        n = atype_local.shape[0]
-        assert grrg.shape[0] == n and grrg.ndim == 2
-        assert rot_mat.shape[0] == n and rot_mat.ndim == 3
+        graph = build_neighbor_graph(self.coord, self.atype, None, dd.get_rcut())
+        features = dd.call_graph(graph, self.atype.reshape(-1))
+        assert features.invariant.shape == (self.atype.size, dd.get_dim_out())
+        assert features.rot_mat.shape == (self.atype.size, dd.get_dim_emb(), 3)
 
 
 class TestDpa1StripRouting:
-    """Strip is now graph-eligible: ``uses_graph_lower()`` admits it, ``call``
-    routes through the graph adapter, and the adapter (``static_nnei``) is
-    bit-exact with the legacy ``_call_dense`` for EVERY strip config -- including
-    ``smooth_type_embedding=True`` at ``attn_layer>0`` (the adapter reproduces
-    the dense phantom-neighbor terms, unlike the direct carry-all ``call_graph``).
-    """
+    """Strip embeddings on full and explicitly padded neighborhoods."""
 
     def setup_method(self) -> None:
         rng = np.random.default_rng(7)
-        self.nloc = 4
-        self.coord = rng.normal(size=(1, self.nloc, 3)) * 1.5
+        self.coord = rng.normal(size=(1, 4, 3)) * 1.5
         self.atype = np.array([[0, 1, 0, 1]], dtype=np.int64)
 
     def _make(self, type_one_side: bool, smooth: bool, attn_layer: int) -> DescrptDPA1:
         return DescrptDPA1(
             rcut=4.0,
             rcut_smth=0.5,
-            sel=[20],  # non-binding
+            sel=[20],
             ntypes=2,
             attn_layer=attn_layer,
             axis_neuron=2,
@@ -254,20 +151,16 @@ class TestDpa1StripRouting:
             type_one_side=type_one_side,
             smooth_type_embedding=smooth,
             resnet_dt=False,
+            seed=7,
         )
 
     def test_uses_graph_lower_strip_gate(self) -> None:
-        """The gate admits non-compressed strip (and exclude_types, now
-        graph-native via the pair-exclude seam); only compression forces dense.
-        """
+        """Type-only compression uses explicit lists even without exclusions."""
         dd = self._make(type_one_side=False, smooth=True, attn_layer=2)
-        assert dd.uses_graph_lower() is True  # strip is now graph-eligible
-        # negative contract: compression keeps the descriptor on the dense path
-        dd.compress = True
-        assert dd.uses_graph_lower() is False
-        dd.compress = False
-        # exclude_types is now graph-native (owned by the pair-exclude seam), so
-        # strip + exclude_types stays graph-eligible.
+        assert dd.uses_graph_lower()
+        with pytest.warns(UserWarning, match="only type embedding is compressed"):
+            dd.enable_compression(0.5)
+        assert not dd.uses_graph_lower()
         dd_excl = DescrptDPA1(
             rcut=4.0,
             rcut_smth=0.5,
@@ -278,7 +171,7 @@ class TestDpa1StripRouting:
             exclude_types=[(0, 1)],
             resnet_dt=False,
         )
-        assert dd_excl.uses_graph_lower() is True
+        assert dd_excl.uses_graph_lower()
 
     @pytest.mark.parametrize(
         "type_one_side,smooth,attn_layer",
@@ -291,33 +184,9 @@ class TestDpa1StripRouting:
         ],
     )
     def test_call_strip_graph_equals_dense(
-        self, type_one_side, smooth, attn_layer
+        self, type_one_side: bool, smooth: bool, attn_layer: int
     ) -> None:
-        """The strip graph adapter is bit-exact with ``_call_dense`` for a
-        fresh model (trivial statistics -- the adapter's bit-exact regime;
-        the public ``call`` itself is always dense).
-        """
+        """Smooth attention includes padded keys in the softmax denominator."""
         dd = self._make(type_one_side, smooth, attn_layer)
-        assert dd.uses_graph_lower() is True  # strip is graph-eligible
-        (
-            ext_coord,
-            ext_atype,
-            mapping,
-            nlist,
-        ) = extend_input_and_build_neighbor_list(
-            self.coord,
-            self.atype,
-            dd.get_rcut(),
-            dd.get_sel(),
-            mixed_types=dd.mixed_types(),
-            box=None,
-        )
-        adapter = dd._call_graph_adapter(ext_coord, ext_atype, nlist, mapping)
-        dense = dd._call_dense(ext_coord, ext_atype, nlist)
-        assert len(adapter) == len(dense)
-        for r, d in zip(adapter, dense, strict=True):
-            if r is None:
-                assert d is None
-                continue
-            assert not np.any(np.isnan(r))
-            np.testing.assert_allclose(r, d, rtol=1e-12, atol=1e-12)
+        assert dd.uses_graph_lower()
+        _assert_static_features(dd, self.coord, self.atype)

@@ -42,7 +42,8 @@ template <typename T>
 at::Tensor make_fparam_tensor(const std::vector<T>& input,
                               const std::vector<double>& defaults,
                               int width,
-                              const torch::Device& device) {
+                              const torch::Device& device,
+                              torch::ScalarType dtype = torch::kFloat64) {
   if (!width && input.empty()) {
     return {};
   }
@@ -50,18 +51,19 @@ at::Tensor make_fparam_tensor(const std::vector<T>& input,
   if (input.empty()) {
     return torch::from_blob(const_cast<double*>(defaults.data()), {1, width},
                             torch::kFloat64)
-        .to(device);
+        .to(device, dtype);
   }
   return torch::from_blob(const_cast<T*>(input.data()), {1, width},
                           c10::CppTypeToScalarType<T>::value)
-      .to(device, torch::kFloat64);
+      .to(device, dtype);
 }
 
 template <typename T>
 at::Tensor make_aparam_tensor(const std::vector<T>& values,
                               std::int64_t owned,
                               std::int64_t width,
-                              const torch::Device& device) {
+                              const torch::Device& device,
+                              torch::ScalarType dtype = torch::kFloat64) {
   if (!width && values.empty()) {
     return {};
   }
@@ -71,12 +73,11 @@ at::Tensor make_aparam_tensor(const std::vector<T>& values,
                            std::to_string(owned * width) + ".");
   }
   if (!owned) {
-    const auto options = torch::TensorOptions().dtype(torch::kFloat64);
-    return torch::empty({1, 0, width}, options.device(device));
+    return torch::empty({0, width}, torch::dtype(dtype).device(device));
   }
-  return torch::from_blob(const_cast<T*>(values.data()), {1, owned, width},
+  return torch::from_blob(const_cast<T*>(values.data()), {owned, width},
                           c10::CppTypeToScalarType<T>::value)
-      .to(device, torch::kFloat64);
+      .to(device, dtype);
 }
 
 inline void append_conditions(std::vector<at::Tensor>& inputs,
@@ -123,6 +124,10 @@ inline bool use_communication(const InputNlist& list,
         "Export the model with use_loc_mapping=False and communication "
         "enabled.");
   }
+  if (has_program && !list.world) {
+    throw deepmd_exception(
+        "Multi-rank feature exchange requires InputNlist::world.");
+  }
   return has_program;
 }
 
@@ -151,31 +156,47 @@ inline std::vector<at::Tensor> run_dense(
     const at::Tensor& condition,
     const std::vector<at::Tensor>& comm = {}) {
   const auto atype = types.unsqueeze(0);
-  std::vector<at::Tensor> inputs{coord.unsqueeze(0), atype};
+  std::vector<at::Tensor> inputs;
+  inputs.reserve(8 + comm.size());
+  inputs.push_back(coord.unsqueeze(0));
+  inputs.push_back(atype);
   if (spin.defined()) {
     inputs.push_back(spin.unsqueeze(0));
   }
   inputs.push_back(
       applyPairExclusionNlist(neighbors, atype, keep_table, ntypes));
   inputs.push_back(mapping);
-  append_conditions(inputs, fparam, aparam, condition);
+  // The dense program carries an explicit frame axis on atomic fields.
+  const auto atomic = aparam.defined() ? aparam.unsqueeze(0) : aparam;
+  append_conditions(inputs, fparam, atomic, condition);
   inputs.insert(inputs.end(), comm.begin(), comm.end());
   return program.run(inputs);
 }
 
 // The owned count used by the node mask resides on the model device. The
 // communication program also receives a host count for its MPI control flow.
-inline std::vector<at::Tensor> graph_inputs(const GraphTensorPack& graph) {
-  return {graph.atype,
-          graph.n_node,
-          graph.n_local,
-          graph.edge_index,
-          graph.edge_vec,
-          graph.edge_mask,
-          graph.destination_order,
-          graph.destination_row_ptr,
-          graph.source_order,
-          graph.source_row_ptr};
+inline std::vector<at::Tensor> graph_inputs(const GraphTensorPack& graph,
+                                            const at::Tensor& spin,
+                                            const at::Tensor& fparam,
+                                            const at::Tensor& aparam,
+                                            const at::Tensor& condition) {
+  std::vector<at::Tensor> inputs;
+  inputs.reserve(16);
+  inputs.push_back(graph.atype);
+  inputs.push_back(graph.n_node);
+  inputs.push_back(graph.n_local);
+  inputs.push_back(graph.edge_index);
+  inputs.push_back(graph.edge_vec);
+  inputs.push_back(graph.edge_mask);
+  inputs.push_back(graph.destination_order);
+  inputs.push_back(graph.destination_row_ptr);
+  inputs.push_back(graph.source_order);
+  inputs.push_back(graph.source_row_ptr);
+  if (spin.defined()) {
+    inputs.push_back(spin);
+  }
+  append_conditions(inputs, fparam, aparam, condition);
+  return inputs;
 }
 
 inline void extract_outputs(std::map<std::string, at::Tensor>& output,
@@ -239,9 +260,9 @@ class ModelPackage {
   void load(Backend& model, bool single_threaded) const {
     model.gpu_enabled = device_.is_cuda();
     model.gpu_id = device_.is_cuda() ? device_.index() : 0;
-    model.rcut = metadata.at("rcut").get<double>();
+    model.rcut = program.rcut;
     model.type_map = metadata.at("type_map").get<std::vector<std::string>>();
-    model.ntypes = read_width(metadata, "ntypes");
+    model.ntypes = program.ntypes;
     model.output_keys =
         metadata.at("output_keys").get<std::vector<std::string>>();
     model.citation_keys_ =
@@ -307,15 +328,22 @@ class ModelPackage {
                              model.chg_spin_table_ranges_);
   }
 
+  // Virtual sites occupy a second type block. Device and host assembly use
+  // the same table, with a final sentinel row and column for padding.
+  std::vector<int> load_pair_exclusions(at::Tensor& table) const {
+    const auto pairs = metadata.value("pair_exclude_types",
+                                      std::vector<std::pair<int, int>>{});
+    const int blocks = program.spin_scheme == SpinScheme::Virtual ? 2 : 1;
+    auto host = buildPairExcludeTable(blocks * program.ntypes, pairs);
+    if (!host.empty()) {
+      table = torch::tensor(host, torch::kInt32).to(device_);
+    }
+    return host;
+  }
+
   template <class Backend>
   void load_graph(Backend& model) {
-    model.pair_exclude_host_ = pair_exclusions(model.ntypes);
-    if (!model.pair_exclude_host_.empty()) {
-      model.pair_exclude_table_ =
-          torch::tensor(model.pair_exclude_host_,
-                        torch::TensorOptions().dtype(torch::kInt32))
-              .to(device_);
-    }
+    model.pair_exclude_host_ = load_pair_exclusions(model.pair_exclude_table_);
 
     const bool canonical = program.kind == kCanonicalLowerKind;
     model.graph_edge_fp32_ = program.edge_fp32;
@@ -415,12 +443,6 @@ class ModelPackage {
           "Please provide a file path instead.");
     }
     return model;
-  }
-
-  std::vector<int> pair_exclusions(int ntypes) const {
-    const auto pairs = metadata.value("pair_exclude_types",
-                                      std::vector<std::pair<int, int>>{});
-    return buildPairExcludeTable(ntypes, pairs);
   }
 
   static void configure_threads() {

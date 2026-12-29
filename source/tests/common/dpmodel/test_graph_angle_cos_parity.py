@@ -6,8 +6,10 @@ from __future__ import (
 )
 
 import numpy as np
+import pytest
 
 from deepmd.dpmodel.neighbor.graph import (
+    GraphLayout,
     attach_angles,
     build_neighbor_graph,
     graph_angle_cos,
@@ -16,6 +18,23 @@ from deepmd.dpmodel.neighbor.graph import (
 # ---------------------------------------------------------------------------
 # Step 1/4: explicit geometry sanity
 # ---------------------------------------------------------------------------
+
+
+def test_graph_angle_cos_without_edge_slots() -> None:
+    """Even masked angles need valid edge indices for the cosine gather."""
+    graph = build_neighbor_graph(
+        np.zeros((1, 1, 3)),
+        np.zeros((1, 1), dtype=np.int64),
+        None,
+        1.0,
+        layout=GraphLayout(min_edges=0),
+    )
+    result = attach_angles(graph, a_rcut=1.0)
+    assert result.angle_index.shape == (2, 0)
+    assert result.angle_mask.shape == (0,)
+    assert graph_angle_cos(result.angle_index, result.edge_vec).shape == (0,)
+    with pytest.raises(ValueError, match="requires at least one edge slot"):
+        attach_angles(graph, a_rcut=1.0, layout=GraphLayout(angle_capacity=2))
 
 
 def test_graph_angle_cos_matches_normalized_dot():
@@ -371,8 +390,6 @@ def test_graph_angle_cos_zero_edge_grad_is_finite():
     construction with plain ``vector_norm`` under jax DOES produce a NaN
     gradient -- confirming this test actually exercises the safe path.
     """
-    import pytest
-
     jax = pytest.importorskip("jax")
     # deepmd.jax.env enables float64 (x64) so this matches the fp64 value path.
     from deepmd.jax.env import (

@@ -15,6 +15,9 @@ from deepmd.dpmodel.atomic_model.pairtab_atomic_model import (
 from deepmd.dpmodel.descriptor import DescrptDPA1 as DPDescrptDPA1
 from deepmd.dpmodel.fitting import InvarFitting as DPInvarFitting
 from deepmd.dpmodel.model.dp_zbl_model import DPZBLModel as DPDPZBLModel
+from deepmd.dpmodel.neighbor.default import (
+    DefaultNeighborList,
+)
 from deepmd.dpmodel.neighbor.nlist import (
     build_neighbor_list,
     extend_coord_with_ghosts,
@@ -24,6 +27,7 @@ from deepmd.dpmodel.neighbor.region import (
 )
 from deepmd.pt_expt.model import (
     DPZBLModel,
+    EnergyModel,
 )
 from deepmd.pt_expt.runtime import (
     env,
@@ -142,6 +146,44 @@ class TestDPZBLModel(unittest.TestCase):
             torch.tensor(nlist, dtype=torch.int64, device=self.device),
             torch.tensor(mapping, dtype=torch.int64, device=self.device),
         )
+
+    def test_switch_force_with_one_neighbor(self) -> None:
+        """A single neighbor fixes the soft minimum even for a small decay scale."""
+        data = self._make_dp_model().serialize()
+        data.update(sw_rmin=0.625, sw_rmax=1.625, smin_alpha=0.001)
+        model = DPZBLModel.deserialize(data).to(self.device).eval()
+        learned, table = model.atomic_model.models
+        # At equal widths the table determines the switch. The learned term
+        # has no neighbors and the third atom is isolated in both terms.
+        learned.reinit_pair_exclude([(0, 1)])
+        coord = self.coord.new_zeros((1, 3, 3))
+        coord[0, :, 0] = coord.new_tensor([0.0, 1.125, 6.0])
+        coord.requires_grad_(True)
+        atype = self.atype.new_tensor([[0, 1, 2]])
+        dp, tab = (
+            EnergyModel(atomic_model_=child).eval()(
+                coord, atype, neighbor_list=DefaultNeighborList()
+            )
+            for child in (learned, table)
+        )
+        # At the midpoint the switch is 1/2 and its slope is -15/(8 Δr).
+        expected = dp["atom_energy"].to(tab["atom_energy"]).clone()
+        delta = tab["atom_energy"][:, :2] - expected[:, :2]
+        expected[:, :2] += 0.5 * delta
+        force = 0.5 * (dp["force"] + tab["force"])
+        correction = -15.0 / 8.0 * delta.sum()
+        force[0, 0, 0] += correction
+        force[0, 1, 0] -= correction
+        actual = model(coord, atype)
+        torch.testing.assert_close(actual["atom_energy"], expected)
+        torch.testing.assert_close(actual["force"], force)
+
+        # A narrow switch in float32 leaves no ZBL contribution above rmax.
+        model.atomic_model.sw_rmin = 1.0
+        model.atomic_model.sw_rmax = 1.000001
+        nlist = atype.new_tensor([[[1], [0], [-1]]])
+        atomic = model.atomic_model.forward_common_atomic(coord.float(), atype, nlist)
+        torch.testing.assert_close(atomic["energy"], dp["atom_energy"].to(expected))
 
     def test_frozen_with_and_without_ghosts(self) -> None:
         from deepmd.infer import (

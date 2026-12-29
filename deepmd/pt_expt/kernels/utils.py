@@ -2,10 +2,9 @@
 """
 Environment-variable gates for the SeZM/DPA4 hardware-accelerated kernels.
 
-This module centralizes the opt-in selectors that route inference and training
-through the custom Triton, CuTe, CUDA and CPU kernel packages. The gates are read
-once at model construction time so that they become compile-time constants in the
-traced (``make_fx``) graph.
+Model construction binds individual kernels. Execution selects whole-model
+engines according to the requested derivatives. Export applies the deployment
+target's kernel settings while tracing the model on CPU.
 
 A kernel package that exists for more than one device is selected by
 :func:`fused_operators_enabled` and :func:`fused_energy_force_enabled`, which
@@ -44,6 +43,9 @@ import torch
 from deepmd.dpmodel.train.inference import (
     infer_amp_enabled,
 )
+from deepmd.pt_expt.runtime.cxx_op import (
+    has_op,
+)
 from deepmd.pt_expt.runtime.precision import (
     hvp_method,
 )
@@ -70,18 +72,21 @@ _target: ContextVar[_Target | None] = ContextVar("kernel_target", default=None)
 
 def backend_device(device: torch.device | str | None = None) -> torch.device:
     """Resolve the execution device independently of CPU tracing tensors."""
-    from deepmd.pt_expt.runtime import (
-        env,
-    )
-
-    active = _target.get()
     if device is None:
-        target = active.device if active else env.DEVICE
-    else:
-        target = torch.device(device)
-    if target.type == "cuda" and target.index is None and torch.cuda.is_available():
+        active = _target.get()
+        if active is None:
+            from deepmd.pt_expt.runtime import (
+                env,
+            )
+
+            device = env.DEVICE
+        else:
+            device = active.device
+    elif isinstance(device, str):
+        device = torch.device(device)
+    if device.type == "cuda" and device.index is None and torch.cuda.is_available():
         return torch.device("cuda", torch.cuda.current_device())
-    return target
+    return device
 
 
 def parameter_device() -> torch.device:
@@ -370,16 +375,19 @@ def backend_device_type() -> str:
     return backend_device().type
 
 
+def _fused_inference_enabled(cuda_level: int) -> bool:
+    if hvp_method() is not None:
+        return False
+    device = backend_device_type()
+    return device == "cpu" or (device == "cuda" and cuda_infer_level() >= cuda_level)
+
+
 def fused_operators_enabled() -> bool:
     """Return whether the fused graph operators may serve an inference call.
 
-    The CUDA operators trade throughput against arithmetic in ways that
-    depend on the part and the checkpoint, so they are opt-in through
-    :func:`cuda_infer_level`. The CPU operators carry no such trade: they
-    replace an Inductor lowering of the same arithmetic and are strictly
-    faster wherever they apply, so they need no gate. Whether they apply at
-    all is decided by :func:`operator_available` and by each operator's own
-    eligibility predicate.
+    CPU kernels are enabled by default. CUDA kernels require level one or
+    higher. Each operator also checks its target registration and the
+    supported model configuration.
 
     Returns
     -------
@@ -387,9 +395,7 @@ def fused_operators_enabled() -> bool:
         Whether the descriptor, fitting and force-assembly operators of the
         backend device are selectable.
     """
-    if hvp_method() is not None:
-        return False
-    return cuda_infer_level() >= 1 if backend_device_type() == "cuda" else True
+    return _fused_inference_enabled(1)
 
 
 def fused_energy_force_enabled() -> bool:
@@ -404,53 +410,43 @@ def fused_energy_force_enabled() -> bool:
     bool
         Whether the composition is selectable on the backend device.
     """
-    if hvp_method() is not None:
-        return False
-    return cuda_infer_level() >= 2 if backend_device_type() == "cuda" else True
+    return _fused_inference_enabled(2)
 
 
-def operator_available(name: str) -> bool:
-    """Return whether an operator carries a kernel for the backend device.
+def operator_available(
+    name: str,
+    *,
+    device: torch.device | str | None = None,
+    namespace: str = "deepmd",
+) -> bool:
+    """Check for a dedicated kernel on the explicit or active execution target.
 
-    The operator library is one shared object whose CUDA half is compiled
-    only against a CUDA-enabled PyTorch, and whose CPU half is always
-    present. Asking the dispatcher for the backend device's key therefore
-    answers both "is the library loaded" and "was this half built", which a
-    plain attribute lookup on ``torch.ops.deepmd`` cannot distinguish.
-
-    Parameters
-    ----------
-    name
-        Unqualified operator name inside the ``deepmd`` library.
-
-    Returns
-    -------
-    bool
-        Whether the operator is registered for the backend device.
+    Deployment traces may use CPU examples for a CUDA target. Training
+    engines can query their own operator namespace independently of tracing.
     """
-    if not isinstance(
-        getattr(torch.ops.deepmd, name, None),
-        torch._ops.OpOverloadPacket,
-    ):
-        return False
-    key = "CUDA" if backend_device_type() == "cuda" else "CPU"
-    return torch._C._dispatch_has_kernel_for_dispatch_key(f"deepmd::{name}", key)
+    return has_op(
+        name,
+        backend_device_type() if device is None else device,
+        namespace=namespace,
+        allow_composite=False,
+    )
 
 
 def ensure_exported_kernels() -> None:
     """Register the custom operators a frozen archive may record.
 
-    ``torch.library.triton_op`` registers the ``sezm_triton::*`` schemas when
-    the kernel package is imported. An archive frozen with the Triton
-    inference path records those targets in its exported program, so
-    deserialization fails until the schemas exist in the loading process.
-    Importing the package is inert where the kernels are unavailable.
+    Deserialization resolves operator schemas before executing the program.
+    Importing ``cxx_op`` loads the native library when present, and the Triton
+    package registers the ``sezm_triton::*`` schemas for its inference kernels.
     """
     from deepmd.pt_expt.kernels.triton import (
         sezm,
     )
+    from deepmd.pt_expt.runtime import (
+        cxx_op,
+    )
 
-    del sezm
+    del cxx_op, sezm
 
 
 def use_cute_infer() -> bool:

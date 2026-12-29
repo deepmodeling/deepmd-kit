@@ -46,8 +46,8 @@ from deepmd.pt_expt.execution.graph import (
 from deepmd.pt_expt.execution.samples import (
     build_graph_sample,
 )
-from deepmd.pt_expt.runtime.env import (
-    GLOBAL_PT_FLOAT_PRECISION,
+from deepmd.pt_expt.model.graph_lower import (
+    model_uses_bounded_neighbors,
 )
 
 
@@ -128,6 +128,7 @@ def model_structure_key(model: torch.nn.Module) -> tuple[Any, ...]:
     )
     return (
         model.has_spin(),
+        model_uses_bounded_neighbors(model),
         tuple(getattr(desc, "use_spin", None) or ()),
         type(desc),
         neighborhoods,
@@ -211,6 +212,7 @@ def _trace_task_buffers(
             buf.owner._buffers[buf.name] = value
 
 
+@torch.inference_mode(False)
 def compile_nlist(
     model: torch.nn.Module,
     ext_coord: torch.Tensor,
@@ -328,109 +330,125 @@ def compile_nlist(
     return compile_lower(traced_lower, compile_opts)
 
 
+@torch.inference_mode(False)
 def compile_graph(
     model: torch.nn.Module,
-    fparam: torch.Tensor | None,
-    aparam: torch.Tensor | None,
-    charge_spin: torch.Tensor | None,
-    spin: torch.Tensor | None,
+    inputs: GraphInputs,
+    *,
     compile_opts: dict[str, Any] | None = None,
     task_buffers: tuple[TaskBuffer, ...] = (),
-    num_probes: int = 0,
+    probes: torch.Tensor | None = None,
+    n_global: torch.Tensor | None = None,
+    destination_sorted: bool = False,
     compute_hessian: bool = False,
     do_atomic_virial: bool = False,
     topology_names: tuple[str, ...] | None = None,
     mesh_regime: str | None = None,
     request: frozenset[str] | None = None,
-    dtype: torch.dtype = GLOBAL_PT_FLOAT_PRECISION,
+    input_precision: torch.dtype | None = None,
 ) -> torch.nn.Module:
-    """Trace and compile a graph lower with dynamic frame, node and edge axes.
+    """Trace a live model with independent frame, node and edge axes.
 
-    The traced function receives the flat graph fields in GraphInputs order,
-    then the topology fields, optional derivative directions and task buffers.
-    The displacements and any native-spin moments are autograd leaves. The
-    model translates the resulting derivatives to the same public outputs as
-    eager execution, retaining the flat node axis.
+    The batch determines device, precision, optional fields and the derivative
+    contract. A representative geometry keeps dynamic dimensions independent
+    of model widths and of accidental equalities in the current batch.
 
     Parameters
     ----------
     model
-        The (uncompiled) graph-eligible energy model.
-    fparam, aparam, charge_spin, spin
-        Representative optional inputs (or ``None``) so the traced branch
-        matches the inputs supplied at run time.
-        ``spin`` is the flat ``(N, 3)`` per-node moment.
+        The task model in the mode to trace.
+    inputs
+        Graph fields bound to the current physical batch.
     compile_opts
-        User-supplied inductor options (merged over the built-in defaults).
+        Inductor options overriding the defaults.
     task_buffers
         Per-task buffers promoted to FX placeholders.
-    num_probes
-        Number of projected second derivatives to trace.
+    probes
+        Coordinate directions with shape (N, 3, K) for projected derivatives.
+    n_global
+        Global counts with shape (nf,) when the readout uses them.
+    destination_sorted
+        Whether the graph edges are grouped by destination.
     compute_hessian
         Whether to vectorize the traced pullback over the Cartesian basis.
+    do_atomic_virial
+        Whether to return the per-atom virial.
+    topology_names
+        Topologies in positional order. Defaults to the model declaration.
+    mesh_regime
+        PME regime determining the shape of the synthetic mesh.
     request
         Public fields selected before tracing the requested derivatives.
-    do_atomic_virial
-        Whether the lower also returns the per-atom virial.
-    dtype
-        Geometry precision of the batch used for this trace.
-    topology_names
-        Topologies in the order supplied by the batch. Defaults to the model declaration.
-    mesh_regime
-        PME mesh regime (``"contact"``, ``"full_fft"``, ``"spectral"``, or
-        ``None``) selecting the synthetic mesh sample.
+    input_precision
+        Original coordinate precision for models that restore output dtypes.
     """
     from torch.fx.experimental.proxy_tensor import (
         make_fx,
     )
 
-    trace_device = next(model.parameters()).device
+    trace_device = inputs.edge_vec.device
     check_graph_trace_torch_version(model)
     check_mesh_compile_torch_version(model, trace_device)
     task_buf_vals_trace = task_buffer_values(task_buffers)
     if topology_names is None:
         topology_names = tuple(model.atomic_model.required_topologies())
-    probe_count = 1 if compute_hessian else num_probes
+    probe_count = 0 if probes is None else probes.shape[-1]
+    if compute_hessian:
+        probe_count = 1
+    coord = inputs.selection.centers if inputs.selection is not None else inputs.coord
     sample = build_graph_sample(
         model,
-        dtype=dtype,
+        dtype=inputs.edge_vec.dtype if coord is None else coord.dtype,
+        edge_dtype=inputs.edge_vec.dtype,
         device=trace_device,
-        canonicalize=False,
-        want_fparam=fparam is not None,
-        want_aparam=aparam is not None,
-        want_charge_spin=charge_spin is not None,
-        want_spin=spin is not None,
+        canonicalize=(
+            inputs.n_local is not None
+            if inputs.selection is not None or inputs.coord is not None
+            else inputs.destination_row_ptr is not None
+        ),
+        want_fparam=inputs.fparam is not None,
+        want_aparam=inputs.aparam is not None,
+        want_charge_spin=inputs.charge_spin is not None,
+        want_spin=inputs.spin is not None,
         topology_names=topology_names,
         task_buffers=task_buf_vals_trace,
         num_probes=probe_count,
         mesh_regime=mesh_regime,
     )
-    # Casting decisions in the model are part of the FX program. Optional
-    # fields can have a different precision from the edge displacements.
-    inputs = sample.inputs
-    for name, source in (
-        ("fparam", fparam),
-        ("aparam", aparam),
-        ("charge_spin", charge_spin),
-        ("spin", spin),
-    ):
-        value = getattr(inputs, name)
-        if value is not None and source is not None and value.dtype != source.dtype:
-            inputs = inputs._replace(**{name: value.to(dtype=source.dtype)})
-    topology_values = flatten_topologies(sample.topologies)
-    direction_arg = len(inputs) + len(topology_values)
-    sample_directions = (
-        (inputs.edge_vec.new_ones((inputs.atype.shape[0], 3, probe_count)),)
-        if probe_count
-        else ()
+    # FX records casts, including those between position and edge precision.
+    arguments = tuple(
+        value.to(source.dtype) if value is not None and source is not None else None
+        for value, source in zip(
+            sample.inputs.tensor_args(), inputs.tensor_args(), strict=True
+        )
     )
+    selection = inputs.selection
+    limit = selection.limit if selection is not None else None
+    topology_values = flatten_topologies(sample.topologies)
+    counts = (
+        () if n_global is None else (sample.inputs.n_node.to(n_global.dtype).clone(),)
+    )
+    topology_end = len(arguments) + len(topology_values)
+    direction_arg = topology_end + len(counts)
+    sample_directions = ()
+    if probe_count:
+        # Virtual sites share a Cartesian direction with their physical owner.
+        directions = inputs.edge_vec if probes is None else probes
+        sample_directions = (
+            directions.new_ones((sample.coord.shape[0], 3, probe_count)),
+        )
 
     def fn(
         *values: torch.Tensor | None,
     ) -> dict[str, torch.Tensor] | tuple[dict[str, torch.Tensor], torch.Tensor]:
-        graph = GraphInputs(*values[: len(inputs)])
+        graph = GraphInputs.from_tensor_args(
+            values[: len(arguments)],
+            limit=limit,
+            preserve_holes=selection is not None and selection.preserve_holes,
+            molecular=inputs.coord is not None,
+        )
         topologies = unflatten_topologies(
-            topology_names, values[len(inputs) : direction_arg]
+            topology_names, values[len(arguments) : topology_end]
         )
         probes = values[direction_arg] if probe_count else None
         task_buf_vals = values[direction_arg + len(sample_directions) :]
@@ -441,6 +459,9 @@ def compile_graph(
                 probes,
                 request=request,
                 do_atomic_virial=do_atomic_virial,
+                destination_sorted=destination_sorted,
+                n_global=values[topology_end] if counts else None,
+                input_precision=input_precision,
             )
             if compute_hessian:
                 product = result.pop("hvp").squeeze(-1)
@@ -452,7 +473,7 @@ def compile_graph(
         tracing_mode="symbolic",
         _allow_non_fake_inputs=True,
         decomposition_table=graph_decompositions(compute_hessian=compute_hessian),
-    )(*inputs, *topology_values, *sample_directions, *task_buf_vals_trace)
+    )(*arguments, *topology_values, *counts, *sample_directions, *task_buf_vals_trace)
 
     # Dynamic edge-to-frame reductions use scalar indices that Inductor's
     # CPU vectorizer cannot lower as a vector scatter.

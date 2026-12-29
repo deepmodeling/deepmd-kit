@@ -50,7 +50,7 @@ void DeepPotPTExpt::init(const std::string& model,
 
   ptexpt::ModelPackage package(model, gpu_rank, file_content);
   const auto& metadata = package.metadata;
-  if (metadata.value("is_spin", false)) {
+  if (package.program.spin_scheme != ptexpt::SpinScheme::None) {
     throw deepmd::deepmd_exception("Spin models require DeepSpin.");
   }
   lower_input_is_graph_ = package.program.kind == "graph";
@@ -122,9 +122,7 @@ std::vector<torch::Tensor> DeepPotPTExpt::run_model_graph(
     const std::vector<double>& box,
     const std::vector<at::Tensor>& comm) {
   check_graph_aparam_flat(aparam, daparam, "run_model_graph");
-  auto inputs = ptexpt::graph_inputs(graph);
-  ptexpt::append_conditions(inputs, fparam, aparam, charge_spin);
-  inputs.insert(inputs.end(), comm.begin(), comm.end());
+  auto inputs = ptexpt::graph_inputs(graph, {}, fparam, aparam, charge_spin);
   if (long_range_) {
     // A periodic frame holds no pair; the mesh describes its interactions.
     const auto vec_dtype = graph_edge_fp32_ ? torch::kFloat32 : torch::kFloat64;
@@ -140,11 +138,38 @@ std::vector<torch::Tensor> DeepPotPTExpt::run_model_graph(
       inputs.insert(inputs.end(), mesh.begin(), mesh.end());
     }
   }
+  inputs.insert(inputs.end(), comm.begin(), comm.end());
   if (global_count_) {
     global_count_->append(inputs, graph.n_local);
   }
   const std::lock_guard<std::recursive_mutex> evaluation(evaluation_mutex_);
   return (comm.empty() ? loader : with_comm_loader)->run(inputs);
+}
+
+void DeepPotPTExpt::check_frame_domain(const std::vector<double>& box,
+                                       int ghosts,
+                                       int ranks) const {
+  if (!long_range_) {
+    return;
+  }
+  check_long_range_box(box);
+  // On a single rank, ghosts are periodic images. Across domains only
+  // the compact program gathers the owned atoms of the complete frame.
+  if (box.empty() && ranks <= 1 && ghosts > 0) {
+    throw deepmd_exception(
+        "a model with a long-range module evaluates a complete non-periodic "
+        "system without a box, but this single-rank call carries " +
+        std::to_string(ghosts) +
+        " ghost atoms, the periodic images of a periodic cell; pass the cell "
+        "of a periodic system to a model whose module serves one.");
+  }
+  if (ranks > 1 && !lower_input_is_canonical_) {
+    throw deepmd_exception(
+        "a model with a long-range module evaluates a system decomposed over " +
+        std::to_string(ranks) +
+        " MPI ranks only through the compact canonical lower. Run this "
+        "archive on a single rank.");
+  }
 }
 
 void DeepPotPTExpt::check_long_range_box(const std::vector<double>& box) const {
@@ -206,7 +231,6 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
   ptexpt::check_frame_box(box.size());
   ptexpt::ExternalFrame<VALUETYPE> frame(coord, atype, aparam, nghost, ntypes,
                                          daparam);
-  const int nloc = frame.owned;
   const bool multi_rank = lmp_list.nprocs > 1;
   const bool graph = lower_input_is_graph_ || lower_input_is_canonical_;
   const bool exchange = ptexpt::use_communication(
@@ -214,32 +238,8 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
       !lower_input_is_canonical_ && has_message_passing_, graph,
       has_comm_artifact_, with_comm_loader != nullptr);
 
-  // A long-range module sums over every pair of atoms of a non-periodic
-  // system, which the caller marks with an empty box, and over the images of
-  // the cell of a periodic one. A single rank holds every atom, so a ghost
-  // atom there is a periodic image. Across ranks, the compact lower gathers
-  // the owned atoms of every rank through the communicator; the pairs that
-  // the graph lower lists stay within one.
   const std::vector<double> long_range_box(box.begin(), box.end());
-  if (long_range_) {
-    check_long_range_box(long_range_box);
-  }
-  if (long_range_ && long_range_box.empty() && !multi_rank &&
-      frame.ghosts > 0) {
-    throw deepmd::deepmd_exception(
-        "a model with a long-range module evaluates a complete non-periodic "
-        "system without a box, but this single-rank call carries " +
-        std::to_string(frame.ghosts) +
-        " ghost atoms, the periodic images of a periodic cell; pass the cell "
-        "of a periodic system to a model whose module serves one.");
-  }
-  if (long_range_ && multi_rank && !lower_input_is_canonical_) {
-    throw deepmd::deepmd_exception(
-        "a model with a long-range module evaluates a system decomposed over " +
-        std::to_string(lmp_list.nprocs) +
-        " MPI ranks only through the compact canonical lower. Run this "
-        "archive on a single rank.");
-  }
+  check_frame_domain(long_range_box, frame.ghosts, lmp_list.nprocs);
   if (canonical_graph_requires_halo() && multi_rank &&
       lmp_list.world == nullptr) {
     throw deepmd::deepmd_exception(
@@ -255,17 +255,8 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
         "carries none (InputNlist::world).");
   }
   const void* const world = multi_rank ? lmp_list.world : nullptr;
-  ptexpt::Communication comm;
-  if (exchange) {
-    comm.prepare(lmp_list, nloc, frame.ghosts, &frame.selected);
-    // The node count is invariant until the next synchronized rebuild.
-    if (graph && (ago == 0 || !graph_comm_preflight_done_)) {
-      graph_comm_preflight_done_ = false;
-      comm.check_graph_size(frame.total);
-      graph_comm_preflight_done_ = true;
-    }
-  }
-  if (graph && frame.total == 0) {
+  if (!frame.total && !exchange) {
+    ptexpt::check_fparam_size(fparam, default_fparam_, dfparam);
     // Long-range collectives include empty domains.
     if (long_range_ && multi_rank) {
       ptexpt::CanonicalInputs::join(*this, world, long_range_box,
@@ -273,6 +264,21 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
     }
     return ptexpt::FrameOutputs::zero(atype.size(), ener, force, virial,
                                       atom_energy, atom_virial, atomic);
+  }
+
+  if (!graph) {
+    frame.pad_empty_partition(daparam);
+  }
+  const int nloc = frame.owned;
+  ptexpt::Communication comm;
+  if (exchange) {
+    comm.prepare(lmp_list, nloc, frame.ghosts, &frame.selected, frame.phantoms);
+    // The node count is invariant until the next synchronized rebuild.
+    if (graph && (ago == 0 || !graph_comm_preflight_done_)) {
+      graph_comm_preflight_done_ = false;
+      comm.check_graph_size(frame.total);
+      graph_comm_preflight_done_ = true;
+    }
   }
 
   // A dense program consumes the owner table. Graph builders use it only
@@ -289,9 +295,10 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
         skin_topology_ = std::move(topology);
       }
     } else {
-      frame.rebuild(nlist_data, lmp_list, nghost, mapping_, true);
-      std::tie(mapping_tensor, firstneigh_tensor) =
-          ptexpt::dense_topology(nlist_data.jlist, mapping_, nnei, device);
+      frame.rebuild(nlist_data, lmp_list, nghost, mapping_,
+                    has_message_passing_ && !exchange);
+      std::tie(mapping_tensor, firstneigh_tensor) = ptexpt::dense_topology(
+          nlist_data.jlist, mapping_, nnei, device, frame.phantoms);
     }
   }
 
@@ -362,8 +369,8 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
   std::map<std::string, torch::Tensor> output_map;
   extract_outputs(output_map, output_keys, values);
   const ptexpt::FrameOutputs outputs{output_map, nloc, graph, multi_rank};
-  outputs.copy({frame.original, atype.size(), 0, false}, ener, force, virial,
-               atom_energy, atom_virial, atomic);
+  outputs.copy({frame.original, atype.size(), frame.phantoms, false}, ener,
+               force, virial, atom_energy, atom_virial, atomic);
 }
 
 template void DeepPotPTExpt::compute<double, std::vector<ENERGYTYPE>>(
@@ -425,12 +432,8 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
   check_call_charge_spin(charge_spin, /*nframes=*/1, settable_chgspin,
                          dchgspin > 0, default_chg_spin_,
                          chg_spin_table_ranges_);
-  // A long-range module sums over the atoms of a non-periodic system, which
-  // the empty box marks, and over the images of the cell of a periodic one.
   const std::vector<double> long_range_box(box.begin(), box.end());
-  if (long_range_) {
-    check_long_range_box(long_range_box);
-  }
+  check_frame_domain(long_range_box);
   const auto device = gpu_enabled ? torch::Device(torch::kCUDA, gpu_id)
                                   : torch::Device(torch::kCPU);
   ptexpt::StandaloneFrame frame(coord, atype, box, ntypes, rcut);
@@ -933,7 +936,7 @@ void DeepPotPTExpt::compute_edges_gpu_impl(double* d_atom_energy,
     // falls back to the ``.pt2`` metadata default. ``aparam`` is per-atom and
     // has no metadata default, so it must contain exactly ``nloc * daparam``
     // values. An empty owned partition therefore carries a valid empty tensor
-    // with shape ``(1, 0, daparam)``.
+    // with shape ``(0, daparam)``.
     const auto fparam_tensor =
         ptexpt::make_fparam_tensor(fparam, default_fparam_, dfparam, device);
     const auto aparam_tensor =

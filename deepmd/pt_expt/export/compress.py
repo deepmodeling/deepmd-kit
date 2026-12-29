@@ -8,18 +8,29 @@ from typing import (
 
 import torch
 
+from deepmd.dpmodel.common import (
+    to_numpy_array,
+)
+from deepmd.dpmodel.model.expert_merge import (
+    learned_atomic_models,
+)
+from deepmd.dpmodel.serialization import (
+    read_saved_min_nbor_dist,
+)
 from deepmd.pt_expt.export.archive import (
     deserialize_export_model,
 )
 from deepmd.pt_expt.export.serialization import (
     deserialize_to_file,
-    read_saved_min_nbor_dist,
     serialize_from_file,
     serialize_model,
 )
 from deepmd.pt_expt.export.snapshot import (
     compressed_export_unsupported_reason,
     deployment_lower,
+)
+from deepmd.pt_expt.model.graph_lower import (
+    model_supports_embedding,
 )
 from deepmd.pt_expt.neighbor.canonical_graph import (
     CANONICAL_LOWER_KIND,
@@ -98,7 +109,9 @@ def compress_file(
 ) -> list[str]:
     """Compress a frozen model while preserving the source neighborhood."""
     model_dict = serialize_from_file(input_file)
-    model = deserialize_export_model(model_dict["model"])
+    model = deserialize_export_model(
+        model_dict, restore_network=bool(model_dict.get("auxiliary_tables"))
+    )
     saved_min_nbor_dist, source = read_saved_min_nbor_dist(model, model_dict)
     if saved_min_nbor_dist is not None and not recompute_min_nbor_dist:
         log.info(
@@ -175,7 +188,7 @@ def compress_model(
         Method citation keys of the compressed model.
     """
     # === Step 1. Resolve the domain required by the compression tables. ===
-    form = deployment_lower(model, lower_kind, prefer_graph=output.endswith(".pt2"))
+    form = deployment_lower(model, lower_kind, prefer_graph=True)
     model.atomic_model.check_compression_features()
     # Branch on whether compression consumes the statistic: measuring it is a
     # dense all-pairs pass over the training data, so a model whose tabulation
@@ -238,6 +251,14 @@ def compress_model(
     # The vacuum reference must be resolved before a charge-conditioned
     # descriptor specializes its tables to the deployment charge state.
     model.eval()
+    # A constant reference is absorbed into the fitting bias. Only these
+    # per-type offsets are irreversibly rounded by the deployment fold.
+    biases = {
+        str(index): to_numpy_array(part.fitting_net.bias_atom_e).copy()
+        for index, part in enumerate(learned_atomic_models(model.atomic_model))
+        if part.fitting_net.needs_vacuum_descriptor()
+        and part.fitting_net.uniform_conditioning()
+    }
     with torch.no_grad():
         model.fold_vacuum_reference()
     # Full-neighborhood models export their tables directly. Other models
@@ -261,6 +282,8 @@ def compress_model(
     model.min_nbor_dist = min_nbor_dist
 
     compressed = serialize_model(model, model_def_script)
+    if biases:
+        compressed["@variables"] = {"unfolded_bias": biases}
 
     # A table without an exportable operator belongs only in model.json.
     # Keep the original equations on the chosen input layout. Replacing a
@@ -269,10 +292,18 @@ def compress_model(
         original is not None
         and deployment_lower(model, "auto", prefer_graph=True) == "nlist"
     )
+    if trace_original:
+        # Feature availability follows the stored descriptor. Its lookup
+        # tables can be absent from the program that evaluates the energy.
+        compressed["supports_embedding"] = model_supports_embedding(model)
     log.info("Exporting compressed model...")
     keys = deserialize_to_file(
         output,
-        {"model": original, "model_def_script": model_def_script}
+        {
+            "model": original,
+            "model_def_script": model_def_script,
+            "lower_input_kind": form,
+        }
         if trace_original
         else compressed,
         model_json_override=compressed if trace_original else None,

@@ -20,6 +20,9 @@ from deepmd.dpmodel.batch import (
     normalize_batch,
     split_batch,
 )
+from deepmd.dpmodel.model.base_model import (
+    graph_model,
+)
 from deepmd.pt_expt.model.batch_graph import (
     BatchGraph,
     build_batch_graph,
@@ -45,6 +48,7 @@ class Batch(NamedTuple):
 
     def geometry(self, model: torch.nn.Module) -> BatchGraph:
         """Build a detached graph on the model's training layout."""
+        model = graph_model(model)
         data = self.inputs
         atype = data["atype"]
         box = data.get("box")
@@ -55,6 +59,7 @@ class Batch(NamedTuple):
             atype,
             box.reshape(self.frames, 9) if box is not None else None,
             data.get("n_node"),
+            spin=data.get("spin") if model.has_spin() else None,
         )
 
 
@@ -164,6 +169,8 @@ class BatchPrefetch:
         if graph is not None:
             tensors.extend(vars(graph.graph).values())
             tensors.extend((graph.atype, graph.node_index))
+            if graph.graph.selection is not None:
+                tensors.extend(vars(graph.graph.selection).values())
         for tensor in tensors:
             if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
                 tensor.record_stream(stream)
@@ -211,7 +218,11 @@ class BatchPlanner:
         if env.DEVICE.type != "cuda":
             return
         nodes = batch.inputs["atype"].numel()
-        edges = geometry.graph.edge_vec.shape[0] if geometry is not None else 0
+        edges = 0
+        if geometry is not None:
+            # Account for both padded outputs and any additional interaction sites.
+            nodes = max(nodes, geometry.atype.numel())
+            edges = geometry.graph.edge_vec.shape[0]
         self._work = max(1, self._node_bytes * nodes + self._edge_bytes * edges)
         # Sample both sides of optimizer state initialization, then only on
         # significant growth or periodic refresh. Driver queries and allocator

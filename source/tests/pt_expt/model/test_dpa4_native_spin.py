@@ -1142,7 +1142,9 @@ class TestNativeSpinModelPairExcludeContract:
         baseline = self._generic_model(None)
         for model, pairs in ((excluded, [[0, 1]]), (baseline, [])):
             assert not model.atomic_model.descriptor.exclude_types
-            meta = archive_metadata(model, spin_scheme="native", lower_kind="graph")
+            meta = archive_metadata(model, lower_kind="graph")
+            assert meta["spin_scheme"] == "native"
+            assert "virtual_scale" not in meta
             assert meta["pair_exclude_types"] == pairs
 
         generator = torch.Generator(device=_env.DEVICE).manual_seed(GLOBAL_SEED)

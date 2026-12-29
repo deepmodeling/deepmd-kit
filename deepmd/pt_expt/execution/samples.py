@@ -16,6 +16,9 @@ from typing import (
 import numpy as np
 import torch
 
+from deepmd.dpmodel.model.base_model import (
+    graph_model,
+)
 from deepmd.dpmodel.neighbor.graph import (
     ALL_PAIRS,
     K_GRID,
@@ -30,6 +33,10 @@ from deepmd.dpmodel.neighbor.graph import (
 from deepmd.dpmodel.neighbor.graph.reciprocal_graph import (
     mesh_grid_of_dims,
 )
+from deepmd.dpmodel.neighbor.graph.selection import (
+    needs_ranked_view,
+    ordered_edge_view,
+)
 from deepmd.pt_expt.execution.compat import (
     forbidden_dims_from_model,
     next_safe_prime,
@@ -37,8 +44,19 @@ from deepmd.pt_expt.execution.compat import (
 from deepmd.pt_expt.execution.graph import (
     GraphInputs,
 )
+from deepmd.pt_expt.model.batch_graph import (
+    BatchGraph,
+    build_batch_graph,
+)
+from deepmd.pt_expt.model.graph_lower import (
+    model_uses_ranked_graph,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import (
+        Iterator,
+    )
+
     from deepmd.dpmodel.neighbor.graph.topology import (
         Topology,
     )
@@ -51,7 +69,7 @@ class GraphSample:
     inputs: GraphInputs
     topologies: dict[str, Topology]
     coord: torch.Tensor
-    box: torch.Tensor
+    box: torch.Tensor | None
     nloc: int
     border_sizes: tuple[int, int]
 
@@ -96,6 +114,60 @@ def sample_geometry(
     )
 
 
+def _ranked_batch(
+    model: torch.nn.Module,
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    box: torch.Tensor | None,
+    spin: torch.Tensor | None,
+    *,
+    single_frame: bool,
+) -> BatchGraph:
+    """Construct ranked rows for complete frames or one partition with a halo."""
+    moments = None if spin is None else spin.reshape_as(coord)
+    batch = build_batch_graph(model, "dense", coord, atype, box, None, spin=moments)
+    if not single_frame:
+        return batch
+    graph = batch.graph
+    owned = atype.numel() - 2
+    (rows,) = torch.where(graph.edge_index[1] < owned)
+    graph = ordered_edge_view(graph, rows)
+    graph.n_local = graph.n_node.new_tensor([owned])
+    return batch._replace(graph=graph)
+
+
+def _sample_sizes(
+    width: int,
+    taken: set[int],
+    *,
+    single_frame: bool,
+    molecule: torch.nn.Module | None,
+) -> Iterator[tuple[int, int]]:
+    """Vary atom count, or frame count when token heads constrain the width."""
+    if molecule is not None:
+        if single_frame:
+            raise ValueError("A molecular frame cannot be partitioned.")
+        minimum = molecule.min_frame_size()
+        maximum = molecule.max_frame_size()
+        # Two special tokens extend the atom axis. A fixed-width distance
+        # head can also require padding after the last token.
+        width = next_safe_prime(max(width, minimum + 1) + 2, taken) - 2
+        if maximum is not None:
+            taken.add(maximum + 2)
+            width = min(width, maximum)
+            while width > minimum + 1 and width + 2 in taken:
+                width -= 1
+        taken.add(width + 2)
+    frames = 1 if single_frame else next_safe_prime(5, taken)
+    while True:
+        taken.add(frames)
+        yield frames, width
+        if molecule is not None:
+            frames = next_safe_prime(frames + 1, taken)
+        else:
+            width += 1
+
+
 def build_graph_sample(
     model: torch.nn.Module,
     *,
@@ -123,18 +195,20 @@ def build_graph_sample(
     dtype, device
         Precision and device of the geometry search and conditioning inputs.
     edge_dtype
-        Precision of displacements and topology geometry. Defaults to dtype.
+        Precision of full-neighborhood displacements and topology geometry.
+        Bounded neighborhoods use the model's endpoint precision.
     nloc
-        Minimum number of nodes per frame, including the halo.
+        Minimum physical rows per frame, including the halo, subject to
+        the maximum sequence length of a molecular head.
     single_frame
         Use the fixed single-frame layout with two halo nodes for exchange.
     canonicalize
-        Supply destination-major edges and both CSR views for deployment.
-        Training consumes the builder's edge order without CSR.
+        Supply deployment ownership counts and both CSR views for full
+        neighborhoods. Ranked graphs retain center order, including exclusions.
     want_fparam, want_aparam, want_charge_spin
         Include each conditioning input if the model has the corresponding width.
     want_spin
-        Include nonzero node moments for a native-spin model.
+        Include nonzero physical moments.
     topology_names
         Ordered topologies read directly by the lower.
     task_buffers, num_probes
@@ -150,78 +224,118 @@ def build_graph_sample(
     """
     # FX assigns equal sample dimensions the same symbol. The CSR offsets
     # depend on the node count and need a free length of their own.
+    model = graph_model(model)
     taken = forbidden_dims_from_model(model, task_buffers)
     charge_width = model.get_dim_chg_spin()
-    taken.update((2, 3, 9, charge_width, num_probes))
-    if canonicalize:
+    taken.update((1, 2, 3, 9, charge_width, num_probes))
+    ranked = model_uses_ranked_graph(model)
+    if canonicalize and not ranked:
         taken.add(5)  # Static width of the border-swap table.
-    nframes = 1 if single_frame else next_safe_prime(5, taken)
-    taken.add(nframes)
-    while nframes * nloc in taken or (canonicalize and nframes * nloc + 1 in taken):
-        nloc += 1
-    nodes = nframes * nloc
-    taken.update((nodes, nodes + 1))
+    molecule = None
+    if ranked and model.atomic_model.requires_complete_frames():
+        molecule = model.atomic_model
+    if ranked and needs_ranked_view(model.atomic_model):
+        limit = model.atomic_model.get_nsel()
+        taken.update((*model.atomic_model.get_sel(), limit))
+        # Four owned rows include a connected triplet and an isolated atom.
+        nloc = max(nloc, 6 if single_frame else 4)
+    for nframes, width in _sample_sizes(
+        nloc, taken, single_frame=single_frame, molecule=molecule
+    ):
+        nodes = nframes * width
+        if molecule is None and (
+            nodes in taken or (not ranked and canonicalize and nodes + 1 in taken)
+        ):
+            continue
+        coord, atype, box = sample_geometry(
+            model, nframes=nframes, nloc=width, dtype=dtype, device=device
+        )
+        spin = None
+        if want_spin:
+            components = torch.arange(nodes * 3, dtype=dtype, device=device)
+            spin = (0.1 + 0.05 * components).reshape(nodes, 3)
+        if not ranked:
+            break
+        if molecule is not None:
+            box = None
+            if width > molecule.min_frame_size():
+                atype[-1, -1] = -1
+            # A molecule's nominal cutoff represents an unbounded radius.
+            # Use molecular distances while retaining one sparse frame for
+            # any local descriptor that shares the parent selection.
+            first = 1 if molecule.uses_neighbor_slots else 0
+            coord[first:] /= model.get_rcut()
+        batch = _ranked_batch(model, coord, atype, box, spin, single_frame=single_frame)
+        graph, atype = batch.graph, batch.atype
+        if graph.coord is not None:
+            coord = graph.coord
+            nodes = coord.shape[0]
+        edges = graph.edge_vec.shape[0]
+        # A ranked graph has no guard edges. Choose the geometry from its
+        # actual edge count, including the slots masked by exclusions.
+        sites = atype.numel()
+        if sites in taken or (edges and edges in taken | {nodes, sites}):
+            continue
+        taken.add(sites)
+        break
 
-    coord, atype, box = sample_geometry(
-        model, nframes=nframes, nloc=nloc, dtype=dtype, device=device
-    )
-    # With zero guard rows the edge extent is the true cutoff count, even
-    # when the degree exceeds the descriptor's dense selection width. Pad
-    # this same search result before constructing the CSR permutations.
-    graph = build_neighbor_graph(
-        coord, atype, box, model.get_rcut(), layout=GraphLayout(min_edges=0)
-    )
-    real = graph.edge_vec.shape[0]
-    # Training needs two guard rows. Deployment also exercises a masked
-    # tail of at least one quarter of the physical edge count.
-    minimum = real + 2
-    if canonicalize:
-        minimum = max(minimum, math.ceil(1.25 * real))
-    edges = next_safe_prime(minimum, taken)
+    taken.update((nodes, nodes + 1))
+    if not ranked:
+        # Pad the full cutoff search before constructing its CSR permutations.
+        graph = build_neighbor_graph(
+            coord, atype, box, model.get_rcut(), layout=GraphLayout(min_edges=0)
+        )
+        real = graph.edge_vec.shape[0]
+        # Training needs two guard rows. Deployment also exercises a masked
+        # tail of at least one quarter of the physical edge count.
+        minimum = real + 2
+        if canonicalize:
+            minimum = max(minimum, math.ceil(1.25 * real))
+        edges = next_safe_prime(minimum, taken)
+        graph.edge_index, graph.edge_vec, graph.edge_mask = pad_and_guard_edges(
+            graph.edge_index, graph.edge_vec, edges
+        )
+        if canonicalize:
+            graph = canonicalize_neighbor_graph(graph, nodes)
+        graph.edge_vec = graph.edge_vec.to(edge_dtype or dtype)
+        # The ownership split keeps local and total counts distinct.
+        n_local = graph.n_node - (2 if single_frame else 1)
     taken.add(edges)
-    graph.edge_index, graph.edge_vec, graph.edge_mask = pad_and_guard_edges(
-        graph.edge_index, graph.edge_vec, edges
-    )
-    if canonicalize:
-        graph = canonicalize_neighbor_graph(graph, nodes)
 
     def condition(enabled: bool, rows: int, width: int) -> torch.Tensor | None:
         if enabled and width > 0:
             return torch.zeros(rows, width, dtype=dtype, device=device)
         return None
 
-    spin = None
-    if want_spin:
-        components = torch.arange(nodes * 3, dtype=dtype, device=device)
-        spin = (0.1 + 0.05 * components).reshape(nodes, 3)
-    if edge_dtype is None:
-        edge_dtype = dtype
-    # The synthetic ownership split keeps the local and total counts distinct.
-    graph.edge_vec = graph.edge_vec.to(edge_dtype)
-    inputs = GraphInputs.from_graph(
-        graph,
-        atype.reshape(-1),
-        n_local=graph.n_node - (2 if single_frame else 1),
-        fparam=condition(want_fparam, nframes, model.get_dim_fparam()),
-        aparam=condition(want_aparam, nodes, model.get_dim_aparam()),
-        charge_spin=condition(want_charge_spin, nframes, charge_width),
-        spin=spin,
-    )
+    conditions = {
+        "fparam": condition(want_fparam, nframes, model.get_dim_fparam()),
+        "aparam": condition(want_aparam, nodes, model.get_dim_aparam()),
+        "charge_spin": condition(want_charge_spin, nframes, charge_width),
+        "spin": spin,
+    }
+    if ranked and not (canonicalize or single_frame):
+        inputs = GraphInputs.from_batch(model, batch, coord, **conditions)
+    else:
+        if ranked:
+            n_local = graph.n_local if single_frame else graph.n_node.clone()
+        inputs = GraphInputs.from_graph(
+            graph, atype.reshape(-1), n_local=n_local, **conditions
+        )
     send = next_safe_prime(edges + 3, taken)
-    swaps = next_safe_prime(5, taken | {send, nloc})
+    swaps = next_safe_prime(5, taken | {send, width})
     taken.update((send, swaps))
     topologies = build_synthetic_topologies(
         topology_names,
         nodes,
         next_safe_prime(edges + 2, taken),
-        dtype=edge_dtype,
+        dtype=graph.edge_vec.dtype,
         device=device,
         nframes=nframes,
         forbidden=taken,
         mesh_regime=mesh_regime,
     )
     return GraphSample(
-        inputs, topologies, coord.reshape(nodes, 3), box, nloc, (send, swaps)
+        inputs, topologies, coord.reshape(nodes, 3), box, width, (send, swaps)
     )
 
 

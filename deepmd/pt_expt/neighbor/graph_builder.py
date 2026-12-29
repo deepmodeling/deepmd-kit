@@ -276,28 +276,18 @@ def build_neighbor_graph_from_frames(
     )
 
 
-def _build_ragged_neighbor_graph_padded(
-    method: str,
-    coord: torch.Tensor,
-    atype: torch.Tensor,
-    n_node: torch.Tensor,
-    box: torch.Tensor | None,
-    rcut: float,
-    pair_excl: "PairExcludeMask | None",
-    *,
-    with_csr: bool = False,
-) -> "NeighborGraph":
-    """Widen a flat ragged batch to a rectangular shape, search, and compact back."""
-    from deepmd.dpmodel.neighbor.graph import (
-        compact_nodes,
-    )
-
+def pad_frames(
+    coord: torch.Tensor, atype: torch.Tensor, n_node: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Widen ragged frames for a rectangular candidate search."""
     nf = int(n_node.shape[0])
     width = int(n_node.max()) if nf else 0
     # Position of each flat node in the padded batch, built without a pass over
     # the frames: its frame times the width, plus its rank within that frame.
     frame = torch.repeat_interleave(
-        torch.arange(nf, dtype=n_node.dtype, device=n_node.device), n_node
+        torch.arange(nf, dtype=n_node.dtype, device=n_node.device),
+        n_node,
+        output_size=coord.shape[0],
     )
     offset = torch.cumsum(n_node, 0) - n_node
     # The node total is the leading axis of the flat coordinates, so it is read
@@ -316,6 +306,26 @@ def _build_ragged_neighbor_graph_padded(
     padded_coord = padded_coord.reshape(nf, width, 3)
     padded_atype = padded_atype.reshape(nf, width)
 
+    return padded_coord, padded_atype
+
+
+def _build_ragged_neighbor_graph_padded(
+    method: str,
+    coord: torch.Tensor,
+    atype: torch.Tensor,
+    n_node: torch.Tensor,
+    box: torch.Tensor | None,
+    rcut: float,
+    pair_excl: "PairExcludeMask | None",
+    *,
+    with_csr: bool = False,
+) -> "NeighborGraph":
+    """Widen a flat ragged batch to a rectangular shape, search, and compact back."""
+    from deepmd.dpmodel.neighbor.graph import (
+        compact_nodes,
+    )
+
+    padded_coord, padded_atype = pad_frames(coord, atype, n_node)
     graph = build_neighbor_graph_for_method(
         method, padded_coord, padded_atype, box, rcut, pair_excl, with_csr=with_csr
     )

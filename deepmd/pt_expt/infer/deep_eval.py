@@ -566,7 +566,7 @@ class DeepEval(GraphEvaluator):
             if self.eager
             else self.runner(*inputs)
         )
-        # A local fold of the real-atom virials omits the virtual sites.
+        # The program reduces the fixed-spin virial before folding site rows.
         virial = raw.get("energy_derv_c_redu") if spins is not None else None
         result = communicate_extended_output(
             raw,
@@ -629,18 +629,6 @@ class DeepEval(GraphEvaluator):
             The exported model module.
         """
         return self.exported_module
-
-    def _is_spin_model(self) -> bool:
-        """Recognize native and virtual-atom spin models."""
-        if self._is_spin:
-            return True
-        if self._dpmodel is None:
-            return False
-        from deepmd.dpmodel.model.spin_model import (
-            SpinModel,
-        )
-
-        return isinstance(self._dpmodel, SpinModel)
 
     def _require_dpmodel(self, feature: str) -> None:
         """Guard for features that need a deserialised dpmodel instance.
@@ -709,7 +697,7 @@ class DeepEval(GraphEvaluator):
         **kwargs: Any,
     ) -> np.ndarray:
         self._require_dpmodel(f"eval_{feature}")
-        if self._is_spin_model():
+        if self._is_spin:
             raise NotImplementedError(
                 f"eval_{feature} is not supported for spin models."
             )
@@ -738,15 +726,12 @@ class DeepEval(GraphEvaluator):
     def _prepare_embedding(
         self, nframes: int, charge_spin: np.ndarray | None
     ) -> np.ndarray | None:
-        if self._is_spin_model():
+        if self._is_spin:
             raise NotImplementedError(
                 "eval_embedding is not supported for spin models."
             )
         self._require_dpmodel("eval_embedding")
-        if not (
-            self._dpmodel.mixed_types()
-            and self._dpmodel.atomic_model.uses_graph_lower()
-        ):
+        if not self._supports_embedding:
             raise NotImplementedError(
                 f"eval_embedding requires a model with neighbor-graph support, "
                 f"which {type(self._dpmodel).__name__} does not provide."
@@ -775,24 +760,30 @@ class DeepEval(GraphEvaluator):
                 )
                 features = self._nlist_features(*inputs, output=output)
             else:
-                graph, atype_t, _, _ = self._build_device_graph(
-                    coords, cells, atom_types, canonical=False
+                batch, inputs = self._prepare_graph_batch(
+                    coords,
+                    cells,
+                    atom_types,
+                    fparam,
+                    aparam,
+                    charge_spin,
+                    descriptor_only=output == "descriptor",
                 )
-                fparam_t = aparam_t = None
-                if output != "descriptor":
-                    fparam_t, aparam_t = self._prepare_optional_lower_inputs(
-                        fparam, aparam, nframes, natoms, self._device
-                    )
-                    if aparam_t is not None:
-                        aparam_t = aparam_t.flatten(0, 1)
                 features = self._dpmodel.atomic_model.forward_common_embedding_graph(
-                    graph,
-                    atype_t,
-                    fparam=fparam_t,
-                    aparam=aparam_t,
-                    charge_spin=self._make_charge_spin_input(nframes, charge_spin),
+                    batch.graph,
+                    inputs.atype,
+                    fparam=inputs.fparam,
+                    aparam=inputs.aparam,
+                    charge_spin=inputs.charge_spin,
                     output=output,
                 )
+                if batch.node_index is not None:
+                    features = batch.restore(
+                        features,
+                        {},
+                        natoms,
+                        extra_nodes=("descriptor", "atomic_feature"),
+                    )
 
         def emit(name: str, *axes: int) -> np.ndarray:
             value = features[name]

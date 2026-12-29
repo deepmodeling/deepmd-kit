@@ -11,6 +11,11 @@ from deepmd.dpmodel import (
 from deepmd.dpmodel.model.transform_output import (
     reduce_dense_output,
 )
+from deepmd.pt_expt.model.coordinate_virial import (
+    cartesian_force,
+    center_gradient,
+    relative_virial_correction,
+)
 from deepmd.pt_expt.runtime import (
     env,
 )
@@ -19,34 +24,13 @@ from deepmd.pt_expt.runtime import (
 def atomic_virial_corr(
     extended_coord: torch.Tensor,
     atom_energy: torch.Tensor,
+    *,
+    centers: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    nloc = atom_energy.shape[1]
-    indices = torch.arange(nloc, dtype=torch.int64, device=extended_coord.device)
-    coord = torch.index_select(extended_coord, 1, indices)
-    # no derivative with respect to the loc coord.
-    coord = coord.detach()
-    ce = coord * atom_energy
-    sumce = torch.sum(ce, dim=1)  # [nf, 3]
-
-    # Explicitly loop over the 3 spatial components instead of vmap,
-    # so that make_fx(symbolic) and torch.export can trace through.
-    results = []
-    for i in range(3):
-        grad_output = torch.zeros_like(sumce)
-        grad_output[:, i] = 1.0
-        result = torch.autograd.grad(
-            [sumce],
-            [extended_coord],
-            grad_outputs=[grad_output],
-            create_graph=False,
-            retain_graph=True,
-        )[0]
-        assert result is not None
-        results.append(result)
-
-    # [3, nf, nall, 3] -> [nf, nall, 3, 3]
-    extended_virial_corr = torch.stack(results, dim=0)
-    return extended_virial_corr.permute(1, 2, 3, 0)
+    """Project local atomic energies onto all extended coordinate rows."""
+    positions = extended_coord if centers is None else centers
+    local = positions[:, : atom_energy.shape[1], :].detach()
+    return center_gradient(atom_energy[..., 0], extended_coord, local)
 
 
 def task_deriv_one(
@@ -56,31 +40,29 @@ def task_deriv_one(
     do_virial: bool = True,
     do_atomic_virial: bool = False,
     create_graph: bool = True,
+    *,
+    molecule_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    faked_grad = torch.ones_like(energy)
-    lst: list[torch.Tensor | None] = [faked_grad]
-    extended_force = torch.autograd.grad(
-        [energy],
-        [extended_coord],
-        grad_outputs=lst,
-        create_graph=create_graph,
-        retain_graph=True,
-    )[0]
-    assert extended_force is not None
-    extended_force = -extended_force
-    if do_virial:
-        extended_virial = torch.einsum(
-            "...ik,...ij->...ikj", extended_force, extended_coord
-        )
-        # the correction sums to zero, which does not contribute to global virial
-        if do_atomic_virial:
-            extended_virial_corr = atomic_virial_corr(extended_coord, atom_energy)
-            extended_virial = extended_virial + extended_virial_corr
-        # to [...,3,3] -> [...,9]
-        extended_virial = extended_virial.view(list(extended_virial.shape[:-2]) + [9])  # noqa:RUF005
-    else:
-        extended_virial = None
-    return extended_force, extended_virial
+    """Differentiate a scalar output on rectangular extended coordinates."""
+    force = cartesian_force(energy, extended_coord, create_graph=create_graph)
+    if not do_virial:
+        return force, None
+
+    # Padding may carry nonfinite coordinates even when its force is zero.
+    positions = extended_coord
+    if molecule_mask is not None:
+        positions = torch.where(molecule_mask[..., None], positions, 0.0)
+    virial = force.unsqueeze(-1) * positions.unsqueeze(-2)
+    if do_atomic_virial:
+        correction = atomic_virial_corr(extended_coord, atom_energy, centers=positions)
+        if molecule_mask is not None:
+            valid = molecule_mask[..., None, None]
+            correction = relative_virial_correction(
+                torch.where(valid, correction, 0.0), molecule_mask.sum(dim=1)
+            )
+            correction = torch.where(valid, correction, 0.0)
+        virial = virial + correction
+    return force, virial.flatten(-2)
 
 
 def get_leading_dims(
@@ -100,6 +82,8 @@ def take_deriv(
     do_virial: bool = False,
     do_atomic_virial: bool = False,
     create_graph: bool = True,
+    *,
+    molecule_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     size = 1
     for ii in vdef.shape:
@@ -118,6 +102,7 @@ def take_deriv(
             do_virial=do_virial,
             do_atomic_virial=do_atomic_virial,
             create_graph=create_graph,
+            molecule_mask=molecule_mask,
         )
         # nf x nloc x 1 x 3, nf x nloc x 1 x 9
         ffi = ffi.unsqueeze(-2)
@@ -147,8 +132,14 @@ def fit_output_to_model_output(
     *,
     compute_force: bool = True,
     compute_virial: bool = True,
+    molecule_mask: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Reduce site predictions and differentiate only the requested quantities."""
+    """Reduce site predictions and differentiate only the requested quantities.
+
+    A molecule mask identifies the physical sites of complete nonperiodic
+    frames. The translation projection requires all sites of each frame and
+    does not apply to the extended rows of a decomposed system.
+    """
     redu_prec = env.GLOBAL_PT_ENER_FLOAT_PRECISION
     model_ret = dict(fit_ret.items())
     for kk, vv in fit_ret.items():
@@ -167,6 +158,7 @@ def fit_output_to_model_output(
                     do_virial=virial,
                     do_atomic_virial=do_atomic_virial,
                     create_graph=create_graph,
+                    molecule_mask=molecule_mask,
                 )
                 if compute_force:
                     model_ret[kk_derv_r] = dr

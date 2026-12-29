@@ -838,6 +838,11 @@ def test_energy_fitting_network_has_moe(resnet_dt) -> None:
 
     plain = EnergyFittingNet(**options)
     fitting = EnergyFittingNet(**options, moe={"n_experts": 2})
+    empty = fitting.call_graph(
+        descriptor[0, :0], atype[0, :0], return_middle_output=True
+    )
+    assert empty["energy"].shape == (0, 1)
+    assert empty["middle_output"].shape == (0, options["neuron"][-1])
     # The batched products of the chunks round as the plain product does not.
     np.testing.assert_allclose(output(fitting), output(plain), atol=1e-13)
     set_component_state(fitting, lambda value: rng.normal(0.0, 0.05, value.shape))

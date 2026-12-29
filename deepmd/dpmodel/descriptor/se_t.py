@@ -27,6 +27,9 @@ from deepmd.dpmodel.common import (
     get_xp_precision,
     to_numpy_array,
 )
+from deepmd.dpmodel.compression.tabulate import (
+    tabulate_points,
+)
 from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
 )
@@ -70,13 +73,14 @@ class DescrptSeT(NativeOP, BaseDescriptor):
     The descriptor :math:`\mathcal{D}^i \in \mathbb{R}^{M}` is given by
 
     .. math::
-        \mathcal{D}^i = \sum_{t_j, t_k} \frac{1}{N_{t_j} N_{t_k}} \sum_{j \in t_j, k \in t_k} \tilde{g}_{jk} \, \mathcal{N}_{t_j, t_k}(\tilde{g}_{jk}),
+        \mathcal{D}^i = \sum_{t_j \le t_k} \frac{1}{N_{t_j} N_{t_k}} \sum_{j \in t_j, k \in t_k} \tilde{g}_{jk} \, \mathcal{N}_{t_j, t_k}(\tilde{g}_{jk}),
 
     where :math:`\tilde{g}_{jk} = \boldsymbol{rr}_j \cdot \boldsymbol{rr}_k` is the dot product
     of the smoothed directional vectors from the environment matrix, :math:`N_{t_j}` and
-    :math:`N_{t_k}` are the numbers of neighbors of types :math:`t_j` and :math:`t_k`,
-    and :math:`\mathcal{N}_{t_j, t_k}` is the embedding network that depends only on the
-    types of neighbor atoms :math:`j` and :math:`k`.
+    :math:`N_{t_k}` are the configured capacities of the two neighbor types, and
+    :math:`\mathcal{N}_{t_j, t_k}` is their embedding network. Only types with
+    positive capacity enter the sum. Each same-type block includes both
+    orders of every pair and the diagonal.
 
     The smoothed directional vector :math:`\boldsymbol{rr}_j` is computed as:
 
@@ -121,6 +125,7 @@ class DescrptSeT(NativeOP, BaseDescriptor):
     """
 
     _update_sel_cls = UpdateSel
+    _tabulate_points = staticmethod(tabulate_points)
 
     def __init__(
         self,
@@ -178,6 +183,10 @@ class DescrptSeT(NativeOP, BaseDescriptor):
                 seed=child_seed(self.seed, ii),
                 trainable=trainable,
             )
+            # The unused lower triangle matches TensorFlow's zero networks.
+            # Center-neighbor exclusions do not remove neighbor-pair networks.
+            if embedding_idx[0] > embedding_idx[1]:
+                embeddings[embedding_idx].clear()
         self.embeddings = embeddings
         self.env_mat = EnvMat(self.rcut, self.rcut_smth, protection=self.env_protection)
         self.nnei = sum(self.sel)
@@ -231,6 +240,10 @@ class DescrptSeT(NativeOP, BaseDescriptor):
         """Returns the embedding (g2) dimension of this descriptor."""
         return self.neuron[-1]
 
+    def get_rotation_dim(self) -> int:
+        """Angular invariants provide no rotation matrix."""
+        return 0
+
     def get_rcut(self) -> float:
         """Returns cutoff radius."""
         return self.rcut
@@ -239,8 +252,8 @@ class DescrptSeT(NativeOP, BaseDescriptor):
         """Returns the radius where the neighbor information starts to smoothly decay to 0."""
         return self.rcut_smth
 
-    def get_sel(self) -> list:
-        """Returns cutoff radius."""
+    def get_sel(self) -> list[int]:
+        """Return the neighbor capacity of each species."""
         return self.sel
 
     def mixed_types(self) -> bool:
@@ -338,6 +351,11 @@ class DescrptSeT(NativeOP, BaseDescriptor):
         self.exclude_types = exclude_types
         self.emask = PairExcludeMask(self.ntypes, exclude_types=exclude_types)
 
+    def _pair_scale(self, ti: int, tj: int) -> float:
+        """Normalize by the configured pair count, with zero weight for empty blocks."""
+        left, right = self.sel[ti], self.sel[tj]
+        return 1.0 / left / right if left and right else 0.0
+
     @cast_precision
     def call(
         self,
@@ -408,8 +426,6 @@ class DescrptSeT(NativeOP, BaseDescriptor):
             range(self.ntypes), repeat=self.embeddings.ndim
         ):
             ti, tj = embedding_idx
-            nei_type_i = self.sel[ti]
-            nei_type_j = self.sel[tj]
             if ti <= tj:
                 # avoid repeat calculation
                 # nfnl x nt_i x 3
@@ -430,20 +446,13 @@ class DescrptSeT(NativeOP, BaseDescriptor):
                 # nfnl x nt_i x nt_j x ng
                 # res_ij = np.einsum("ijk,ijkm->im", env_ij, gg)
                 res_ij = xp.sum(env_ij[:, :, :, None] * gg, axis=(1, 2))
-                res_ij = res_ij * (1.0 / float(nei_type_i) / float(nei_type_j))
-                result += res_ij
+                result += res_ij * self._pair_scale(ti, tj)
         # nf x nloc x ng
         result = xp.reshape(result, (nf, nloc, ng))
         return result, None, None, None, ww
 
     def serialize(self) -> dict:
         """Serialize the descriptor to dict."""
-        for embedding_idx in itertools.product(range(self.ntypes), repeat=2):
-            # not actually used; to match serilization data from TF to pass the test
-            ti, tj = embedding_idx
-            if (self.exclude_types and embedding_idx in self.emask) or tj < ti:
-                self.embeddings[embedding_idx].clear()
-
         data = {
             "@class": "Descriptor",
             "type": "se_e3",

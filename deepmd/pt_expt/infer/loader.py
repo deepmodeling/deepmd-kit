@@ -24,6 +24,9 @@ from typing import (
 
 import torch
 
+from deepmd.dpmodel.model.base_model import (
+    graph_model,
+)
 from deepmd.dpmodel.neighbor.graph import (
     unflatten_topologies,
 )
@@ -39,9 +42,9 @@ from deepmd.pt_expt.export import (
     serialization,
 )
 from deepmd.pt_expt.export.archive import (
-    LOWER_INPUT_KINDS,
     ArchiveRecords,
     decode_model_record,
+    deserialize_export_weights,
     load_pte,
     place_program,
     read_archive,
@@ -52,6 +55,11 @@ from deepmd.pt_expt.infer.charge_state import (
 from deepmd.pt_expt.kernels.utils import (
     backend_device,
     kernel_target,
+)
+from deepmd.pt_expt.model.graph_lower import (
+    model_supports_embedding,
+    model_uses_bounded_neighbors,
+    resolve_eager_lower,
 )
 from deepmd.pt_expt.neighbor.canonical_graph import (
     CANONICAL_LOWER_KIND,
@@ -162,6 +170,8 @@ class LoadedModel(FeatureEvaluator):
             record = serialization.serialize_model(self._model, self._selected_params)
         # An explicit neighbor limit can override the live model's default.
         record["lower_input_kind"] = self.metadata["lower_input_kind"]
+        record["bounded_neighbors"] = self.metadata["bounded_neighbors"]
+        record["supports_embedding"] = self._supports_embedding
         return record
 
     def graph_freezer(self, freeze_requested: bool) -> GraphFreezer | None:
@@ -173,9 +183,9 @@ class LoadedModel(FeatureEvaluator):
             model_exports_graph_lower,
         )
 
-        if self.metadata[
-            "lower_input_kind"
-        ] != "graph" or not model_exports_graph_lower(self._model):
+        if self.metadata["bounded_neighbors"] or not model_exports_graph_lower(
+            self._model
+        ):
             return None
         if not freeze_requested:
             return GraphFreezer(self._device, {}, False)
@@ -201,29 +211,14 @@ class LoadedModel(FeatureEvaluator):
             if head is not None:
                 raise ValueError("A head can only be selected on a checkpoint")
             self._selected_head = None
-            # A caller's live module can be borrowed only in evaluation mode
-            # on this device. Force derivatives cannot save inference tensors.
-            if isinstance(model_file, torch.nn.Module) and (
-                model_file.training
-                or any(
-                    t.is_inference() or t.device != self._device
-                    for t in chain(model_file.parameters(), model_file.buffers())
-                )
-            ):
-                model_file = serialization.serialize_model(model_file, {})
+            self._model_def_script = (
+                deepcopy(model_file.get("model_def_script") or {})
+                if isinstance(model_file, dict)
+                else {}
+            )
+            self._selected_params = self._model_def_script
             with kernel_target(self._device):
-                if isinstance(model_file, dict):
-                    model = serialization.deserialize_model(model_file)
-                    self._model_def_script = deepcopy(
-                        model_file.get("model_def_script") or {}
-                    )
-                    requested = model_file.get("lower_input_kind")
-                else:
-                    model = model_file
-                    self._model_def_script = {}
-                    requested = None
-                self._selected_params = self._model_def_script
-                self._init_eager(model, requested)
+                self._init_eager(model_file)
         elif self._is_pt2 or model_file.endswith(".pte"):
             from deepmd.config.branches import (
                 resolve_checkpoint_head,
@@ -254,7 +249,7 @@ class LoadedModel(FeatureEvaluator):
         self._type_map = list(self.metadata["type_map"])
         self._sel = list(self.metadata["sel"])
         self._mixed_types = bool(self.metadata["mixed_types"])
-        if self._is_spin and self.metadata["lower_input_kind"] == "nlist":
+        if self.metadata.get("spin_scheme") == "deepspin":
             self._virtual_scale = torch.as_tensor(
                 self.metadata["virtual_scale"], dtype=torch.float64, device=self._device
             )
@@ -267,14 +262,53 @@ class LoadedModel(FeatureEvaluator):
             self._OUTDEF_DP2BACKEND = {
                 field.name: key for key, field in self.graph_outputs.items()
             }
+            for name, source in self._RAW_ALIASES.items():
+                if source in self._OUTDEF_DP2BACKEND:
+                    self._OUTDEF_DP2BACKEND.setdefault(
+                        name, self._OUTDEF_DP2BACKEND[source]
+                    )
+
+    def _restore_weights(
+        self, source: torch.nn.Module | dict[str, Any]
+    ) -> tuple[torch.nn.Module, str]:
+        """Bind the deployment neighborhood independently of feature support."""
+        if isinstance(source, torch.nn.Module):
+            # Resolve the input contract before serialization removes wrappers.
+            lower = resolve_eager_lower(source, model_uses_bounded_neighbors(source))
+            self._supports_embedding = model_supports_embedding(source)
+            model = graph_model(source)
+            # Only evaluation modules on the target device can be borrowed.
+            # Force derivatives cannot save inference tensors for backward.
+            if self.model_path is None and (
+                model.training
+                or any(
+                    t.is_inference() or t.device != self._device
+                    for t in chain(model.parameters(), model.buffers())
+                )
+            ):
+                model = serialization.deserialize_model(
+                    serialization.serialize_model(model, {})
+                )
+            return model, lower
+
+        model = deserialize_export_weights(source)
+        declared = source.get("supports_embedding")
+        support = model_supports_embedding(model, declared=declared)
+        if support and source.get("auxiliary_tables"):
+            # Both the stored tables and the evaluated network must expose
+            # features, regardless of the program's neighborhood.
+            stored = deserialize_export_weights({"model": source["model"]})
+            support = model_supports_embedding(stored, declared=declared)
+        self._supports_embedding = support
+        return model, serialization.bind_eager_state(model, source)
 
     @property
     def _dpmodel(self) -> torch.nn.Module | None:
         """Materialize portable weights only for operations that require them."""
         if self._model is None and self._model_json:
-            record = decode_model_record(self._model_json)
+            record = decode_model_record(self._model_json, self.metadata)
             with kernel_target(self._device):
-                model = serialization.deserialize_model(record)
+                model, _ = self._restore_weights(record)
                 self._model = model.to(self._device).eval()
         return self._model
 
@@ -309,29 +343,6 @@ class LoadedModel(FeatureEvaluator):
             )
         self.exported_module = exported.module()
         self._init_archive(records)
-
-        # A virtual-site program can store the displacement scales solely
-        # in its construction parameters or its portable spin record.
-        if (
-            self.metadata["is_spin"]
-            and self.metadata["lower_input_kind"] == "nlist"
-            and "virtual_scale" not in self.metadata
-        ):
-            from deepmd.dpmodel.spin import (
-                Spin,
-            )
-
-            scale = (self._model_def_script.get("spin") or {}).get("virtual_scale")
-            if scale is None and self._model_json:
-                record = decode_model_record(self._model_json)
-                scale = record["model"]["spin"]["virtual_scale"]
-            if scale is None:
-                raise ValueError(
-                    "Virtual-spin neighbor selection requires virtual_scale in "
-                    "the archive metadata, model definition or portable weights."
-                )
-            spin = Spin(use_spin=self.metadata["use_spin"], virtual_scale=scale)
-            self.metadata["virtual_scale"] = spin.get_virtual_scale_mask().tolist()
 
     def _load_pt2(self, model_file: str) -> None:
         """Load the compiled lower and any declared auxiliary programs."""
@@ -378,44 +389,28 @@ class LoadedModel(FeatureEvaluator):
             self._selected_params = selected.params
             self._init_eager(selected.model)
 
-    def _init_eager(self, model: torch.nn.Module, requested: str | None = None) -> None:
+    def _init_eager(self, source: torch.nn.Module | dict[str, Any]) -> None:
         """Prepare the native graph or extended-coordinate runner for a live model."""
-        model = model.to(self._device).eval()
-
         from deepmd.pt_expt.export.metadata import (
             collect_common_graph_metadata,
         )
-        from deepmd.pt_expt.model.graph_lower import (
-            model_uses_graph_lower,
-        )
 
-        if requested not in (None, "auto") and requested not in LOWER_INPUT_KINDS:
-            raise ValueError(f"Unsupported lower_input_kind {requested!r}.")
-        # Portable records retain the neighborhood semantics. Both graph
-        # layouts use the ordinary graph interface for eager evaluation.
-        use_graph_lower = requested != "nlist" and model_uses_graph_lower(model)
-        if requested in ("graph", CANONICAL_LOWER_KIND) and not use_graph_lower:
-            raise ValueError(f"{type(model).__name__} has no eager graph interface.")
-        if not use_graph_lower and model.atomic_model.requires_full_neighbor_list():
-            raise ValueError(
-                f"{type(model).__name__} requires all neighbors within the cutoff "
-                "and cannot be evaluated through the dense lower."
-            )
-        lower_kind = "graph" if use_graph_lower else "nlist"
-        self._model = model
+        model, lower_kind = self._restore_weights(source)
+        self._model = model.to(self._device).eval()
         self._model_output_def = model.model_output_def()
         self.metadata = collect_common_graph_metadata(model, lower_kind=lower_kind)
         # The graph lower returns translated owner outputs. An extended
         # neighbor list returns derivatives for the caller to fold.
-        if use_graph_lower:
+        if lower_kind == "graph":
             from deepmd.pt_expt.execution.graph import (
                 GraphInputs,
             )
 
-            fields = GraphInputs.program_fields(magnetic=self.metadata["is_spin"])
+            magnetic = self.metadata["is_spin"]
+            width = len(GraphInputs.program_fields(magnetic=magnetic))
             topology_names = self.metadata.get("topologies", ())
             reads_global = self.metadata.get("graph_reads_n_global", False)
-            topology_slice = slice(len(fields), -1 if reads_global else None)
+            topology_slice = slice(width, -1 if reads_global else None)
 
             @kernel_target(self._device)
             def _eager_runner_graph(
@@ -423,9 +418,7 @@ class LoadedModel(FeatureEvaluator):
                 request: frozenset[str] | None = None,
                 do_atomic_virial: bool = False,
             ) -> dict[str, torch.Tensor]:
-                graph = GraphInputs(
-                    **dict(zip(fields, values[: len(fields)], strict=True))
-                )
+                graph = GraphInputs.from_tensor_args(values[:width], magnetic=magnetic)
                 return graph.evaluate(
                     model,
                     unflatten_topologies(topology_names, values[topology_slice]),

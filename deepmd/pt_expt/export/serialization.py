@@ -11,10 +11,12 @@ import torch
 
 from deepmd.dpmodel.serialization import (
     model_to_array_records,
+    read_saved_min_nbor_dist,
 )
 from deepmd.pt_expt.export.archive import (
+    bind_export_neighborhood,
     decode_model_record,
-    deserialize_export_model,
+    deserialize_export_weights,
     pt2_package_path,
     read_archive,
     write_pt2_entries,
@@ -26,46 +28,18 @@ from deepmd.utils.citation import (
 log = logging.getLogger(__name__)
 
 
-def read_saved_min_nbor_dist(
-    model: torch.nn.Module, model_dict: dict
-) -> tuple[float | None, str]:
-    """Read a measured neighbor distance from the model or portable record.
-
-    The model buffer takes precedence. PT-expt stores a top-level scalar
-    and other backends can supply it among the portable variables.
-
-    Returns
-    -------
-    float or None
-        The stored minimal neighbor distance, None if the model has none.
-    str
-        Human-readable description of where the value was read from.
-    """
-    min_nbor_dist = model.get_min_nbor_dist()
-    if min_nbor_dist is not None:
-        return float(min_nbor_dist), "the model"
-    min_nbor_dist = model_dict.get("min_nbor_dist")
-    if min_nbor_dist is not None:
-        return float(min_nbor_dist), "the model file"
-    min_nbor_dist = (model_dict.get("@variables") or {}).get("min_nbor_dist")
-    if min_nbor_dist is not None:
-        return float(min_nbor_dist), "the model file (@variables)"
-    return None, ""
-
-
 def serialize_model(model: torch.nn.Module, model_def_script: dict | None) -> dict:
     """Snapshot the selected model, its construction parameters and neighbor statistic."""
     from deepmd.pt_expt.model.graph_lower import (
-        model_uses_graph_lower,
+        model_uses_bounded_neighbors,
     )
 
-    graph = model.atomic_model.requires_full_neighbor_list() or model_uses_graph_lower(
-        model
-    )
+    bounded = model_uses_bounded_neighbors(model)
     record = {
         "model": model.serialize(),
         "model_def_script": model_def_script,
-        "lower_input_kind": "graph" if graph else "nlist",
+        "lower_input_kind": "nlist" if bounded else "graph",
+        "bounded_neighbors": bounded,
     }
     minimum = model.get_min_nbor_dist()
     if minimum is not None:
@@ -73,12 +47,24 @@ def serialize_model(model: torch.nn.Module, model_def_script: dict | None) -> di
     return record
 
 
-def deserialize_model(record: dict) -> torch.nn.Module:
-    """Restore an inference model with the selected branch's neighbor statistic."""
-    model = deserialize_export_model(record["model"])
+def bind_eager_state(model: torch.nn.Module, record: dict) -> str:
+    """Restore the selected neighborhood and distance, returning the eager layout."""
+    from deepmd.pt_expt.model.graph_lower import (
+        resolve_eager_lower,
+    )
+
+    bounded = bind_export_neighborhood(model, record)
+    lower = resolve_eager_lower(model, bounded)
     minimum, _ = read_saved_min_nbor_dist(model, record)
     if minimum is not None:
         model.min_nbor_dist = minimum
+    return lower
+
+
+def deserialize_model(record: dict) -> torch.nn.Module:
+    """Restore the selected branch's weights, neighborhood and distance statistic."""
+    model = deserialize_export_weights(record)
+    bind_eager_state(model, record)
     return model
 
 
@@ -103,13 +89,8 @@ def serialize_from_file(model_file: str) -> dict:
     if not model_file.endswith((".pt2", ".pte")):
         raise ValueError(f"Expected a .pt, .pt2 or .pte model, got {model_file!r}.")
     records = read_archive(model_file)
-    model = decode_model_record(records.model_json)
+    model = decode_model_record(records.model_json, records.metadata)
     model.pop("training", None)
-    # A portable record can carry its source ABI. The program's own
-    # metadata describes the lower materialized for this backend.
-    model["lower_input_kind"] = records.metadata.get(
-        "lower_input_kind", model.get("lower_input_kind", "nlist")
-    )
     model["do_atomic_virial"] = bool(records.metadata.get("do_atomic_virial", False))
     if records.model_def_script is not None:
         model["model_def_script"] = records.model_def_script
@@ -128,6 +109,14 @@ def _archive_extra_files(
         snapshot["min_nbor_dist"] = float(minimum)
     elif (minimum := (source.get("@variables") or {}).get("min_nbor_dist")) is not None:
         snapshot["@variables"] = {"min_nbor_dist": float(minimum)}
+    if (biases := (source.get("@variables") or {}).get("unfolded_bias")) is not None:
+        snapshot.setdefault("@variables", {})["unfolded_bias"] = biases
+    # Supplementary tables can change the embedding of vacant slots. Feature
+    # evaluation must use the same network as the traced predictions.
+    if override is not None or data.get("auxiliary_tables"):
+        metadata = {**metadata, "auxiliary_tables": True}
+    if "supports_embedding" in source:
+        metadata = {**metadata, "supports_embedding": source["supports_embedding"]}
     keys = model_citation_keys(snapshot["model"])
     files = {
         "metadata.json": json.dumps({**metadata, "citation_keys": keys}),
@@ -173,16 +162,18 @@ def deserialize_to_file(
         for a graph lower, whose LAMMPS Kokkos consumer always reads it.
     lower_kind : str or None
         Which lower-forward schema the compiled AOTI graph consumes:
-        The default uses a graph for full neighborhoods and a dense list otherwise.
+        Automatic selection preserves the neighborhood declared in the source
+        record. Without a declaration, the default uses a graph for models
+        that require all neighbors and a dense list otherwise.
         ``"nlist"`` traces the dense quartet
         (``extended_coord``/``extended_atype``/``nlist``/``mapping``);
         ``"graph"`` traces the NeighborGraph schema
         (``atype``/``n_node``/``edge_index``/``edge_vec``/``edge_mask`` and
         the destination/source CSR views) with a dynamic edge axis ``E`` that
         holds at least two storage slots, including guards.
-        ``"auto"`` resolves to ``"graph"``, or to the compact canonical schema
-        of an eligible model, for an exportable graph-lower ``.pt2`` and to
-        ``"nlist"`` otherwise when the model permits neighbor selection.
+        For an undeclared neighborhood, ``"auto"`` prefers a graph when
+        exporting a graph-capable model to ``.pt2``. An automatically selected
+        graph can use the compact canonical schema on an eligible target.
         Backend conversion passes the source artifact's concrete lower kind;
         compatible source ABIs are mapped to the target's native schema while
         preserving their execution semantics. A graph lower preserves the

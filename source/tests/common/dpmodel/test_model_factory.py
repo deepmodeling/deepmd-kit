@@ -26,6 +26,9 @@ class _Descriptor:
         return True
 
     def get_dim_emb(self) -> int:
+        return 13
+
+    def get_rotation_dim(self) -> int:
         return 7
 
     def get_dim_out(self) -> int:

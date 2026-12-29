@@ -9,8 +9,12 @@ from typing import (
 
 import torch
 
+from deepmd.dpmodel.model.base_model import (
+    graph_model,
+)
 from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
+    NeighborSelection,
 )
 from deepmd.dpmodel.output_def import (
     EXTENDED_OUTPUT_NAMES,
@@ -22,6 +26,7 @@ from deepmd.pt_expt.model.batch_graph import (
 )
 from deepmd.pt_expt.model.graph_lower import (
     model_uses_graph_lower,
+    model_uses_ranked_graph,
 )
 
 if TYPE_CHECKING:
@@ -75,7 +80,7 @@ class GraphInputs(NamedTuple):
 
     atype: torch.Tensor
     n_node: torch.Tensor
-    n_local: torch.Tensor
+    n_local: torch.Tensor | None
     edge_index: torch.Tensor
     edge_vec: torch.Tensor
     edge_mask: torch.Tensor
@@ -87,31 +92,64 @@ class GraphInputs(NamedTuple):
     fparam: torch.Tensor | None = None
     aparam: torch.Tensor | None = None
     charge_spin: torch.Tensor | None = None
+    selection: NeighborSelection | None = None
+    coord: torch.Tensor | None = None
+    token_positions: torch.Tensor | None = None
 
     @classmethod
-    def program_fields(cls, *, magnetic: bool) -> tuple[str, ...]:
-        """Ordinary programs omit only the spin slot of nonmagnetic models."""
-        if magnetic:
-            return cls._fields
-        return tuple(name for name in cls._fields if name != "spin")
+    def program_fields(
+        cls, *, magnetic: bool, ranked: bool = False, molecular: bool = False
+    ) -> tuple[str, ...]:
+        """Bind the tensor axes in the same order for tracing and execution."""
+        fields = cls._fields[: cls._fields.index("selection")]
+        if not magnetic:
+            fields = tuple(name for name in fields if name != "spin")
+        if ranked:
+            fields += ("centers", "displacements", "sources")
+        if molecular:
+            fields += ("coord", "token_positions")
+        return fields
 
-    @staticmethod
-    def geometry(
-        graph: NeighborGraph, atype: torch.Tensor, n_local: torch.Tensor
-    ) -> tuple[torch.Tensor | None, ...]:
-        """Bind the ordinary graph prefix for live and deployed programs."""
-        return (
-            atype,
-            graph.n_node,
-            n_local,
-            graph.edge_index,
-            graph.edge_vec,
-            graph.edge_mask,
-            graph.destination_order,
-            graph.destination_row_ptr,
-            graph.source_order,
-            graph.source_row_ptr,
+    def tensor_args(self, *, magnetic: bool = True) -> tuple[torch.Tensor | None, ...]:
+        """Exclude the static selection limit from the dynamic tensor arguments."""
+        args = self[: self._fields.index("selection")]
+        if not magnetic:
+            i = self._fields.index("spin")
+            args = args[:i] + args[i + 1 :]
+        if self.selection is not None:
+            args += (
+                self.selection.centers,
+                self.selection.displacements,
+                self.selection.sources,
+            )
+        if self.coord is not None:
+            args += (self.coord, self.token_positions)
+        return args
+
+    @classmethod
+    def from_tensor_args(
+        cls,
+        args: tuple[torch.Tensor | None, ...],
+        *,
+        magnetic: bool = True,
+        limit: int | None = None,
+        molecular: bool = False,
+        preserve_holes: bool = False,
+    ) -> "GraphInputs":
+        """Reconstruct the graph with the model's static neighbor policy."""
+        fields = cls.program_fields(
+            magnetic=magnetic, ranked=limit is not None, molecular=molecular
         )
+        named: dict[str, Any] = dict(zip(fields, args, strict=True))
+        if limit is not None:
+            named["selection"] = NeighborSelection(
+                limit,
+                named.pop("centers"),
+                named.pop("displacements"),
+                preserve_holes=preserve_holes,
+                sources=named.pop("sources"),
+            )
+        return cls(**named)
 
     @classmethod
     def from_graph(
@@ -119,7 +157,7 @@ class GraphInputs(NamedTuple):
         graph: NeighborGraph,
         atype: torch.Tensor,
         *,
-        n_local: torch.Tensor,
+        n_local: torch.Tensor | None,
         fparam: torch.Tensor | None = None,
         aparam: torch.Tensor | None = None,
         charge_spin: torch.Tensor | None = None,
@@ -127,11 +165,23 @@ class GraphInputs(NamedTuple):
     ) -> "GraphInputs":
         """Bind the geometry, ownership and optional conditions of a flat batch."""
         return cls(
-            *cls.geometry(graph, atype, n_local),
+            atype=atype,
+            n_node=graph.n_node,
+            n_local=n_local,
+            edge_index=graph.edge_index,
+            edge_vec=graph.edge_vec,
+            edge_mask=graph.edge_mask,
+            destination_order=graph.destination_order,
+            destination_row_ptr=graph.destination_row_ptr,
+            source_order=graph.source_order,
+            source_row_ptr=graph.source_row_ptr,
             spin=spin,
             fparam=fparam,
             aparam=aparam,
             charge_spin=charge_spin,
+            selection=graph.selection,
+            coord=graph.coord,
+            token_positions=graph.token_positions,
         )
 
     @classmethod
@@ -156,10 +206,12 @@ class GraphInputs(NamedTuple):
             aparam = batch.nodes(aparam.reshape(size, model.get_dim_aparam()))
         if spin is not None:
             spin = batch.nodes(spin.detach().reshape(size, 3))
+        # Full-neighborhood programs bind an explicit owner count. A live
+        # selected batch has no halo and needs no ownership gather.
         return cls.from_graph(
             batch.graph,
             batch.atype,
-            n_local=counts,
+            n_local=counts if batch.graph.selection is None else None,
             fparam=fparam,
             aparam=aparam,
             charge_spin=charge_spin,
@@ -178,8 +230,10 @@ class GraphInputs(NamedTuple):
         request: frozenset[str] | None = None,
         comm_dict: "dict[str, torch.Tensor] | BorderPlan | None" = None,
         n_global: torch.Tensor | None = None,
+        input_precision: torch.dtype | None = None,
     ) -> dict[str, torch.Tensor]:
         """Evaluate the physical graph and return the requested public fields."""
+        model = graph_model(model)
         result = model.forward_common_lower_graph(
             **self._asdict(),
             destination_sorted=destination_sorted,
@@ -191,6 +245,8 @@ class GraphInputs(NamedTuple):
             comm_dict=comm_dict,
             n_global=n_global,
         )
+        if input_precision is not None:
+            result = model._output_type_cast(result, input_precision)
         out = model._translate_eager_call(
             result,
             self.atype,
@@ -221,24 +277,44 @@ def forward_graph(
     do_atomic_virial: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Prepare compact geometry outside the trace and restore the input layout."""
+    model = graph_model(model)
     if compute_hessian and n_node is not None:
         raise ValueError("A full Hessian requires a rectangular atom axis")
     nframes = atype.shape[0] if n_node is None else n_node.shape[0]
     nloc = atype.shape[1] if n_node is None else 0
-    positions = coord.detach().reshape(*atype.shape, 3)
-    cells = box.detach().reshape(nframes, 9) if box is not None else None
-    method = getattr(model, "neighbor_graph_method", "dense")
+    input_precision = None
+    ranked = model_uses_ranked_graph(model)
+    if ranked:
+        coord, box, fparam, aparam, charge_spin, spin, input_precision = (
+            model._input_type_cast(coord, box, fparam, aparam, charge_spin, spin)
+        )
+    else:
+        coord = coord.detach()
+        box = box.detach() if box is not None else None
+    positions = coord.reshape(*atype.shape, 3)
+    cells = box.reshape(nframes, 9) if box is not None else None
+    method = getattr(model, "neighbor_graph_method", "auto" if ranked else "dense")
     # Only the measured geometry updates contact statistics. A displaced
     # frame needs its own neighbors, including pairs crossing the cutoff.
     build = build_batch_graph if displaced else forward_batch_graph
-    batch = build(model, method, positions, atype, cells, n_node)
+    batch = build(model, method, positions, atype, cells, n_node, spin=spin)
     graph, types, node_index = batch
-    # An empty public request still carries the validity of physical nodes.
-    if request is not None and not request and probes is None and not compute_hessian:
+    # Node validity accompanies even an empty request. Paired sites need
+    # the model's projection to obtain the mask on physical atoms.
+    if (
+        request is not None
+        and request.issubset({"mask"})
+        and (not ranked or spin is None)
+        and probes is None
+        and not compute_hessian
+    ):
         _, live = model.atomic_model._prepare_graph_nodes(
             graph.n_node, graph.n_local, types, graph.edge_vec
         )
-        return batch.restore({"mask": live.int()}, {}, nloc, extra_nodes=("mask",))
+        result = {"mask": live.int()}
+        if input_precision is not None:
+            result = model._output_type_cast(result, input_precision)
+        return batch.restore(result, {}, nloc, extra_nodes=("mask",))
     if probes is not None:
         probes = batch.nodes(probes.reshape(atype.numel(), 3, probes.shape[-1]))
     inputs = GraphInputs.from_batch(
@@ -256,7 +332,7 @@ def forward_graph(
         layout: tuple[torch.Tensor, int] | None,
         fields: frozenset[str] | None,
     ) -> dict[str, torch.Tensor]:
-        if executor is None:
+        if executor is None or (not model.training and not executor.compile_eval):
             return inputs.evaluate(
                 model,
                 topologies,
@@ -265,12 +341,14 @@ def forward_graph(
                 hessian_layout=layout,
                 do_atomic_virial=do_atomic_virial,
                 destination_sorted=graph.destination_sorted,
+                input_precision=input_precision,
             )
         return executor.compiled_graph_lower(
             graph,
             inputs,
             topologies,
             probes,
+            input_precision=input_precision,
             request=fields,
             hessian_layout=layout,
             do_atomic_virial=do_atomic_virial,

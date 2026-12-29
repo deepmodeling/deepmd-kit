@@ -125,7 +125,7 @@ inline std::unique_ptr<GlobalAtomCount> read_global_atom_count(
 /**
  * @brief Build the charge/spin input of a lower that reads the condition.
  *
- * The artifact consumes the condition in double precision, shaped
+ * The artifact consumes the condition in its declared precision with shape
  * ``(1, dim_chg_spin)``. A zero width means the forward has no such slot --
  * either because the model carries no condition at all, or because
  * compression moved it into frozen tables -- so the returned tensor is

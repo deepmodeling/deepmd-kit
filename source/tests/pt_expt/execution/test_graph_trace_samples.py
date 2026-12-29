@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Graph trace coverage must not depend on dense neighbor capacities."""
+"""Graph trace samples keep independent dynamic axes and model-specific geometry."""
 
 from unittest.mock import (
     patch,
@@ -9,36 +9,47 @@ import pytest
 import torch
 
 from deepmd.dpmodel.neighbor.graph import (
+    build_bounded_graph,
     build_neighbor_graph,
+)
+from deepmd.pt_expt.execution.graph import (
+    GraphInputs,
 )
 from deepmd.pt_expt.execution.samples import (
     build_graph_sample,
     sample_geometry,
 )
+from deepmd.pt_expt.model import (
+    get_model,
+)
+from deepmd.pt_expt.model.batch_graph import (
+    pack_molecules,
+)
 
 
-class _GraphSampleModel(torch.nn.Module):
-    def __init__(self, ntypes: int) -> None:
-        super().__init__()
-        self.ntypes = ntypes
-
-    def get_rcut(self) -> float:
-        return 4.0
-
-    def get_type_map(self) -> list[str]:
-        return [f"T{i}" for i in range(self.ntypes)]
-
-    def get_sel(self) -> list[int]:
-        raise AssertionError("Graph samples must not query dense capacities")
-
-    def get_dim_fparam(self) -> int:
-        return 5
-
-    def get_dim_aparam(self) -> int:
-        return 7
-
-    def get_dim_chg_spin(self) -> int:
-        return 2
+def _full_model(ntypes: int) -> torch.nn.Module:
+    model = get_model(
+        {
+            "type": "dpa4",
+            "type_map": [f"T{i}" for i in range(ntypes)],
+            "descriptor": {
+                "rcut": 4.0,
+                "sel": 16,
+                "channels": 8,
+                "n_radial": 8,
+                "n_blocks": 1,
+                "add_chg_spin_ebd": True,
+                "seed": 42,
+            },
+            "fitting_net": {
+                "neuron": [16],
+                "numb_fparam": 5,
+                "numb_aparam": 7,
+                "seed": 42,
+            },
+        }
+    )
+    return model.cpu().eval()
 
 
 @pytest.mark.parametrize("canonicalize", [False, True])
@@ -54,16 +65,23 @@ class _GraphSampleModel(torch.nn.Module):
 def test_graph_sample_covers_sparse_topology_and_high_types(
     nloc: int, ntypes: int, canonicalize: bool, dtype: torch.dtype
 ) -> None:
-    model = _GraphSampleModel(ntypes)
+    model = _full_model(ntypes)
     kwargs = {
         "nloc": nloc,
         "dtype": dtype,
         "device": torch.device("cpu"),
         "canonicalize": canonicalize,
     }
-    with patch(
-        "deepmd.dpmodel.neighbor.nlist.build_neighbor_list",
-        side_effect=AssertionError("Graph samples must not build dense lists"),
+    with (
+        patch.object(
+            model.atomic_model,
+            "get_sel",
+            side_effect=AssertionError("Full graph samples must not query capacities"),
+        ),
+        patch(
+            "deepmd.dpmodel.neighbor.nlist.build_neighbor_list",
+            side_effect=AssertionError("Graph samples must not build dense lists"),
+        ),
     ):
         sample = build_graph_sample(model, **kwargs)
         repeated = build_graph_sample(model, **kwargs)
@@ -108,7 +126,7 @@ def test_graph_sample_covers_sparse_topology_and_high_types(
 
 def test_graph_sample_uses_the_exchanged_frame_and_edge_precision() -> None:
     """A partitioned sample sizes its padded edges from one frame only."""
-    model = _GraphSampleModel(2)
+    model = _full_model(2)
     sample = build_graph_sample(
         model,
         device=torch.device("cpu"),
@@ -126,6 +144,36 @@ def test_graph_sample_uses_the_exchanged_frame_and_edge_precision() -> None:
     assert 1.25 * real <= inputs.edge_mask.numel() < 2 * real
 
 
+def test_ranked_molecular_inputs() -> None:
+    """Trace arguments carry local image geometry and whole molecular frames."""
+    coord = torch.arange(18, dtype=torch.float64).reshape(2, 3, 3) / 10
+    atype = torch.tensor([[0, -1, 0], [0, 0, 0]])
+    batch = pack_molecules(coord, atype, None, min_frame_size=2)
+    selected = build_bounded_graph(
+        coord, atype, None, 4.0, 2, edge_dtype=torch.float32, preserve_holes=True
+    )
+    batch = batch.bind_molecular_edges(selected, atype)
+    inputs = GraphInputs.from_graph(batch.graph, batch.atype, n_local=None)
+    restored = GraphInputs.from_tensor_args(
+        inputs.tensor_args(magnetic=False),
+        magnetic=False,
+        molecular=True,
+        limit=selected.selection.limit,
+        preserve_holes=selected.selection.preserve_holes,
+    )
+    assert restored.n_node.tolist() == [2, 3]
+    assert restored.token_positions.tolist() == [0, 1, 2, 3, 4]
+    assert restored.selection.limit == 2 and restored.selection.preserve_holes
+    assert restored.edge_vec.dtype == torch.float32
+    positions = coord[atype >= 0]
+    torch.testing.assert_close(restored.coord, positions)
+    torch.testing.assert_close(restored.selection.centers, positions)
+    src, dst = restored.edge_index
+    torch.testing.assert_close(
+        restored.selection.displacements, positions[src] - positions[dst]
+    )
+
+
 def test_graph_export_high_type_sparse_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
     from deepmd.pt_expt.export.snapshot import (
         prepare_model,
@@ -136,7 +184,6 @@ def test_graph_export_high_type_sparse_runtime(monkeypatch: pytest.MonkeyPatch) 
     )
     from deepmd.pt_expt.model import (
         edge_transform_output,
-        get_model,
     )
     from deepmd.pt_expt.runtime import (
         env,

@@ -10,6 +10,7 @@ from deepmd.dpmodel.modifier.dipole_charge import (
     compute_ewald_grids,
     ewald_reciprocal_energy,
     extend_dplr_system,
+    mask_virtual_coordinates,
     validate_charge_maps,
 )
 from deepmd.dpmodel.serialization import (
@@ -66,8 +67,8 @@ class DipoleChargeModifier(DipoleChargeModifierBase):
             raise RuntimeError("dipole_charge does not support non-periodic systems")
         if do_atomic_virial:
             raise RuntimeError("dipole_charge does not provide atomic virial")
-        coord = jnp.asarray(coord)
         atype = jnp.asarray(atype)
+        coord = mask_virtual_coordinates(jnp.asarray(coord), atype)
         box = jnp.asarray(box)
         validate_charge_maps(
             atype,

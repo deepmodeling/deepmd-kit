@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
 
 def masked_endpoint_csr(
-    endpoint: Array, edge_mask: Array, n_nodes: int, *, presorted: bool = False
+    endpoint: Array, edge_mask: Array | None, n_nodes: int, *, presorted: bool = False
 ) -> tuple[Array, Array]:
     """Group active edges by one endpoint, keeping masked slots beyond all rows.
 
@@ -39,9 +39,9 @@ def masked_endpoint_csr(
     dtype = endpoint.dtype
     if array_api_compat.is_torch_array(endpoint) and n_nodes < xp.iinfo(xp.int32).max:
         dtype = xp.int32
-    keys = xp.where(
-        edge_mask, xp.astype(endpoint, dtype, copy=False), xp.iinfo(dtype).max
-    )
+    keys = xp.astype(endpoint, dtype, copy=False)
+    if edge_mask is not None:
+        keys = xp.where(edge_mask, keys, xp.iinfo(dtype).max)
     if presorted:
         ordered = keys
         order = xp.arange(endpoint.shape[0], dtype=endpoint.dtype, device=device)
@@ -181,8 +181,14 @@ def attach_edge_csr(
     Raises
     ------
     ValueError
-        If canonicalization is requested for a graph with angle indices.
+        If canonicalization would invalidate angle indices or neighbor ranks.
     """
+    if graph.selection is not None:
+        if canonicalize:
+            raise ValueError("Canonicalization cannot reorder ranked neighbors.")
+        # Ordered ranks can contain interior holes. Only a contiguous active
+        # prefix permits a CSR view with an identity permutation.
+        destination_sorted = False
     if canonicalize and graph.angle_index is not None:
         raise ValueError("cannot canonicalize a graph with angle indices")
     (
@@ -240,7 +246,6 @@ def canonicalize_neighbor_graph(
     Raises
     ------
     ValueError
-        If the graph contains angle indices, which would require a matching
-        edge-index remapping.
+        If reordering would invalidate angle indices or neighbor ranks.
     """
     return attach_edge_csr(graph, n_nodes, canonicalize=True)

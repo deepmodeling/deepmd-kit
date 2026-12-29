@@ -22,8 +22,8 @@ from deepmd.pt_expt.execution.compat import (
     build_make_fx_decompositions,
     rebuild_graph_module,
     relax_views_to_reshapes,
-    replace_sym_numel_with_method,
     strip_saved_tensor_detach,
+    use_tensor_shape_methods,
 )
 from deepmd.pt_expt.runtime.precision import (
     training_dtype,
@@ -141,6 +141,65 @@ class HessianLower(torch.nn.Module):
         return values
 
 
+def _split_hessian(
+    graph: torch.fx.GraphModule, direction_arg: int
+) -> tuple[torch.fx.GraphModule, torch.fx.GraphModule]:
+    """Separate the direction-independent tape from the force pullback.
+
+    vmap batching rules for reductions and slices require input-backed
+    sizes. A compact neighborhood defines some sizes through nonzero inside
+    the model. Returning the tape across a compilation boundary makes those
+    sizes visible as input dimensions of the vectorized pullback.
+    """
+    inputs = [node for node in graph.graph.nodes if node.op == "placeholder"]
+    direction = inputs[direction_arg]
+    prepare = torch.fx.Graph()
+    pullback = torch.fx.Graph()
+    primal: dict[torch.fx.Node, torch.fx.Node] = {}
+    tangent = {direction: pullback.placeholder("direction")}
+    tape: list[torch.fx.Node] = []
+
+    def bind(node: torch.fx.Node) -> torch.fx.Node:
+        if node not in tangent:
+            tape.append(primal[node])
+            tangent[node] = pullback.placeholder(node.name)
+        return tangent[node]
+
+    for node in graph.graph.nodes:
+        if node is direction:
+            continue
+        if node.op == "output":
+            values, product = node.args[0]
+            pullback.output(({}, bind(product)))
+            prepare.output((torch.fx.map_arg(values, primal.__getitem__), tuple(tape)))
+        elif all(arg in primal for arg in node.all_input_nodes):
+            primal[node] = prepare.node_copy(node, primal.__getitem__)
+        else:
+            tangent[node] = pullback.node_copy(node, bind)
+    return torch.fx.GraphModule(graph, prepare), torch.fx.GraphModule(graph, pullback)
+
+
+class _SplitHessian(torch.nn.Module):
+    """Run the model once and share its saved tensors across Cartesian directions."""
+
+    def __init__(
+        self, graph: torch.fx.GraphModule, direction_arg: int, options: dict[str, Any]
+    ) -> None:
+        super().__init__()
+        prepare, pullback = _split_hessian(graph, direction_arg)
+        self.direction_arg = direction_arg
+        self.prepare = torch.compile(prepare, dynamic=True, options=options)
+        self.project = torch.compile(
+            HessianLower(pullback, 0), dynamic=True, fullgraph=True, options=options
+        )
+
+    def forward(self, *inputs: torch.Tensor | None) -> dict[str, torch.Tensor]:
+        i = self.direction_arg
+        values, tape = self.prepare(*inputs[:i], *inputs[i + 1 :])
+        values.update(self.project(inputs[i], *tape))
+        return values
+
+
 def compile_lower(
     traced_lower: torch.fx.GraphModule,
     compile_opts: dict[str, Any] | None,
@@ -152,17 +211,14 @@ def compile_lower(
     # make_fx inserts aten.detach.default for saved tensors used in the
     # decomposed autograd.grad backward ops.  These detach nodes break
     # second-order gradient flow (d(force)/d(params) for force training).
-    # The tracer differentiates with respect to geometry leaves. Removing
-    # the detach nodes restores the path to every trainable parameter.
+    # Preserve explicit gradient stops while restoring paths through
+    # the saved activations to trainable parameters.
     strip_saved_tensor_detach(traced_lower, remove_all=True)
     # Fake strides can make make_fx specialize a reshape to an aten.view that
     # is invalid for a runtime transpose. Keep view-compatible cases free and
     # permit a materializing reshape only when the runtime layout requires it.
     relax_views_to_reshapes(traced_lower)
-    # Dynamo breaks the graph at an aten.sym_numel of a tensor whose shape it
-    # has specialized, which happens in a batch of one frame. Tensor.numel is
-    # traced within the frame for every shape.
-    replace_sym_numel_with_method(traced_lower)
+    use_tensor_shape_methods(traced_lower)
     # Rebuild into a fresh graph to eliminate stale C-level node pointers
     # left by erase_node(), which can cause segfaults during dynamo re-trace.
     traced_lower = rebuild_graph_module(traced_lower)
@@ -185,6 +241,10 @@ def compile_lower(
     if compile_opts:
         inductor_options.update(compile_opts)
 
+    if direction_arg is not None and any(
+        node.meta.get("unbacked_bindings") for node in traced_lower.graph.nodes
+    ):
+        return _SplitHessian(traced_lower, direction_arg, inductor_options)
     lower = (
         traced_lower
         if direction_arg is None
@@ -239,7 +299,7 @@ class CompiledRegion:
             config,
         )
 
-        key = trace_precision(first.device), key
+        key = first.device, trace_precision(first.device), key
         graph = self._graphs.get(key)
         if graph is None:
             graph = trace()

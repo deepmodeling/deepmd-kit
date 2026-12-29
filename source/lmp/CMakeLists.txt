@@ -91,6 +91,10 @@ add_custom_target(
   COMMAND "${CMAKE_COMMAND}" "-Doutput=${package_dir}/deepmd_citations.h" -P
           "${CMAKE_CURRENT_SOURCE_DIR}/citations.cmake"
   COMMAND
+    "${CMAKE_COMMAND}" -E copy_if_different
+    "${CMAKE_CURRENT_SOURCE_DIR}/../3rdparty/json.hpp"
+    "${package_dir}/deepmd_json.h"
+  COMMAND
     "${CMAKE_COMMAND}" -E copy_if_different ${DEEPMD_LMP_SOURCES}
     ${DEEPMD_LMP_KOKKOS_SOURCES} ${lmp_headers}
     "${CMAKE_CURRENT_SOURCE_DIR}/Install.sh"

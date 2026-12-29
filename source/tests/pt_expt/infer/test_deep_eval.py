@@ -653,30 +653,38 @@ class TestEvalDescriptor(unittest.TestCase):
         _set_up_introspection(cls)
         cls.conditioned = _conditioned_evaluator(numb_aparam=0)
 
-    def test_descriptor_shape_sea(self) -> None:
-        """se_e2_a descriptor has correct shape."""
-        coords, cells, atom_types = _introspection_inputs()
-        descpt = self.dp_sea.deep_eval.eval_descriptor(coords, cells, atom_types)
-        self.assertEqual(descpt.shape, (1, 6, self.dim_descrpt_sea))
-
-    def test_dpa1_features_match_dense_energy(self) -> None:
+    def test_features_match_exported_atomic_energy(self) -> None:
         """A cell with more neighbors than slots tests the exported selection."""
         coords, cells, atom_types = _introspection_inputs()
         args = (coords, cells * 0.5, atom_types)
-        dp = self.dp_dpa1
-        descriptor, atomic, structural = dp.eval_embedding(*args, dtype="native")
-        self.assertEqual(descriptor.shape, (1, 6, self.dim_descrpt_dpa1))
-        np.testing.assert_allclose(descriptor, dp.eval_descriptor(*args))
-        np.testing.assert_allclose(atomic, dp.eval_fitting_last_layer(*args))
-        np.testing.assert_allclose(structural, atomic.sum(axis=1), atol=1e-12)
-        # The unbiased shared fitting maps the last hidden activation to energy.
-        layer = dp.deep_eval._dpmodel.atomic_model.fitting_net.nets[()].layers[-1]
-        weight = layer.w.detach().cpu().numpy()
-        bias = layer.b.detach().cpu().numpy()
-        projected = atomic @ weight + bias
-        np.testing.assert_allclose(
-            projected, dp.eval(*args, atomic=True)[3], rtol=1e-10, atol=1e-10
-        )
+        for name, dp, width in (
+            ("se_e2_a", self.dp_sea, self.dim_descrpt_sea),
+            ("dpa1", self.dp_dpa1, self.dim_descrpt_dpa1),
+        ):
+            with self.subTest(descriptor=name):
+                descriptor = dp.eval_descriptor(*args)
+                atomic = dp.eval_fitting_last_layer(*args)
+                self.assertEqual(descriptor.shape, (1, 6, width))
+                if name == "dpa1":
+                    features = dp.eval_embedding(*args, dtype="native")
+                    np.testing.assert_allclose(features[0], descriptor)
+                    np.testing.assert_allclose(features[1], atomic)
+                    np.testing.assert_allclose(
+                        features[2], atomic.sum(axis=1), atol=1e-12
+                    )
+                # SE-A fits each type separately. DPA1 shares a single network.
+                fitting = dp.deep_eval._dpmodel.atomic_model.fitting_net
+                energy = dp.eval(*args, atomic=True)[3]
+                for itype in range(dp.get_ntypes()):
+                    key = () if fitting.mixed_types else (itype,)
+                    layer = fitting.nets[key].layers[-1]
+                    weight = layer.w.detach().cpu().numpy()
+                    bias = layer.b.detach().cpu().numpy()
+                    mask = atom_types == itype
+                    projected = atomic[:, mask] @ weight + bias
+                    np.testing.assert_allclose(
+                        projected, energy[:, mask], rtol=1e-10, atol=1e-10
+                    )
 
     def test_descriptor_deterministic_sea(self) -> None:
         """Calling eval_descriptor twice gives same result for se_e2_a."""

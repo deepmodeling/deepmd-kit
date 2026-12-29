@@ -10,6 +10,7 @@ from deepmd.dpmodel.modifier.dipole_charge import (
     compute_ewald_grids,
     ewald_reciprocal_energy,
     extend_dplr_system,
+    mask_virtual_coordinates,
     validate_charge_maps,
 )
 from deepmd.dpmodel.serialization import (
@@ -70,8 +71,11 @@ class DipoleChargeModifier(DipoleChargeModifierBase):
             raise RuntimeError("dipole_charge does not support non-periodic systems")
         if do_atomic_virial:
             raise RuntimeError("dipole_charge does not provide atomic virial")
-        coord = to_tf_tensor(to_tensorflow_array(coord))
-        atype = to_tf_tensor(to_tensorflow_array(atype))
+        atype = to_tensorflow_array(atype)
+        coord = to_tf_tensor(
+            mask_virtual_coordinates(to_tensorflow_array(coord), atype)
+        )
+        atype = to_tf_tensor(atype)
         box = to_tf_tensor(to_tensorflow_array(box))
         assert coord is not None
         assert atype is not None

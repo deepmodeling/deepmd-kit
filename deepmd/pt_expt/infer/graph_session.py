@@ -110,6 +110,7 @@ class GraphRequest:
     requested: frozenset[str]
     frame_keys: frozenset[str]
     tally: _Tally
+    tensor_derivatives: tuple[str, ...]
 
     @classmethod
     def select(
@@ -130,7 +131,14 @@ class GraphRequest:
             tally = _Tally.FORCES
         else:
             tally = _Tally.ENERGY_ONLY
-        return cls(keys, frozenset(keys), frame_keys, tally)
+        tensor_derivatives = tuple(
+            key
+            for key in keys
+            if fields[key].category
+            in (OutputVariableCategory.DERV_R, OutputVariableCategory.DERV_C)
+            and len(fields[key].shape) > 1
+        )
+        return cls(keys, frozenset(keys), frame_keys, tally, tensor_derivatives)
 
     @property
     def atomic_virial(self) -> bool:
@@ -198,11 +206,27 @@ def _session_type() -> Any:
 
 
 def graph_inputs(
-    graph: CanonicalGraph | NeighborGraph, types: torch.Tensor
+    graph: CanonicalGraph | NeighborGraph,
+    *,
+    types: torch.Tensor,
+    spin: torch.Tensor | None,
+    fparam: torch.Tensor | None,
+    aparam: torch.Tensor | None,
+    charge_spin: torch.Tensor | None,
+    tail: tuple[torch.Tensor | None, ...],
 ) -> tuple[torch.Tensor | None, ...]:
-    """Pack the geometry prefix of a frozen or eager graph forward."""
+    """Bind a complete neighborhood to its staged frame and node conditions."""
     if isinstance(graph, NeighborGraph):
-        return GraphInputs.geometry(graph, types, graph.n_local)
+        inputs = GraphInputs.from_graph(
+            graph,
+            types,
+            n_local=graph.n_local,
+            spin=spin,
+            fparam=fparam,
+            aparam=aparam,
+            charge_spin=charge_spin,
+        )
+        return (*inputs.tensor_args(magnetic=spin is not None), *tail)
     return (
         types,
         graph.n_node,
@@ -212,6 +236,8 @@ def graph_inputs(
         graph.destination_row_ptr,
         graph.source_row_ptr,
         graph.source_order,
+        *(value for value in (spin, charge_spin) if value is not None),
+        *tail,
     )
 
 
@@ -290,7 +316,7 @@ class GraphSession:
         )
         self._inputs: dict[str, torch.Tensor] = {}
         self._borrowed: dict[str, tuple[torch.Size, int]] = {}
-        self._bindings: tuple[GraphSource, tuple] | None = None
+        self._bindings: tuple[GraphSource, Callable] | None = None
         self._stream: torch.cuda.Stream | None = None
         self._types: np.ndarray | None = None
         self._types_version: object | None = None
@@ -526,10 +552,10 @@ class GraphSession:
         self,
         program: Callable[..., dict[str, torch.Tensor]],
         graph: CanonicalGraph | NeighborGraph,
-        tail: tuple[torch.Tensor | None, ...],
+        bind: Callable[[CanonicalGraph | NeighborGraph], tuple],
         request: GraphRequest,
     ) -> None:
-        inputs = (*graph_inputs(graph, self.types), *tail)
+        inputs = bind(graph)
         if self._replayable is None and self._stable_inputs:
             mesh = self._mesh[0] if self._grid is not None else None
             with _CaptureProbe(mesh) as probe:
@@ -563,7 +589,7 @@ class GraphSession:
     def run(
         self,
         pairs: GraphSource,
-        tail: tuple[torch.Tensor | None, ...],
+        bind: Callable[[CanonicalGraph | NeighborGraph], tuple],
         edge_dtype: torch.dtype,
         source_csr: bool,
         request: GraphRequest,
@@ -589,7 +615,7 @@ class GraphSession:
         def submit(checkpoint: bool) -> None:
             # The engine retires the previous graph before invoking this
             # callback. Retain its inputs until then, even across a resize.
-            self._bindings = (pairs, tail) if self._replayable and replayable else None
+            self._bindings = (pairs, bind) if self._replayable and replayable else None
             graph = pairs.compact(
                 source_csr,
                 canonical=self._canonical,
@@ -601,7 +627,7 @@ class GraphSession:
             if checkpoint:
                 assert isinstance(program, BoxedGraph)
                 program = program.checkpoint
-            self._evaluate(program, graph, tail, request)
+            self._evaluate(program, graph, bind, request)
 
         token = _submission.set(submit)
         try:

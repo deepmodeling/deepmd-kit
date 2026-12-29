@@ -12,6 +12,9 @@ from unittest import (
 
 import pytest
 
+from deepmd.dpmodel.serialization import (
+    read_saved_min_nbor_dist,
+)
 from deepmd.main import (
     parse_args,
 )
@@ -19,9 +22,6 @@ from deepmd.pt_expt.entrypoints.compress import (
     enable_compression,
 )
 from deepmd.pt_expt.export import compress as compress_mod
-from deepmd.pt_expt.export.serialization import (
-    read_saved_min_nbor_dist,
-)
 from deepmd.pt_expt.model.get_model import (
     get_model,
 )
@@ -163,7 +163,9 @@ def _run_compression(
     scans: list[str] = []
     export = mock.Mock(return_value=[])
     monkeypatch.setattr(compress_mod, "serialize_from_file", lambda _: record)
-    monkeypatch.setattr(compress_mod, "deserialize_export_model", lambda _: model)
+    monkeypatch.setattr(
+        compress_mod, "deserialize_export_model", lambda _, *, restore_network: model
+    )
     monkeypatch.setattr(model, "enable_compression", mock.Mock())
     monkeypatch.setattr(compress_mod, "deserialize_to_file", export)
     monkeypatch.setattr(

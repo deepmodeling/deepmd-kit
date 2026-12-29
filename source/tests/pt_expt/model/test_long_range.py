@@ -39,9 +39,6 @@ from deepmd.pt_expt.execution.model import (
 from deepmd.pt_expt.execution.samples import (
     build_synthetic_topologies,
 )
-from deepmd.pt_expt.execution.tracing import (
-    compile_graph,
-)
 from deepmd.pt_expt.export.serialization import (
     deserialize_to_file,
     serialize_from_file,
@@ -2585,7 +2582,6 @@ def test_library_without_the_fused_operator_keeps_the_composition(monkeypatch) -
         assert route.requires_source_csr is (not fused_available)
         metadata = archive_metadata(
             model,
-            spin_scheme=None,
             lower_kind=CANONICAL_LOWER_KIND,
             canonical_route=route,
         )
@@ -2913,7 +2909,9 @@ def test_mesh_compile_version_guard(
 
 def test_periodic_pme_compile_checks_the_torch_version(monkeypatch) -> None:
     """The compiled training trace of a PME model stops where Inductor forms a wrong virial."""
-    model = _periodic_model("les", "pme")
+    model = _periodic_model("les", "pme").train()
+    coord, atype, box = _periodic_case()
+    runner = ModelExecutor(model)
     monkeypatch.setattr(capabilities, "mesh_compile_supported", lambda device: False)
     with pytest.raises(RuntimeError, match=r"torch >= 2\.13"):
-        compile_graph(model, None, None, None, None)
+        runner(_tensor(coord), _tensor(atype, torch.int64), _tensor(box))

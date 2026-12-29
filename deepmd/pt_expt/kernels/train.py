@@ -9,6 +9,9 @@ from enum import (
     IntEnum,
     IntFlag,
 )
+from functools import (
+    cache,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -22,6 +25,9 @@ import torch
 
 from deepmd.config.charge_state import (
     CHARGE_OFFSET,
+)
+from deepmd.pt_expt.kernels.utils import (
+    operator_available,
 )
 
 if TYPE_CHECKING:
@@ -80,12 +86,33 @@ def supports_invariant_head(fitting: Any, *, gated: bool = False) -> bool:
 _PRECISION = {None: 0, torch.bfloat16: 1, torch.float16: 2}
 
 
+@cache
 def available(namespace: str) -> bool:
-    """Check for the bound CUDA implementation, including on CPU-only builds."""
-    return hasattr(getattr(torch.ops, namespace), "energy_force_fwd") and bool(
-        torch._C._dispatch_has_kernel_for_dispatch_key(
-            f"{namespace}::energy_force_fwd", "CUDA"
+    """Check the CUDA training ABI once per statically registered engine.
+
+    The native library registers all three sweep pairs together. Selection
+    precedes the batch's loss request, which determines the pair it executes.
+    """
+    return all(
+        operator_available(name, namespace=namespace, device="cuda")
+        for name in (
+            "value_fwd",
+            "value_bwd",
+            "energy_force_fwd",
+            "energy_force_bwd",
+            "coupled_fwd",
+            "coupled_bwd",
         )
+    ) and all(
+        operator_available(name, namespace="deepmd_train", device="cuda")
+        for name in ("nodes", "assemble", "output_seed")
+    )
+
+
+def supports_weight(weight: torch.Tensor | None, device: torch.device) -> bool:
+    """Check the native weight storage independently of the compute precision."""
+    return (
+        weight is not None and weight.device == device and weight.dtype == torch.float32
     )
 
 

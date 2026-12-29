@@ -15,6 +15,8 @@ from typing import (
     NoReturn,
 )
 
+import array_api_compat
+
 from deepmd.common import (
     j_get_type,
 )
@@ -23,6 +25,9 @@ from deepmd.data.system import (
 )
 from deepmd.dpmodel.array_api import (
     Array,
+)
+from deepmd.dpmodel.common import (
+    get_xp_precision,
 )
 from deepmd.utils.path import (
     DPPath,
@@ -52,6 +57,18 @@ class GraphFeatures(NamedTuple):
     site_energy: Array | None = None
     l1: Array | None = None
 
+    @classmethod
+    def for_fitting(
+        cls, invariant: Array, rot_mat: Array | None = None
+    ) -> "GraphFeatures":
+        """Return features in the interface precision after descriptor evaluation."""
+        xp = array_api_compat.array_namespace(invariant)
+        dtype = get_xp_precision(xp, "global")
+        return cls(
+            xp.astype(invariant, dtype, copy=False),
+            xp.astype(rot_mat, dtype, copy=False) if rot_mat is not None else None,
+        )
+
 
 def make_base_descriptor(
     t_tensor: type,
@@ -78,6 +95,9 @@ def make_base_descriptor(
         # getattr probes; descriptors that configure them assign instance
         # attributes in __init__ (issue #5897). Mirrors the same defaults on
         # ``DescriptorBlock``.
+        # Slot-based descriptors consume a ranked neighborhood with a finite
+        # capacity. This is independent of the default execution protocol.
+        uses_neighbor_slots: ClassVar[bool] = False
         manages_amp: ClassVar[bool] = False
         requires_global_count: bool = False
         set_davg_zero: bool = False
@@ -194,6 +214,30 @@ def make_base_descriptor(
         @abstractmethod
         def has_message_passing(self) -> bool:
             """Returns whether the descriptor has message passing."""
+
+        def get_rotation_dim(self) -> int:
+            """Number of vector rows available for a tensor fitting."""
+            return self.get_dim_emb()
+
+        def supports_ranked_export(self) -> bool:
+            """Whether the selected-edge implementation supports dynamic tracing."""
+            return False
+
+        def ranked_edge_precision(self) -> str | None:
+            """Precision of both endpoints before subtraction, or None for mixed consumers."""
+            return self.precision
+
+        def min_frame_size(self) -> int:
+            """Minimum number of valid atoms per frame."""
+            return 0
+
+        def requires_complete_frames(self) -> bool:
+            """Whether the descriptor consumes molecular coordinates directly."""
+            return False
+
+        def uses_multihop_geometry(self) -> bool:
+            """Whether a site energy can depend on edges of another center."""
+            return self.has_message_passing()
 
         def has_message_passing_across_ranks(self) -> bool:
             """Returns whether the descriptor's message passing extends across rank
@@ -402,13 +446,21 @@ def make_base_descriptor(
             yield self
 
         def uses_graph_lower(self) -> bool:
-            """Whether the descriptor implements graph evaluation via ``call_graph``.
+            """Whether the descriptor selects graph evaluation by default.
 
             Graph export additionally requires :meth:`supports_graph_export`.
             A bounded list is an alternative only when the descriptor does
             not require every neighbor in the cutoff.
             """
             return False
+
+        def supports_graph_lower(self) -> bool:
+            """Whether the descriptor can evaluate a full neighbor graph.
+
+            Descriptors with a selectable neighbor limit report the capability
+            of their weights independently of the current selection.
+            """
+            return self.uses_graph_lower()
 
         def disable_graph_lower(self) -> None:
             """Select the bounded neighbor-list lower when available.
@@ -499,8 +551,12 @@ def make_base_descriptor(
             """
             return False
 
+        def supports_ranked_graph(self) -> bool:
+            """Whether the descriptor can evaluate a graph with neighbor slots."""
+            return self.uses_neighbor_slots
+
         def supports_graph_vacuum(self) -> bool:
-            """Whether isolated-atom references can use the graph interface.
+            """Whether isolated references can be appended to the physical graph.
 
             Opting in requires ``call_graph`` to produce the same isolated
             reference as the dense compatibility path, when one exists;
