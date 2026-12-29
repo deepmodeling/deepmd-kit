@@ -17,6 +17,9 @@ from deepmd.dpmodel.compression.tabulate import (
 from deepmd.dpmodel.descriptor.dpa1 import (
     DescrptDPA1,
 )
+from deepmd.dpmodel.descriptor.se import (
+    se_graph_sum,
+)
 from deepmd.dpmodel.descriptor.se_e2_a import (
     DescrptSeA,
 )
@@ -37,6 +40,9 @@ from deepmd.dpmodel.model.base_model import (
 )
 from deepmd.dpmodel.model.model import (
     get_model,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    graph_from_dense_quartet,
 )
 from deepmd.dpmodel.serialization import (
     load_dp_model,
@@ -354,6 +360,22 @@ class TestDPModelCompression(unittest.TestCase):
                             reloaded_item, expected_item, rtol=0.0, atol=1e-10
                         )
 
+    def test_se_a_graph_vacancies(self) -> None:
+        """An empty slot is normalized, while an excluded pair is masked."""
+        descriptor = self._make_descriptor(type_one_side=False, exclude_types=[[0, 1]])
+        descriptor.davg[..., 0] = 0.25
+        nlist = self.nlist.copy()
+        nlist[0, 0] = -1
+        graph, types = graph_from_dense_quartet(self.coord, self.atype, nlist, None)
+        expected = descriptor.call(self.coord, self.atype, nlist)
+        for compressed in (False, True):
+            if compressed:
+                descriptor.enable_compression(1.0)
+            rows = se_graph_sum(descriptor, graph, types, radial_only=False)
+            actual = descriptor._contract(rows, self.atype.shape)
+            for value, reference in zip(actual, expected[:2], strict=True):
+                np.testing.assert_allclose(value, reference, rtol=0.0, atol=1e-10)
+
     def test_se_r_compression_with_excluded_species(self) -> None:
         """Vacant and masked slots both contribute through a biased network."""
         descriptor = DescrptSeR(
@@ -366,6 +388,14 @@ class TestDPModelCompression(unittest.TestCase):
         descriptor.enable_compression(1.0)
         actual = descriptor.call(self.coord, self.atype, nlist)[0]
         np.testing.assert_allclose(actual, expected, rtol=0.0, atol=1e-10)
+        graph, types = graph_from_dense_quartet(self.coord, self.atype, nlist, None)
+        rows = se_graph_sum(descriptor, graph, types, radial_only=True)
+        np.testing.assert_allclose(
+            rows.reshape(expected.shape) * descriptor._rescale,
+            expected,
+            rtol=0.0,
+            atol=1e-10,
+        )
 
     def test_se_e2_r_enable_compression(self) -> None:
         descriptor = DescrptSeR(
