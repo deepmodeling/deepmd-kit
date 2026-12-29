@@ -211,8 +211,6 @@ class MLPLayer(nn.Module):
                 yy = yy + xx
             elif 2 * xx.shape[-1] == yy.shape[-1]:
                 yy = yy + torch.concat([xx, xx], dim=-1)
-            else:
-                yy = yy
         if not env.DP_DTYPE_PROMOTION_STRICT:
             yy = yy.to(ori_prec)
         return yy
