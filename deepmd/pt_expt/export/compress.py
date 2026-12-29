@@ -106,6 +106,7 @@ def compress_file(
     check_frequency: int,
     training_script: str | None,
     recompute_min_nbor_dist: bool,
+    fitting_precision: str = "auto",
 ) -> list[str]:
     """Compress a frozen model while preserving the source neighborhood."""
     model_dict = serialize_from_file(input_file)
@@ -133,6 +134,7 @@ def compress_file(
         min_nbor_dist=saved_min_nbor_dist,
         model_def_script=model_dict.get("model_def_script"),
         recompute_min_nbor_dist=recompute_min_nbor_dist,
+        fitting_precision=fitting_precision,
     )
 
 
@@ -149,6 +151,7 @@ def compress_model(
     lower_kind: str = "auto",
     with_comm: bool = True,
     recompute_min_nbor_dist: bool = False,
+    fitting_precision: str = "auto",
 ) -> list[str]:
     """Compress a loaded model and export its inference artifact.
 
@@ -181,6 +184,8 @@ def compress_model(
         Requires ``training_script``. Only applies to a model whose
         compression consumes the statistic; it is ignored, with a warning,
         for one that tabulates over an analytically bounded domain.
+    fitting_precision
+        Requested DPA4C fitting arithmetic, as in :func:`deserialize_to_file`.
 
     Returns
     -------
@@ -309,6 +314,7 @@ def compress_model(
         model_json_override=compressed if trace_original else None,
         lower_kind="nlist" if form == "nlist" else lower_kind,
         with_comm=with_comm,
+        fitting_precision=fitting_precision,
     )
     log.info("Compressed model saved to %s", output)
     return keys

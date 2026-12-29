@@ -23,6 +23,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <type_traits>
 
 #include "graph/contact_clamp.cuh"
 #include "graph_compress_launch.h"
@@ -109,7 +110,7 @@ __device__ __forceinline__ unsigned long long fixed_point(float value) {
 /// for the scope of the check.
 __device__ __forceinline__ void check_force_range(float value,
                                                   unsigned long long* words) {
-  if (fabsf(value) >= kForceFixedLimit) {
+  if (!(fabsf(value) < kForceFixedLimit)) {
     atomicOr(words + kForceRangeWord, 1ull);
   }
 }
@@ -237,34 +238,18 @@ __device__ __forceinline__ float2 evaluate_table_with_derivative(
 
 /// Accumulate the pair-conditioned radial mode residual of one channel.
 ///
-/// The mode axis is innermost in the ordered mixing cache, so a supported rank
-/// of two, four, or eight is covered by at most one 128-bit and one 64-bit
-/// global load, and the shared profile in one matching vector read. Splitting
-/// the shared read into pairs or single elements lowers register pressure but
-/// measures slower at the widest profiles, where the shared-memory
-/// instruction count dominates.
-__device__ __forceinline__ void accumulate_modes(const float* mixing,
-                                                 const float* profile,
-                                                 int rank,
-                                                 float& value) {
-  int mode = 0;
-  for (; mode + 4 <= rank; mode += 4) {
-    const float4 weight = __ldg(reinterpret_cast<const float4*>(mixing + mode));
-    const float4 shape = *reinterpret_cast<const float4*>(profile + mode);
-    value = fmaf(weight.x, shape.x, value);
-    value = fmaf(weight.y, shape.y, value);
-    value = fmaf(weight.z, shape.z, value);
-    value = fmaf(weight.w, shape.w, value);
-  }
-  if (mode < rank) {
-    const float2 weight = __ldg(reinterpret_cast<const float2*>(mixing + mode));
-    const float2 shape = *reinterpret_cast<const float2*>(profile + mode);
-    value = fmaf(weight.x, shape.x, value);
-    value = fmaf(weight.y, shape.y, value);
+/// Mixing weights, profiles and slopes are contiguous along the mode
+/// axis. Load each weight vector once for both values and derivatives.
+template <class V>
+__device__ __forceinline__ void mix_modes(V w, V x, float& y) {
+  y = fmaf(w.x, x.x, y);
+  y = fmaf(w.y, x.y, y);
+  if constexpr (std::is_same_v<V, float4>) {
+    y = fmaf(w.z, x.z, y);
+    y = fmaf(w.w, x.w, y);
   }
 }
 
-/// Accumulate the mode residual and its distance derivative together.
 __device__ __forceinline__ void accumulate_modes_with_derivative(
     const float* mixing,
     const float* profile,
@@ -272,135 +257,30 @@ __device__ __forceinline__ void accumulate_modes_with_derivative(
     int rank,
     float& value,
     float& derivative) {
+  const auto add = [&](int offset, auto weight) {
+    using V = decltype(weight);
+    mix_modes(weight, *reinterpret_cast<const V*>(profile + offset), value);
+    if (slope) {
+      mix_modes(weight, *reinterpret_cast<const V*>(slope + offset),
+                derivative);
+    }
+  };
   int mode = 0;
   for (; mode + 4 <= rank; mode += 4) {
-    const float4 weight = __ldg(reinterpret_cast<const float4*>(mixing + mode));
-    const float4 shape = *reinterpret_cast<const float4*>(profile + mode);
-    const float4 rate = *reinterpret_cast<const float4*>(slope + mode);
-    value = fmaf(weight.x, shape.x, value);
-    value = fmaf(weight.y, shape.y, value);
-    value = fmaf(weight.z, shape.z, value);
-    value = fmaf(weight.w, shape.w, value);
-    derivative = fmaf(weight.x, rate.x, derivative);
-    derivative = fmaf(weight.y, rate.y, derivative);
-    derivative = fmaf(weight.z, rate.z, derivative);
-    derivative = fmaf(weight.w, rate.w, derivative);
+    add(mode, __ldg(reinterpret_cast<const float4*>(mixing + mode)));
   }
   if (mode < rank) {
-    const float2 weight = __ldg(reinterpret_cast<const float2*>(mixing + mode));
-    const float2 shape = *reinterpret_cast<const float2*>(profile + mode);
-    const float2 rate = *reinterpret_cast<const float2*>(slope + mode);
-    value = fmaf(weight.x, shape.x, value);
-    value = fmaf(weight.y, shape.y, value);
-    derivative = fmaf(weight.x, rate.x, derivative);
-    derivative = fmaf(weight.y, rate.y, derivative);
+    add(mode, __ldg(reinterpret_cast<const float2*>(mixing + mode)));
   }
 }
 
-/// Accumulate a pair-conditioned mode residual from lane-held mode profiles
-/// (rank <= kFoldedModes) distributed across ``ModeTiles`` tiles of an
-/// ``EdgeWidth``-lane edge group without staging a shared-memory profile cache.
-template <int EdgeWidth, int ModeTiles>
-__device__ __forceinline__ void accumulate_shfl_modes(
-    const float* mixing,
-    const float (&mode_profiles)[ModeTiles],
-    int rank,
-    int leader,
-    unsigned mask,
-    float& value) {
-  static_assert(EdgeWidth >= 2 && (EdgeWidth & (EdgeWidth - 1)) == 0,
-                "edge group width must be a power of two >= 2");
-  static_assert(ModeTiles * EdgeWidth >= kFoldedModes,
-                "mode profile tiles must cover kFoldedModes");
-  if (rank == 4) {
-    const float4 weight = __ldg(reinterpret_cast<const float4*>(mixing));
-    value = fmaf(
-        weight.x,
-        __shfl_sync(mask, mode_profiles[0 / EdgeWidth], leader + 0 % EdgeWidth),
-        value);
-    value = fmaf(
-        weight.y,
-        __shfl_sync(mask, mode_profiles[1 / EdgeWidth], leader + 1 % EdgeWidth),
-        value);
-    value = fmaf(
-        weight.z,
-        __shfl_sync(mask, mode_profiles[2 / EdgeWidth], leader + 2 % EdgeWidth),
-        value);
-    value = fmaf(
-        weight.w,
-        __shfl_sync(mask, mode_profiles[3 / EdgeWidth], leader + 3 % EdgeWidth),
-        value);
-  } else if (rank == 2) {
-    const float2 weight = __ldg(reinterpret_cast<const float2*>(mixing));
-    value = fmaf(
-        weight.x,
-        __shfl_sync(mask, mode_profiles[0 / EdgeWidth], leader + 0 % EdgeWidth),
-        value);
-    value = fmaf(
-        weight.y,
-        __shfl_sync(mask, mode_profiles[1 / EdgeWidth], leader + 1 % EdgeWidth),
-        value);
-  }
-}
-
-/// Accumulate a mode residual and its radial derivative from lane-held mode
-/// profiles (rank <= kFoldedModes) distributed across ``ModeTiles`` tiles of
-/// an ``EdgeWidth``-lane edge group without shared-memory staging.
-template <int EdgeWidth, int ModeTiles>
-__device__ __forceinline__ void accumulate_shfl_modes_with_derivative(
-    const float* mixing,
-    const float (&mode_profiles)[ModeTiles],
-    const float (&mode_slopes)[ModeTiles],
-    int rank,
-    int leader,
-    unsigned mask,
-    float& value,
-    float& derivative) {
-  static_assert(EdgeWidth >= 2 && (EdgeWidth & (EdgeWidth - 1)) == 0,
-                "edge group width must be a power of two >= 2");
-  static_assert(ModeTiles * EdgeWidth >= kFoldedModes,
-                "mode profile tiles must cover kFoldedModes");
-  if (rank == 4) {
-    const float4 weight = __ldg(reinterpret_cast<const float4*>(mixing));
-    const float p0 =
-        __shfl_sync(mask, mode_profiles[0 / EdgeWidth], leader + 0 % EdgeWidth);
-    const float p1 =
-        __shfl_sync(mask, mode_profiles[1 / EdgeWidth], leader + 1 % EdgeWidth);
-    const float p2 =
-        __shfl_sync(mask, mode_profiles[2 / EdgeWidth], leader + 2 % EdgeWidth);
-    const float p3 =
-        __shfl_sync(mask, mode_profiles[3 / EdgeWidth], leader + 3 % EdgeWidth);
-    const float d0 =
-        __shfl_sync(mask, mode_slopes[0 / EdgeWidth], leader + 0 % EdgeWidth);
-    const float d1 =
-        __shfl_sync(mask, mode_slopes[1 / EdgeWidth], leader + 1 % EdgeWidth);
-    const float d2 =
-        __shfl_sync(mask, mode_slopes[2 / EdgeWidth], leader + 2 % EdgeWidth);
-    const float d3 =
-        __shfl_sync(mask, mode_slopes[3 / EdgeWidth], leader + 3 % EdgeWidth);
-    value = fmaf(weight.x, p0, value);
-    value = fmaf(weight.y, p1, value);
-    value = fmaf(weight.z, p2, value);
-    value = fmaf(weight.w, p3, value);
-    derivative = fmaf(weight.x, d0, derivative);
-    derivative = fmaf(weight.y, d1, derivative);
-    derivative = fmaf(weight.z, d2, derivative);
-    derivative = fmaf(weight.w, d3, derivative);
-  } else if (rank == 2) {
-    const float2 weight = __ldg(reinterpret_cast<const float2*>(mixing));
-    const float p0 =
-        __shfl_sync(mask, mode_profiles[0 / EdgeWidth], leader + 0 % EdgeWidth);
-    const float p1 =
-        __shfl_sync(mask, mode_profiles[1 / EdgeWidth], leader + 1 % EdgeWidth);
-    const float d0 =
-        __shfl_sync(mask, mode_slopes[0 / EdgeWidth], leader + 0 % EdgeWidth);
-    const float d1 =
-        __shfl_sync(mask, mode_slopes[1 / EdgeWidth], leader + 1 % EdgeWidth);
-    value = fmaf(weight.x, p0, value);
-    value = fmaf(weight.y, p1, value);
-    derivative = fmaf(weight.x, d0, derivative);
-    derivative = fmaf(weight.y, d1, derivative);
-  }
+__device__ __forceinline__ void accumulate_modes(const float* mixing,
+                                                 const float* profile,
+                                                 int rank,
+                                                 float& value) {
+  float unused;
+  accumulate_modes_with_derivative(mixing, profile, nullptr, rank, value,
+                                   unused);
 }
 
 __device__ __forceinline__ float c3_envelope(float radius, float rcut) {
@@ -895,14 +775,38 @@ __device__ __forceinline__ void store_descriptor(float* descriptor,
       (value - __ldg(mean + coordinate)) * __ldg(inverse_stddev + coordinate);
 }
 
-__device__ __forceinline__ float load_output_gradient(
-    const float* gradient,
-    const float* inverse_stddev,
-    long node,
-    int output_width,
-    int coordinate) {
-  return __ldg(gradient + node * output_width + coordinate) *
-         __ldg(inverse_stddev + coordinate);
+template <class P>
+__device__ __forceinline__ int readout_width(const Arguments& a) {
+  return a.readout_gain ? P::OutputType : P::OutputStride;
+}
+
+template <class P>
+__device__ __forceinline__ void store_invariant(const Arguments& a,
+                                                long node,
+                                                int coordinate,
+                                                float value) {
+  if (a.readout_gain) {
+    a.descriptor[node * P::OutputType + coordinate] =
+        value * __ldg(a.readout_gain + coordinate);
+  } else {
+    store_descriptor(a.descriptor, a.output_mean, a.output_inv_std, node,
+                     P::OutputStride, coordinate, value);
+  }
+}
+
+template <class P>
+__device__ __forceinline__ float load_output_gradient(const Arguments& a,
+                                                      long node,
+                                                      int coordinate) {
+  float value = a.descriptor_gradient[node * readout_width<P>(a) + coordinate];
+  if (a.readout_gain) {
+    value *= __ldg(a.readout_gain + coordinate);
+    // The edge scan, shared by all blocks, already calibrated both divisors.
+    if (coordinate < P::OutputDivisor) {
+      return value;
+    }
+  }
+  return value * __ldg(a.output_inv_std + coordinate);
 }
 
 /// Copy ``Count`` floats from global ``source`` to shared ``target``, dealing
@@ -949,11 +853,7 @@ __device__ __forceinline__ void prefetch_lines(const float* base,
   const long lines = static_cast<long>((last - first) / 128) + 1;
   for (long line = lane; line < lines; line += width) {
     const std::uintptr_t address = first + line * 128ull;
-    if constexpr (Level == CacheLevel::L1) {
-      asm volatile("prefetch.global.L1 [%0];" ::"l"(address));
-    } else {
-      asm volatile("prefetch.global.L2 [%0];" ::"l"(address));
-    }
+    dp_gpu::prefetch_global<Level == CacheLevel::L1>(address);
   }
 }
 
@@ -970,14 +870,22 @@ __device__ __forceinline__ void prefetch_row_bonds(const Arguments& args,
 }
 
 template <int Channels, int Lmax>
-__device__ __forceinline__ float readout_weight(const float* matrices,
+__device__ __forceinline__ float readout_weight(const Arguments& a,
                                                 int matrix,
                                                 int row,
                                                 int column) {
   // Geometric widths only: the readout table has no spin block.
   using P = Profile<Channels, Lmax, 0>;
-  return __ldg(matrices + (static_cast<long>(matrix) * P::C1 + row) * P::C1 +
-               column);
+  if (matrix >= 4 && a.readout_gain) {
+    const int i = (matrix & 1) ? column : row;
+    const int j = (matrix & 1) ? row : column;
+    if (matrix >= 6) {
+      return __ldg(a.tensor_probe + i * P::K2 + j);
+    }
+    return a.vector_probe ? __ldg(a.vector_probe + i * P::K1 + j)
+                          : float(i == j);
+  }
+  return __ldg(a.readout_matrices + (matrix * P::C1 + row) * P::C1 + column);
 }
 
 // Probe coordinate of one degree. Degrees three and above carry a single

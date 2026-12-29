@@ -17,6 +17,7 @@
 
 #include "block_launch.h"
 #include "graph_compress.cuh"
+#include "readout_math.cuh"
 #include "row_scan.cuh"
 #include "scan_schedule.cuh"
 
@@ -785,7 +786,7 @@ __global__ __launch_bounds__(
   constexpr bool SlotBasis = slots_basis(Fold);
   constexpr int Slots = type_slots(Fold);
   constexpr int SlotTiles = SlotModes ? slot_tiles<EdgeWidth, Slots>() : 1;
-  [[maybe_unused]] constexpr int SlotLanes = EdgeWidth / kFoldedModes;
+  constexpr int SlotLanes = SlotModes ? EdgeWidth / kFoldedModes : 1;
   static_assert(
       !SlotModes || (EdgeWidth % kFoldedModes == 0 && Slots % SlotLanes == 0),
       "the modes of the slots tile the lanes of an edge group");
@@ -1514,7 +1515,7 @@ __global__ __launch_bounds__(
   const float angular_norm = rsqrtf(angular_total);
   if (thread < 2) {
     store_descriptor(args.descriptor, args.output_mean, args.output_inv_std,
-                     node, P::OutputStride, P::OutputDivisor + thread,
+                     node, readout_width<P>(args), P::OutputDivisor + thread,
                      sqrtf(thread == 0 ? scalar_total : angular_total));
   }
 
@@ -1625,16 +1626,30 @@ __global__ __launch_bounds__(
   }
 }
 
+// === Forward readout ===
+
+// A lane group owns the projection and its scratch.
+template <class P>
+struct ReadoutRow {
+  float moments[P::MomentWidth];
+  float aligned[P::AlignedWidth];
+  float probes[P::ProbeWidth];
+};
+
 /// Project the Cartesian components of both angular degrees onto their
 /// alignment and probe channels. Lanes share the component-channel products
 /// of each degree. Each dot product traverses the inputs in channel order.
-template <int Channels, int Lmax, int Width>
-__device__ __forceinline__ void project_readout(int lane,
-                                                const float* matrices,
-                                                const float* moments,
-                                                float* aligned,
-                                                float* probes) {
-  using P = Profile<Channels, Lmax, 0>;
+template <int Channels, int Lmax, int Width, class P>
+__device__ __forceinline__ void project_readout(const Arguments& args,
+                                                const float* state,
+                                                int lane,
+                                                unsigned mask,
+                                                ReadoutRow<P>& row) {
+  float* moments = row.moments;
+  float* aligned = args.readout_gain ? moments + P::VectorOffset : row.aligned;
+  float* probes = row.probes;
+  stage_shared<P::MomentWidth, Width>(moments, state, lane);
+  dp_gpu::sync_group(mask);
   const auto project = [&](const float* input, float* output, int matrix,
                            int components, int inputs, int outputs) {
     for (int index = lane; index < components * outputs; index += Width) {
@@ -1642,100 +1657,73 @@ __device__ __forceinline__ void project_readout(int lane,
       const int channel = index % outputs;
       float value = 0.0f;
       for (int k = 0; k < inputs; ++k) {
-        value =
-            fmaf(input[component * inputs + k],
-                 readout_weight<Channels, Lmax>(matrices, matrix, k, channel),
-                 value);
+        value = fmaf(input[component * inputs + k],
+                     readout_weight<Channels, Lmax>(args, matrix, k, channel),
+                     value);
       }
       output[index] = value;
     }
   };
-  project(moments + P::VectorOffset, aligned, 0, 3, P::C1, P::C1);
-  project(moments + P::TensorOffset, aligned + 3 * P::C1, 2, 5, P::C2, P::C2);
-  __syncthreads();
+  if (!args.readout_gain) {
+    project(moments + P::VectorOffset, aligned, 0, 3, P::C1, P::C1);
+    project(moments + P::TensorOffset, aligned + 3 * P::C1, 2, 5, P::C2, P::C2);
+    dp_gpu::sync_group(mask);
+  }
   project(aligned, probes, 4, 3, P::C1, P::K1);
   project(aligned + 3 * P::C1, probes + 3 * P::K1, 6, 5, P::C2, P::K2);
-  __syncthreads();
+  dp_gpu::sync_group(mask);
 }
 
-// === Forward readout ===
-
-// The invariant readout of the nodes whose moments the edge scan published:
-// the degree alignment, the probe projections and every invariant block of
-// the descriptor except the two divisors, which the scan emits itself, or
-// which the readout copies from ``divisors`` when it is launched apart from
-// the scan. One warp owns one node, as in the scan. The readout is a launch of
-// its own because the radial table rows that bound the scan are served by L1,
-// whose capacity follows the carveout the scan's shared memory selects; the
-// readout buffers of a resident node would double that carveout at full
-// occupancy.
 template <int Channels, int Lmax, int SpinMode>
 __global__ __launch_bounds__(kWarpSize) void forward_readout_kernel(
     Arguments args) {
   using P = Profile<Channels, Lmax, SpinMode>;
+  __shared__ ReadoutRow<P> row;
   const int thread = threadIdx.x;
   const long node = blockIdx.x;
-  if (node >= args.node_count) {
-    return;
-  }
+  const auto* state = args.state_out + node * P::StateStride;
   const int center_type = static_cast<int>(args.atype[args.node_begin + node]);
-  __shared__ float moments[P::MomentWidth];
-  stage_shared<P::MomentWidth, P::Threads>(
-      moments, args.state_out + node * P::StateStride, thread);
-  __syncthreads();
-
-  // === Step 1. Align and project the wide degrees ===
-  __shared__ float aligned[P::AlignedWidth];
-  __shared__ float probes[P::ProbeWidth];
-  project_readout<Channels, Lmax, P::Threads>(thread, args.readout_matrices,
-                                              moments, aligned, probes);
+  project_readout<Channels, Lmax, kWarpSize>(args, state, thread, kWarpMask,
+                                             row);
+  const float* moments = row.moments;
+  const float* aligned =
+      args.readout_gain ? moments + P::VectorOffset : row.aligned;
+  const float* probes = row.probes;
 
   // === Step 2. Emit the invariant blocks ===
-  if (args.divisors != nullptr && thread < 2) {
-    args.descriptor[node * P::OutputStride + P::OutputDivisor + thread] =
-        args.divisors[node * 2 + thread];
+  if (thread < 2 && (args.divisors || args.readout_gain)) {
+    const int col = P::OutputDivisor + thread;
+    float& out = args.descriptor[node * readout_width<P>(args) + col];
+    const float value = args.divisors ? args.divisors[node * 2 + thread] : out;
+    out = args.readout_gain ? value * __ldg(args.readout_gain + col) : value;
   }
   if constexpr (P::OutputStride > P::OutputWidth) {
-    if (thread < P::OutputStride - P::OutputWidth) {
-      args.descriptor[node * P::OutputStride + P::OutputWidth + thread] = 0.0f;
+    if (!args.readout_gain && thread < P::OutputStride - P::OutputWidth) {
+      args.descriptor[node * P::OutputStride + P::OutputWidth + thread] = 0.f;
     }
   }
   for (int channel = thread; channel < Channels; channel += P::Threads) {
-    store_descriptor(args.descriptor, args.output_mean, args.output_inv_std,
-                     node, P::OutputStride, P::OutputScalar + channel,
-                     moments[P::ScalarOffset + channel]);
-    store_descriptor(
-        args.descriptor, args.output_mean, args.output_inv_std, node,
-        P::OutputStride, P::OutputType + channel,
-        __ldg(args.type_embedding + static_cast<long>(center_type) * Channels +
-              channel));
+    store_invariant<P>(args, node, P::OutputScalar + channel,
+                       moments[P::ScalarOffset + channel]);
+    if (!args.readout_gain) {
+      const long index = static_cast<long>(center_type) * Channels + channel;
+      store_invariant<P>(args, node, P::OutputType + channel,
+                         __ldg(args.type_embedding + index));
+    }
   }
 
   for (int pair = thread; pair < P::Gram1; pair += P::Threads) {
     int row, column;
     decode_upper_pair(pair, P::C1, row, column);
-    float value = 0.0f;
-#pragma unroll
-    for (int component = 0; component < 3; ++component) {
-      value = fmaf(aligned[component * P::C1 + row],
-                   aligned[component * P::C1 + column], value);
-    }
-    store_descriptor(args.descriptor, args.output_mean, args.output_inv_std,
-                     node, P::OutputStride, P::OutputGram1 + pair,
-                     (row == column ? 1.0f : kSqrtTwo) * value);
+    store_invariant<P>(args, node, P::OutputGram1 + pair,
+                       gram_entry<P::C1>(aligned, row, column, false));
   }
   for (int pair = thread; pair < P::Gram2; pair += P::Threads) {
     int row, column;
     decode_upper_pair(pair, P::C2, row, column);
-    float value = 0.0f;
-#pragma unroll
-    for (int component = 0; component < 5; ++component) {
-      value = fmaf(aligned[3 * P::C1 + component * P::C2 + row],
-                   aligned[3 * P::C1 + component * P::C2 + column], value);
-    }
-    store_descriptor(args.descriptor, args.output_mean, args.output_inv_std,
-                     node, P::OutputStride, P::OutputGram2 + pair,
-                     (row == column ? 1.0f : kSqrtTwo) * value);
+    store_invariant<P>(
+        args, node, P::OutputGram2 + pair,
+        gram_entry<P::C2>(aligned + 3 * P::C1, row, column, true));
   }
   if constexpr (Lmax >= 3) {
     if (thread < Lmax - 2) {
@@ -1746,8 +1734,7 @@ __global__ __launch_bounds__(kWarpSize) void forward_readout_kernel(
         const float moment = moments[offset + component];
         value = fmaf(moment, moment, value);
       }
-      store_descriptor(args.descriptor, args.output_mean, args.output_inv_std,
-                       node, P::OutputStride, P::OutputGram3 + thread, value);
+      store_invariant<P>(args, node, P::OutputGram3 + thread, value);
     }
   }
 
@@ -1772,9 +1759,8 @@ __global__ __launch_bounds__(kWarpSize) void forward_readout_kernel(
     const float value =
         -kInvSqrtFive *
         (left[0] * product[0] + left[1] * product[1] + left[2] * product[2]);
-    store_descriptor(args.descriptor, args.output_mean, args.output_inv_std,
-                     node, P::OutputStride, P::OutputBis112 + output,
-                     (first == second ? 1.0f : kSqrtTwo) * value);
+    store_invariant<P>(args, node, P::OutputBis112 + output,
+                       (first == second ? 1.0f : kSqrtTwo) * value);
   }
 
   if (thread < P::Bis222) {
@@ -1795,9 +1781,8 @@ __global__ __launch_bounds__(kWarpSize) void forward_readout_kernel(
         kBis222Scale *
         matrix_trace(matrix_product(matrix_product(matrices[0], matrices[1]),
                                     matrices[2]));
-    store_descriptor(args.descriptor, args.output_mean, args.output_inv_std,
-                     node, P::OutputStride, P::OutputBis222 + thread,
-                     scales[thread] * value);
+    store_invariant<P>(args, node, P::OutputBis222 + thread,
+                       scales[thread] * value);
   }
 
   if constexpr (Lmax >= 3) {
@@ -1834,9 +1819,8 @@ __global__ __launch_bounds__(kWarpSize) void forward_readout_kernel(
         }
         value = warp_sum(value);
         if (thread == 0) {
-          store_descriptor(
-              args.descriptor, args.output_mean, args.output_inv_std, node,
-              P::OutputStride, coordinate + output,
+          store_invariant<P>(
+              args, node, coordinate + output,
               value * __ldg(args.coupling_value + probe_begin + output));
         }
       }
@@ -1858,10 +1842,9 @@ __global__ __launch_bounds__(kWarpSize) void forward_readout_kernel(
     }
     float product[3];
     matrix_vector(packed_to_stf(packed), value, product);
-    store_descriptor(args.descriptor, args.output_mean, args.output_inv_std,
-                     node, P::OutputStride, P::OutputQuartic + output,
-                     product[0] * product[0] + product[1] * product[1] +
-                         product[2] * product[2]);
+    store_invariant<P>(args, node, P::OutputQuartic + output,
+                       product[0] * product[0] + product[1] * product[1] +
+                           product[2] * product[2]);
   }
 
   // === Step 3. Emit the spin invariants of even spin order ===
@@ -1878,9 +1861,8 @@ __global__ __launch_bounds__(kWarpSize) void forward_readout_kernel(
                          moments, component, column),
                      value);
       }
-      store_descriptor(args.descriptor, args.output_mean, args.output_inv_std,
-                       node, P::OutputStride, P::OutputSpinGramVector + pair,
-                       (row == column ? 1.0f : kSqrtTwo) * value);
+      store_invariant<P>(args, node, P::OutputSpinGramVector + pair,
+                         (row == column ? 1.0f : kSqrtTwo) * value);
     }
     if (thread < P::SpinGramTensor) {
       int row, column;
@@ -1894,9 +1876,8 @@ __global__ __launch_bounds__(kWarpSize) void forward_readout_kernel(
                          moments, component, column),
                      value);
       }
-      store_descriptor(args.descriptor, args.output_mean, args.output_inv_std,
-                       node, P::OutputStride, P::OutputSpinGramTensor + thread,
-                       (row == column ? 1.0f : kSqrtTwo) * value);
+      store_invariant<P>(args, node, P::OutputSpinGramTensor + thread,
+                         (row == column ? 1.0f : kSqrtTwo) * value);
     }
     // Cross Gram against the unaligned geometric degree-two moments. Both
     // factors have even spin order, and with a unit direction the on-site row
@@ -1912,18 +1893,13 @@ __global__ __launch_bounds__(kWarpSize) void forward_readout_kernel(
                                                              probe),
                  moments[P::TensorOffset + component * P::C2 + channel], value);
       }
-      store_descriptor(args.descriptor, args.output_mean, args.output_inv_std,
-                       node, P::OutputStride, P::OutputSpinCross + output,
-                       value);
+      store_invariant<P>(args, node, P::OutputSpinCross + output, value);
     }
     for (int channel = thread; channel < P::Cs; channel += P::Threads) {
-      store_descriptor(args.descriptor, args.output_mean, args.output_inv_std,
-                       node, P::OutputStride, P::OutputSpinMagnitude + channel,
-                       moments[P::SpinMagnitude + channel]);
-      store_descriptor(args.descriptor, args.output_mean, args.output_inv_std,
-                       node, P::OutputStride,
-                       P::OutputSpinCoordination + channel,
-                       moments[P::SpinCoordination + channel]);
+      store_invariant<P>(args, node, P::OutputSpinMagnitude + channel,
+                         moments[P::SpinMagnitude + channel]);
+      store_invariant<P>(args, node, P::OutputSpinCoordination + channel,
+                         moments[P::SpinCoordination + channel]);
     }
   }
 }
@@ -1952,54 +1928,9 @@ __device__ __forceinline__ void add_bis222_probe_gradient(
   }
   const Matrix3 matrix_0 = packed_to_stf(packed_0);
   const Matrix3 matrix_1 = packed_to_stf(packed_1);
-  const float gradient_000 =
-      kBis222Scale * load_output_gradient(args.descriptor_gradient,
-                                          args.output_inv_std, node,
-                                          P::OutputStride, P::OutputBis222 + 0);
-  const float gradient_001 =
-      kBis222Scale * kSqrtThree *
-      load_output_gradient(args.descriptor_gradient, args.output_inv_std, node,
-                           P::OutputStride, P::OutputBis222 + 1);
-  const float gradient_011 =
-      kBis222Scale * kSqrtThree *
-      load_output_gradient(args.descriptor_gradient, args.output_inv_std, node,
-                           P::OutputStride, P::OutputBis222 + 2);
-  const float gradient_111 =
-      kBis222Scale * load_output_gradient(args.descriptor_gradient,
-                                          args.output_inv_std, node,
-                                          P::OutputStride, P::OutputBis222 + 3);
-
-  Matrix3 matrix_gradient{};
-#pragma unroll
-  for (int row = 0; row < 3; ++row) {
-#pragma unroll
-    for (int column = 0; column < 3; ++column) {
-      float product_00 = 0.0f;
-      float product_11 = 0.0f;
-      float product_01 = 0.0f;
-      float product_10 = 0.0f;
-#pragma unroll
-      for (int inner = 0; inner < 3; ++inner) {
-        product_00 = fmaf(matrix_0.value[row][inner],
-                          matrix_0.value[inner][column], product_00);
-        product_11 = fmaf(matrix_1.value[row][inner],
-                          matrix_1.value[inner][column], product_11);
-        product_01 = fmaf(matrix_0.value[row][inner],
-                          matrix_1.value[inner][column], product_01);
-        product_10 = fmaf(matrix_1.value[row][inner],
-                          matrix_0.value[inner][column], product_10);
-      }
-      matrix_gradient.value[row][column] =
-          lane == 0 ? 3.0f * gradient_000 * product_00 +
-                          gradient_001 * (product_01 + product_10) +
-                          gradient_011 * product_11
-                    : gradient_001 * product_00 +
-                          gradient_011 * (product_01 + product_10) +
-                          3.0f * gradient_111 * product_11;
-    }
-  }
   float packed_gradient[5];
-  matrix_gradient_to_packed(matrix_gradient, packed_gradient);
+  auto grad = [&](int k) { return load_output_gradient<P>(args, node, k); };
+  bis222_pullback<P>(lane, matrix_0, matrix_1, grad, packed_gradient);
 #pragma unroll
   for (int component = 0; component < 5; ++component) {
     d_tensor[component] += packed_gradient[component];
@@ -2034,6 +1965,7 @@ __device__ __forceinline__ int coupling_target(int degree,
 template <int Channels, int Lmax, int SpinMode, int NodeLanes>
 __device__ __forceinline__ void coupling_gradient(
     int lane,
+    unsigned mask,
     long node,
     const Arguments& args,
     const float* __restrict__ probes,
@@ -2072,8 +2004,7 @@ __device__ __forceinline__ void coupling_gradient(
       const float weight =
           __ldg(args.coupling_value + probe_begin + output) *
           __ldg(args.coupling_value + nonzero_begin + term) *
-          load_output_gradient(args.descriptor_gradient, args.output_inv_std,
-                               node, P::OutputStride, coordinate + output);
+          load_output_gradient<P>(args, node, coordinate + output);
       float operand[3];
 #pragma unroll
       for (int slot = 0; slot < 3; ++slot) {
@@ -2093,7 +2024,7 @@ __device__ __forceinline__ void coupling_gradient(
       }
     }
   }
-  __syncthreads();
+  dp_gpu::sync_group(mask);
   for (int target = lane; target < Targets; target += Width) {
     float sum = 0.0f;
     for (int source = 0; source < Width; ++source) {
@@ -2101,75 +2032,59 @@ __device__ __forceinline__ void coupling_gradient(
     }
     total[target] = sum;
   }
-  __syncthreads();
+  dp_gpu::sync_group(mask);
 }
 
-// Four independent lane groups share one warp. An incomplete final block
-// aliases inactive groups to the last valid node so every thread reaches each
-// block-wide barrier; stores from those groups are suppressed.
+// The sparse coupling's private rows are dead before the moment
+// pullback. The reduced sums remain live for the high-degree cotangents.
+template <class P>
+struct ReadoutAdjoint {
+  static constexpr int Targets = P::ProbeWidth + P::HighCount;
+  ReadoutRow<P> row;
+  union {
+    float rows[P::HighCount ? P::NodeWidth * Targets : 1];
+    float d_moments[P::MomentWidth];
+  };
+  float totals[P::HighCount ? Targets : 1];
+  float d_probes[P::ProbeWidth];
+  float d_aligned[P::AlignedWidth];
+};
+
 template <int Channels, int Lmax, int SpinMode, int NodeLanes>
 __global__ __launch_bounds__(
     Profile<Channels, Lmax, SpinMode, NodeLanes>::Threads,
     2) void node_backward_kernel(Arguments args) {
   using P = Profile<Channels, Lmax, SpinMode, NodeLanes>;
-  const int thread = threadIdx.x;
-  const int group = thread / P::NodeWidth;
-  const int lane = thread & (P::NodeWidth - 1);
-  const long candidate = static_cast<long>(blockIdx.x) * P::NodeGroups + group;
-  const bool active = candidate < args.node_count;
-  const long node = active ? candidate : args.node_count - 1;
-  const long state_offset = node * P::StateStride;
-  if constexpr (Lmax >= 3) {
-    // The stages below read the descriptor cotangent of the node many times,
-    // mostly from loops whose loads feed the arithmetic of the same
-    // iteration, so the first touch of each of its lines would otherwise wait
-    // for the one before it. Degrees three and four hold a shared-memory
-    // footprint that leaves few warps per multiprocessor to hide those waits,
-    // so the node's lines are requested up front. The output scale and the
-    // readout matrices are shared by every node and stay cached after the
-    // first warp has read them.
-    prefetch_lines<CacheLevel::L1>(
-        args.descriptor_gradient + node * P::OutputStride, P::OutputWidth, lane,
-        P::NodeWidth);
+  const int group = threadIdx.x / P::NodeWidth;
+  const int lane = threadIdx.x % P::NodeWidth;
+  const long node = static_cast<long>(blockIdx.x) * P::NodeGroups + group;
+  if (node >= args.node_count) {
+    return;
   }
-
-  __shared__ float moments_storage[P::NodeGroups * P::MomentWidth];
-  float* moments = moments_storage + group * P::MomentWidth;
-  stage_shared<P::MomentWidth, P::NodeWidth>(moments, args.state + state_offset,
-                                             lane);
-  const float scalar_norm = __ldg(args.state + state_offset + P::MomentWidth);
-  const float angular_norm =
-      __ldg(args.state + state_offset + P::MomentWidth + 1);
-  __syncthreads();
-
-  __shared__ float aligned_storage[P::NodeGroups * P::AlignedWidth];
-  float* aligned = aligned_storage + group * P::AlignedWidth;
-  __shared__ float probes_storage[P::NodeGroups * P::ProbeWidth];
-  float* probes = probes_storage + group * P::ProbeWidth;
-  project_readout<Channels, Lmax, P::NodeWidth>(lane, args.readout_matrices,
-                                                moments, aligned, probes);
-
-  // Sparse-coupling VJP of the node, one private accumulation row per lane
-  // and the folded total per node group.
-  constexpr int CouplingTargets = P::ProbeWidth + P::HighCount;
-  constexpr int PrivateCouplingWidth =
-      Lmax >= 3 ? P::NodeWidth * CouplingTargets : 0;
-  constexpr int ScratchWidth = PrivateCouplingWidth > P::MomentWidth
-                                   ? PrivateCouplingWidth
-                                   : P::MomentWidth;
-  __shared__ float scratch[P::NodeGroups * ScratchWidth];
-  float* node_scratch = scratch + group * ScratchWidth;
-  __shared__ float
-      coupling_storage[Lmax >= 3 ? P::NodeGroups * CouplingTargets : 1];
-  const float* coupling = coupling_storage + group * CouplingTargets;
+  if constexpr (Lmax >= 3) {
+    const int width = readout_width<P>(args);
+    prefetch_lines<CacheLevel::L1>(args.descriptor_gradient + node * width,
+                                   width, lane, P::NodeWidth);
+  }
+  __shared__ ReadoutAdjoint<P> rows[P::NodeGroups];
+  auto& storage = rows[group];
+  const unsigned node_mask = subwarp_mask<P::NodeWidth>(group * P::NodeWidth);
+  const auto* state = args.state + node * P::StateStride;
+  const float scalar_norm = __ldg(state + P::MomentWidth);
+  const float angular_norm = __ldg(state + P::MomentWidth + 1);
+  project_readout<Channels, Lmax, P::NodeWidth>(args, state, lane, node_mask,
+                                                storage.row);
+  const auto* moments = storage.row.moments;
+  const auto* aligned =
+      args.readout_gain ? moments + P::VectorOffset : storage.row.aligned;
+  const auto* probes = storage.row.probes;
+  const float* coupling = storage.totals;
   if constexpr (Lmax >= 3) {
     coupling_gradient<Channels, Lmax, SpinMode, NodeLanes>(
-        lane, node, args, probes, moments, node_scratch,
-        coupling_storage + group * CouplingTargets);
+        lane, node_mask, node, args, probes, moments, storage.rows,
+        storage.totals);
   }
-
-  __shared__ float d_probes_storage[P::NodeGroups * P::ProbeWidth];
-  float* d_probes = d_probes_storage + group * P::ProbeWidth;
+  float* d_probes = storage.d_probes;
   if (lane < P::K1) {
     float d_vector[3] = {};
     for (int output = 0; output < P::Bis112; ++output) {
@@ -2193,8 +2108,7 @@ __global__ __launch_bounds__(
       }
       const float gradient =
           -kInvSqrtFive * (first == second ? 2.0f : kSqrtTwo) *
-          load_output_gradient(args.descriptor_gradient, args.output_inv_std,
-                               node, P::OutputStride, P::OutputBis112 + output);
+          load_output_gradient<P>(args, node, P::OutputBis112 + output);
       float product[3];
       matrix_vector(packed_to_stf(packed), other, product);
 #pragma unroll
@@ -2204,9 +2118,8 @@ __global__ __launch_bounds__(
       }
     }
     for (int tensor_index = 0; tensor_index < P::K2; ++tensor_index) {
-      const float gradient = load_output_gradient(
-          args.descriptor_gradient, args.output_inv_std, node, P::OutputStride,
-          P::OutputQuartic + tensor_index * P::K1 + lane);
+      const float gradient = load_output_gradient<P>(
+          args, node, P::OutputQuartic + tensor_index * P::K1 + lane);
       float packed[5];
       float value[3];
 #pragma unroll
@@ -2257,27 +2170,12 @@ __global__ __launch_bounds__(
       }
       const float gradient =
           -kInvSqrtFive * (first == second ? 1.0f : kSqrtTwo) *
-          load_output_gradient(args.descriptor_gradient, args.output_inv_std,
-                               node, P::OutputStride, P::OutputBis112 + output);
-      Matrix3 matrix{};
-#pragma unroll
-      for (int row = 0; row < 3; ++row) {
-#pragma unroll
-        for (int column = 0; column < 3; ++column) {
-          matrix.value[row][column] = gradient * left[row] * right[column];
-        }
-      }
-      float packed_gradient[5];
-      matrix_gradient_to_packed(matrix, packed_gradient);
-#pragma unroll
-      for (int component = 0; component < 5; ++component) {
-        d_tensor[component] += packed_gradient[component];
-      }
+          load_output_gradient<P>(args, node, P::OutputBis112 + output);
+      add_probe_outer(d_tensor, gradient, left, right);
     }
     for (int vector_index = 0; vector_index < P::K1; ++vector_index) {
-      const float gradient = load_output_gradient(
-          args.descriptor_gradient, args.output_inv_std, node, P::OutputStride,
-          P::OutputQuartic + lane * P::K1 + vector_index);
+      const float gradient = load_output_gradient<P>(
+          args, node, P::OutputQuartic + lane * P::K1 + vector_index);
       float packed[5];
       float value[3];
 #pragma unroll
@@ -2290,21 +2188,7 @@ __global__ __launch_bounds__(
       }
       float product[3];
       matrix_vector(packed_to_stf(packed), value, product);
-      Matrix3 matrix{};
-#pragma unroll
-      for (int row = 0; row < 3; ++row) {
-#pragma unroll
-        for (int column = 0; column < 3; ++column) {
-          matrix.value[row][column] =
-              2.0f * gradient * product[row] * value[column];
-        }
-      }
-      float packed_gradient[5];
-      matrix_gradient_to_packed(matrix, packed_gradient);
-#pragma unroll
-      for (int component = 0; component < 5; ++component) {
-        d_tensor[component] += packed_gradient[component];
-      }
+      add_probe_outer(d_tensor, 2.0f * gradient, product, value);
     }
     if constexpr (Lmax >= 3) {
 #pragma unroll
@@ -2317,18 +2201,18 @@ __global__ __launch_bounds__(
       d_probes[3 * P::K1 + component * P::K2 + lane] = d_tensor[component];
     }
   }
-  __syncthreads();
+  dp_gpu::sync_group(node_mask);
 
-  __shared__ float d_aligned_storage[P::NodeGroups * P::AlignedWidth];
-  float* d_aligned = d_aligned_storage + group * P::AlignedWidth;
+  float* d_moments = storage.d_moments;
+  float* d_aligned =
+      args.readout_gain ? d_moments + P::VectorOffset : storage.d_aligned;
   for (int channel = lane; channel < P::C1; channel += P::NodeWidth) {
     float gradient[3] = {};
     for (int other = 0; other < P::C1; ++other) {
       const float upstream =
           (channel == other ? 2.0f : kSqrtTwo) *
-          load_output_gradient(
-              args.descriptor_gradient, args.output_inv_std, node,
-              P::OutputStride,
+          load_output_gradient<P>(
+              args, node,
               P::OutputGram1 + gram_pair_position(channel, other, P::C1));
 #pragma unroll
       for (int component = 0; component < 3; ++component) {
@@ -2337,8 +2221,8 @@ __global__ __launch_bounds__(
       }
     }
     for (int probe = 0; probe < P::K1; ++probe) {
-      const float weight = readout_weight<Channels, Lmax>(args.readout_matrices,
-                                                          5, probe, channel);
+      const float weight =
+          readout_weight<Channels, Lmax>(args, 5, probe, channel);
 #pragma unroll
       for (int component = 0; component < 3; ++component) {
         gradient[component] = fmaf(weight, d_probes[component * P::K1 + probe],
@@ -2355,9 +2239,8 @@ __global__ __launch_bounds__(
     for (int other = 0; other < P::C2; ++other) {
       const float upstream =
           (lane == other ? 2.0f : kSqrtTwo) *
-          load_output_gradient(
-              args.descriptor_gradient, args.output_inv_std, node,
-              P::OutputStride,
+          load_output_gradient<P>(
+              args, node,
               P::OutputGram2 + gram_pair_position(lane, other, P::C2));
 #pragma unroll
       for (int component = 0; component < 5; ++component) {
@@ -2367,8 +2250,7 @@ __global__ __launch_bounds__(
       }
     }
     for (int probe = 0; probe < P::K2; ++probe) {
-      const float weight =
-          readout_weight<Channels, Lmax>(args.readout_matrices, 7, probe, lane);
+      const float weight = readout_weight<Channels, Lmax>(args, 7, probe, lane);
 #pragma unroll
       for (int component = 0; component < 5; ++component) {
         gradient[component] =
@@ -2381,30 +2263,26 @@ __global__ __launch_bounds__(
       d_aligned[3 * P::C1 + component * P::C2 + lane] = gradient[component];
     }
   }
-  __syncthreads();
+  dp_gpu::sync_group(node_mask);
 
-  // The barrier in coupling_gradient ends the lifetime of the private
-  // rows. Only the folded totals are needed by the moment VJP.
-  float* d_moments = node_scratch;
   for (int channel = lane; channel < Channels; channel += P::NodeWidth) {
     d_moments[P::ScalarOffset + channel] =
-        load_output_gradient(args.descriptor_gradient, args.output_inv_std,
-                             node, P::OutputStride, P::OutputScalar + channel);
+        load_output_gradient<P>(args, node, P::OutputScalar + channel);
   }
-  for (int channel = lane; channel < P::C1; channel += P::NodeWidth) {
+  for (int channel = lane; !args.readout_gain && channel < P::C1;
+       channel += P::NodeWidth) {
 #pragma unroll
     for (int component = 0; component < 3; ++component) {
       float value = 0.0f;
       for (int output = 0; output < P::C1; ++output) {
         value = fmaf(d_aligned[component * P::C1 + output],
-                     readout_weight<Channels, Lmax>(args.readout_matrices, 1,
-                                                    output, channel),
+                     readout_weight<Channels, Lmax>(args, 1, output, channel),
                      value);
       }
       d_moments[P::VectorOffset + component * P::C1 + channel] = value;
     }
   }
-  if (lane < P::C2) {
+  if (!args.readout_gain && lane < P::C2) {
     // The spin cross Gram contracts the spin quadrupoles against the
     // unaligned degree-two moments, so its cotangent joins this channel here
     // rather than passing through the alignment transpose above.
@@ -2412,19 +2290,17 @@ __global__ __launch_bounds__(
     if constexpr (P::HasOrbit) {
 #pragma unroll
       for (int probe = 0; probe < 2; ++probe) {
-        cross[probe] = load_output_gradient(
-            args.descriptor_gradient, args.output_inv_std, node,
-            P::OutputStride, P::OutputSpinCross + probe * P::C2 + lane);
+        cross[probe] = load_output_gradient<P>(
+            args, node, P::OutputSpinCross + probe * P::C2 + lane);
       }
     }
 #pragma unroll
     for (int component = 0; component < 5; ++component) {
       float value = 0.0f;
       for (int output = 0; output < P::C2; ++output) {
-        value = fmaf(d_aligned[3 * P::C1 + component * P::C2 + output],
-                     readout_weight<Channels, Lmax>(args.readout_matrices, 3,
-                                                    output, lane),
-                     value);
+        value =
+            fmaf(d_aligned[3 * P::C1 + component * P::C2 + output],
+                 readout_weight<Channels, Lmax>(args, 3, output, lane), value);
       }
       if constexpr (P::HasOrbit) {
 #pragma unroll
@@ -2444,9 +2320,7 @@ __global__ __launch_bounds__(
       const int offset = P::HighOffset + (lane == 0 ? 0 : P::High3);
       const int count = 2 * degree + 1;
       const float gram =
-          2.0f * load_output_gradient(args.descriptor_gradient,
-                                      args.output_inv_std, node,
-                                      P::OutputStride, P::OutputGram3 + lane);
+          2.0f * load_output_gradient<P>(args, node, P::OutputGram3 + lane);
       const float* high_coupling =
           coupling + P::ProbeWidth + (lane == 0 ? 0 : P::High3);
       for (int component = 0; component < count; ++component) {
@@ -2466,9 +2340,8 @@ __global__ __launch_bounds__(
       for (int other = 0; other < P::SpinVectorWidth; ++other) {
         const float upstream =
             (channel == other ? 2.0f : kSqrtTwo) *
-            load_output_gradient(
-                args.descriptor_gradient, args.output_inv_std, node,
-                P::OutputStride,
+            load_output_gradient<P>(
+                args, node,
                 P::OutputSpinGramVector +
                     gram_pair_position(channel, other, P::SpinVectorWidth));
 #pragma unroll
@@ -2504,10 +2377,9 @@ __global__ __launch_bounds__(
         }
         const float upstream =
             (lane == other ? 2.0f : kSqrtTwo) *
-            load_output_gradient(
-                args.descriptor_gradient, args.output_inv_std, node,
-                P::OutputStride,
-                P::OutputSpinGramTensor + (lane == 1 && other == 1 ? 1 : 0));
+            load_output_gradient<P>(
+                args, node,
+                P::OutputSpinGramTensor + (lane == 1 && other == 1));
 #pragma unroll
         for (int component = 0; component < 5; ++component) {
           gradient[component] =
@@ -2518,9 +2390,8 @@ __global__ __launch_bounds__(
         }
       }
       for (int channel = 0; channel < (P::HasOrbit ? P::C2 : 0); ++channel) {
-        const float upstream = load_output_gradient(
-            args.descriptor_gradient, args.output_inv_std, node,
-            P::OutputStride, P::OutputSpinCross + lane * P::C2 + channel);
+        const float upstream = load_output_gradient<P>(
+            args, node, P::OutputSpinCross + lane * P::C2 + channel);
 #pragma unroll
         for (int component = 0; component < 5; ++component) {
           gradient[component] = fmaf(
@@ -2542,16 +2413,14 @@ __global__ __launch_bounds__(
       }
     }
     for (int channel = lane; channel < P::Cs; channel += P::NodeWidth) {
-      d_moments[P::SpinMagnitude + channel] = load_output_gradient(
-          args.descriptor_gradient, args.output_inv_std, node, P::OutputStride,
-          P::OutputSpinMagnitude + channel);
-      d_moments[P::SpinCoordination + channel] = load_output_gradient(
-          args.descriptor_gradient, args.output_inv_std, node, P::OutputStride,
-          P::OutputSpinCoordination + channel);
+      d_moments[P::SpinMagnitude + channel] =
+          load_output_gradient<P>(args, node, P::OutputSpinMagnitude + channel);
+      d_moments[P::SpinCoordination + channel] = load_output_gradient<P>(
+          args, node, P::OutputSpinCoordination + channel);
     }
     // Lane zero owns both on-site cotangents, so the magnetic gradient of the
     // centre closes here without a shuffle.
-    if (active && lane == 0) {
+    if (lane == 0) {
       const int center_type =
           static_cast<int>(args.atype[args.node_begin + node]);
       const SpinTypeWeights weights =
@@ -2569,7 +2438,7 @@ __global__ __launch_bounds__(
       }
     }
   }
-  __syncthreads();
+  dp_gpu::sync_group(node_mask);
 
   // === Normalizer VJPs ===
   // The scalar and non-scalar blocks carry independent envelope masses, so
@@ -2585,7 +2454,6 @@ __global__ __launch_bounds__(
       angular_dot += product;
     }
   }
-  const unsigned node_mask = subwarp_mask<P::NodeWidth>(group * P::NodeWidth);
   scalar_dot = subwarp_sum<P::NodeWidth>(scalar_dot, node_mask);
   angular_dot = subwarp_sum<P::NodeWidth>(angular_dot, node_mask);
   // Each mass reaches the output twice: through the moments it normalizes,
@@ -2593,27 +2461,21 @@ __global__ __launch_bounds__(
   // sqrt(mass + floor), whose derivative is n/2.
   const float scalar_mass_gradient =
       0.5f * scalar_norm *
-      (load_output_gradient(args.descriptor_gradient, args.output_inv_std, node,
-                            P::OutputStride, P::OutputDivisor + 0) -
+      (load_output_gradient<P>(args, node, P::OutputDivisor + 0) -
        scalar_dot * scalar_norm);
   const float angular_mass_gradient =
       0.5f * angular_norm *
-      (load_output_gradient(args.descriptor_gradient, args.output_inv_std, node,
-                            P::OutputStride, P::OutputDivisor + 1) -
+      (load_output_gradient<P>(args, node, P::OutputDivisor + 1) -
        angular_dot * angular_norm);
+  float* gradient = args.moment_gradient + node * P::StateStride;
   for (int coordinate = lane; coordinate < P::MomentWidth;
        coordinate += P::NodeWidth) {
-    const float value = d_moments[coordinate] *
-                        (coordinate < Channels ? scalar_norm : angular_norm);
-    if (active) {
-      args.moment_gradient[node * P::StateStride + coordinate] = value;
-    }
+    const float scale = coordinate < Channels ? scalar_norm : angular_norm;
+    gradient[coordinate] = d_moments[coordinate] * scale;
   }
-  if (active && lane == 0) {
-    args.moment_gradient[node * P::StateStride + P::MomentWidth] =
-        scalar_mass_gradient;
-    args.moment_gradient[node * P::StateStride + P::MomentWidth + 1] =
-        angular_mass_gradient;
+  if (lane == 0) {
+    gradient[P::MomentWidth] = scalar_mass_gradient;
+    gradient[P::MomentWidth + 1] = angular_mass_gradient;
   }
 }
 
@@ -2838,7 +2700,7 @@ __global__ __launch_bounds__(
   constexpr int CotangentStride = 12;
   constexpr int SlotTiles =
       SlotModes && !SharedSlots ? slot_tiles<EdgeWidth, Slots>() : 1;
-  [[maybe_unused]] constexpr int SlotLanes = EdgeWidth / kFoldedModes;
+  constexpr int SlotLanes = SlotModes ? EdgeWidth / kFoldedModes : 1;
   static_assert(
       !SlotModes || (EdgeWidth % kFoldedModes == 0 && Slots % SlotLanes == 0),
       "the modes of the slots tile the lanes of an edge group");

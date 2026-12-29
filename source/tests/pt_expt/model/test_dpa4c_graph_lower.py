@@ -91,9 +91,6 @@ def _compressed_config(channels: int = 8, lmax: int | None = None) -> dict:
     fitting["neuron"] = [32, 32]
     fitting["activation_function"] = "silu"
     fitting["precision"] = "float32"
-    # The fused fitting operator has no per-layer timestep, and the shipped
-    # DPA4C grades do not use one either, so the compact canonical path is
-    # only reachable without it.
     fitting["resnet_dt"] = False
     return config
 
@@ -899,7 +896,7 @@ def test_a_multi_block_export_reads_its_border_plan(
     ("change", "condition"),
     [
         ({"pair_exclude_types": [[0, 1]]}, "pair_exclude_types"),
-        ({"fitting_net": {"resnet_dt": True}}, "energy fitting"),
+        ({"fitting_net": {"precision": "float64"}}, "energy fitting"),
     ],
 )
 def test_a_multi_block_model_the_canonical_operators_cannot_serve_is_refused(
@@ -909,8 +906,8 @@ def test_a_multi_block_model_the_canonical_operators_cannot_serve_is_refused(
 
     The operators of a generic lower evaluate one block, so a compressed model
     of several blocks that the compact canonical operators of a CUDA target do
-    not serve, here one that excludes a type pair or whose energy fitting
-    takes a timestep per layer, would evaluate its descriptor through the
+    not serve, here one that excludes a type pair or needs FP64 fitting,
+    would evaluate its descriptor through the
     uncompressed equations there. The automatic selection of the lower
     reports the failing condition instead, and a freeze learns it from the
     uncompressed model. The judgment reads the configuration alone, so the

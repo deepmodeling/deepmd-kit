@@ -118,10 +118,8 @@ class TestGraphFittingBatchInvariant(unittest.TestCase):
             "this network on this device and build"
         )
 
-    def evaluate(self, x, types, activation=1):
-        """Evaluate the separate per-layer forward and backward operators."""
-        energy, saved = torch.ops.deepmd.graph_fitting(
-            x,
+    def _arguments(self, types, activation):
+        return (
             types,
             self.weights,
             self.biases,
@@ -131,36 +129,26 @@ class TestGraphFittingBatchInvariant(unittest.TestCase):
             self.atomic_bias,
             activation,
         )
+
+    def evaluate(self, x, types, activation=1):
+        """Evaluate the separate per-layer forward and backward operators."""
+        args = self._arguments(types, activation)
+        energy, saved = torch.ops.deepmd.graph_fitting(x, *args)
         gradient = torch.ops.deepmd.graph_fitting_backward(
-            torch.ones_like(energy),
-            saved,
-            self.weights,
-            self.biases,
-            [1, 1, 1],
-            self.head,
-            activation,
+            torch.ones_like(energy), saved, *args[1:5], activation
         )
         return energy, gradient
 
     def evaluate_fused(
         self, x, types, activation=1, *, in_place=False, check_route=True
     ):
-        """Evaluate the in-place energy/gradient route and verify it uses the fused kernel."""
+        """Verify the selected fused route before evaluating its in-place gradient."""
         if check_route:
             self._require_fused_route(x.shape[0])
         gradient = x if in_place else x.clone()
+        seed = self.atomic_bias.new_ones(len(x), 1)
         energy = torch.ops.deepmd.graph_fitting_energy_gradient(
-            gradient,
-            types,
-            self.weights,
-            self.biases,
-            [1, 1, 1],
-            self.head,
-            self.head_bias,
-            self.atomic_bias,
-            activation,
-            torch.ones((x.shape[0], 1), device=x.device, dtype=torch.float64),
-            0,
+            gradient, *self._arguments(types, activation), seed, 0
         )
         return energy, gradient
 
@@ -339,32 +327,34 @@ class TestGraphFittingBatchInvariant(unittest.TestCase):
         for expected_value, value in zip(expected, actual, strict=True):
             torch.testing.assert_close(value, expected_value, atol=0, rtol=0)
 
-    def _double_precision_reference(self, x, types, activation):
-        # Independent autograd reference: do not obtain it from the candidate's
-        # own backward implementation or weaken tolerances to hide a mismatch.
-        act_fn = torch.tanh if activation == 0 else torch.nn.functional.silu
-        x_ref = x.double().requires_grad_(True)
-        current = x_ref
-        for weight, bias in zip(self.weights, self.biases, strict=True):
-            value = act_fn(current @ weight.double() + bias.double())
-            if current.shape[1] == value.shape[1]:
-                value = value + current
-            current = value
-        energy = (
-            current @ self.head.double()
-            + self.head_bias.double()
-            + self.atomic_bias[types]
-        )
-        (gradient,) = torch.autograd.grad(energy.sum(), x_ref)
-        return energy, gradient
+    @staticmethod
+    def _reference(x, args, seed=None):
+        """Evaluate the layer equations and seeded pullback independently in FP64."""
+        types, weights, biases, skips, head, offset, atomic, act = args
+        root = y = x.double().requires_grad_()
+        for w, b, skip in zip(weights, biases, skips, strict=True):
+            z = y @ w.double() + b
+            if act == _SWIGLU:
+                value, gate = z.chunk(2, dim=1)
+                z = value * torch.nn.functional.silu(gate)
+            else:
+                z = torch.tanh(z) if act == 0 else torch.nn.functional.silu(z)
+            y = z + y if skip and z.shape == y.shape else z
+        energy = y @ head.double()
+        if offset.numel():
+            energy = energy + offset
+        energy = energy + atomic[types]
+        if seed is None:
+            seed = torch.ones_like(energy)
+        return energy, torch.autograd.grad(energy, root, seed)[0]
 
     def test_independent_double_precision_reference(self):
         x_base = self.x[:19]
         types_base = self.types[:19]
         for activation in (0, 1):
             with self.subTest(activation=activation):
-                energy, gradient = self._double_precision_reference(
-                    x_base, types_base, activation
+                energy, gradient = self._reference(
+                    x_base, self._arguments(types_base, activation)
                 )
                 actual_energy, actual_gradient = self.evaluate(
                     x_base, types_base, activation
@@ -374,6 +364,135 @@ class TestGraphFittingBatchInvariant(unittest.TestCase):
                 )
                 torch.testing.assert_close(
                     actual_gradient.double(), gradient, atol=1e-6, rtol=1e-6
+                )
+
+    def test_split_energy_and_seeded_gradient(self) -> None:
+        """Two full runs and a one-row tail with an unaligned input width."""
+        op = torch.ops.deepmd
+        supported = torch.cuda.get_device_capability(self.device)[0] >= 7
+        gen = torch.Generator(device=self.device).manual_seed(139)
+
+        def draw(rows, cols):
+            values = self.x.new_empty(rows, cols).normal_(generator=gen)
+            return values / rows**0.5
+
+        x = draw(35, 117)
+        types = self.types[: len(x)]
+        seed = torch.linspace(-1, 1, len(x), device=self.device, dtype=torch.float64)
+        shapes = [(0, 384), (1, 96), (1, 256)]
+        shapes.extend((_SWIGLU, w) for w in (40, 48, 96, 112, 128, 192, 384))
+        for act, width in shapes:
+            gated = act == _SWIGLU
+            cols = width * (2 if gated else 1)
+            weights = [draw(d, cols) for d in (117, width, width)]
+            biases = [draw(1, cols).flatten() / 8 for _ in weights]
+            skips = [0, 0, 0] if gated else [0, 1, 1]
+            layers = weights, biases, skips, draw(width, 1).flatten()
+            args = types, *layers, self.head_bias, self.atomic_bias, act
+            expected, gradient = self._reference(x, args, seed)
+            for p in (0, 3, 6):
+                with self.subTest(activation=act, width=width, products=p):
+                    pack = op.graph_fitting_prepare(weights, p, gated)
+                    self.assertEqual(bool(pack.numel()), bool(p and supported))
+                    params = *args, seed[:, None], 17, p
+                    if p and not supported:
+                        with self.assertRaisesRegex(
+                            RuntimeError, "split products unavailable"
+                        ):
+                            op.graph_fitting_energy_gradient(x.clone(), *params, pack)
+                        continue
+                    dx = x.clone()
+                    energy = op.graph_fitting_energy_gradient(dx, *params, pack)
+                    torch.testing.assert_close(
+                        energy.flatten(), expected, atol=1e-6, rtol=2e-6
+                    )
+                    torch.testing.assert_close(
+                        dx.double(), gradient, atol=1e-6, rtol=2e-5
+                    )
+                    if not p:
+                        strict = energy
+                        continue
+                    self.assertFalse(torch.equal(energy, strict))
+                    # Rebuild a pack tagged with a different layout.
+                    other = torch.zeros_like(pack).reshape(
+                        -1, 1 if pack.size(1) != 1 else 4
+                    )
+                    rebuilt = x.clone()
+                    actual = op.graph_fitting_energy_gradient(rebuilt, *params, other)
+                    self.assertTrue(torch.equal(actual, energy))
+                    self.assertTrue(torch.equal(rebuilt, dx))
+
+    def test_split_exception_replay(self) -> None:
+        """An FP16 overflow in one row must not affect subsequent replays."""
+        if torch.cuda.get_device_capability(self.device)[0] < 7:
+            self.skipTest("split products require CUDA SM70+")
+        op = torch.ops.deepmd
+        x = self.x.new_zeros(35, 397)
+        w = x.new_zeros(397, 384)
+        w[-1, -1] = 2.0**-10
+        head = x.new_zeros(384)
+        head[-1] = 1
+        empty = x.new_empty(0)
+        bias = self.atomic_bias.new_zeros(6)
+        args = self.types[:35], [w], [empty], [0], head, empty, bias, 0
+        seed = bias.new_ones(35, 1)
+        for products in (3, 6):
+            packed = op.graph_fitting_prepare([w], products)
+            dx = x.clone()
+            replay = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(replay):
+                dx.copy_(x)
+                energy = op.graph_fitting_energy_gradient(
+                    dx, *args, seed, 17, products, packed
+                )
+            for value in (512.0, 0.125, -768.0, 0.0):
+                x[::17, -1] = value
+                replay.replay()
+                expected = (x[:, -1:].double() * 2.0**-10).tanh()
+                torch.testing.assert_close(energy, expected, atol=1e-7, rtol=1e-5)
+                gradient = torch.zeros_like(dx)
+                gradient[:, -1:] = (1 - expected.square()) * 2.0**-10
+                torch.testing.assert_close(dx, gradient, atol=1e-8, rtol=1e-5)
+
+    def test_split_swiglu_general_layers(self) -> None:
+        """A partial tile and changing widths must preserve the input pullback."""
+        op = torch.ops.deepmd
+        types = self.types[:35]
+        seed = self.atomic_bias[types] - 2
+        for widths in ([13], [47, 31, 17], [7] * 9, [5] * 65, [1201, 1201]):
+            x = self.x[:35, :19].contiguous()
+            weights, biases = [], []
+            for din, width in zip([x.shape[1], *widths[:-1]], widths, strict=True):
+                layer = x.new_zeros(din, 2 * width)
+                layer[0, 0] = 1
+                bias = x.new_zeros(2 * width)
+                bias[width:] = 1.25
+                weights.append(layer)
+                biases.append(bias)
+            params = weights, biases, [0] * len(widths), x.new_ones(widths[-1])
+            args = types, *params, x.new_empty(0), self.atomic_bias, _SWIGLU
+            expected, gradient = self._reference(x, args, seed)
+            e, state = op.graph_fitting(x, *args)
+            grad = op.graph_fitting_backward(seed, state, *params, _SWIGLU)
+            results = [(e, grad)]
+            supported = torch.cuda.get_device_capability(self.device)[0] >= 7
+            for p in (0, 3, 6):
+                dx = x.clone()
+                if p and (len(set(widths)) > 1 or not supported):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "split products unavailable"
+                    ):
+                        op.graph_fitting_energy_gradient(dx, *args, seed, 17, p)
+                    continue
+                results.append(
+                    (op.graph_fitting_energy_gradient(dx, *args, seed, 17, p), dx)
+                )
+            for energy, pullback in results:
+                torch.testing.assert_close(
+                    energy.flatten(), expected, rtol=2e-5, atol=2e-5
+                )
+                torch.testing.assert_close(
+                    pullback.double(), gradient, rtol=2e-5, atol=2e-5
                 )
 
     def test_swiglu_route_bands(self) -> None:
@@ -444,26 +563,12 @@ class TestGraphFittingBatchInvariant(unittest.TestCase):
                     torch.randn(width, device=self.device, generator=generator)
                     / width**0.5
                 )
-                ref = x.double().requires_grad_(True)
-                hidden = ref
-                for w, b in zip(weights, biases, strict=True):
-                    value, gate = (hidden @ w.double() + b.double()).chunk(2, dim=1)
-                    hidden = value * torch.nn.functional.silu(gate)
-                expected = hidden @ head.double() + bias[types]
-                (grad,) = torch.autograd.grad(expected, ref, seed)
-                args = (
-                    types,
-                    weights,
-                    biases,
-                    [0, 0],
-                    head,
-                    head.new_empty(0),
-                    bias,
-                    _SWIGLU,
-                )
+                layers = weights, biases, [0, 0], head
+                args = types, *layers, head.new_empty(0), bias, _SWIGLU
+                expected, grad = self._reference(x, args, seed)
                 energy, saved = torch.ops.deepmd.graph_fitting(x, *args)
                 separate = torch.ops.deepmd.graph_fitting_backward(
-                    seed, saved, weights, biases, [0, 0], head, _SWIGLU
+                    seed, saved, *layers, _SWIGLU
                 )
                 dx = x.clone()
                 joint = torch.ops.deepmd.graph_fitting_energy_gradient(
@@ -509,8 +614,8 @@ class TestGraphFittingBatchInvariant(unittest.TestCase):
         types_fused = types_base if rep == 1 else types_base.repeat(rep)
         for activation in (0, 1):
             with self.subTest(activation=activation):
-                energy, gradient = self._double_precision_reference(
-                    x_base, types_base, activation
+                energy, gradient = self._reference(
+                    x_base, self._arguments(types_base, activation)
                 )
                 actual_energy, actual_gradient = self.evaluate_fused(
                     x_fused, types_fused, activation

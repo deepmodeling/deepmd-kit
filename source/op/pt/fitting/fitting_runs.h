@@ -37,6 +37,8 @@ struct FittingNetwork {
   const torch::Tensor& b_head;
   const torch::Tensor& bias_atom_e;
   int64_t act;
+  int64_t products = 0;
+  std::optional<torch::Tensor> packed_weights = {};
 };
 
 // The fitting routes of the runs of ``run`` nodes into which a fused operator
@@ -58,55 +60,15 @@ class FittingRuns {
               long node_count,
               std::optional<std::vector<int64_t>> table,
               const torch::TensorOptions& f32,
-              Derivative derivative = Derivative::Immediate)
-      : fitting_(fitting),
-        plan_(fitting_chunk_plan(
-            fitting.plan,
-            fitting.ws,
-            node_count,
-            run,
-            std::move(table).value_or(std::vector<int64_t>{}))) {
-    const bool gradients = derivative != Derivative::None;
-    if (gradients && plan_.needs_transpose) {
-      if (fitting.wt) {
-        transposed_ = *fitting.wt;
-        transposed_ptr_ = fitting_validate_transposed_weights(
-            transposed_, fitting.ws, "graph fitting");
-        TORCH_CHECK(
-            transposed_ptr_ != nullptr,
-            "graph fitting: packed fitting transpose must not be empty");
-      } else {
-        // An eager fitting may change its weights between evaluations.
-        const long elements = fitting_fused_transposed_floats(fitting.ws);
-        transposed_ = torch::empty({elements}, f32);
-        transposed_ptr_ = transposed_.data_ptr<float>();
-        fitting_fused_transpose(stream, fitting.plan, fitting.ws,
-                                transposed_.data_ptr<float>());
-      }
-    }
-    if (plan_.per_layer_nodes > 0) {
-      const int slots = fitting.plan.n_layer > 1 ? 2 : 1;
-      scratch_ = torch::empty(
-          {slots, plan_.per_layer_nodes, fitting.plan.width_max}, f32);
-      slot_[0] = scratch_[0].data_ptr<float>();
-      slot_[1] = slots > 1 ? scratch_[1].data_ptr<float>() : slot_[0];
-    }
-    // The kept pre-activations of the run from node ``begin`` start at
-    // ``begin * saved_width``, a 16-byte boundary, since every hidden width is
-    // a multiple of four (check_weights of graph_fitting.cu).
-    kept_ = derivative == Derivative::Deferred && plan_.per_layer_nodes > 0;
-    const long elements =
-        gradients ? (kept_ ? node_count : run) * fitting.plan.saved_width()
-                  : fitting_output_workspace(fitting.plan, plan_);
-    if (elements) {
-      saved_ = torch::empty({elements}, f32);
-    }
-  }
+              Derivative derivative = Derivative::Immediate,
+              FittingSplit split = {});
 
-  // The outputs ``output`` of the ``count`` nodes of the run from node
-  // ``begin``, whose descriptor rows are ``x``, and the cotangent ``d_x`` of
-  // those rows from the output cotangent ``seed``; ``d_x`` may take the place
-  // of ``x``. With Derivative::None both ``d_x`` and ``seed`` are null.
+  const FittingSplit& split() const { return split_; }
+
+  // Inputs and outputs start at this run's first row. d_x may alias x.
+  // Pad x with zeros through input_stride for vector loads. A forward-only
+  // run receives null d_x and seed. A split run computes the pullback now
+  // and retains the accepted slopes if a reverse product needs FP32.
   void output_and_cotangent(cudaStream_t stream,
                             long begin,
                             long count,
@@ -134,23 +96,7 @@ class FittingRuns {
                const long* node_type,
                const double* seed,
                double* output,
-               long input_stride = -1) const {
-    const FittingNetwork& fitting = fitting_;
-    const int64_t route = plan_.route_for(count);
-    if (route != kFittingPerLayer) {
-      fitting_energy_gradient_range(
-          stream, fitting.plan, x, width, node_type, fitting.ws, fitting.bs,
-          fitting.resnets, fitting.w_head, fitting.b_head, fitting.bias_atom_e,
-          fitting.act, transposed_ptr_, seed, count, saved(begin), output, d_x,
-          route, input_stride);
-      return;
-    }
-    fitting_forward_range(stream, fitting.plan, x, width, node_type, fitting.ws,
-                          fitting.bs, fitting.resnets, fitting.w_head,
-                          fitting.b_head, fitting.bias_atom_e, fitting.act,
-                          count, d_x ? saved(begin) : nullptr, slot_, output,
-                          input_stride);
-  }
+               long input_stride = -1) const;
 
   // The cotangent ``d_x`` of a run of the per-layer kernels from ``seed``,
   // after its forward(); nothing for a run of the fused network, whose
@@ -160,18 +106,13 @@ class FittingRuns {
                 long count,
                 const double* seed,
                 float* d_x,
-                long input_stride = -1) const {
-    if (!d_x || plan_.route_for(count) != kFittingPerLayer) {
-      return;
-    }
-    const FittingNetwork& fitting = fitting_;
-    fitting_backward_range(
-        stream, fitting.plan, seed, saved(begin), fitting.ws, fitting.bs,
-        fitting.resnets, fitting.w_head, fitting.act, count, slot_[0],
-        fitting.plan.n_layer > 1 ? slot_[1] : nullptr, d_x, input_stride);
-  }
+                long input_stride = -1) const;
 
  private:
+  int64_t route_for(long count) const {
+    return count == run_ ? full_route_ : tail_route_;
+  }
+
   float* saved(long begin) const {
     if (!saved_.defined()) {
       return nullptr;
@@ -181,10 +122,11 @@ class FittingRuns {
   }
 
   const FittingNetwork& fitting_;
-  FittingChunkPlan plan_;
+  FittingSplit split_;
+  long run_;
+  int64_t full_route_ = 0, tail_route_ = 0;
   bool kept_ = false;
   torch::Tensor transposed_;
-  const float* transposed_ptr_ = nullptr;
   torch::Tensor scratch_;
   torch::Tensor saved_;
   float* slot_[2] = {nullptr, nullptr};

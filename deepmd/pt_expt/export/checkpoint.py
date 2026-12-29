@@ -33,6 +33,7 @@ def export_checkpoint(
     lower_kind: str,
     with_comm: bool,
     compress: bool,
+    fitting_precision: str = "auto",
 ) -> list[str]:
     """Export the selected head and return the artifact's method citation keys."""
     checkpoint = Path(model)
@@ -60,6 +61,7 @@ def export_checkpoint(
             model_def_script=selected.params,
             lower_kind=lower_kind,
             with_comm=with_comm,
+            fitting_precision=fitting_precision,
         )
 
     keys = serialization.deserialize_to_file(
@@ -68,6 +70,7 @@ def export_checkpoint(
         do_atomic_virial=form == "graph",
         lower_kind=lower_kind,
         with_comm=with_comm,
+        fitting_precision=fitting_precision,
     )
     log.info("Saved frozen model to %s", output)
     return keys
