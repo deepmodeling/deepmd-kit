@@ -92,6 +92,9 @@ class TestEnergyModelPT(PTModelTest, AutodiffTest, unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         super().setUpClass()
+        # Reordering the FP64 neighbor sums can expose roundoff in nearly
+        # cancelling Cartesian components of the force and virial.
+        cls.aprec_dict.update(rotation=1e-13, permutation=1e-13)
         if cls.param[0] is descriptor.DescrptDPA2:
             cls.epsilon_dict["test_smooth"] = 1e-8
 
@@ -200,7 +203,7 @@ class TestSpinEnergyModelPT(
     @classmethod
     def setUpClass(cls) -> None:
         super().setUpClass()
-        cls.aprec_dict["rotation"] = 1e-10
+        cls.aprec_dict.update(rotation=1e-10, permutation=1e-13)
 
 
 @parameterized_cases(
