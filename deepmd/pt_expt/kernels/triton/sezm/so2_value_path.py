@@ -2389,7 +2389,7 @@ def _stack_train_traversal(
     device, dtype = grad_out.device, grad_out.dtype
     gate_width = lmax * focus_dim
     grad_u0 = torch.empty((n_focus, n_edge, row), device=device, dtype=dtype)
-    grad_alpha = torch.empty((n_edge, n_focus), device=device, dtype=dtype)
+    grad_alpha = torch.empty((n_edge, n_focus), device=device, dtype=alpha.dtype)
     gz_all = torch.empty((n_gated, n_focus, n_edge, row), device=device, dtype=dtype)
     gq_all = torch.empty(
         (n_gated, n_focus, n_edge, gate_width), device=device, dtype=dtype
@@ -3262,7 +3262,7 @@ def _stack_backward_traversal(
     point_schedule = _point_backward_schedule(
         focus_dim, lmax, train=with_weights or keep
     )
-    grad_alpha = torch.empty((n_edge, n_focus), device=device, dtype=dtype)
+    grad_alpha = torch.empty((n_edge, n_focus), device=device, dtype=alpha.dtype)
 
     # === Final layer: g = gz + gz @ W^T with gz = grad [* alpha] on the fly ===
     upstream_all = (

@@ -253,3 +253,20 @@ def test_frozen_force_loss_second_derivative() -> None:
         results.append((output, force, *gradients))
     for actual, expected in zip(*results, strict=True):
         torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
+
+def test_stack_grad_alpha_preserves_fp16_products_before_fp32_accumulation() -> None:
+    """FP16 products whose sum overflows FP16 must stay exact in FP32 ``ga``."""
+    if not vp.SO2_VALUE_PATH_TRITON_AVAILABLE:
+        pytest.skip("the SO2 Triton value path is required")
+    n_edge, n_focus, lmax, focus_dim, block_m = 4096, 4, 2, 64, 32
+    row = (3 * lmax + 1) * focus_dim
+    g = torch.full((n_edge, n_focus, row), 35.0, dtype=torch.float16, device="cuda")
+    out = torch.full_like(g, 35.0)
+    alpha = torch.full((n_edge, n_focus), 2.0, dtype=torch.float32, device="cuda")
+    ga = torch.empty((n_edge, n_focus), dtype=alpha.dtype, device="cuda")
+    grid = ((n_edge + block_m - 1) // block_m, n_focus)
+    vp._stack_grad_alpha_kernel[grid](
+        g, out, alpha, ga, n_edge, L=lmax, CF=focus_dim, BLOCK_M=block_m
+    )
+    expected = ((g.double() * out.double()).sum(-1) / alpha.double()).float()
+    torch.testing.assert_close(ga, expected, atol=0.0, rtol=0.0)
