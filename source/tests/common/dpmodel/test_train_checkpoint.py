@@ -69,6 +69,26 @@ def test_publish_reaches_across_save_dir(tmp_path: Path) -> None:
     _assert_prefix_alias(latest, path, "ckpts/model.ckpt-3.pt")
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows publishes a copy")
+def test_checkpoint_alias_through_symlinked_directory(tmp_path: Path) -> None:
+    active = tmp_path / "runs" / "active"
+    active.mkdir(parents=True)
+    current = tmp_path / "current"
+    current.symlink_to(active, target_is_directory=True)
+    store = CheckpointStore(
+        current / "model.ckpt", save_dir=tmp_path / "numbered", max_keep=1
+    )
+    store.prepare()
+    # Publication replaces the numbered entry, not its old symlink target.
+    store.path_for(10).symlink_to("missing")
+    for step in (10, 20):
+        with checkpoint_files([store], step) as (path,):
+            path.write_text(str(step))
+        assert store.alias.samefile(store.path_for(step))
+        assert store.alias.read_text() == str(step)
+    assert not store.path_for(10).exists()
+
+
 @pytest.mark.parametrize(
     "conflict", ["checkpoint", "model.ckpt.pt", "model_ema.ckpt.pt", "model.ckpt-2.pt"]
 )

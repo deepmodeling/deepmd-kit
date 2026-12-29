@@ -62,6 +62,11 @@ __all__ = [
 ]
 
 
+def _entry_path(path: Path) -> Path:
+    """Resolve the containing directory without following the entry being replaced."""
+    return path.parent.resolve() / path.name
+
+
 class CheckpointStore:
     """Naming, publication and retention of a family of checkpoints.
 
@@ -194,7 +199,9 @@ class CheckpointStore:
         alias = self.alias
         pending = transaction.stage(alias)
         if os.name != "nt":
-            pending.symlink_to(os.path.relpath(path, alias.parent))
+            pending.symlink_to(
+                os.path.relpath(_entry_path(path), alias.parent.resolve())
+            )
         elif self.suffix in _DIRECTORY_CHECKPOINTS:
             shutil.copytree(source, pending)
         else:
@@ -345,7 +352,7 @@ def _check_layout(
     # existing symlink with the numbered checkpoint it points to.
     reserved: set[Path] = set()
     for path, _ in outputs:
-        entry = path.parent.resolve() / path.name
+        entry = _entry_path(path)
         if entry in reserved:
             raise ValueError(f"Duplicate checkpoint output: {path}")
         reserved.add(entry)
@@ -353,7 +360,7 @@ def _check_layout(
     # A prefix inside a numbered checkpoint would be lost when it is pruned.
     for folder in folders:
         for parent in (folder, *folder.parents):
-            if parent.parent.resolve() / parent.name in reserved or any(
+            if _entry_path(parent) in reserved or any(
                 store.holds(parent) for store in stores
             ):
                 raise ValueError(
