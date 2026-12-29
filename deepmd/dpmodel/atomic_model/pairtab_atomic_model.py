@@ -12,7 +12,9 @@ import numpy as np
 
 from deepmd.dpmodel.array_api import (
     Array,
+    xp_asarray_nodetach,
     xp_take_along_axis,
+    xp_take_first_n,
 )
 from deepmd.dpmodel.output_def import (
     FittingOutputDef,
@@ -260,25 +262,24 @@ class PairTabAtomicModel(BaseAtomicModel):
         nframes, nloc, nnei = nlist.shape
         extended_coord = xp.reshape(extended_coord, (nframes, -1, 3))
 
-        # this will mask all -1 in the nlist
+        # this will mask all -1 in the nlist without multiplying int * bool
         mask = nlist >= 0
-        masked_nlist = nlist * mask
+        masked_nlist = xp.where(mask, nlist, xp.zeros_like(nlist))
 
-        # A prefix slice specializes the exported graph to nloc != nall.
-        dev = array_api_compat.device(extended_atype)
-        local_indices = xp.arange(nloc, dtype=xp.int64, device=dev)
-        atype = xp.take(extended_atype, local_indices, axis=1)
+        atype = xp_take_first_n(extended_atype, 1, nloc)
         pairwise_rr = self._get_pairwise_dist(
             extended_coord, masked_nlist
         )  # (nframes, nloc, nnei)
 
-        # (nframes, nloc, nnei), index type is int64.
-        j_type = extended_atype[
-            xp.arange(extended_atype.shape[0], dtype=xp.int64, device=dev)[
-                :, None, None
-            ],
-            masked_nlist,
-        ]
+        # (nframes, nloc, nnei), gathered via pure Array-API xp_take_along_axis
+        j_type = xp.reshape(
+            xp_take_along_axis(
+                extended_atype,
+                xp.reshape(masked_nlist, (nframes, nloc * nnei)),
+                axis=1,
+            ),
+            (nframes, nloc, nnei),
+        )
 
         raw_atomic_energy = self._pair_tabulated_inter(
             nlist, atype, j_type, pairwise_rr
@@ -327,19 +328,21 @@ class PairTabAtomicModel(BaseAtomicModel):
         It uses a table containing cubic spline coefficients calculated in PairTab.
         """
         xp = array_api_compat.array_namespace(nlist, i_type, j_type, rr)
+        dev = array_api_compat.device(rr)
         nframes, nloc, nnei = nlist.shape
-        rmin = self.tab_info[0]
-        hh = self.tab_info[1]
+        tab_info = xp_asarray_nodetach(xp, self.tab_info, device=dev)
+        rmin = tab_info[0]
+        hh = tab_info[1]
         hi = 1.0 / hh
 
         # jax jit does not support convert to a Python int, so we need to convert to xp.int64.
-        nspline = xp.astype(self.tab_info[2] + 0.1, xp.int64)
+        nspline = xp.astype(tab_info[2] + 0.1, xp.int64)
 
         uu = (rr - rmin) * hi  # this is broadcasted to (nframes,nloc,nnei)
 
         # if nnei of atom 0 has -1 in the nlist, uu would be 0.
         # this is to handle the nlist where the mask is set to 0, so that we don't raise exception for those atoms.
-        uu = xp.where(nlist != -1, uu, nspline + 1)
+        uu = xp.where(nlist != -1, uu, xp.astype(nspline + 1, uu.dtype))
 
         # unsupported by jax
         # if xp.any(uu < 0):
@@ -347,7 +350,7 @@ class PairTabAtomicModel(BaseAtomicModel):
 
         idx = xp.astype(uu, xp.int64)
 
-        uu -= idx
+        uu = uu - xp.astype(idx, uu.dtype)
         table_coef = self._extract_spline_coefficient(
             i_type, j_type, idx, self.tab_data[...], nspline
         )
@@ -356,7 +359,7 @@ class PairTabAtomicModel(BaseAtomicModel):
         # here we need to overwrite energy to zero at rcut and beyond.
         mask_beyond_rcut = rr >= self.rcut
         # also overwrite values beyond extrapolation to zero
-        extrapolation_mask = rr >= self.tab.rmin + nspline * self.tab.hh
+        extrapolation_mask = rr >= rmin + xp.astype(nspline, rr.dtype) * hh
         ener = xp.where(
             xp.logical_or(mask_beyond_rcut, extrapolation_mask),
             xp.zeros_like(ener),
@@ -382,14 +385,17 @@ class PairTabAtomicModel(BaseAtomicModel):
             The pairwise distance between the atoms (nframes, nloc, nnei).
         """
         xp = array_api_compat.array_namespace(coords, nlist)
-        dev = array_api_compat.device(nlist)
-        # index type is int64
-        batch_indices = xp.arange(nlist.shape[0], dtype=xp.int64, device=dev)[
-            :, None, None
-        ]
-        neighbor_atoms = coords[batch_indices, nlist]
-        local_indices = xp.arange(nlist.shape[1], dtype=xp.int64, device=dev)
-        loc_atoms = xp.take(coords, local_indices, axis=1)
+        nframes, nloc, nnei = nlist.shape
+        # Gather neighbor coordinates via pure Array-API xp_take_along_axis
+        # (matching env_mat.py) instead of non-standard 2D fancy indexing.
+        nlist_flat = xp.reshape(nlist, (nframes, nloc * nnei))
+        neighbor_atoms = xp.reshape(
+            xp_take_along_axis(
+                coords, xp.tile(nlist_flat[:, :, None], (1, 1, 3)), axis=1
+            ),
+            (nframes, nloc, nnei, 3),
+        )
+        loc_atoms = xp_take_first_n(coords, 1, nloc)
         pairwise_dr = loc_atoms[:, :, None, :] - neighbor_atoms
         pairwise_rr = safe_for_sqrt(xp.sum(pairwise_dr**2, axis=-1))
 
@@ -423,15 +429,24 @@ class PairTabAtomicModel(BaseAtomicModel):
         np.ndarray
             The spline coefficient. (nframes, nloc, nnei, 4), shape may be squeezed.
         """
-        xp = array_api_compat.array_namespace(i_type, j_type, idx, tab_data)
-        # (nframes, nloc, nnei)
-        expanded_i_type = xp.broadcast_to(
-            i_type[:, :, xp.newaxis],
-            (i_type.shape[0], i_type.shape[1], j_type.shape[-1]),
+        xp = array_api_compat.array_namespace(i_type, j_type, idx)
+        dev = array_api_compat.device(idx)
+        tab_data = xp_asarray_nodetach(xp, tab_data, device=dev)
+        nframes, nloc, nnei = j_type.shape
+        ntypes = tab_data.shape[0]
+        # Flatten (ntype, ntype, nspline, 4) -> (ntype * ntype, nspline, 4)
+        # and gather with 1D xp.take instead of non-standard 2D fancy indexing.
+        # Widen both type arrays to int64 before flattening so narrow integer
+        # dtypes (e.g. int8 with >= 12 species where 11 * 12 = 132 > 127) do
+        # not overflow and select the wrong pair.
+        i_type_i64 = xp.astype(i_type, xp.int64)
+        j_type_i64 = xp.astype(j_type, xp.int64)
+        pair_idx = xp.reshape(i_type_i64[:, :, xp.newaxis] * ntypes + j_type_i64, (-1,))
+        flat_tab = xp.reshape(tab_data, (ntypes * ntypes, tab_data.shape[2], 4))
+        expanded_tab_data = xp.reshape(
+            xp.take(flat_tab, pair_idx, axis=0),
+            (nframes, nloc, nnei, tab_data.shape[2], 4),
         )
-
-        # (nframes, nloc, nnei, nspline, 4)
-        expanded_tab_data = tab_data[expanded_i_type, j_type]
 
         # (nframes, nloc, nnei, 1, 4)
         expanded_idx = xp.broadcast_to(

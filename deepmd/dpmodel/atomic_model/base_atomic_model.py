@@ -19,6 +19,7 @@ import numpy as np
 
 from deepmd.dpmodel.array_api import (
     Array,
+    xp_asarray_nodetach,
     xp_take_first_n,
 )
 from deepmd.dpmodel.common import (
@@ -1341,10 +1342,18 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             The atom types. nf x nloc
 
         """
+        xp = array_api_compat.array_namespace(atype)
+        dev = array_api_compat.device(atype)
+        flat_atype = xp.reshape(atype, (-1,))
         out_bias, out_std = self._fetch_out_stat(self.bias_keys)
         for kk in self.bias_keys:
-            # nf x nloc x odims, out_bias: ntypes x odims
-            ret[kk] = ret[kk] + out_bias[kk][atype]
+            # nf x nloc x odims (dense) or N x odims (graph); out_bias: ntypes x odims
+            bias = xp_asarray_nodetach(xp, out_bias[kk], device=dev)
+            gathered = xp.reshape(
+                xp.take(bias, flat_atype, axis=0),
+                (*atype.shape, *bias.shape[1:]),
+            )
+            ret[kk] = ret[kk] + gathered
         return ret
 
     def _varsize(

@@ -126,32 +126,37 @@ class PairExcludeMask:
             # safely return 1 if nothing is excluded.
             return xp.ones_like(nlist, dtype=xp.int32)
         nf, nloc, nnei = nlist.shape
-        nall = atype_ext.shape[1]
-        # add virtual atom of type ntypes. nf x nall+1
-        ae = xp.concat(
-            [
-                atype_ext,
-                self.ntypes
-                * xp.ones(
-                    [nf, 1],
-                    dtype=atype_ext.dtype,
-                    device=array_api_compat.device(atype_ext),
-                ),
-            ],
-            axis=-1,
+        nlist_mask = nlist != -1
+        # Clamp -1 padding slots to 0 so we gather directly from atype_ext
+        # without allocating an (nf, nall+1) concatenated virtual-atom buffer.
+        nlist_safe = xp.where(nlist_mask, nlist, xp.zeros_like(nlist))
+        type_i = xp.astype(
+            xp.reshape(xp_take_first_n(atype_ext, 1, nloc), (nf, nloc)),
+            xp.int64,
         )
-        type_i = xp.reshape(xp_take_first_n(atype_ext, 1, nloc), (nf, nloc)) * (
-            self.ntypes + 1
-        )
-        # Map -1 entries to nall (the virtual atom index in ae)
-        nlist_for_type = xp.where(nlist == -1, xp.full_like(nlist, nall), nlist)
         # Gather neighbor types using xp_take_along_axis along axis=1.
-        # This avoids flat (nf*(nall+1),) indexing that creates Ne(nall, nloc)
-        # constraints in torch.export, breaking NoPbc (nall == nloc).
-        nlist_for_gather = xp.reshape(nlist_for_type, (nf, nloc * nnei))
-        type_j = xp_take_along_axis(ae, nlist_for_gather, axis=1)
-        type_j = xp.reshape(type_j, (nf, nloc, nnei))
-        type_ij = type_i[:, :, None] + type_j
+        # This avoids flat indexing that creates Ne(nall, nloc) constraints in
+        # torch.export, breaking NoPbc (nall == nloc).
+        nlist_for_gather = xp.reshape(nlist_safe, (nf, nloc * nnei))
+        type_j = xp.astype(
+            xp.reshape(
+                xp_take_along_axis(atype_ext, nlist_for_gather, axis=1),
+                (nf, nloc, nnei),
+            ),
+            xp.int64,
+        )
+        # Negative atom types denote virtual atoms and nlist == -1 marks
+        # padding slots. Normalize both to the reserved sentinel `self.ntypes`
+        # (never excluded, table entry == 1) in int64 before flattening so
+        # virtual first atoms or narrow integer dtypes never produce
+        # out-of-bounds or wrapped gather indices.
+        type_i = xp.where(type_i >= 0, type_i, xp.full_like(type_i, self.ntypes))
+        type_j = xp.where(
+            xp.logical_and(nlist_mask, type_j >= 0),
+            type_j,
+            xp.full_like(type_j, self.ntypes),
+        )
+        type_ij = type_i[:, :, None] * (self.ntypes + 1) + type_j
         # (nf * nloc * nnei,)
         type_ij_flat = xp.reshape(type_ij, (-1,))
         mask = xp.reshape(
@@ -162,6 +167,7 @@ class PairExcludeMask:
                     device=array_api_compat.device(nlist),
                 ),
                 type_ij_flat,
+                axis=0,
             ),
             (nf, nloc, nnei),
         )
