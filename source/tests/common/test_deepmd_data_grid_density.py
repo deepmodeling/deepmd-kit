@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Tests for the frame-major grid/density branches in DeepmdData.
 
-These keys are loaded verbatim (no reshaping to natoms) and must carry a
+These keys are indexed by grid point rather than atom and must carry a
 leading frame dimension matching the set's frame count, so that shuffling
 never pairs a structure with another frame's grid or density label.
 """
@@ -228,12 +228,15 @@ class TestDeepmdDataGridDensity(unittest.TestCase):
                 np.save(directory / "grid.npy", points)
             data = self.build_data()
             data.shuffle_test = False
+            for index in (0, 1):
+                frame = data.get_item_torch(index * NFRAMES)
+                np.testing.assert_array_equal(frame["grid"], grid[index, 0])
             for size in (NFRAMES, 2 * NFRAMES):
                 with self.subTest(flat=flat, size=size):
                     chunks = list(data.iter_test(chunk_atoms=size * NGRID))
                     self.assertEqual(len(chunks), 2 * NFRAMES // size)
-                    actual = np.concatenate([c["grid"].reshape(-1, 3) for c in chunks])
-                    np.testing.assert_array_equal(actual, grid.reshape(-1, 3))
+                    actual = np.concatenate([c["grid"] for c in chunks])
+                    np.testing.assert_array_equal(actual, grid.reshape(-1, NGRID, 3))
 
     def test_cross_set_extent_mismatch(self) -> None:
         # two sets of one system must agree on the frame-major extent;
