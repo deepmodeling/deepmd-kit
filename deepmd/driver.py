@@ -54,7 +54,8 @@ class DPDriver(dpdata.driver.Driver):
         -------
         dict
             Labeled data with energies, forces and virials. Spin models
-            also return magnetic forces in ``force_mags``.
+            also return magnetic forces in ``force_mags``; non-spin models
+            drop any pre-existing ``force_mags`` from the returned copy.
         """
         nframes = data["coords"].shape[0]
         natoms = data["coords"].shape[1]
@@ -90,4 +91,8 @@ class DPDriver(dpdata.driver.Driver):
         data["virials"] = v.reshape((nframes, 3, 3))
         if self.dp.has_spin:
             data["force_mags"] = outputs[3].reshape((nframes, natoms, 3))
+        else:
+            # Drop stale magnetic forces copied from an earlier spin-labeled
+            # system so non-spin predictions never carry labels from another model.
+            data.pop("force_mags", None)
         return data

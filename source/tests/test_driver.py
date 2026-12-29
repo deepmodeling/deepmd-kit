@@ -59,6 +59,16 @@ def test_conditioned_prediction(has_spin: bool) -> None:
     if has_spin:
         np.testing.assert_array_equal(inputs["spin"], spins)
         np.testing.assert_array_equal(result.data["force_mags"], magnetic)
+        # Re-predicting on a spin-labeled system with a non-spin model must drop
+        # stale magnetic forces from the new output while leaving the original
+        # labels and input spins intact.
+        model.has_spin = False
+        model.eval.return_value = outputs[:3]
+        second = result.predict(driver=DPDriver(model))
+        assert "spin" not in model.eval.call_args.kwargs
+        assert "force_mags" not in second.data
+        np.testing.assert_array_equal(second.data["spins"], spins)
+        np.testing.assert_array_equal(result.data["force_mags"], magnetic)
     else:
         assert "spin" not in inputs
         assert "force_mags" not in result.data
