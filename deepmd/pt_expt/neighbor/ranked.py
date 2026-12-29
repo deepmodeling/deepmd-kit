@@ -31,6 +31,9 @@ from deepmd.dpmodel.neighbor.graph.selection import (
     rank_candidate_rows,
     type_slots,
 )
+from deepmd.dpmodel.neighbor.nlist import (
+    format_nlist,
+)
 from deepmd.infer.nlist_builder import (
     ase_candidates,
 )
@@ -214,7 +217,7 @@ def _external_edges(
     pair_excl: PairExcludeMask | None,
     sort_neighbors: bool,
 ) -> tuple[ImageEdges, torch.Tensor, bool]:
-    """Decode the selected rows supplied by an external neighbor strategy.
+    """Select mixed rows supplied by an external neighbor strategy.
 
     The provider owns model-level exclusions. A short, already ordered row
     retains its interior holes, whereas an oversized candidate row always
@@ -227,8 +230,12 @@ def _external_edges(
     )
     positions = positions.reshape(nf, owners.shape[1], 3)
     centers = positions[:, :nloc].reshape(-1, 3)
-    width = rows.shape[-1]
-    sort_neighbors = sort_neighbors or width > sum(sel)
+    # Apply the dense lower's cutoff and mixed cap before species quotas.
+    # A compact graph does not need the trailing padding of short rows.
+    limit = sum(sel)
+    sort_neighbors = sort_neighbors or rows.shape[-1] > limit
+    width = min(rows.shape[-1], limit)
+    rows = format_nlist(positions, rows, width, rcut, extra_nlist_sort=sort_neighbors)
     rows = rows.reshape(nf * nloc, width)
     valid = rows >= 0
     if not sort_neighbors and width:
@@ -241,9 +248,7 @@ def _external_edges(
     lookup = image.clamp_min(0)
     source = positions[frame, lookup]
     src = owners[frame, lookup].long() + frame * nloc
-    distance = torch.linalg.vector_norm(source - centers[dst], dim=-1)
-    distance = torch.where(image >= 0, distance, torch.inf)
-    return ImageEdges(centers, dst, src, source), distance, sort_neighbors
+    return ImageEdges(centers, dst, src, source), image >= 0, sort_neighbors
 
 
 def _image_graph(
@@ -305,8 +310,9 @@ def build_ranked_graph(
     # including exclusions and explicit holes, define the candidate order.
     if type(neighbor_list) is AdaptiveNeighborList:
         neighbor_list = neighbor_list.resolve(coords, atype)
+    distance = None
+    occupied = None
     if neighbor_list is None or type(neighbor_list) is DefaultNeighborList:
-        distance = None
         graph = build_bounded_graph(
             coords,
             atype,
@@ -323,7 +329,6 @@ def build_ranked_graph(
             edges, distance = _nv_edges(coords, atype, box, rcut, sel)
         elif type(neighbor_list) is VesinNeighborList:
             edges = _vesin_edges(neighbor_list, coords, atype, box, rcut, limit)
-            distance = None
         elif isinstance(neighbor_list, ImageEdges):
             edges = neighbor_list
             # The torch norm can change ties and cutoff membership after
@@ -332,7 +337,7 @@ def build_ranked_graph(
                 edges.images - edges.centers[edges.dst], dim=-1
             )
         else:
-            edges, distance, sort_neighbors = _external_edges(
+            edges, occupied, sort_neighbors = _external_edges(
                 neighbor_list, coords, atype, box, rcut, sel, pair_excl, sort_neighbors
             )
             pair_excl = None
@@ -340,16 +345,18 @@ def build_ranked_graph(
             edges, atype, limit, edge_dtype, coord_dtype, sort_neighbors
         )
 
-    if distance is not None:
+    # ASE and NV have already selected the images. Assign their species
+    # slots before rechecking the cutoff in the model's precision.
+    if distance is not None and not mixed_types:
+        occupied = torch.isfinite(distance)
+    if occupied is not None:
+        graph.edge_mask = occupied
         if not mixed_types:
-            # An interior hole has a safe lookup index but no species budget.
-            # Assign type slots to real images before the cutoff recheck, so
-            # an image outside the cutoff cannot be replaced by a later one.
-            graph.edge_mask = torch.isfinite(distance)
             selected = torch.zeros_like(graph.edge_mask)
             for slots in type_slots(graph, atype.reshape(-1), sel):
                 selected[slots.edges] = True
             graph.edge_mask = selected
+    if distance is not None:
         graph.edge_mask &= distance <= rcut
     filtered = apply_pair_exclusion(graph, atype.reshape(-1), pair_excl)
     if sort_neighbors and (distance is not None or filtered is not graph):

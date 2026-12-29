@@ -327,6 +327,56 @@ def test_selected_image_slots(sort_neighbors: bool, mixed_types: bool) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("row", "sel", "sort_neighbors", "expected"),
+    [
+        ([2, 1], [1, 0], False, [1]),
+        ([1, 2, 3], [1, 1], False, [1]),
+        ([4, 1], [1, 1], False, [1]),
+        ([2, 1], [1, 1], False, [2]),
+        ([2, 1], [1, 1], True, [1]),
+    ],
+)
+def test_external_candidate_selection(
+    row: list[int], sel: list[int], sort_neighbors: bool, expected: list[int]
+) -> None:
+    """The cutoff and the mixed limit precede the per-species quotas."""
+
+    class Candidates(DefaultNeighborList):
+        def build(
+            self,
+            coord: torch.Tensor,
+            atype: torch.Tensor,
+            box: torch.Tensor | None,
+            rcut: float,
+            sel: list[int],
+            return_mode: str = "extended",
+            pair_excl: PairExcludeMask | None = None,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            rows = atype.new_full((*atype.shape, len(row)), -1)
+            rows[0, 0] = atype.new_tensor(row)
+            owners = torch.arange(atype.shape[1], device=atype.device)[None]
+            return coord, atype, rows, owners
+
+    points = torch.zeros((1, 5, 3), dtype=torch.float64)
+    points[0, :, 0] = torch.arange(5)
+    types = torch.tensor([[0, 0, 0, 1, 0]])
+    graph = build_ranked_graph(
+        points,
+        types,
+        None,
+        3.5,
+        sel,
+        pair_excl=None,
+        mixed_types=False,
+        neighbor_list=Candidates(),
+        sort_neighbors=sort_neighbors,
+        edge_dtype=points.dtype,
+        coord_dtype=points.dtype,
+    )
+    assert graph.edge_index[0, graph.edge_mask].tolist() == expected
+
+
 requires_vesin = pytest.mark.skipif(
     not is_vesin_torch_available(), reason="vesin.torch is not installed"
 )
