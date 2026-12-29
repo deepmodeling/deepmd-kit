@@ -373,19 +373,8 @@ class SpinModel(NativeOP):
             self._lookup_type_values(mask, extended_atype, extended_out_tensor),
             (nframes, nall, 1),
         )
-        extended_out_real = xp.concat(
-            [
-                extended_out_tensor[:, :nloc, ...],
-                extended_out_tensor[:, nloc + nloc : nloc + nall, ...],
-            ],
-            axis=1,
-        )
-        extended_out_mag = xp.concat(
-            [
-                extended_out_tensor[:, nloc : nloc + nloc, ...],
-                extended_out_tensor[:, nloc + nall :, ...],
-            ],
-            axis=1,
+        extended_out_real, extended_out_mag = self.split_virtual(
+            extended_out_tensor, nloc
         )
         if add_mag:
             extended_out_real = extended_out_real + extended_out_mag
@@ -424,6 +413,19 @@ class SpinModel(NativeOP):
             ],
             axis=1,
         )
+
+    @staticmethod
+    def split_virtual(tensor: Array, nloc: int) -> tuple[Array, Array]:
+        """Restore real and virtual outputs in their original local-then-ghost order."""
+        xp = array_api_compat.array_namespace(tensor)
+        nall = tensor.shape[1] // 2
+        real = xp.concat(
+            (tensor[:, :nloc, ...], tensor[:, 2 * nloc : nloc + nall, ...]), axis=1
+        )
+        virtual = xp.concat(
+            (tensor[:, nloc : 2 * nloc, ...], tensor[:, nloc + nall :, ...]), axis=1
+        )
+        return real, virtual
 
     @staticmethod
     def concat_switch_virtual(

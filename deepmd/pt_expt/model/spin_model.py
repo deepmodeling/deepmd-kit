@@ -26,6 +26,10 @@ from deepmd.dpmodel.spin import (
 from deepmd.pt_expt.common import (
     torch_module,
 )
+from deepmd.pt_expt.neighbor.virtual import (
+    concat_switch_virtual,
+    split_virtual,
+)
 
 from .model import (
     BaseModel,
@@ -88,6 +92,9 @@ def build_spin_neighbors(
 
 @torch_module
 class SpinModel(SpinModelDP):
+    concat_switch_virtual = staticmethod(concat_switch_virtual)
+    split_virtual = staticmethod(split_virtual)
+
     def __init__(self, backbone_model: torch.nn.Module, spin: Spin) -> None:
         """Initialize a spin wrapper around a compatible backbone."""
         if any(isinstance(module, DescrptDPA4) for module in backbone_model.modules()):

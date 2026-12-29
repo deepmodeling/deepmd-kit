@@ -33,6 +33,7 @@ from deepmd.pt.model.descriptor.sezm import (
 )
 from deepmd.pt_expt.neighbor.virtual import (
     concat_switch_virtual,
+    split_virtual,
 )
 from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
@@ -218,7 +219,10 @@ class SpinModel(torch.nn.Module):
             self.virtual_scale_mask,
             extended_atype,
         ).reshape([nframes, nall, 1])
-        virtual_extended_coord = extended_coord + extended_spin_dist
+        # The real coordinates define the output precision even for higher-precision spin scales.
+        virtual_extended_coord = (extended_coord + extended_spin_dist).to(
+            extended_coord.dtype
+        )
         virtual_extended_atype = torch.where(
             extended_atype >= 0,
             extended_atype + self.ntypes_real,
@@ -229,7 +233,9 @@ class SpinModel(torch.nn.Module):
         )
         # for spin virial corr
         extended_coord_corr = concat_switch_virtual(
-            torch.zeros_like(extended_coord), -extended_spin_dist, nloc
+            torch.zeros_like(extended_coord),
+            (-extended_spin_dist).to(extended_coord.dtype),
+            nloc,
         )
         extended_atype_updated = concat_switch_virtual(
             extended_atype, virtual_extended_atype, nloc
@@ -308,20 +314,7 @@ class SpinModel(torch.nn.Module):
             virtual_scale_mask,
             extended_atype,
         ).reshape([nframes, nall, 1])
-        extended_out_real = torch.cat(
-            [
-                extended_out_tensor[:, :nloc],
-                extended_out_tensor[:, nloc + nloc : nloc + nall],
-            ],
-            dim=1,
-        )
-        extended_out_mag = torch.cat(
-            [
-                extended_out_tensor[:, nloc : nloc + nloc],
-                extended_out_tensor[:, nloc + nall :],
-            ],
-            dim=1,
-        )
+        extended_out_real, extended_out_mag = split_virtual(extended_out_tensor, nloc)
         if add_mag:
             extended_out_real = extended_out_real + extended_out_mag
         shape2 = 1
