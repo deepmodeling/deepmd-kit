@@ -29,6 +29,7 @@ from deepmd.pt_expt.descriptor.dpa4c import (
     DescrptDPA4C,
 )
 from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
+    _LOW_RANK_SLOPE_LENGTH,
     _portable_inputs,
     _radial_knots,
     _reference_backward,
@@ -1157,3 +1158,451 @@ def test_unfolded_mode_counts_keep_the_direct_table() -> None:
     basis_table, basis_matrix = build_low_rank_table(descriptor)
     assert basis_table.numel() == 0
     assert basis_matrix.numel() == 0
+
+
+def test_envelope_weighted_low_rank_table_adopts_physical_subspace() -> None:
+    """Envelope-weighted low-rank tabulation ignores unphysical core/cutoff noise.
+
+    Scalar-only channels that are rank-8 on [min_nbor_dist, rcut] up to full-rank
+    variation confined to the short-range core (r < min_nbor_dist) or damped by
+    the C³ cutoff envelope near rcut fail the unweighted [0, rcut] check at
+    1e-8, whereas physical envelope-weighted tabulation adopts a 32-basis table
+    that accurately reconstructs the enveloped values and radial slopes on
+    [min_nbor_dist, rcut].
+    """
+    descriptor = _build_descriptor(64)
+    _restrict_scalar_rank(descriptor, rank=8)
+    stride = 0.01
+    min_nbor = 0.75
+    first = descriptor_profile(64, descriptor.lmax).degree_channels[1]
+    values, deriv1, deriv2 = (t.clone() for t in _radial_knots(descriptor, stride))
+
+    r_knots = (
+        torch.arange(values.shape[0], dtype=torch.float64, device=values.device)[
+            :, None
+        ]
+        * stride
+    )
+    core_window = torch.exp(-((r_knots / 0.25) ** 4))
+    generator = torch.Generator().manual_seed(19)
+    noise_dirs = torch.randn(
+        values.shape[0], 64 - first, dtype=torch.float64, generator=generator
+    )
+    values[:, first:64] = values[:, first:64] + 0.25 * core_window * noise_dirs
+    deriv1[:, first:64] = (
+        deriv1[:, first:64]
+        + 0.25 * (-4.0 * (r_knots**3) / (0.25**4)) * core_window * noise_dirs
+    )
+    knots = (values, deriv1, deriv2)
+
+    # Default unweighted [0, rcut] algebraic check rejects due to r < 0.75 core rank
+    unweighted_tbl, unweighted_mat = build_low_rank_table(
+        descriptor, stride=stride, knots=knots
+    )
+    assert unweighted_tbl.numel() == 0
+    assert unweighted_mat.numel() == 0
+
+    # Physical envelope-weighted check on r >= min_nbor adopts the low-rank table
+    tol = 2.0e-3
+    basis_table, basis_matrix = build_low_rank_table(
+        descriptor,
+        stride=stride,
+        knots=knots,
+        min_nbor_dist=min_nbor,
+        tolerance=tol,
+        envelope_weighted=True,
+    )
+    assert basis_matrix.shape == (32, 64 - first)
+    assert basis_table.shape[0] == values.shape[0] - 1
+
+    direct, _info = build_radial_table(descriptor, stride=stride, knots=knots)
+    direct_coeff = _channel_coefficients(direct.double(), 64)
+    basis_coeff = _channel_coefficients(basis_table.double(), first + 32)
+    expanded = torch.einsum(
+        "skj,kc->scj",
+        basis_coeff[:, first : first + 32],
+        basis_matrix.double(),
+    )
+    rcut_f = float(descriptor.rcut)
+    r_left = r_knots[:-1]
+    x = (r_left / rcut_f).clamp(0.0, 1.0)
+    u = 1.0 - x
+    env = (u**4) * (1.0 + x * (4.0 + x * (10.0 + x * (20.0 + x * 35.0))))
+    env_p = (-280.0 / rcut_f) * (x**4) * (u**3)
+    phys = r_left[:, 0] >= min_nbor
+
+    val_true = direct_coeff[phys, first:64, 0] * env[phys]
+    der_true = (
+        direct_coeff[phys, first:64, 1] * env[phys]
+        + direct_coeff[phys, first:64, 0] * env_p[phys]
+    )
+    val_rec = expanded[phys, :, 0] * env[phys]
+    der_rec = expanded[phys, :, 1] * env[phys] + expanded[phys, :, 0] * env_p[phys]
+    assert bool(
+        ((val_rec - val_true).abs().amax(0) <= tol * val_true.abs().amax(0)).all()
+    )
+    assert bool(
+        ((der_rec - der_true).abs().amax(0) <= tol * der_true.abs().amax(0)).all()
+    )
+
+
+def test_low_rank_table_off_grid_min_nbor_dist_covers_left_bracketing_knot() -> None:
+    """Off-grid min_nbor_dist includes its left bracketing knot in the stencil.
+
+    At stride=0.01 and min_nbor_dist=0.755, the first permitted distance lies
+    inside interval [0.75, 0.76], so knot 75 (r=0.75) participates in quintic
+    interpolation and must be included in both SVD fitting and reproduction
+    checking.
+    """
+    descriptor = _build_descriptor(64)
+    _restrict_scalar_rank(descriptor, rank=8)
+    stride = 0.01
+    min_nbor = 0.755
+    left_idx = math.floor(min_nbor / stride)
+    assert left_idx == 75
+    first = descriptor_profile(64, descriptor.lmax).degree_channels[1]
+    values, deriv1, deriv2 = (t.clone() for t in _radial_knots(descriptor, stride))
+
+    # Inject core noise strictly before the left bracketing knot (r < 0.75):
+    # off-grid min_nbor_dist=0.755 must adopt and reproduce knot 75 accurately.
+    r_knots = (
+        torch.arange(values.shape[0], dtype=torch.float64, device=values.device)[
+            :, None
+        ]
+        * stride
+    )
+    core_mask = r_knots[:, 0] < left_idx * stride
+    generator = torch.Generator().manual_seed(23)
+    noise = torch.randn(
+        int(core_mask.sum()), 64 - first, dtype=torch.float64, generator=generator
+    )
+    values[core_mask, first:64] += 0.25 * noise
+    deriv1[core_mask, first:64] += 0.25 * noise
+    knots = (values, deriv1, deriv2)
+
+    tol = 2.0e-3
+    basis_table, basis_matrix = build_low_rank_table(
+        descriptor,
+        stride=stride,
+        knots=knots,
+        min_nbor_dist=min_nbor,
+        tolerance=tol,
+        envelope_weighted=True,
+    )
+    assert basis_matrix.shape == (32, 64 - first)
+    direct, _info = build_radial_table(descriptor, stride=stride, knots=knots)
+    direct_coeff = _channel_coefficients(direct.double(), 64)
+    basis_coeff = _channel_coefficients(basis_table.double(), first + 32)
+    expanded = torch.einsum(
+        "skj,kc->scj",
+        basis_coeff[left_idx : left_idx + 1, first : first + 32],
+        basis_matrix.double(),
+    )
+    # The left bracketing interval [0.75, 0.76] must reproduce the exact channel
+    # values and slopes at knot 75 (not leak unchecked core error).
+    ref_val = direct_coeff[left_idx : left_idx + 1, first:64, 0]
+    ref_der = direct_coeff[left_idx : left_idx + 1, first:64, 1]
+    torch.testing.assert_close(expanded[:, :, 0], ref_val, rtol=tol, atol=1e-5)
+    torch.testing.assert_close(expanded[:, :, 1], ref_der, rtol=tol, atol=1e-5)
+
+    # Injecting full-rank perturbation at the left bracketing knot 75 (across
+    # independent rank-exceeding channels) must be detected on the [0.75, 0.76]
+    # stencil when there are already >= 33 independent active directions.
+    values_bad, deriv1_bad, deriv2_bad = (
+        t.clone() for t in _radial_knots(descriptor, stride)
+    )
+    gen_bad = torch.Generator().manual_seed(29)
+    # Create 32 independent directions for knots > 75 plus a 33rd orthogonal
+    # direction localized strictly at knot 75.
+    n_scalar = 64 - first
+    assert n_scalar >= 33
+    q_mat, _ = torch.linalg.qr(
+        torch.randn(n_scalar, 33, dtype=torch.float64, generator=gen_bad)
+    )
+    values_bad[:, first:64] = 0.0
+    deriv1_bad[:, first:64] = 0.0
+    deriv2_bad[:, first:64] = 0.0
+    for k in range(32):
+        values_bad[left_idx + 1 + k, first:64] = q_mat[:, k]
+    values_bad[left_idx, first:64] = q_mat[:, 32]
+    bad_tbl, bad_mat = build_low_rank_table(
+        descriptor,
+        stride=stride,
+        knots=(values_bad, deriv1_bad, deriv2_bad),
+        min_nbor_dist=min_nbor,
+        tolerance=1e-3,
+        envelope_weighted=True,
+    )
+    assert bad_tbl.numel() == 0
+    assert bad_mat.numel() == 0
+
+
+def test_envelope_weighted_undersampling_excludes_zero_rcut_knot() -> None:
+    """Knots at r >= rcut have zero envelope/slope and do not count as samples.
+
+    For stride = rcut / 32 and min_nbor_dist = rcut / 2, knots 16..32 span 17
+    knots (34 rows), but knot 32 sits at rcut where both env and env' vanish.
+    Only 16 knots (< rcut) contribute at most 32 nonzero rows <= basis (32),
+    so full-rank channels must return empty low-rank tensors while the direct
+    radial table still retains the cutoff knot.
+    """
+    descriptor = _build_descriptor(64)
+    stride = float(descriptor.rcut) / 32.0
+    min_nbor = float(descriptor.rcut) / 2.0
+    basis_table, basis_matrix = build_low_rank_table(
+        descriptor,
+        stride=stride,
+        min_nbor_dist=min_nbor,
+        tolerance=1e-3,
+        envelope_weighted=True,
+    )
+    assert basis_table.numel() == 0
+    assert basis_matrix.numel() == 0
+    direct, info = build_radial_table(descriptor, stride=stride)
+    assert direct.shape[0] == 32
+    assert float(info[1]) == pytest.approx(float(descriptor.rcut))
+
+    # Non-power-of-2 stride where N * (rcut / N) rounds 1 ULP below rcut:
+    # knot 47 has env ~ 1e-62, env' ~ -6e-47 and must not bypass the guard.
+    stride_47 = float(descriptor.rcut) / 47.0
+    min_nbor_47 = 31.0 * stride_47
+    first = descriptor_profile(64, descriptor.lmax).degree_channels[1]
+    vals_47, d1_47, d2_47 = (t.clone() for t in _radial_knots(descriptor, stride_47))
+    gen = torch.Generator().manual_seed(47)
+    vals_47[:, first:64] = torch.randn(
+        vals_47.shape[0], 64 - first, dtype=torch.float64, generator=gen
+    )
+    d1_47[:, first:64] = torch.randn(
+        d1_47.shape[0], 64 - first, dtype=torch.float64, generator=gen
+    )
+    tbl_47, mat_47 = build_low_rank_table(
+        descriptor,
+        stride=stride_47,
+        knots=(vals_47, d1_47, d2_47),
+        min_nbor_dist=min_nbor_47,
+        tolerance=1e-8,
+        envelope_weighted=True,
+    )
+    assert tbl_47.numel() == 0
+    assert mat_47.numel() == 0
+
+
+def test_envelope_weighted_rejects_all_zero_and_small_amplitude_channel_errors() -> (
+    None
+):
+    """Per-channel checking rejects all-zero targets and small-channel errors."""
+    descriptor = _build_descriptor(64)
+    stride = 0.01
+    first = descriptor_profile(64, descriptor.lmax).degree_channels[1]
+    n_scalar = 64 - first
+    values, deriv1, deriv2 = (t.clone() for t in _radial_knots(descriptor, stride))
+
+    # 1. Identically zero scalar targets must not adopt an arbitrary SVD basis.
+    zeros_val = values.clone()
+    zeros_d1 = deriv1.clone()
+    zeros_d2 = deriv2.clone()
+    zeros_val[:, first:64] = 0.0
+    zeros_d1[:, first:64] = 0.0
+    zeros_d2[:, first:64] = 0.0
+    z_tbl, z_mat = build_low_rank_table(
+        descriptor,
+        stride=stride,
+        knots=(zeros_val, zeros_d1, zeros_d2),
+        min_nbor_dist=0.5,
+        tolerance=1e-3,
+        envelope_weighted=True,
+    )
+    assert z_tbl.numel() == 0
+    assert z_mat.numel() == 0
+
+    # 2. A small-amplitude channel (scale 1e-4 relative to dominant channels)
+    # supported on a single active knot orthogonal to 32 disjoint multi-knot
+    # dominant channels has strictly smaller normalized L2 norm (~1.0 vs >=2.4),
+    # so SVD drops it completely: global max error is ~1e-4 (< tol=1e-2), while
+    # per-channel relative error is 1.0 (> tol=1e-2) and must be rejected.
+    synth_val = values.clone()
+    synth_d1 = deriv1.clone()
+    synth_d2 = deriv2.clone()
+    synth_val[:, first:64] = 0.0
+    synth_d1[:, first:64] = 0.0
+    synth_d2[:, first:64] = 0.0
+    for c in range(32):
+        lo = 55 + 7 * c
+        synth_val[lo : lo + 7, first + c] = 1.0
+    # Disjoint single-knot channel at knot 50 (r=0.50, env~0.999, |env'|<<1):
+    synth_val[50, 63] = 1e-4
+    s_tbl, s_mat = build_low_rank_table(
+        descriptor,
+        stride=stride,
+        knots=(synth_val, synth_d1, synth_d2),
+        min_nbor_dist=0.5,
+        tolerance=1e-2,
+        envelope_weighted=True,
+    )
+    assert s_tbl.numel() == 0
+    assert s_mat.numel() == 0
+
+    # 3. A nonzero constant channel (identically zero derivative) combined with
+    # low-rank channels must still be accepted under unweighted tabulation
+    # without 1e-16 SVD roundoff causing a false rejection.
+    _restrict_scalar_rank(descriptor, rank=8)
+    const_val, const_d1, const_d2 = (
+        t.clone() for t in _radial_knots(descriptor, stride)
+    )
+    const_val[:, 63] = 1.0
+    const_d1[:, 63] = 0.0
+    const_d2[:, 63] = 0.0
+    c_tbl, c_mat = build_low_rank_table(
+        descriptor,
+        stride=stride,
+        knots=(const_val, const_d1, const_d2),
+        envelope_weighted=False,
+    )
+    assert c_mat.shape == (32, n_scalar)
+    assert c_tbl.shape[0] == const_val.shape[0] - 1
+
+    # 4. A channel that vanishes on the active physical domain (r >= 0.75) while
+    # taking large values/slopes in the excluded core (r < 0.75) must not
+    # overflow to Inf/NaN in basis_table or spuriously fail adoption.
+    dead_val, dead_d1, dead_d2 = (t.clone() for t in _radial_knots(descriptor, stride))
+    r_knots = (
+        torch.arange(dead_val.shape[0], dtype=torch.float64, device=dead_val.device)
+        * stride
+    )
+    core_mask = r_knots < 0.75
+    dead_val[:, 63] = 0.0
+    dead_d1[:, 63] = 0.0
+    dead_d2[:, 63] = 0.0
+    dead_val[core_mask, 63] = 5.0
+    dead_d1[core_mask, 63] = -20.0
+    d_tbl, d_mat = build_low_rank_table(
+        descriptor,
+        stride=stride,
+        knots=(dead_val, dead_d1, dead_d2),
+        min_nbor_dist=0.75,
+        tolerance=1e-3,
+        envelope_weighted=True,
+    )
+    assert d_mat.shape == (32, n_scalar)
+    assert d_tbl.shape[0] == dead_val.shape[0] - 1
+    assert bool(torch.isfinite(d_tbl).all())
+    assert bool(torch.isfinite(d_mat).all())
+
+
+def test_low_rank_zero_value_nonzero_slope_channel_scale_symmetry() -> None:
+    """Channels with zero knot values and nonzero slopes use value_scale in Step 2."""
+    descriptor = _build_descriptor(64)
+    _restrict_scalar_rank(descriptor, rank=8)
+    stride = 0.01
+    first = descriptor_profile(64, descriptor.lmax).degree_channels[1]
+    n_scalar = 64 - first
+
+    # 1. Rank-9 channels where channel 63 has raw_value_scale == 0 and
+    # raw_slope_scale > 0 must be accepted without spurious ~1e-16 SVD roundoff
+    # rejection under both unweighted and envelope-weighted checks.
+    zv_val, zv_d1, zv_d2 = (t.clone() for t in _radial_knots(descriptor, stride))
+    r_grid = (
+        torch.arange(zv_val.shape[0], dtype=torch.float64, device=zv_val.device)
+        * stride
+    )
+    zv_val[:, 63] = 0.0
+    zv_d1[:, 63] = torch.sin(r_grid)
+    zv_d2[:, 63] = torch.cos(r_grid)
+    for env_weighted, min_nbor, tol in ((False, 0.0, 1e-8), (True, 0.5, 1e-3)):
+        tbl, mat = build_low_rank_table(
+            descriptor,
+            stride=stride,
+            knots=(zv_val, zv_d1, zv_d2),
+            min_nbor_dist=min_nbor,
+            tolerance=tol,
+            envelope_weighted=env_weighted,
+        )
+        assert mat.shape == (32, n_scalar)
+        assert tbl.shape[0] == zv_val.shape[0] - 1
+
+    # 2. When a rank-33 value spike leaks onto a zero-value / nonzero-slope
+    # channel above tolerance * (raw_slope_scale * _LOW_RANK_SLOPE_LENGTH) while
+    # all slope errors and other channels' value errors stay within tolerance,
+    # Step 2 must reject at tolerance=0.08 and accept when relaxed to 0.25.
+    leak_val = torch.zeros_like(zv_val)
+    leak_d1 = torch.zeros_like(zv_d1)
+    leak_d2 = torch.zeros_like(zv_d2)
+    for c in range(31):
+        lo = 140 + 5 * c
+        leak_val[lo : lo + 5, first + c] = 1.0
+    leak_val[5, first + 31] = _LOW_RANK_SLOPE_LENGTH
+    leak_d1[20:120, first + 31] = 5.0
+    leak_d1[20:120, 63] = 1.0
+
+    rej_tbl, rej_mat = build_low_rank_table(
+        descriptor,
+        stride=stride,
+        knots=(leak_val, leak_d1, leak_d2),
+        tolerance=0.08,
+        envelope_weighted=False,
+    )
+    assert rej_tbl.numel() == 0
+    assert rej_mat.numel() == 0
+
+    acc_tbl, acc_mat = build_low_rank_table(
+        descriptor,
+        stride=stride,
+        knots=(leak_val, leak_d1, leak_d2),
+        tolerance=0.25,
+        envelope_weighted=False,
+    )
+    assert acc_mat.shape == (32, n_scalar)
+    assert acc_tbl.shape[0] == leak_val.shape[0] - 1
+
+
+def test_low_rank_table_validates_domain_and_tolerance_arguments() -> None:
+    """Invalid stride, min_nbor_dist, or tolerance arguments raise ValueError."""
+    descriptor = _build_descriptor(64)
+    for bad_stride in (0.0, -0.01, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="stride"):
+            build_low_rank_table(descriptor, stride=bad_stride)
+    for bad_min_nbor in (-0.1, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="min_nbor_dist"):
+            build_low_rank_table(descriptor, min_nbor_dist=bad_min_nbor)
+    for bad_tol in (0.0, -1e-3, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="tolerance"):
+            build_low_rank_table(descriptor, tolerance=bad_tol)
+    # min_nbor_dist at or beyond rcut leaves no active knots and returns empty
+    for cutoff_min in (float(descriptor.rcut), float(descriptor.rcut) + 1.0):
+        tbl, mat = build_low_rank_table(
+            descriptor, min_nbor_dist=cutoff_min, envelope_weighted=True
+        )
+        assert tbl.numel() == 0
+        assert mat.numel() == 0
+
+
+def test_build_compression_artifacts_forwards_low_rank_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """build_compression_artifacts forwards low_rank_* kwargs to build_low_rank_table."""
+    import deepmd.pt_expt.kernels.dpa4c.graph_compress as gc
+
+    descriptor = _build_descriptor(64)
+    _restrict_scalar_rank(descriptor, rank=8)
+    captured: dict[str, Any] = {}
+    orig_build = gc.build_low_rank_table
+
+    def spy_build(*args: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        captured.update(kwargs)
+        return orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(gc, "build_low_rank_table", spy_build)
+    artifacts = build_compression_artifacts(
+        descriptor,
+        stride=0.01,
+        low_rank_min_nbor_dist=0.755,
+        low_rank_tolerance=2.0e-3,
+        low_rank_envelope_weighted=True,
+    )
+    assert captured["min_nbor_dist"] == 0.755
+    assert captured["tolerance"] == 2.0e-3
+    assert captured["envelope_weighted"] is True
+    assert artifacts["basis_matrix"].shape == (
+        32,
+        64 - descriptor_profile(64, 2).degree_channels[1],
+    )
