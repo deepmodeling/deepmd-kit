@@ -229,7 +229,7 @@ pin_tensorflow_cpu = [
   "numpy<2.6; platform_machine=='x86_64' and platform_system == 'Linux'",
   # https://github.com/tensorflow/tensorflow/issues/75279
   # macos x86 has been deprecated
-  "tensorflow-cpu==2.21.0; platform_machine=='x86_64' and platform_system == 'Linux'",
+  "tensorflow-cpu==2.22.0; platform_machine=='x86_64' and platform_system == 'Linux'",
   "tensorflow~=2.18.0; (platform_machine!='x86_64' or platform_system != 'Linux') and (platform_machine!='x86_64' or platform_system != 'Darwin')",
   "tensorflow; platform_machine=='x86_64' and platform_system == 'Darwin'",
 ]
