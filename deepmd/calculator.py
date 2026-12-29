@@ -309,15 +309,31 @@ class DP(Calculator):
         self._cached_numbers: np.ndarray | None = None
         self._cached_types: np.ndarray | None = None
         self._cached_type_dict: dict[str, int] = {}
+        self._cached_model_info: dict[str, Any] = {}
+
+    def reset(self) -> None:
+        """Clear cached atoms, results, and model-input snapshots."""
+        super().reset()
+        self._cached_model_info = {}
+
+    def get_atoms(self) -> "Atoms":
+        """Return a copy of the cached atoms with detached model inputs."""
+        atoms = super().get_atoms()
+        # ASE's Atoms.copy() copies info shallowly, so detach tracked model
+        # inputs before returning to keep caller edits from mutating self.atoms.
+        for key in self._model_info_keys:
+            if key in atoms.info:
+                atoms.info[key] = deepcopy(atoms.info[key])
+        return atoms
 
     def check_state(self, atoms: "Atoms", tol: float = 1e-15) -> list[str]:
         """Include DeePMD inputs that ASE does not track in its cache."""
         changes = super().check_state(atoms, tol=tol)
         if self.atoms is not None:
             for key in self._model_info_keys:
-                if key in self.atoms.info or key in atoms.info:
+                if key in self._cached_model_info or key in atoms.info:
                     if not np.array_equal(
-                        self.atoms.info.get(key), atoms.info.get(key)
+                        self._cached_model_info.get(key), atoms.info.get(key)
                     ):
                         changes.append(key)
             if self.type_dict != self._cached_type_dict:
@@ -344,11 +360,16 @@ class DP(Calculator):
         """
         if atoms is not None:
             self.atoms = atoms.copy()
-            # ASE copies the info dict shallowly. Retain the values used for
-            # inference even if a caller later edits an array in place.
-            for key in self._model_info_keys:
-                if key in atoms.info:
-                    self.atoms.info[key] = deepcopy(atoms.info[key])
+        # ASE copies the info dict shallowly. Detach the consumed model inputs
+        # on self.atoms and keep a separate private snapshot for check_state()
+        # so in-place edits via the caller, get_atoms(), or self.atoms.copy()
+        # cannot mutate the cached baseline.
+        self._cached_model_info = {}
+        for key in self._model_info_keys:
+            if key in self.atoms.info:
+                value = deepcopy(self.atoms.info[key])
+                self.atoms.info[key] = value
+                self._cached_model_info[key] = deepcopy(value)
 
         coord = self.atoms.get_positions().reshape([1, -1])
         if sum(self.atoms.get_pbc()) > 0:

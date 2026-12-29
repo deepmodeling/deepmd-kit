@@ -152,3 +152,77 @@ def test_cached_type_mapping() -> None:
     atoms.calc.type_dict["H"] = 1
     atoms.get_forces()
     np.testing.assert_array_equal(model.eval.call_args.kwargs["atom_types"], [1])
+
+
+@pytest.mark.parametrize("key", ["fparam", "aparam", "charge_spin"])
+def test_cached_model_inputs_after_get_atoms(key: str) -> None:
+    """In-place edits on get_atoms() or self.atoms.copy() invalidate the cache."""
+
+    def evaluate(**kwargs):
+        value = kwargs[key]
+        energy = 0.0 if value is None else np.sum(value)
+        return np.array([[energy]]), np.full((1, 1, 3), energy), np.zeros((1, 9))
+
+    with patch("deepmd.calculator.DeepPot") as factory:
+        model = factory.return_value
+        model.has_spin = False
+        model.eval.side_effect = evaluate
+        atoms = Atoms("H", calculator=DP("unused-model", type_dict={"H": 0}))
+
+    atoms.info[key] = np.array([[1.0, 0.0]])
+    assert atoms.get_potential_energy() == 1.0
+    assert model.eval.call_count == 1
+
+    # get_atoms() must detach tracked model inputs so editing them in place
+    # neither mutates calc.atoms.info nor causes a false cache hit.
+    returned = atoms.calc.get_atoms()
+    assert returned.info[key] is not atoms.calc.atoms.info[key]
+    returned.info[key][0, 1] = 2.0
+    np.testing.assert_array_equal(atoms.calc.atoms.info[key], [[1.0, 0.0]])
+    assert atoms.get_potential_energy() == 1.0
+    assert model.eval.call_count == 1
+    assert returned.get_potential_energy() == 3.0
+    assert model.eval.call_count == 2
+
+    # Even if a caller bypasses get_atoms() via calc.atoms.copy() (which
+    # shallow-copies info in ASE), the private snapshot still detects edits.
+    aliased = atoms.calc.atoms.copy()
+    aliased.info[key][0, 1] = 5.0
+    aliased.calc = atoms.calc
+    assert aliased.get_potential_energy() == 6.0
+    assert model.eval.call_count == 3
+
+    # reset() clears the snapshot and forces a fresh evaluation.
+    atoms.calc.reset()
+    assert atoms.calc._cached_model_info == {}
+    assert atoms.get_potential_energy() == 1.0
+    assert model.eval.call_count == 4
+
+
+def test_cached_spin_after_get_atoms() -> None:
+    """In-place edits to initial_magmoms on get_atoms() invalidate the cache."""
+
+    def evaluate(*, spin, **kwargs):
+        energy = float(np.sum(spin))
+        return (
+            np.array([[energy]]),
+            np.zeros((1, 1, 3)),
+            np.zeros((1, 9)),
+            np.zeros((1, 1, 3)),
+            np.array([[[True]]]),
+        )
+
+    with patch("deepmd.calculator.DeepPot") as factory:
+        model = factory.return_value
+        model.has_spin = True
+        model.eval.side_effect = evaluate
+        atoms = Atoms("Fe", calculator=DP("spin.pt2", type_dict={"Fe": 0}))
+
+    atoms.set_initial_magnetic_moments([[1.0, 0.0, 0.0]])
+    assert atoms.get_potential_energy() == 1.0
+    assert model.eval.call_count == 1
+
+    returned = atoms.calc.get_atoms()
+    returned.arrays["initial_magmoms"][0, 1] = 2.0
+    assert returned.get_potential_energy() == 3.0
+    assert model.eval.call_count == 2
