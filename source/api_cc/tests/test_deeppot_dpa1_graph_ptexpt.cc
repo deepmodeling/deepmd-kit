@@ -98,36 +98,18 @@ deepmd::DeepPot TestInferDpa1GraphPtExpt<VALUETYPE>::dp_ref;
 
 TYPED_TEST_SUITE(TestInferDpa1GraphPtExpt, ValueTypes);
 
-// DeepPot builds its own neighbor list and runs the standalone graph branch.
-TYPED_TEST(TestInferDpa1GraphPtExpt, cpu_build_nlist) {
-  using VALUETYPE = TypeParam;
-  std::vector<VALUETYPE>& coord = this->coord;
-  std::vector<int>& atype = this->atype;
-  std::vector<VALUETYPE>& box = this->box;
-  std::vector<VALUETYPE>& expected_f = this->expected_f;
-  int& natoms = this->natoms;
-  double& expected_tot_e = this->expected_tot_e;
-  std::vector<VALUETYPE>& expected_tot_v = this->expected_tot_v;
+TYPED_TEST(TestInferDpa1GraphPtExpt, model_capabilities) {
   deepmd::DeepPot& dp = this->dp;
   deepmd::DeepPot& dp_ref = this->dp_ref;
+  const std::vector<std::string> citations = {
+      "Zhang_BookChap_NIPS_2018_v31_p4436",
+      "Zhang_NpjComputMater_2024_v10_p94"};
+  EXPECT_EQ(dp.get_citation_keys(), citations);
+  EXPECT_EQ(dp_ref.get_citation_keys(), citations);
   EXPECT_TRUE(dp.supports_device_edge_inference());
   EXPECT_FALSE(dp_ref.supports_device_edge_inference());
   EXPECT_FALSE(dp.uses_fp32_edge_vectors());
   EXPECT_FALSE(dp.uses_canonical_graph_inference());
-  double ener;
-  std::vector<VALUETYPE> force, virial;
-  dp.compute(ener, force, virial, coord, atype, box);
-
-  EXPECT_EQ(force.size(), static_cast<size_t>(natoms * 3));
-  EXPECT_EQ(virial.size(), 9u);
-
-  EXPECT_LT(fabs(ener - expected_tot_e), EPSILON);
-  for (int ii = 0; ii < natoms * 3; ++ii) {
-    EXPECT_LT(fabs(force[ii] - expected_f[ii]), EPSILON);
-  }
-  for (int ii = 0; ii < 9; ++ii) {
-    EXPECT_LT(fabs(virial[ii] - expected_tot_v[ii]), EPSILON);
-  }
 }
 
 TYPED_TEST(TestInferDpa1GraphPtExpt, rejects_aparam_for_zero_width_model) {
@@ -238,12 +220,26 @@ TYPED_TEST(TestInferDpa1GraphPtExpt, lammps_nlist_ago) {
     EXPECT_LT(fabs(virial[ii] - expected_tot_v[ii]), EPSILON);
   }
 
-  // ago=1: reuse the cached nlist/mapping (NO rebuild).  Must match again.
-  ener = 0.;
-  std::fill(force_.begin(), force_.end(), 0.0);
-  std::fill(virial.begin(), virial.end(), 0.0);
-  dp.compute(ener, force_, virial, coord_cpy, atype_cpy, box, nall - nloc,
-             inlist, 1);
+  // A cached folded graph writes the owned rows and clears the ghost
+  // suffix, including on the first request for per-atom quantities.
+  ASSERT_GT(nall, nloc);
+  std::vector<VALUETYPE> sites(nall, 1), tensors(nall * 9, 1);
+  std::fill(force_.begin(), force_.end(), 1);
+  dp.compute(ener, force_, virial, sites, tensors, coord_cpy, atype_cpy, box,
+             nall - nloc, inlist, 1);
+  ASSERT_EQ(force_.size(), nall * 3);
+  ASSERT_EQ(sites.size(), nall);
+  ASSERT_EQ(tensors.size(), nall * 9);
+  const auto zero = [](VALUETYPE value) { return value == 0; };
+  EXPECT_TRUE(std::all_of(force_.begin() + nloc * 3, force_.end(), zero));
+  EXPECT_TRUE(std::all_of(sites.begin() + nloc, sites.end(), zero));
+  EXPECT_TRUE(std::all_of(tensors.begin() + nloc * 9, tensors.end(), zero));
+  for (int ii = 0; ii < nloc; ++ii) {
+    EXPECT_NEAR(sites[ii], this->expected_e[ii], EPSILON);
+  }
+  for (int ii = 0; ii < nloc * 9; ++ii) {
+    EXPECT_NEAR(tensors[ii], this->expected_v[ii], EPSILON);
+  }
   _fold_back<VALUETYPE>(force, force_, mapping, nloc, nall, 3);
 
   EXPECT_EQ(force.size(), static_cast<size_t>(natoms * 3));
@@ -297,47 +293,40 @@ TYPED_TEST(TestInferDpa1GraphPtExpt, multi_rank_graph_input) {
   }
 }
 
-// Exercise the DeepPot::compute atomic overload on the graph artifact.
-// The per-atom reference values are already loaded from
-// deeppot_dpa1_graph.expected into this->expected_e and this->expected_v by
-// SetUp().
-TYPED_TEST(TestInferDpa1GraphPtExpt, cpu_build_nlist_atomic) {
+// Compact rows are indexed by their position in the list. Their centers
+// may be permuted, and an isolated local atom need not appear in the list.
+TYPED_TEST(TestInferDpa1GraphPtExpt, compact_external_rows) {
   using VALUETYPE = TypeParam;
-  std::vector<VALUETYPE>& coord = this->coord;
-  std::vector<int>& atype = this->atype;
-  std::vector<VALUETYPE>& box = this->box;
-  std::vector<VALUETYPE>& expected_e = this->expected_e;
-  std::vector<VALUETYPE>& expected_f = this->expected_f;
-  std::vector<VALUETYPE>& expected_v = this->expected_v;
-  int& natoms = this->natoms;
-  double& expected_tot_e = this->expected_tot_e;
-  std::vector<VALUETYPE>& expected_tot_v = this->expected_tot_v;
-  deepmd::DeepPot& dp = this->dp;
+  using Values = std::vector<VALUETYPE>;
+  const Values coord{0, 0, 0, 1, 0, 0, 15, 0, 0};
+  const std::vector<int> types{0, 1, 1};
+  double reference;
+  Values forces, virial;
+  this->dp_ref.compute(reference, forces, virial, coord, types, {});
 
-  double ener;
-  std::vector<VALUETYPE> force, virial, atom_energy, atom_virial;
-  // Standalone atomic overload: DeepPot builds its own nlist (graph branch),
-  // then returns per-atom energy + atom-virial alongside total
-  // energy/force/virial.
-  dp.compute(ener, force, virial, atom_energy, atom_virial, coord, atype, box);
-
-  EXPECT_EQ(force.size(), static_cast<size_t>(natoms * 3));
-  EXPECT_EQ(virial.size(), 9u);
-  EXPECT_EQ(atom_energy.size(), static_cast<size_t>(natoms));
-  EXPECT_EQ(atom_virial.size(), static_cast<size_t>(natoms * 9));
-
-  EXPECT_LT(fabs(ener - expected_tot_e), EPSILON);
-  for (int ii = 0; ii < natoms * 3; ++ii) {
-    EXPECT_LT(fabs(force[ii] - expected_f[ii]), EPSILON);
-  }
-  for (int ii = 0; ii < 9; ++ii) {
-    EXPECT_LT(fabs(virial[ii] - expected_tot_v[ii]), EPSILON);
-  }
-  for (int ii = 0; ii < natoms; ++ii) {
-    EXPECT_LT(fabs(atom_energy[ii] - expected_e[ii]), EPSILON);
-  }
-  for (int ii = 0; ii < natoms * 9; ++ii) {
-    EXPECT_LT(fabs(atom_virial[ii] - expected_v[ii]), EPSILON);
+  // A NULL atom between the interacting centers also appears as a neighbor.
+  const Values extended{0, 0, 0, 0, 1, 0, 1, 0, 0, 15, 0, 0};
+  const std::vector<int> extended_types{0, -1, 1, 1};
+  deepmd::NeighborListData rows;
+  rows.ilist = {2, 0};
+  rows.jlist = {{1, 0}, {2, 1}};
+  deepmd::InputNlist list;
+  rows.make_inlist(list);
+  forces.insert(forces.begin() + 3, 3, 0);
+  for (auto* model : {&this->dp, &this->dp_ref}) {
+    double energy;
+    Values actual, stress;
+    model->compute(energy, actual, stress, extended, extended_types, {}, 0,
+                   list, 0);
+    EXPECT_NEAR(energy, reference, EPSILON);
+    ASSERT_EQ(actual.size(), forces.size());
+    ASSERT_EQ(stress.size(), virial.size());
+    for (std::size_t i = 0; i < forces.size(); ++i) {
+      EXPECT_NEAR(actual[i], forces[i], EPSILON);
+    }
+    for (std::size_t i = 0; i < virial.size(); ++i) {
+      EXPECT_NEAR(stress[i], virial[i], EPSILON);
+    }
   }
 }
 

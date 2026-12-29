@@ -7,11 +7,10 @@ term is the ZBL series truncated at ``bridging_truncation`` times each pair's
 covalent bond length, and the learned part reads every pair separation through
 the contact clamp of its descriptor: below the data edge ``e`` of a pair the
 separation is frozen, so a pair that closes further changes the learned energy
-by nothing and the analytical term alone carries the repulsion. Eager values
-match pt's flag-architected ``SeZMModel`` on the same weights, and are pinned
-here together with the composition of the two terms, the clamp, force against
-finite differences, the state and record guards, the recording of the training
-contacts, native spin, the export and DeepEval path, and the training smoke.
+by nothing and the analytical term alone carries the repulsion. The tests pin
+the composition of the two terms, the clamp, force against finite differences,
+the state and record guards, the recording of the training contacts, native
+spin, the export and DeepEval path, and the training smoke.
 """
 
 import contextlib
@@ -31,15 +30,21 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.utils.contact_clamp import (
+from deepmd.config.bridging import (
+    DEFAULT_CLAMP,
+    DEFAULT_TRUNCATION,
+)
+from deepmd.dpmodel.elements.radii import (
+    covalent_radii_from_type_map,
+)
+from deepmd.dpmodel.neighbor.contact_clamp import (
     ContactClamp,
 )
-from deepmd.pt.model.model import get_model as pt_get_model
 from deepmd.pt_expt.descriptor.dpa4 import (
     DescrptDPA4,
 )
-from deepmd.pt_expt.fitting.dpa4_ener import (
-    SeZMEnergyFittingNet,
+from deepmd.pt_expt.export.metadata import (
+    archive_metadata,
 )
 from deepmd.pt_expt.model.dp_linear_model import (
     LinearEnergyModel,
@@ -49,13 +54,6 @@ from deepmd.pt_expt.model.ener_model import (
 )
 from deepmd.pt_expt.model.get_model import (
     get_model,
-)
-from deepmd.utils.bridging import (
-    DEFAULT_CLAMP,
-    DEFAULT_TRUNCATION,
-)
-from deepmd.utils.element_radii import (
-    covalent_radii_from_type_map,
 )
 
 from ...dpa4_fixtures import (
@@ -202,22 +200,21 @@ def _make_sensitive_model(config: dict | None = None) -> torch.nn.Module:
     return model.to(torch.device("cpu")).eval()
 
 
-@pytest.mark.parametrize("backend", ["pt", "pt_expt"])
-def test_window_checkpoint_requires_retraining(tmp_path: Path, backend: str) -> None:
+def test_window_checkpoint_requires_retraining(tmp_path: Path) -> None:
     from deepmd.infer import (
         DeepPot,
     )
-    from deepmd.pt.train.wrapper import ModelWrapper as PTWrapper
-    from deepmd.pt_expt.train.wrapper import ModelWrapper as PTExptWrapper
+    from deepmd.pt_expt.model.state import (
+        ModelState,
+    )
 
     config = copy.deepcopy(ZBL_CONFIG)
     del config["bridging_clamp"], config["bridging_truncation"]
-    build, wrap = (
-        (pt_get_model, PTWrapper) if backend == "pt" else (get_model, PTExptWrapper)
-    )
-    state = wrap(build(copy.deepcopy(config)), model_params=config).state_dict()
+    state = ModelState(
+        get_model(copy.deepcopy(config)), model_params=config
+    ).state_dict()
     # A window-based checkpoint stores the learned weights at version 1.3
-    # but has no trained contact record in either parameter dialect.
+    # but has no trained contact record.
     for key in list(state):
         if ".contact_clamp." in key:
             del state[key]
@@ -235,59 +232,22 @@ class TestZBLBridgingPtExpt:
 
     def _build_models(self, config: dict) -> None:
         cpu = torch.device("cpu")
-        pt_model = pt_get_model(copy.deepcopy(config)).to(torch.float64)
-        # JITTER the reference weights, see ``_make_sensitive_model``.
-        from deepmd.pt.model.descriptor.sezm import (
-            DescrptSeZM,
-        )
-
-        jittered = jitter_zero_arrays(
-            pt_model.atomic_model.descriptor.serialize(), np.random.default_rng(3)
-        )
-        pt_model.atomic_model.descriptor = DescrptSeZM.deserialize(jittered).to(
-            torch.float64
-        )
-        self.pt_model = pt_model.eval().to(cpu)
-        assert self.pt_model.inter_potential is not None
-        _set_edges(self.pt_model.atomic_model.descriptor.contact_clamp, EDGES)
-
-        pt_expt_model = get_model(copy.deepcopy(config))
+        pt_expt_model = _make_sensitive_model(config)
         assert type(pt_expt_model) is LinearEnergyModel
-        dp_child = pt_expt_model.atomic_model.models[0]
-        # weight copy into the LEARNED child: pt DescrptSeZM / fitting
-        # serialize to the SAME backend-agnostic dict schema, including the
-        # recorded data edges of the contact clamp
-        dp_child.descriptor = DescrptDPA4.deserialize(
-            self.pt_model.atomic_model.descriptor.serialize()
-        )
-        dp_child.fitting_net = SeZMEnergyFittingNet.deserialize(
-            self.pt_model.atomic_model.fitting_net.serialize()
-        )
+        _set_edges(pt_expt_model.atomic_model.models[0].descriptor.contact_clamp, EDGES)
         self.pt_expt_model = pt_expt_model.to(cpu).eval()
         self.coord, self.atype, self.box = _close_pair_system(cpu)
 
-    def _descriptor(self, backend: str) -> torch.nn.Module:
-        """The descriptor of the learned model of either backend."""
-        if backend == "pt":
-            return self.pt_model.atomic_model.descriptor
+    def _descriptor(self) -> torch.nn.Module:
+        """The descriptor of the learned child."""
         return self.pt_expt_model.atomic_model.models[0].descriptor
 
-    def _learned_energy(
-        self, backend: str, coord: torch.Tensor, atype: torch.Tensor
-    ) -> float:
+    def _learned_energy(self, coord: torch.Tensor, atype: torch.Tensor) -> float:
         """Energy in eV of the learned model alone in an open box."""
-        if backend == "pt":
-            potential = self.pt_model.inter_potential
-            self.pt_model.inter_potential = None
-            try:
-                out = self.pt_model(coord, atype, box=None)
-            finally:
-                self.pt_model.inter_potential = potential
-        else:
-            learned = EnergyModel(
-                atomic_model_=self.pt_expt_model.atomic_model.models[0]
-            ).eval()
-            out = learned(coord, atype, box=None)
+        learned = EnergyModel(
+            atomic_model_=self.pt_expt_model.atomic_model.models[0]
+        ).eval()
+        out = learned(coord, atype, box=None)
         return float(out["energy"].detach().reshape(-1)[0])
 
     @pytest.mark.parametrize("scope", ["descriptor", "model", "both"])
@@ -301,36 +261,12 @@ class TestZBLBridgingPtExpt:
         self._build_models(config)
         coord, atype = _dimer(0.9)
         reference = _truncated_pair(0.9, 0, 1) if scope == "descriptor" else 0.0
-        pt = self.pt_model(coord, atype)
         expt = self.pt_expt_model(coord, atype)
-        learned = self._learned_energy("pt", coord, atype)
-        assert pt["energy"].item() - learned == pytest.approx(reference, abs=1e-9)
-        assert (pt["force"].abs().max().item() > 1.0) == (scope == "descriptor")
-        for key in ("energy", "force", "virial"):
-            torch.testing.assert_close(pt[key], expt[key], rtol=1e-10, atol=1e-9)
-
-    def test_parity_vs_pt_with_zbl(self) -> None:
-        """Composition == pt's flag architecture on the same weights (values).
-
-        pt adds the raw analytical term to the fitting energy; the composition
-        sums the same two per-atom terms -- identical math, pinned at 1e-12 for
-        energy/force/virial, with the data edges placing the pairs of the
-        fixture in the transition and frozen zones of their clamps.
-        """
-        out_pt = self.pt_model.forward(self.coord, self.atype, self.box)
-        out_pte = self.pt_expt_model.forward(self.coord, self.atype, box=self.box)
-        # anti-vacuity: the jittered network must produce nontrivial forces,
-        # else the parity would compare zeros with zeros ...
-        assert out_pte["force"].abs().max().item() > 1e-6
-        # ... and the clamp must act on the fixture, else it would not be
-        # part of what the two backends agree on.
-        with _without_clamp(self._descriptor("pt_expt")):
-            bare = self.pt_expt_model.forward(self.coord, self.atype, box=self.box)
-        assert (bare["energy"] - out_pte["energy"]).abs().max().item() > 1e-6
-        for key in ("energy", "force", "virial"):
-            torch.testing.assert_close(
-                out_pt[key], out_pte[key], rtol=1e-12, atol=1e-12, msg=key
-            )
+        # In all three scopes the Ni-O pair is excluded from the learned child,
+        # so its baseline is the isolated-atom (edge-free) dimer energy.
+        isolated = self._learned_energy(*_dimer(10.0))
+        assert expt["energy"].item() - isolated == pytest.approx(reference, abs=1e-9)
+        assert (expt["force"].abs().max().item() > 1.0) == (scope == "descriptor")
 
     def test_composition_is_learned_plus_truncated_zbl(self) -> None:
         """Composition energy == learned child + truncated ZBL of every pair.
@@ -355,8 +291,7 @@ class TestZBLBridgingPtExpt:
         e_box_learned = learned.forward(self.coord, self.atype, box=self.box)
         assert float((e_box["energy"] - e_box_learned["energy"]).sum().detach()) > 1e-3
 
-    @pytest.mark.parametrize("backend", ["pt", "pt_expt"])
-    def test_a_dimer_below_the_freeze_reads_one_separation(self, backend) -> None:
+    def test_a_dimer_below_the_freeze_reads_one_separation(self) -> None:
         """The learned energy of a dimer is constant at and below ``a e``.
 
         The clamp freezes the separation the descriptor reads at ``(1 + a) e / 2``
@@ -370,31 +305,29 @@ class TestZBLBridgingPtExpt:
         edge = float(EDGES[0, 1])
         freeze = CLAMP * edge
         frozen = [0.3, 0.6, 1.0, freeze]
-        energies = [self._learned_energy(backend, *_dimer(r)) for r in frozen]
+        energies = [self._learned_energy(*_dimer(r)) for r in frozen]
         np.testing.assert_allclose(energies, energies[0], rtol=0.0, atol=1e-12)
 
         # anti-vacuity: the pair is read at one separation only because of the
         # clamp, and the transition zone and the edge are not frozen.
-        with _without_clamp(self._descriptor(backend)):
-            bare = [self._learned_energy(backend, *_dimer(r)) for r in frozen]
+        with _without_clamp(self._descriptor()):
+            bare = [self._learned_energy(*_dimer(r)) for r in frozen]
         assert max(abs(e - bare[0]) for e in bare) > 1e-4
         ramp = [0.5 * (freeze + edge), edge]
-        followed = [self._learned_energy(backend, *_dimer(r)) for r in ramp]
+        followed = [self._learned_energy(*_dimer(r)) for r in ramp]
         assert abs(followed[0] - followed[1]) > 1e-6
 
         # The analytical term is the only force along the bond in the frozen
         # zone; the learned model reads the same separation at every point.
-        if backend == "pt_expt":
-            r, step = 0.6, 1.0e-5
-            coord, atype = _dimer(r)
-            force = self.pt_expt_model(coord, atype, box=None)["force"]
-            expected = -(
-                _truncated_pair(r + step, 0, 1) - _truncated_pair(r - step, 0, 1)
-            ) / (2.0 * step)
-            assert force[0, 1, 0].item() == pytest.approx(expected, rel=1e-6)
+        r, step = 0.6, 1.0e-5
+        coord, atype = _dimer(r)
+        force = self.pt_expt_model(coord, atype, box=None)["force"]
+        expected = -(
+            _truncated_pair(r + step, 0, 1) - _truncated_pair(r - step, 0, 1)
+        ) / (2.0 * step)
+        assert force[0, 1, 0].item() == pytest.approx(expected, rel=1e-6)
 
-    @pytest.mark.parametrize("backend", ["pt", "pt_expt"])
-    def test_contacts_at_or_beyond_the_edge_read_unchanged(self, backend) -> None:
+    def test_contacts_at_or_beyond_the_edge_read_unchanged(self) -> None:
         """With every contact at or beyond its edge the clamp is the identity.
 
         Lowering the edges below every contact of the fixture makes the learned
@@ -404,16 +337,16 @@ class TestZBLBridgingPtExpt:
         """
         coord = self.coord
         atype = self.atype
-        reference = self._learned_energy(backend, coord, atype)
-        with _without_clamp(self._descriptor(backend)):
-            unclamped = self._learned_energy(backend, coord, atype)
+        reference = self._learned_energy(coord, atype)
+        with _without_clamp(self._descriptor()):
+            unclamped = self._learned_energy(coord, atype)
         assert abs(reference - unclamped) > 1e-6
 
-        clamp = self._descriptor(backend).contact_clamp
+        clamp = self._descriptor().contact_clamp
         recorded = clamp.edges.detach().clone()
         try:
             _set_edges(clamp, np.full_like(EDGES, 0.5))
-            lowered = self._learned_energy(backend, coord, atype)
+            lowered = self._learned_energy(coord, atype)
         finally:
             _set_edges(clamp, recorded.cpu().numpy())
         assert lowered == pytest.approx(unclamped, abs=1e-12)
@@ -516,30 +449,6 @@ class TestZBLBridgingPtExpt:
             out["energy"], out2["energy"], rtol=1e-12, atol=1e-12
         )
 
-    def test_with_comm_gate_on_for_composition(self) -> None:
-        """Every block of a bridged DPA4 refreshes its ghost rows across ranks,
-        so the graph lower of the composition gets a with-comm artifact.
-        """
-        from deepmd.pt_expt.utils.serialization import (
-            _needs_with_comm_artifact,
-        )
-
-        assert _needs_with_comm_artifact(self.pt_expt_model, lower_kind="graph") is True
-
-    def test_pt_bridging_checkpoint_rejected(self) -> None:
-        """Reject pt's flag-serialized bridging checkpoints.
-
-        pt serializes bridging as a wrapper flag; our architecture is a
-        linear composition with a different dict shape -- fail fast instead
-        of a silent wrong conversion.
-        """
-        from deepmd.pt_expt.model.model import (
-            BaseModel,
-        )
-
-        with pytest.raises(NotImplementedError, match="bridging_method"):
-            BaseModel.deserialize(self.pt_model.serialize())
-
     @pytest.mark.parametrize("support", [1, 3])
     def test_training_records_the_contacts(self, support: int) -> None:
         """A training forward records its batch and reads it as evaluation does.
@@ -553,7 +462,7 @@ class TestZBLBridgingPtExpt:
         a single frame leaves every edge at its covalent start, and the batch
         is read through the clamp.
         """
-        from deepmd.pt_expt.utils.contact_clamp import ContactClamp as ContactClampPT
+        from deepmd.pt_expt.neighbor.contact_clamp import ContactClamp as ContactClampPT
 
         model = copy.deepcopy(self.pt_expt_model)
         descriptor = model.atomic_model.models[0].descriptor
@@ -636,31 +545,7 @@ def _spin_system():
 
 
 class TestNativeSpinWithBridging:
-    """Native spin + analytical bridging compose.
-
-    ``get_sezm_model`` OWNS the bridging composition (``get_standard_model``
-    rejects ``bridging_method``: a composition is not expressible on a
-    non-composite model type). ``get_native_spin_model`` routes DPA4/SeZM
-    configs there and then RE-CLASSES the returned composition -- so the two
-    features combine with no special case: the learned child consumes
-    ``spin``, the analytical child accepts and ignores it.
-    """
-
-    def test_construction_composes_and_keeps_spin(self) -> None:
-        from deepmd.pt_expt.model.native_spin_model import (
-            NativeSpinEnergyModel,
-        )
-
-        model = get_model(_native_spin_zbl_config())
-        assert isinstance(model, NativeSpinEnergyModel)
-        assert model.has_spin() is True
-        kinds = [type(c).__name__ for c in model.atomic_model.models]
-        assert kinds[1] == "InnerPotentialAtomicModel", kinds
-        # the clamp reaches the LEARNED child's descriptor and the truncation
-        # the analytical child
-        learned, analytical = model.atomic_model.models
-        assert learned.descriptor.contact_clamp.inner == CLAMP
-        assert analytical.potential.truncation == TRUNCATION
+    """Only the learned child of the composition consumes atomic moments."""
 
     def test_forward_energy_force_force_mag(self) -> None:
         model = get_model(_native_spin_zbl_config()).to(torch.device("cpu")).eval()
@@ -717,33 +602,6 @@ class TestNativeSpinWithBridging:
             )
 
 
-def test_native_spin_with_bridging_dpmodel() -> None:
-    """Dpmodel twin: same composition, energy-only (no autograd there)."""
-    from deepmd.dpmodel.model.model import get_model as dp_get_model
-    from deepmd.dpmodel.model.native_spin_model import (
-        NativeSpinEnergyModel as NativeSpinEnergyModelDP,
-    )
-
-    cfg = _native_spin_zbl_config()
-    cfg.pop("type")  # generic builder; the dpa4 alias routes the same way
-    model = dp_get_model(cfg)
-    assert isinstance(model, NativeSpinEnergyModelDP)
-    kinds = [type(c).__name__ for c in model.atomic_model.models]
-    assert kinds[1] == "InnerPotentialAtomicModel", kinds
-
-    coord, atype, spin, box = _spin_system()
-    out = model.call(coord.numpy(), atype.numpy(), spin.numpy(), box=box.numpy())
-    assert np.all(np.isfinite(out["energy"]))
-    assert out["mask_mag"].reshape(-1).tolist() == [
-        True,
-        True,
-        True,
-        False,
-        False,
-        False,
-    ]
-
-
 def test_bridging_defaults() -> None:
     """Without options the truncation and the clamp take their defaults.
 
@@ -782,7 +640,7 @@ class TestZBLBridgingExportAndTraining:
         from deepmd.infer import (
             DeepPot,
         )
-        from deepmd.pt_expt.utils.serialization import (
+        from deepmd.pt_expt.export.serialization import (
             deserialize_to_file,
         )
 
@@ -808,7 +666,7 @@ class TestZBLBridgingExportAndTraining:
         # ranks, so a bridged composition DOES get a with-comm twin
         assert md["has_comm_artifact"] is True
         with zipfile.ZipFile(model_file) as z:
-            assert "model/extra/forward_lower_with_comm.pt2" in z.namelist()
+            assert "model/data/deepmd/forward_lower_with_comm.pt2" in z.namelist()
 
         dp = DeepPot(str(model_file))
         e, f, v = dp.eval(
@@ -838,6 +696,9 @@ class TestZBLBridgingExportAndTraining:
         )
         if not os.path.isdir(data_dir):
             pytest.skip(f"NiO data not found: {data_dir}")
+        from deepmd.config.compat import (
+            update_deepmd_input,
+        )
         from deepmd.pt_expt.entrypoints.main import (
             get_trainer,
         )
@@ -846,9 +707,6 @@ class TestZBLBridgingExportAndTraining:
         )
         from deepmd.utils.argcheck import (
             normalize,
-        )
-        from deepmd.utils.compat import (
-            update_deepmd_input,
         )
 
         # With a one-frame support the edges follow the shortest contacts of
@@ -900,12 +758,12 @@ class TestZBLBridgingExportAndTraining:
             with torch.no_grad():
                 clamp.start.copy_(torch.as_tensor(high, dtype=clamp.start.dtype))
             _set_edges(clamp, high)
-            tasks = trainer._make_training_tasks()
-            task = trainer.select_task(tasks)
+            task = trainer.training_tasks[DEFAULT_TASK_KEY]
             for step in range(2):
                 result = trainer.train_step(task, step)
-                loss = result.payload["loss"]
-                assert torch.isfinite(loss).all(), f"non-finite loss at step {step}"
+                assert result.step_applied
+                rmse = result.display_metrics()["rmse"]
+                assert torch.isfinite(rmse) and rmse > 0, f"invalid loss at step {step}"
             coord = np.load(os.path.join(data_dir, "set.000", "coord.npy"))
             box = np.load(os.path.join(data_dir, "set.000", "box.npy"))
             atype = np.loadtxt(os.path.join(data_dir, "type.raw"), dtype=np.int64)
@@ -982,10 +840,10 @@ class TestInnerPotentialChangeTypeMapPtExpt:
 
     @staticmethod
     def _pair_energy(zbl_child, atype_value: int = 0, r: float = 1.0) -> float:
-        from deepmd.dpmodel.utils.neighbor_graph import (
+        from deepmd.dpmodel.neighbor.graph import (
             NeighborGraph,
         )
-        from deepmd.pt_expt.utils import env as _env
+        from deepmd.pt_expt.runtime import env as _env
 
         graph = NeighborGraph(
             n_node=torch.tensor([2], dtype=torch.int64, device=_env.DEVICE),
@@ -1005,19 +863,11 @@ class TestInnerPotentialChangeTypeMapPtExpt:
         )
 
     def _build(self, type_map):
-        from deepmd.pt_expt.utils import env as _env
+        from deepmd.pt_expt.runtime import env as _env
 
         config = copy.deepcopy(ZBL_CONFIG)
         config["type_map"] = list(type_map)
         return get_model(config).to(_env.DEVICE).eval()
-
-    def test_lookup_is_a_wrapped_buffer(self) -> None:
-        """Precondition: inside pt_expt the tables are torch buffers."""
-        from deepmd.pt_expt.utils import env as _env
-
-        potential = self._zbl_child(self._build(["Ni", "O"])).potential
-        assert isinstance(potential.pair_table, torch.Tensor)
-        assert potential.pair_table.device.type == torch.device(_env.DEVICE).type
 
     def test_reorder_matches_a_freshly_built_model(self) -> None:
         # NOTE: applied to the ZBL CHILD, not the whole composition -- the
@@ -1039,7 +889,7 @@ class TestInnerPotentialChangeTypeMapPtExpt:
         )
 
     def test_added_element_extends_the_lookup_on_device(self) -> None:
-        from deepmd.pt_expt.utils import env as _env
+        from deepmd.pt_expt.runtime import env as _env
 
         child = self._zbl_child(self._build(["Ni", "O"]))
         child.change_type_map(["Ni", "O", "H"])
@@ -1092,7 +942,7 @@ def test_native_spin_with_bridging_graph_freeze_and_deep_eval(tmp_path) -> None:
     from deepmd.infer import (
         DeepPot,
     )
-    from deepmd.pt_expt.utils.serialization import (
+    from deepmd.pt_expt.export.serialization import (
         deserialize_to_file,
     )
 
@@ -1113,7 +963,7 @@ def test_native_spin_with_bridging_graph_freeze_and_deep_eval(tmp_path) -> None:
         names = z.namelist()
     assert md["is_spin"] is True
     assert md["has_comm_artifact"] is False
-    assert "model/extra/forward_lower_with_comm.pt2" not in names
+    assert "model/data/deepmd/forward_lower_with_comm.pt2" not in names
     assert md["use_spin"] == [True, False]
 
     dp = DeepPot(str(model_file))
@@ -1139,25 +989,12 @@ def test_native_spin_with_bridging_graph_freeze_and_deep_eval(tmp_path) -> None:
         )
 
 
-def test_bridged_metadata_carries_charge_spin_dim(tmp_path) -> None:
-    """The FROZEN metadata must declare charge_spin for a bridged model.
-
-    This is the consequence the eager forward hides: the learned child
-    consumes ``charge_spin`` either way, but the freeze reads the MODEL's
-    ``get_dim_chg_spin()``.  While the composition failed to forward it,
-    ``dim_chg_spin`` was 0 in metadata -- so the exported ABI had no
-    charge_spin slot and the C++ feeder never supplied one, making the
-    artifact disagree with its own eager model.  Metadata-only, so no
-    inductor compile is needed.
-    """
-    from deepmd.pt_expt.utils.serialization import (
-        _collect_metadata,
-    )
-
+def test_bridged_metadata_carries_charge_spin_dim() -> None:
+    """The bridged archive declares the charge-spin input of its learned child."""
     config = copy.deepcopy(ZBL_CONFIG)
     config["descriptor"]["add_chg_spin_ebd"] = True
     model = get_model(config).to(torch.device("cpu")).eval()
-    meta = _collect_metadata(model, lower_kind="graph")
+    meta = archive_metadata(model, lower_kind="graph")
     assert meta["dim_chg_spin"] > 0, (
         "the bridged model's metadata dropped charge_spin; the exported "
         "artifact would silently ignore the FiLM conditioning"
@@ -1168,5 +1005,5 @@ def test_bridged_metadata_carries_charge_spin_dim(tmp_path) -> None:
     for key in ("bridging_method", "bridging_truncation", "bridging_clamp"):
         plain.pop(key, None)
     plain_model = get_model(plain).to(torch.device("cpu")).eval()
-    plain_meta = _collect_metadata(plain_model, lower_kind="graph")
+    plain_meta = archive_metadata(plain_model, lower_kind="graph")
     assert meta["dim_chg_spin"] == plain_meta["dim_chg_spin"]

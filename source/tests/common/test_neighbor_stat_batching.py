@@ -14,14 +14,14 @@ from typing import (
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.utils.neighbor_stat import (
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
+from deepmd.dpmodel.neighbor.neighbor_stat import (
     NeighborStat,
     NeighborStatOP,
 )
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
-)
-from deepmd.utils.neighbor_stat import (
+from deepmd.dpmodel.neighbor.statistics import (
     iter_neighbor_stat_batches,
 )
 

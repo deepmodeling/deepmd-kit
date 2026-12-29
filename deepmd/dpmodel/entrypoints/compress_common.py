@@ -14,10 +14,10 @@ import numpy as np
 from deepmd.common import (
     j_loader,
 )
-from deepmd.utils.compat import (
+from deepmd.config.compat import (
     update_deepmd_input,
 )
-from deepmd.utils.data_system import (
+from deepmd.data.system import (
     get_data,
 )
 
@@ -47,7 +47,7 @@ def compute_min_nbor_dist(
 ) -> float:
     """Compute min_nbor_dist from the training data."""
     if update_sel_cls is None:
-        from deepmd.dpmodel.utils.update_sel import (
+        from deepmd.dpmodel.neighbor.update_sel import (
             UpdateSel,
         )
 

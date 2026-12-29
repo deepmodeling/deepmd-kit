@@ -6,7 +6,7 @@ from copy import (
 
 import numpy as np
 
-from deepmd.dpmodel.utils import (
+from deepmd.dpmodel.neighbor.exclusions import (
     AtomExcludeMask,
 )
 

@@ -626,6 +626,16 @@ Training runs these kernels in float32 or bfloat16 only; the float64 variants se
 When installing with `pip`, pass the option through {envvar}`CMAKE_ARGS`, for example `CMAKE_ARGS="-DDEEPMD_ENABLE_DPA4_FP64=ON"`.
 :::
 
+:::{cmake:variable} DEEPMD_ENABLE_DPA4_ALL_SHAPES
+
+**Type**: `BOOL` (`ON`/`OFF`), Default: `OFF`
+
+{{ pytorch_icon }} Enable extended CUDA kernel shapes for custom DPA4C models.
+The default build covers all official DPA4C presets.
+Enabling additional shapes increases build time and library size.
+When installing with `pip`, pass the option through {envvar}`CMAKE_ARGS`, for example `CMAKE_ARGS="-DDEEPMD_ENABLE_DPA4_ALL_SHAPES=ON"`.
+:::
+
 :::{cmake:variable} ENABLE_NATIVE_OPTIMIZATION
 
 **Type**: `BOOL` (`ON`/`OFF`), Default: `OFF`

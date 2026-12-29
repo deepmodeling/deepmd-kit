@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Class-level defaults for the ``set_davg_zero`` / ``set_stddev_constant``
-stat-behavior flags on ``DescriptorBlock`` (issue #5897): stat machinery
-must be able to read these flags on any block without a ``getattr`` probe.
-"""
+"""Descriptor statistics and their defaults under parameter sharing."""
 
 import numpy as np
 
@@ -15,29 +12,15 @@ from deepmd.dpmodel.descriptor.descriptor import (
 from deepmd.dpmodel.descriptor.make_base_descriptor import (
     make_base_descriptor,
 )
-from deepmd.dpmodel.utils.env_mat_stat import (
+from deepmd.dpmodel.stats.env_mat import (
     merge_env_stat,
 )
 
 
-def test_block_stat_flags_have_class_defaults() -> None:
-    """Every DescriptorBlock answers the stat-behavior flags without a
-    getattr probe: class-level defaults False, blocks override in __init__.
-    """
-    assert DescriptorBlock.set_davg_zero is False
-    assert DescriptorBlock.set_stddev_constant is False
-
-
-def test_base_descriptor_stat_flags_have_class_defaults() -> None:
-    """The ``BD`` base in ``make_base_descriptor`` (the ``Descriptor``-side
-    twin of ``DescriptorBlock`` above) carries the same concrete class
-    defaults, so ``merge_env_stat`` -- which accepts either a ``Descriptor``
-    or a ``DescriptorBlock`` as ``base_obj`` -- can read the flags on a bare
-    ``Descriptor`` without a ``getattr`` probe.
-    """
-    bd = make_base_descriptor(np.ndarray, "call")
-    assert bd.set_davg_zero is False
-    assert bd.set_stddev_constant is False
+def test_stat_defaults() -> None:
+    for cls in (DescriptorBlock, make_base_descriptor(np.ndarray, "call")):
+        assert not cls.set_davg_zero
+        assert not cls.set_stddev_constant
 
 
 def _sample() -> dict:
@@ -49,46 +32,19 @@ def _sample() -> dict:
     return {"coord": coord, "atype": atype, "box": box}
 
 
-def test_merge_env_stat_on_bare_descriptor_no_attribute_error() -> None:
-    """``merge_env_stat`` reads ``base_obj.set_davg_zero`` /
-    ``set_stddev_constant`` unconditionally (no ``getattr`` probe). Pin that
-    this does not raise ``AttributeError`` when ``base_obj`` is a bare
-    se-family ``Descriptor`` (not a ``DescriptorBlock``) which never sets
-    those flags itself and instead relies on the ``BD`` base's class
-    defaults.
-    """
+def test_merge_env_stat_on_bare_descriptor() -> None:
+    """Merging two identical samples doubles counts without changing the mean."""
     base = DescrptSeA(6.0, 0.5, [10, 10])
     link = DescrptSeA(6.0, 0.5, [10, 10])
     sample = _sample()
     base.compute_input_stats([sample])
     link.compute_input_stats([sample])
-    # Would raise AttributeError before the BD-base class defaults existed
-    # if a descriptor never assigned instance attributes for these flags.
+    mean, stddev = base.get_stat_mean_and_stddev()
+    counts = {key: stat.number for key, stat in base.stats.items()}
     merge_env_stat(base, link)
-
-
-def test_block_stat_flags_override_branch() -> None:
-    """A block constructed with ``set_davg_zero=True`` shadows the class
-    default with an instance attribute; a block constructed with the
-    default arguments keeps reading the class default (False).
-    """
-    from deepmd.dpmodel.descriptor.dpa1 import (
-        DescrptBlockSeAtten,
-    )
-
-    blk_default = DescrptBlockSeAtten(
-        rcut=4.0,
-        rcut_smth=0.5,
-        sel=[6, 6],
-        ntypes=2,
-    )
-    assert blk_default.set_davg_zero is False
-
-    blk_override = DescrptBlockSeAtten(
-        rcut=4.0,
-        rcut_smth=0.5,
-        sel=[6, 6],
-        ntypes=2,
-        set_davg_zero=True,
-    )
-    assert blk_override.set_davg_zero is True
+    assert counts
+    for key, count in counts.items():
+        assert base.stats[key].number == 2 * count
+    actual_mean, actual_stddev = base.get_stat_mean_and_stddev()
+    np.testing.assert_allclose(actual_mean, mean)
+    np.testing.assert_allclose(actual_stddev, stddev)

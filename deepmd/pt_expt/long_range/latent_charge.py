@@ -1,4 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from typing import (
+    TYPE_CHECKING,
+    Any,
+)
+
 import torch
 
 from deepmd.dpmodel.long_range.kernel import (
@@ -22,64 +27,17 @@ from .kernel import (
     SOGKernel,
 )
 
+if TYPE_CHECKING:
+    from deepmd.pt_expt.model.graph_lower import (
+        ReadoutMode,
+    )
 
-@BaseLongRange.register("latent_charge")
-@torch_module
-class LatentChargeLongRange(LatentChargeLongRangeDP):
-    """Energy of interacting latent charges, periodic or not (pt_expt)."""
 
-    # The dpmodel class builds the charge network and the kernel, which the
-    # assignment converts to these pt_expt modules; importing their classes
-    # registers the conversions.
-    charge_net: LatentChargeFitting
-    kernel: LESKernel | SOGKernel
-
-    def _pair_kernel(
-        self, r_sq: torch.Tensor, src: torch.Tensor, n: int
-    ) -> torch.Tensor:
-        # A graph traced for a symbolic pair count plans the reduction of the
-        # coefficient gradients over the pairs before it sees a batch. In
-        # training the coefficients therefore reach the pairs through the node
-        # axis, which turns that reduction into a scatter over the pairs and a
-        # sum over the nodes, parallel in the pair count of every batch. A
-        # concrete pair count is reduced directly.
-        if not (self.training and isinstance(r_sq.shape[0], torch.SymInt)):
-            return self.kernel(r_sq)
-        coefficients = {
-            name: value.expand(n, *value.shape)[src]
-            for name, value in self.kernel.coefficients(r_sq).items()
-        }
-        return self.kernel.evaluate(r_sq, coefficients)
-
-    def operator_eligible(self) -> bool:
-        """Whether :meth:`energy_force_from_coord` evaluates this configuration.
-
-        The operator evaluates the kernels, channel counts and B-spline orders
-        it is instantiated for. The compact lower that calls it reads no frame
-        input: the charges depend on the descriptor alone, and a constrained
-        channel sums to zero or to the total charge of a folded charge state,
-        so a module that reads the charge state of each frame
-        (:meth:`uses_charge_spin`) is evaluated once the compression of the
-        model has folded it.
-        """
-        from deepmd.pt_expt.kernels.long_range import (
-            MAX_CHANNELS,
-            MAX_ORDER,
-            kernel_eligible,
-            op_available,
-        )
-
-        return (
-            op_available()
-            and kernel_eligible(self.kernel)
-            and self.charge_net.dim_out <= MAX_CHANNELS
-            and self.pme_order <= MAX_ORDER
-            and self.charge_net.numb_fparam == 0
-            and self.charge_net.numb_aparam == 0
-        )
+class ChargeOperator:
+    """Frame charge constraint of a long-range operator."""
 
     def operator_constraint(
-        self, n_frames: int, like: torch.Tensor
+        self, n_frames: int, like: torch.Tensor, charge_spin: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, int]:
         """The total charge of every frame and the constrained channel of the operator.
 
@@ -89,6 +47,8 @@ class LatentChargeLongRange(LatentChargeLongRangeDP):
             The number of frames.
         like
             A tensor giving the device of the total charges.
+        charge_spin
+            The per-frame electronic state for an unfolded constraint.
 
         Returns
         -------
@@ -100,8 +60,81 @@ class LatentChargeLongRange(LatentChargeLongRangeDP):
         total_charge = like.new_zeros(n_frames, dtype=torch.float64)
         if self.charge_constraint is None:
             return total_charge, -1
-        total_charge = self._total_charge(n_frames, total_charge, None, None)
+        total_charge = self._total_charge(n_frames, total_charge, None, charge_spin)
         return total_charge.contiguous(), int(self.charge_constraint["channel"])
+
+
+@BaseLongRange.register("latent_charge")
+@torch_module
+class LatentChargeLongRange(ChargeOperator, LatentChargeLongRangeDP):
+    """Energy of interacting latent charges, periodic or not (pt_expt)."""
+
+    # The dpmodel class builds the charge network and the kernel, which the
+    # assignment converts to these pt_expt modules; importing their classes
+    # registers the conversions.
+    charge_net: LatentChargeFitting
+    kernel: LESKernel | SOGKernel
+
+    def canonical_readout(
+        self, *, fused: bool, composed: bool
+    ) -> tuple["ReadoutMode", tuple[torch.nn.Module, ...]] | str:
+        """Choose a fused scalar projection or the explicit charge-network pullback."""
+        from deepmd.pt_expt.kernels.graph_fitting import (
+            fitting_eligible,
+        )
+        from deepmd.pt_expt.kernels.long_range import (
+            MAX_CHANNELS,
+            MAX_GAUSSIANS,
+            MAX_ORDER,
+            kernel_eligible,
+            op_available,
+        )
+        from deepmd.pt_expt.model.graph_lower import (
+            ReadoutMode,
+        )
+
+        if not op_available():
+            return "the loaded library lacks the latent-charge operator"
+        if not (
+            kernel_eligible(self.kernel)
+            and self.charge_net.dim_out <= MAX_CHANNELS
+            and self.pme_order <= MAX_ORDER
+            and self.charge_net.numb_fparam == 0
+            and self.charge_net.numb_aparam == 0
+        ):
+            return (
+                "the latent-charge operator requires LES or SOG with up to "
+                f"{MAX_GAUSSIANS} Gaussians, at most {MAX_CHANNELS} charge "
+                f"channels, B-spline order at most {MAX_ORDER}, and a charge "
+                "network without frame or atomic parameters"
+            )
+        if fused and fitting_eligible(self.charge_net, gated=False):
+            return ReadoutMode.FUSED, (self.charge_net,)
+        if composed:
+            return ReadoutMode.COMPOSED, ()
+        return (
+            "this model requires the fused long-range operator and a "
+            "single-channel float32 charge network with tanh or SiLU hidden "
+            "layers of widths divisible by four, without width-doubling "
+            "residuals or resnet_dt"
+        )
+
+    def canonical_head(self) -> tuple[Any, ...]:
+        """Pack the charge projection in the scalar fitting layout."""
+        from deepmd.pt_expt.kernels.graph_fitting import (
+            fitting_operator_arguments,
+        )
+
+        net = fitting_operator_arguments(self.charge_net, gated=False)
+        return (
+            net.canonical_weights(),
+            net.biases,
+            net.residuals,
+            net.head_weight,
+            net.head_bias,
+            self.charge_net.bias_atom_e[:, 0].to(torch.float64).contiguous(),
+            net.activation,
+        )
 
     def energy_force_from_coord(
         self,
@@ -170,7 +203,9 @@ class LatentChargeLongRange(LatentChargeLongRangeDP):
 
         leaf = descriptor.detach().requires_grad_(True)
         with torch.enable_grad():
-            charge = self.charge_net.call_graph(leaf, atype)["latent_charge"]
+            # The pullback includes the cast from the compact descriptor precision.
+            features = self._charge_descriptor(leaf)
+            charge = self.charge_net.call_graph(features, atype)["latent_charge"]
         total_charge, channel = self.operator_constraint(n_node.shape[0], coord)
         atom_energy, charge_gradient, force, atom_virial, virial = latent_charge_sum(
             coord.to(torch.float64).contiguous(),
@@ -193,7 +228,7 @@ class LatentChargeLongRange(LatentChargeLongRangeDP):
         )
         return (
             atom_energy,
-            descriptor_gradient.to(descriptor.dtype),
+            descriptor_gradient,
             force,
             atom_virial,
             virial,

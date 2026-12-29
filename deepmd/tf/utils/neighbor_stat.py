@@ -6,6 +6,7 @@ from collections.abc import (
 
 import numpy as np
 
+from deepmd.dpmodel.neighbor.statistics import NeighborStat as BaseNeighborStat
 from deepmd.tf.env import (
     GLOBAL_NP_FLOAT_PRECISION,
     GLOBAL_TF_FLOAT_PRECISION,
@@ -24,7 +25,6 @@ from deepmd.tf.utils.nlist import (
 from deepmd.tf.utils.sess import (
     run_sess,
 )
-from deepmd.utils.neighbor_stat import NeighborStat as BaseNeighborStat
 
 log = logging.getLogger(__name__)
 

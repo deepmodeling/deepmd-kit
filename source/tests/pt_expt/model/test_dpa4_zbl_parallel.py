@@ -18,36 +18,41 @@ the Ni-Ni clamp and one in its transition zone.
 """
 
 import copy
-import ctypes
 
 import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
     attach_edge_csr,
     build_neighbor_graph,
 )
-from deepmd.dpmodel.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     build_neighbor_list,
     extend_coord_with_ghosts,
 )
 from deepmd.pt_expt.descriptor.dpa4 import (
     DescrptDPA4,
 )
+from deepmd.pt_expt.execution.communication import (
+    ensure_comm_registered,
+)
 from deepmd.pt_expt.model.get_model import (
     get_model,
 )
-from deepmd.pt_expt.utils.canonical_graph import (
+from deepmd.pt_expt.neighbor.canonical_graph import (
     BorderPlan,
-)
-from deepmd.pt_expt.utils.comm import (
-    ensure_comm_registered,
 )
 
 from ...dpa4_fixtures import (
     jitter_zero_arrays,
+)
+from ..export_helpers import (
+    trace_model,
+)
+from .test_export_with_comm import (
+    _self_comm_dict,
 )
 from .test_zbl_bridging import (
     ZBL_CONFIG,
@@ -82,33 +87,6 @@ def _close_pair_coords(gap: float) -> np.ndarray:
         ],
         dtype=np.float64,
     ).reshape(1, 4, 3)
-
-
-def _addr_of(np_arr: np.ndarray) -> int:
-    return np_arr.ctypes.data_as(ctypes.c_void_p).value
-
-
-def _build_self_comm_dict(
-    *,
-    nloc: int,
-    nghost: int,
-    sendlist_indices: np.ndarray,
-    keepalive: list,
-) -> dict:
-    """Single-rank self-exchange comm_dict (per-file copy, repo precedent)."""
-    sendlist_indices = np.ascontiguousarray(sendlist_indices, dtype=np.int32)
-    keepalive.append(sendlist_indices)
-    addr = _addr_of(sendlist_indices)
-    return {
-        "send_list": torch.tensor([addr], dtype=torch.int64, device="cpu"),
-        "send_proc": torch.zeros(1, dtype=torch.int32, device="cpu"),
-        "recv_proc": torch.zeros(1, dtype=torch.int32, device="cpu"),
-        "send_num": torch.tensor([nghost], dtype=torch.int32, device="cpu"),
-        "recv_num": torch.tensor([nghost], dtype=torch.int32, device="cpu"),
-        "communicator": torch.zeros(1, dtype=torch.int64, device="cpu"),
-        "nlocal": torch.tensor(nloc, dtype=torch.int32, device="cpu"),
-        "nghost": torch.tensor(nghost, dtype=torch.int32, device="cpu"),
-    }
 
 
 def _make_bridged_model():
@@ -205,14 +183,8 @@ class TestBridgedGraphSelfComm:
     def _run_self_comm(self, coord: np.ndarray):
         ext_coord, ext_atype, nlist, mapping = _extended_quartet(coord)
         gi = _unfolded_graph_inputs(ext_coord, ext_atype, nlist)
-        nall = ext_coord.shape[1]
-        keepalive: list = []
-        comm_dict = _build_self_comm_dict(
-            nloc=4,
-            nghost=nall - 4,
-            sendlist_indices=mapping[0, 4:].astype(np.int32),
-            keepalive=keepalive,
-        )
+        owners = torch.tensor(mapping[0, 4:], dtype=torch.int32, device="cpu")
+        comm_dict = _self_comm_dict(owners, 4)
         out = self.model.forward_common_lower_graph(
             gi["atype"],
             gi["n_node"],
@@ -250,69 +222,17 @@ class TestBridgedGraphSelfComm:
         assert np.abs(e_par - e_ref).max() > 1e-6
 
 
-class TestBridgedGraphWithCommExport:
-    """The with-comm export rungs of the bridged composition."""
-
-    @pytest.fixture(autouse=True)
-    def _setup(self):
-        ensure_comm_registered()
-        self.model = _make_bridged_model()
-
-    def test_make_fx_traces_with_comm(self) -> None:
-        """The exchange (border_op_backward + border_op) traces symbolically
-        into the with-comm graph forward.
-        """
-        from deepmd.pt_expt.utils.serialization import (
-            _trace_and_export,
-        )
-
-        data = {"model": self.model.serialize()}
-        lower = _trace_and_export(
-            copy.deepcopy(data),
-            with_comm_dict=True,
-            lower_kind="graph",
-        )
-        loaded = lower.program.module()
-        placeholders = loaded.graph.find_nodes(op="placeholder")
-        assert len(placeholders) == 21, (
-            f"graph with-comm program must accept 21 positional inputs "
-            f"(13 graph-base incl. n_local + 8 comm); got {len(placeholders)}"
-        )
-        gm_code = str(loaded.code)
-        assert "deepmd_export.border_op_backward" in gm_code
-        assert (
-            "deepmd_export.border_op." in gm_code
-            or "deepmd_export.border_op(" in gm_code
-        )
-
-    def test_freeze_embeds_with_comm_artifact(self, tmp_path) -> None:
-        """Default public freeze embeds the bridged with-comm graph artifact."""
-        import json
-        import zipfile
-
-        from deepmd.pt_expt.entrypoints.main import (
-            freeze,
-        )
-        from deepmd.pt_expt.train.wrapper import (
-            ModelWrapper,
-        )
-
-        wrapper = ModelWrapper(self.model, model_params=copy.deepcopy(ZBL_CONFIG))
-        checkpoint = tmp_path / "model.pt"
-        torch.save({"model": wrapper.state_dict()}, checkpoint)
-
-        # Cover checkpoint loading, default graph routing, and real AOTI
-        # packaging together instead of compiling again in the route test.
-        output = tmp_path / "m_dpa4_zbl_graph"
-        freeze(model=str(checkpoint), output=str(output))
-        p = output.with_suffix(".pt2")
-        assert p.exists(), "default suffix must follow the resolved graph kind"
-        with zipfile.ZipFile(p, "r") as zf:
-            names = zf.namelist()
-            meta = json.loads(zf.read("model/extra/metadata.json"))
-        assert "model/extra/forward_lower_with_comm.pt2" in names
-        assert meta["has_comm_artifact"] is True
-        assert meta["lower_input_kind"] == "graph"
+def test_bridged_graph_with_comm_export() -> None:
+    """The bridged graph exports both directions of the ghost exchange."""
+    ensure_comm_registered()
+    lower = trace_model(
+        {"model": _make_bridged_model().serialize()},
+        with_comm=True,
+        lower_kind="graph",
+    )
+    targets = {str(node.target) for node in lower.program.graph.nodes}
+    assert "deepmd_export.border_op_backward.default" in targets
+    assert "deepmd_export.border_op.default" in targets
 
 
 SPIN_ZBL_CONFIG = {
@@ -418,32 +338,28 @@ class TestBridgedSpinGraphSelfComm:
             gi["atype"].shape[0],
             canonicalize=True,
         )
-        inputs = (
-            gi["atype"],
-            graph.n_node,
-            graph.n_local,
-            graph.edge_index,
-            graph.edge_vec,
-            graph.edge_mask,
-            graph.destination_order,
-            graph.destination_row_ptr,
-            graph.source_order,
-            graph.source_row_ptr,
-            spin_ext,
-            None,
-            None,
-            None,
-            plan.communicator,
-            plan.send_nodes,
-            plan.swaps,
+        from deepmd.pt_expt.execution.graph import (
+            GraphInputs,
         )
-        traced = self.model.forward_lower_graph_exportable(
-            *inputs,
-            destination_sorted=True,
-            tracing_mode="symbolic",
-            _allow_non_fake_inputs=True,
+        from deepmd.pt_expt.export.graph import (
+            trace_graph,
         )
-        out = traced(*inputs)
+        from deepmd.pt_expt.export.inputs import (
+            graph_inputs,
+        )
+
+        inputs = graph_inputs(
+            GraphInputs.from_graph(
+                graph, gi["atype"], n_local=graph.n_local, spin=spin_ext
+            ),
+            border={
+                "communicator": plan.communicator,
+                "halo_send": plan.send_nodes,
+                "halo_swaps": plan.swaps,
+            },
+        )
+        traced = trace_graph(self.model, inputs)
+        out = traced(*inputs.args)
         e = out["energy"].detach().numpy().reshape(-1)
         f = _fold_forces(-out["force"].detach().numpy().reshape(-1, 3), mapping)
         fm = _fold_forces(-out["force_mag"].detach().numpy().reshape(-1, 3), mapping)
@@ -459,24 +375,3 @@ class TestBridgedSpinGraphSelfComm:
         np.testing.assert_allclose(e_par, e_ref, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(f_par, f_ref, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(fm_par, fm_ref, rtol=1e-12, atol=1e-12)
-
-    def test_freeze_exchanges_in_main_program(self, tmp_path) -> None:
-        """The graph lower of the bridged spin model carries the ghost-row
-        exchange in its main program, so the archive has no with-comm artifact.
-        """
-        import json
-        import zipfile
-
-        from deepmd.pt_expt.utils.serialization import (
-            deserialize_to_file,
-        )
-
-        data = {"model": self.model.serialize()}
-        p = str(tmp_path / "m_dpa4_spin_zbl_graph.pt2")
-        deserialize_to_file(p, copy.deepcopy(data), lower_kind="graph")
-        with zipfile.ZipFile(p, "r") as zf:
-            names = zf.namelist()
-            meta = json.loads(zf.read("model/extra/metadata.json"))
-        assert "model/extra/forward_lower_with_comm.pt2" not in names
-        assert meta["has_comm_artifact"] is False
-        assert meta["has_message_passing"] is True

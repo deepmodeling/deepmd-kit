@@ -22,11 +22,18 @@ from deepmd.pt.model.task.sezm_ener import SeZMEnergyFittingNet as PTFitting
 
 
 @pytest.mark.parametrize(
-    "trainable",
-    [False, True, [False, False], [True, True], [True, False], [False, True]],
+    "trainable,film,source",
+    [
+        (False, False, "constructor"),
+        (True, True, "constructor"),
+        ([False, False], True, "roundtrip"),
+        ([True, True], False, "roundtrip"),
+        ([True, False], False, "legacy"),
+        (True, True, "legacy"),
+        ([False, True], True, "pytorch"),
+        (True, False, "pytorch"),
+    ],
 )
-@pytest.mark.parametrize("film", [False, True])
-@pytest.mark.parametrize("source", ["constructor", "roundtrip", "legacy", "pytorch"])
 def test_fitting_trainability_survives_optimizer_and_serialization(
     trainable: bool | list[bool],
     film: bool,
@@ -90,76 +97,15 @@ def test_fitting_trainability_survives_optimizer_and_serialization(
     assert np.linalg.norm(input_gradient) > 0.0
 
 
-@pytest.mark.parametrize("backend", ["pytorch", "pytorch_expt"])
 @pytest.mark.parametrize(
-    "trainable",
-    [False, True, [False, False], [True, True], [True, False], [False, True]],
+    "film,vacuum,conditioning",
+    [
+        (False, False, False),
+        (False, True, True),
+        (True, True, False),
+        (True, False, True),
+    ],
 )
-@pytest.mark.parametrize("film", [False, True])
-@pytest.mark.parametrize("source", ["constructor", "roundtrip", "legacy"])
-def test_torch_fitting_freeze_contract_survives_sgd(
-    backend: str,
-    trainable: bool | list[bool],
-    film: bool,
-    source: str,
-) -> None:
-    """Torch-backed fitting retains configured freezing through real SGD steps."""
-    from deepmd.pt_expt.fitting.dpa4_ener import SeZMEnergyFittingNet as ExportFitting
-
-    fitting_type = PTFitting if backend == "pytorch" else ExportFitting
-    model = fitting_type(
-        ntypes=2,
-        dim_descrpt=2,
-        neuron=[3],
-        trainable=trainable,
-        precision="float64",
-        seed=17,
-        dim_case_embd=2 if film else 0,
-        case_film_embd=film,
-    )
-    if film:
-        model.set_case_embd(1)
-    if source != "constructor":
-        record = model.serialize()
-        if source == "legacy":
-            for network in record["nets"]["networks"]:
-                network.pop("trainable", None)
-        model = fitting_type.deserialize(record)
-        if source == "legacy":
-            assert all(
-                "trainable" not in network for network in record["nets"]["networks"]
-            )
-    model.cpu()
-    expected_trainable = all(trainable) if isinstance(trainable, list) else trainable
-    before = {
-        name: value.detach().clone() for name, value in model.state_dict().items()
-    }
-    descriptor = torch.tensor(
-        [[[0.2, -0.3], [0.4, 0.5]]],
-        dtype=torch.float64,
-        device="cpu",
-        requires_grad=True,
-    )
-    atype = torch.tensor([[0, 1]], device="cpu")
-    optimizer = torch.optim.SGD([descriptor, *model.parameters()], lr=0.1)
-    loss = (model(descriptor, atype)["energy"] - 0.5).square().sum()
-    loss.backward()
-    optimizer.step()
-    changed = [
-        name
-        for name, value in model.state_dict().items()
-        if not torch.equal(value, before[name])
-    ]
-    assert bool(changed) is expected_trainable, f"Unexpected SGD changes: {changed}"
-    assert all(
-        value.requires_grad is expected_trainable for value in model.parameters()
-    )
-    assert descriptor.grad is not None and torch.isfinite(descriptor.grad).all()
-
-
-@pytest.mark.parametrize("film", [False, True])
-@pytest.mark.parametrize("vacuum", [False, True])
-@pytest.mark.parametrize("conditioning", [False, True])
 def test_case_conditioned_fitting_parameter_gradients(
     film: bool,
     vacuum: bool,

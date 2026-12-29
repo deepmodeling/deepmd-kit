@@ -10,7 +10,7 @@ import h5py
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.utils.serialization import (
+from deepmd.dpmodel.serialization import (
     load_dp_model,
     record_to_array,
     save_dp_model,
@@ -43,8 +43,12 @@ def test_save_dp_model_preserves_nested_input(tmp_path: Path, suffix: str) -> No
     }
     expected = deepcopy(model_dict)
 
-    save_dp_model(str(tmp_path / f"model{suffix}"), model_dict)
-
+    path = tmp_path / f"model{suffix}"
+    save_dp_model(str(path), model_dict)
+    restored = load_dp_model(str(path))
+    assert "software" in restored
+    assert "version" in restored
+    np.testing.assert_equal(restored["model"], expected["model"])
     np.testing.assert_equal(model_dict, expected)
     assert model_dict["model"]["layers"][0]["@variables"]["weights"] is weights
 

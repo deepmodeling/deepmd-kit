@@ -13,7 +13,7 @@ Why a separate test file:
        it is a sibling artifact produced by the same gen script.
     2. fp32 needs looser tolerances. The C++ ``border_op`` kernel's
        ``forward_t<float>`` template path (chosen automatically via
-       ``g1.dtype()`` dispatch in ``source/op/pt/comm.cc``) loses ~7
+       ``g1.dtype()`` dispatch in ``source/op/pt/comm/ops.cc``) loses ~7
        decimal digits of precision relative to the ``forward_t<double>``
        path. Single-precision GEMM in the AOTI-compiled kernel adds
        further drift.
@@ -40,19 +40,20 @@ from __future__ import (
 import importlib.util
 import os
 import shutil
-import subprocess as sp
-import sys
-import tempfile
 from pathlib import (
     Path,
 )
 
 import numpy as np
 import pytest
+from lammps_test_utils import (
+    run_mpi_pair_runner,
+)
 from write_lmp_data import (
     write_lmp_data,
 )
 
+RUNNER_PATH = Path(__file__).parent / "run_mpi_pair_deepmd_dpa3_pt2.py"
 pb_file_mpi_fp32 = (
     Path(__file__).parent.parent.parent
     / "tests"
@@ -88,48 +89,6 @@ def teardown_module() -> None:
         os.remove(data_file)
 
 
-def _run_mpi_subprocess(
-    nprocs: int,
-    processors: str | None = None,
-) -> dict:
-    """Run ``run_mpi_pair_deepmd_dpa3_pt2.py`` against the fp32 archive.
-
-    Returns ``{"pe", "forces", "virials"}`` parsed from the runner's
-    output file.
-    """
-    with tempfile.NamedTemporaryFile(mode="r", suffix=".out", delete=False) as f:
-        out_path = f.name
-    try:
-        argv = [
-            "mpirun",
-            "-n",
-            str(nprocs),
-            sys.executable,
-            str(Path(__file__).parent / "run_mpi_pair_deepmd_dpa3_pt2.py"),
-            str(data_file.resolve()),
-            str(pb_file_mpi_fp32.resolve()),
-            out_path,
-        ]
-        if processors is not None:
-            argv.extend(["--processors", processors])
-        elif nprocs == 1:
-            argv.extend(["--processors", "1 1 1"])
-        sp.check_call(argv)
-        with open(out_path) as fh:
-            lines = fh.read().strip().splitlines()
-        pe = float(lines[0])
-        rows = np.array(
-            [list(map(float, line.split())) for line in lines[1:]],
-            dtype=np.float64,
-        )
-        forces = rows[:, :3]
-        virials = rows[:, 3:]
-        return {"pe": pe, "forces": forces, "virials": virials}
-    finally:
-        if os.path.exists(out_path):
-            os.remove(out_path)
-
-
 @pytest.mark.skipif(
     shutil.which("mpirun") is None, reason="MPI is not installed on this system"
 )
@@ -151,8 +110,12 @@ def test_pair_deepmd_mpi_dpa3_fp32() -> None:
     dispatch, MPI_FLOAT exchange, register_fake/register_autograd
     dtype handling).
     """
-    out_mpi = _run_mpi_subprocess(nprocs=2)
-    out_ref = _run_mpi_subprocess(nprocs=1)
+    out_mpi, out_ref = [
+        run_mpi_pair_runner(
+            RUNNER_PATH, data_file, pb_file_mpi_fp32, nprocs=ranks, timeout=600
+        )
+        for ranks in (2, 1)
+    ]
 
     assert out_mpi["pe"] == pytest.approx(out_ref["pe"], rel=1e-5, abs=1e-7)
     np.testing.assert_allclose(

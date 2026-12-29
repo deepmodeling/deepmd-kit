@@ -8,7 +8,7 @@ from pathlib import (
 import h5py
 import numpy as np
 
-from deepmd.utils.data_system import (
+from deepmd.data.paths import (
     process_systems,
 )
 from deepmd.utils.path import (

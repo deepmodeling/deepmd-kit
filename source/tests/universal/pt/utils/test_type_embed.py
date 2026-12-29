@@ -4,7 +4,7 @@ import unittest
 from deepmd.pt.model.network.network import (
     TypeEmbedNetConsistent,
 )
-from deepmd.pt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
 

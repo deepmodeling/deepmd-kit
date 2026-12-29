@@ -1,13 +1,9 @@
-# Discussion Templates
+# Discussion forms
 
-This directory contains GitHub Discussion category forms for DeePMD-kit.
+The [Q&A form](q-a.yml) asks for a question and optional technical context.
+Its filename matches the GitHub discussion category slug.
 
-## Active template
-
-- `q-a.yml` → **Q&A**
-
-## Notes
-
-- The filename must match the discussion category slug exactly.
-- GitHub Discussion forms only support a limited set of top-level keys, such as `title`, `labels`, and `body`.
-- This Q&A template is intentionally lightweight; most fields are optional and should be filled only when relevant.
+If the category changes, update the filename and the links in the
+[issue chooser](../ISSUE_TEMPLATE/config.yml), [README](../../README.md) and
+[contributing guide](../../CONTRIBUTING.md) together.
+See [GitHub's discussion form syntax](https://docs.github.com/en/discussions/managing-discussions-for-your-community/syntax-for-discussion-category-forms).

@@ -2,7 +2,6 @@
 import json
 import os
 import shutil
-import tempfile
 import unittest
 from copy import (
     deepcopy,
@@ -12,19 +11,12 @@ from pathlib import (
 )
 
 import numpy as np
-import paddle
 
-from deepmd.infer.deep_eval import (
-    DeepEval,
+from deepmd.data.fields import (
+    DataRequirementItem,
 )
 from deepmd.pd.entrypoints.main import (
     get_trainer,
-)
-from deepmd.pd.model.model import (
-    get_model,
-)
-from deepmd.pd.utils import (
-    env,
 )
 from deepmd.pd.utils.dataloader import (
     DpLoaderSet,
@@ -36,11 +28,7 @@ from deepmd.pd.utils.stat import (
     make_stat_input,
 )
 from deepmd.pd.utils.utils import (
-    to_numpy_array,
     to_paddle_tensor,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
 )
 
 from .model.test_permutation import (
@@ -96,108 +84,7 @@ energy_data_requirement = [
 
 
 class FinetuneTest:
-    @unittest.skip(
-        "Paddle do not support finetune in frozen models(.json and .pdiparams file), "
-        "will be supported in the future."
-    )
-    def test_finetune_change_out_bias(self):
-        self.testkey = "energy" if self.testkey is None else self.testkey
-        # get data
-        data = DpLoaderSet(
-            self.data_file,
-            batch_size=1,
-            type_map=self.config["model"]["type_map"],
-        )
-        data.add_data_requirement(energy_data_requirement)
-        sampled = make_stat_input(
-            data.systems,
-            data.dataloaders,
-            nbatches=1,
-        )
-        # make sampled of multiple frames with different atom numbs
-        numb_atom = sampled[0]["atype"].shape[1]
-        small_numb_atom = numb_atom // 2
-        small_atom_data = deepcopy(sampled[0])
-        atomic_key = ["coord", "atype"]
-        for kk in atomic_key:
-            small_atom_data[kk] = small_atom_data[kk][:, :small_numb_atom]
-        scale_pref = float(small_numb_atom / numb_atom)
-        small_atom_data[self.testkey] *= scale_pref
-        small_atom_data["natoms"][:, :2] = small_numb_atom
-        small_atom_data["natoms"][:, 2:] = paddle.bincount(
-            small_atom_data["atype"][0],
-            minlength=small_atom_data["natoms"].shape[1] - 2,
-        )
-        sampled = [sampled[0], small_atom_data]
-
-        # get model
-        model = get_model(self.config["model"]).to(env.DEVICE)
-        atomic_model = model.atomic_model
-        atomic_model["out_bias"] = paddle.randn(atomic_model["out_bias"].shape)
-        energy_bias_before = to_numpy_array(atomic_model["out_bias"])[0]
-
-        # prepare original model for test
-        dp = paddle.jit.to_static(model)
-        tmp_model = tempfile.NamedTemporaryFile(delete=False, suffix=".pd")
-        paddle.jit.save(dp, tmp_model.name)
-        dp = DeepEval(tmp_model.name)
-        origin_type_map = ["O", "H"]
-        full_type_map = ["O", "H", "B"]
-
-        # change energy bias
-        model.atomic_model.change_out_bias(
-            sampled,
-            bias_adjust_mode="change-by-statistic",
-        )
-        energy_bias_after = to_numpy_array(atomic_model["out_bias"])[0]
-
-        # get ground-truth energy bias change
-        sorter = np.argsort(full_type_map)
-        idx_type_map = sorter[
-            np.searchsorted(full_type_map, origin_type_map, sorter=sorter)
-        ]
-        ntest = 1
-        atom_nums = np.tile(
-            np.bincount(to_numpy_array(sampled[0]["atype"][0]))[idx_type_map],
-            (ntest, 1),
-        )
-        atom_nums_small = np.tile(
-            np.bincount(to_numpy_array(sampled[1]["atype"][0]))[idx_type_map],
-            (ntest, 1),
-        )
-        atom_nums = np.concatenate([atom_nums, atom_nums_small], axis=0)
-
-        energy = dp.eval(
-            to_numpy_array(sampled[0]["coord"][:ntest]),
-            to_numpy_array(sampled[0]["box"][:ntest]),
-            to_numpy_array(sampled[0]["atype"][0]),
-        )[0]
-        energy_small = dp.eval(
-            to_numpy_array(sampled[1]["coord"][:ntest]),
-            to_numpy_array(sampled[1]["box"][:ntest]),
-            to_numpy_array(sampled[1]["atype"][0]),
-        )[0]
-        energy_diff = to_numpy_array(sampled[0][self.testkey][:ntest]) - energy
-        energy_diff_small = (
-            to_numpy_array(sampled[1][self.testkey][:ntest]) - energy_small
-        )
-        energy_diff = np.concatenate([energy_diff, energy_diff_small], axis=0)
-        finetune_shift = (
-            energy_bias_after[idx_type_map] - energy_bias_before[idx_type_map]
-        ).ravel()
-        ground_truth_shift = np.linalg.lstsq(atom_nums, energy_diff, rcond=None)[
-            0
-        ].reshape(-1)
-
-        # check values
-        np.testing.assert_almost_equal(finetune_shift, ground_truth_shift, decimal=10)
-
-        self.tearDown()
-
     def test_finetune_change_type(self) -> None:
-        if not self.mixed_types:
-            # skip when not mixed_types
-            return
         # get data
         data = DpLoaderSet(
             self.data_file,
@@ -302,8 +189,6 @@ class TestEnergyModelDPA1(FinetuneTest, unittest.TestCase):
         self.config["model"] = deepcopy(model_dpa1)
         self.config["training"]["numb_steps"] = 1
         self.config["training"]["save_freq"] = 1
-        self.mixed_types = True
-        self.testkey = None
 
 
 class TestEnergyModelDPA2(FinetuneTest, unittest.TestCase):
@@ -319,8 +204,6 @@ class TestEnergyModelDPA2(FinetuneTest, unittest.TestCase):
 
         self.config["training"]["numb_steps"] = 1
         self.config["training"]["save_freq"] = 1
-        self.mixed_types = True
-        self.testkey = None
 
 
 if __name__ == "__main__":

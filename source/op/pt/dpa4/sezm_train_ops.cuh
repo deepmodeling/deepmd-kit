@@ -12,7 +12,7 @@
 
 #include <tuple>
 
-#include "sezm_types.cuh"
+#include "sezm_train_rows.cuh"
 
 // Dispatches a body over the working types the build compiles: float32 and
 // bfloat16 always, float64 when DEEPMD_ENABLE_DPA4_FP64 is enabled.
@@ -122,10 +122,28 @@ mixing_bwd2(const at::Tensor& grad_out,
             int64_t focus_dim,
             bool apply_alpha);
 
+// Both endpoints share an edge ordering. The paired second-order
+// traversal gathers the cotangents with the same node indices.
+struct EdgeOperand {
+  at::Tensor x, index, destination, destination_index;
+  at::Tensor h, h_destination;
+
+  template <typename T>
+  dpa4_sezm_kernels::RotationRows<T> rows(bool adjoint = false) const {
+    using Table = dpa4_sezm_kernels::NodeRows<T>;
+    const auto table = [](const at::Tensor& field, const at::Tensor& ids) {
+      return Table{field.data_ptr<T>(), ids.data_ptr<long>(), field.stride(0),
+                   field.stride(1)};
+    };
+    const auto& dst = adjoint ? h_destination : destination;
+    return {table(adjoint ? h : x, index),
+            dst.defined() ? table(dst, destination_index) : Table{}};
+  }
+};
+
 // Fused gather + block-diagonal Wigner rotation + radial degree mixing,
 // focus-major output (F, E, ROW).
-at::Tensor rotate_mix_fwd(const at::Tensor& x,
-                          const at::Tensor& src,
+at::Tensor rotate_mix_fwd(const EdgeOperand& operand,
                           const at::Tensor& runs,
                           const at::Tensor& kc,
                           const at::Tensor& cb,
@@ -137,11 +155,9 @@ at::Tensor rotate_mix_fwd(const at::Tensor& x,
 // input u0 and the upstream cotangent of the rotation backward,
 // h_gu0 = M(kc) R(runs) h_e + M(kc) R(h_gruns) x +
 // M(h_gkc) R(runs) x, with
-// the node cotangent h_gx gathered onto edges in place.
+// the node cotangent gathered onto edges in place.
 std::tuple<at::Tensor, at::Tensor> rotate_mix_fwd_pair(
-    const at::Tensor& x,
-    const at::Tensor& h_gx,
-    const at::Tensor& src,
+    const EdgeOperand& operand,
     const at::Tensor& runs,
     const c10::optional<at::Tensor>& h_gruns,
     const at::Tensor& kc,
@@ -156,8 +172,7 @@ std::tuple<at::Tensor, at::Tensor> rotate_mix_fwd_pair(
 // channel-basis gradient (zero-shaped for the basis-free rank-0 form).
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rotate_mix_bwd(
     const at::Tensor& grad_u,
-    const at::Tensor& x,
-    const at::Tensor& src,
+    const EdgeOperand& operand,
     const at::Tensor& runs,
     const at::Tensor& kc,
     const at::Tensor& cb,
@@ -172,9 +187,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rotate_mix_bwd(
 // curvature, and the channel-basis curvature.
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> rotate_mix_bwd2(
     const at::Tensor& grad_u,
-    const at::Tensor& x,
-    const at::Tensor& h_gx,
-    const at::Tensor& src,
+    const EdgeOperand& operand,
     const at::Tensor& runs,
     const c10::optional<at::Tensor>& h_gruns,
     const at::Tensor& kc,

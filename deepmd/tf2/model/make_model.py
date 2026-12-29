@@ -12,15 +12,15 @@ import tensorflow as tf
 from deepmd.dpmodel.array_api import (
     Array,
 )
-from deepmd.dpmodel.output_def import (
-    ModelOutputDef,
-)
-from deepmd.dpmodel.utils.neighbor_list import (
+from deepmd.dpmodel.neighbor.neighbor_list import (
     NeighborList,
 )
-from deepmd.dpmodel.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     apply_pair_exclusion_nlist,
     nlist_distinguish_types,
+)
+from deepmd.dpmodel.output_def import (
+    ModelOutputDef,
 )
 from deepmd.tf2.common import (
     to_tensorflow_array,
@@ -41,7 +41,7 @@ from deepmd.tf2.utils._dpmodel import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.utils.exclude_mask import (
+    from deepmd.dpmodel.neighbor.exclusions import (
         PairExcludeMask,
     )
 

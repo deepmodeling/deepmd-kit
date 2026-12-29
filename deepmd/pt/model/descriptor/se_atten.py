@@ -10,8 +10,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as torch_func
 
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
+)
+from deepmd.dpmodel.stats.environment import (
+    StatItem,
 )
 from deepmd.pt.model.descriptor.descriptor import (
     DescriptorBlock,
@@ -29,13 +32,6 @@ from deepmd.pt.model.network.mlp import (
 )
 from deepmd.pt.model.network.network import (
     TypeEmbedNet,
-)
-from deepmd.pt.utils import (
-    env,
-)
-from deepmd.pt.utils.env import (
-    DEFAULT_PRECISION,
-    PRECISION_DICT,
 )
 from deepmd.pt.utils.env_mat_stat import (
     EnvMatStatSe,
@@ -55,8 +51,12 @@ from deepmd.pt_expt.kernels.triton.dpa1.se_conv import (
 from deepmd.pt_expt.kernels.utils import (
     triton_infer_level,
 )
-from deepmd.utils.env_mat_stat import (
-    StatItem,
+from deepmd.pt_expt.runtime import (
+    env,
+)
+from deepmd.pt_expt.runtime.env import (
+    DEFAULT_PRECISION,
+    PRECISION_DICT,
 )
 from deepmd.utils.path import (
     DPPath,

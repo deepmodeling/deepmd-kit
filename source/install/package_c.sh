@@ -3,12 +3,12 @@
 set -e
 
 SCRIPT_PATH=$(dirname "$(realpath -s "$0")")
+. "${SCRIPT_PATH}/build_parallel.sh"
 if [ -z "${INSTALL_PREFIX}" ]; then
 	INSTALL_PREFIX=$(realpath -s "${SCRIPT_PATH}/../../dp_c")
 fi
 mkdir -p "${INSTALL_PREFIX}"
 echo "Installing DeePMD-kit to ${INSTALL_PREFIX}"
-NPROC=$(nproc --all)
 
 #------------------
 
@@ -106,7 +106,7 @@ cmake -DCMAKE_INSTALL_PREFIX="${INSTALL_PREFIX}" \
 	${PYTHON_CMAKE_ARGS:-} \
 	${CMAKE_EXTRA_ARGS:-} \
 	..
-cmake --build . -j"${NPROC}"
+cmake --build .
 cmake --install .
 
 #------------------

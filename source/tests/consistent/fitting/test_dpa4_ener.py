@@ -32,7 +32,7 @@ if INSTALLED_PT:
     import torch
 
     from deepmd.pt.model.task.sezm_ener import SeZMEnergyFittingNet as SeZMEnerFittingPT
-    from deepmd.pt.utils.env import DEVICE as PT_DEVICE
+    from deepmd.pt_expt.runtime.env import DEVICE as PT_DEVICE
 else:
     SeZMEnerFittingPT = None
 if INSTALLED_PT_EXPT:
@@ -41,7 +41,7 @@ if INSTALLED_PT_EXPT:
     from deepmd.pt_expt.fitting.dpa4_ener import (
         SeZMEnergyFittingNet as SeZMEnerFittingPTExpt,
     )
-    from deepmd.pt_expt.utils.env import DEVICE as PT_EXPT_DEVICE
+    from deepmd.pt_expt.runtime.env import DEVICE as PT_EXPT_DEVICE
 else:
     SeZMEnerFittingPTExpt = None
 if INSTALLED_ARRAY_API_STRICT:

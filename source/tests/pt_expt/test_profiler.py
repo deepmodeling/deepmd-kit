@@ -15,6 +15,12 @@ import torch
 from deepmd.pt_expt.entrypoints.main import (
     get_trainer,
 )
+from deepmd.pt_expt.train.checkpoint import (
+    TrainingSource,
+)
+from deepmd.pt_expt.train.finetune import (
+    get_finetune_rules,
+)
 from deepmd.pt_expt.train.profiling import (
     TraceOutput,
 )
@@ -230,8 +236,12 @@ def test_trace_protects_external_checkpoint(tmp_path, monkeypatch, source):
     config["training"].update(
         numb_steps=4, save_ckpt="new.ckpt", profiling=True, profiling_file="./seed.pt"
     )
+    checkpoint = TrainingSource.load(**{source: str(seed)})
+    links = None
+    if checkpoint.mode == "finetune":
+        config["model"], links = get_finetune_rules(checkpoint, config["model"])
     with pytest.raises(ValueError, match="profiling_file conflicts"):
-        get_trainer(config, **{source: str(seed)})
+        get_trainer(config, source=checkpoint, finetune_links=links)
     assert seed.read_bytes() == saved
 
 

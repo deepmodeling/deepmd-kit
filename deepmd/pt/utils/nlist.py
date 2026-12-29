@@ -2,12 +2,12 @@
 
 import torch
 
-from deepmd.pt.utils import (
-    env,
-)
-from deepmd.pt.utils.region import (
+from deepmd.pt_expt.neighbor.region import (
     normalize_coord,
     to_face_distance,
+)
+from deepmd.pt_expt.runtime import (
+    env,
 )
 
 

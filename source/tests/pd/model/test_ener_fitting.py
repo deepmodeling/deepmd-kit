@@ -48,14 +48,20 @@ class TestInvarFitting(unittest.TestCase, TestCaseSingleFrameWithNlist):
             device=env.DEVICE
         )
 
-        for od, mixed_types, nfp, nap, et, nn in itertools.product(
-            [1, 3],
-            [True, False],
-            [0, 3],
-            [0, 4],
-            [[], [0], [1]],
-            [[4, 4, 4], []],
-        ):
+        # Cover absent, separate and joint frame/atom parameters for both
+        # mixed and per-type networks, including linear fitting.
+        cases = (
+            (1, 0, 0, [], [4, 4, 4]),
+            (3, 3, 0, [0], [4, 4, 4]),
+            (1, 0, 4, [1], [4, 4, 4]),
+            (3, 3, 4, [], [4, 4, 4]),
+            (3, 0, 0, [1], []),
+            (1, 3, 0, [], []),
+            (3, 0, 4, [], []),
+            (1, 3, 4, [0], []),
+        )
+        for case, mixed_types in itertools.product(cases, [True, False]):
+            od, nfp, nap, et, nn = case
             ft0 = InvarFitting(
                 "foo",
                 self.nt,
@@ -107,12 +113,11 @@ class TestInvarFitting(unittest.TestCase, TestCaseSingleFrameWithNlist):
     def test_jit(
         self,
     ):
-        for od, mixed_types, nfp, nap, et in itertools.product(
-            [1, 3],
-            [True, False],
-            [0, 3],
-            [0, 4],
-            [[], [0]],
+        for od, mixed_types, nfp, nap, et in (
+            (1, True, 0, 0, []),
+            (3, False, 3, 0, [0]),
+            (1, False, 0, 4, []),
+            (3, True, 3, 4, [0]),
         ):
             ft0 = InvarFitting(
                 "foo",

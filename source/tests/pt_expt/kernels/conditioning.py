@@ -40,6 +40,7 @@ from __future__ import (
     annotations,
 )
 
+import math
 from dataclasses import (
     dataclass,
 )
@@ -80,6 +81,11 @@ class Deviation:
     eager: float
     fused: float
     bound: float
+
+    def __post_init__(self) -> None:
+        # A median can conceal a non-finite error or bound in a single draw.
+        if not all(math.isfinite(x) for x in (self.eager, self.fused, self.bound)):
+            raise AssertionError(f"Non-finite deviation: {self!r}")
 
     @property
     def ok(self) -> bool:

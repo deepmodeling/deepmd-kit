@@ -26,12 +26,12 @@ except ImportError:
 import numpy as np
 import yaml
 
-from deepmd.env import (
-    GLOBAL_NP_FLOAT_PRECISION,
-)
-from deepmd.utils.data_path import (
+from deepmd.data.paths import (
     expand_sys_str,
     rglob_sys_str,
+)
+from deepmd.env import (
+    GLOBAL_NP_FLOAT_PRECISION,
 )
 
 __all__ = [

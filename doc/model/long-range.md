@@ -233,10 +233,11 @@ so that the ranks share the cost of the direct sum, while each evaluates the
 mesh of a periodic system whole. This requires DeePMD-kit built with MPI. Any
 other model, like an uncompressed one, runs on a single rank;
 `pair_style deepmd/kk` evaluates an uncompressed model on non-periodic systems
-only. For periodic DPA4 with `pair_style deepmd`, enable the atom map with
-`atom_modify map yes` so the graph can map ghost images to their owners.
-For the C++ neighbor-list interface, provide the same mapping in
-`InputNlist.mapping`.
+only.
+For `deepmd/kk` and for
+periodic DPA4 with `deepmd`, enable the atom map with `atom_modify map yes`
+so the model can map ghost images to their owners. The C++ neighbor-list
+interface takes the same mapping in `InputNlist.mapping`.
 
 Compressing a descriptor conditioned on `charge_spin` specializes the model
 to one charge state at a time, and a constraint that reads its total charge
@@ -252,9 +253,10 @@ kernel of up to 32 Gaussians, with up to 8 charge channels, B-splines of order
 up to 12, a charge network without frame or atomic parameters, and no
 `pair_exclude_types`. Any other model, like an uncompressed one, evaluates a
 non-periodic system with memory that grows with the square of the number of
-atoms. A module with one charge channel and a charge network in `float32` with
-`tanh` or `silu` hidden layers whose widths are multiples of four and without
-`resnet_dt`, which the defaults give in a compressed model, runs faster still.
+atoms. For the fused single-channel calculation, use a `float32` charge
+network with `tanh` or `silu` hidden layers of widths divisible by four and
+`resnet_dt: false`. Avoid residual connections that double the input width,
+including in the first hidden layer.
 For a bridged DPA4C model, this single-channel operator also evaluates the
 analytical pair potential in the descriptor's edge scan. A single-block
 bridged model with an incompatible charge network uses the graph lower on

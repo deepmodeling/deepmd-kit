@@ -10,7 +10,7 @@ from deepmd.backend.backend import (
 from deepmd.common import (
     expand_sys_str,
 )
-from deepmd.utils.data_system import (
+from deepmd.data.system import (
     DeepmdDataSystem,
 )
 

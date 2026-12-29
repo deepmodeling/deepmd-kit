@@ -3,7 +3,7 @@ import unittest
 
 import numpy as np
 
-from deepmd.dpmodel.utils.neighbor_stat import (
+from deepmd.dpmodel.neighbor.neighbor_stat import (
     NeighborStatOP,
 )
 

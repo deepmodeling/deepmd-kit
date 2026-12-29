@@ -10,14 +10,14 @@ from deepmd.dpmodel.common import (
     PRECISION_DICT,
     NativeOP,
 )
-from deepmd.dpmodel.utils.network import EmbeddingNet as EmbeddingNetDP
-from deepmd.dpmodel.utils.network import FittingNet as FittingNetDP
-from deepmd.dpmodel.utils.network import Identity as IdentityDP
-from deepmd.dpmodel.utils.network import LayerNorm as LayerNormDP
-from deepmd.dpmodel.utils.network import NativeLayer as NativeLayerDP
-from deepmd.dpmodel.utils.network import NativeNet as NativeNetDP
-from deepmd.dpmodel.utils.network import NetworkCollection as NetworkCollectionDP
-from deepmd.dpmodel.utils.network import (
+from deepmd.dpmodel.nn.network import EmbeddingNet as EmbeddingNetDP
+from deepmd.dpmodel.nn.network import FittingNet as FittingNetDP
+from deepmd.dpmodel.nn.network import Identity as IdentityDP
+from deepmd.dpmodel.nn.network import LayerNorm as LayerNormDP
+from deepmd.dpmodel.nn.network import NativeLayer as NativeLayerDP
+from deepmd.dpmodel.nn.network import NativeNet as NativeNetDP
+from deepmd.dpmodel.nn.network import NetworkCollection as NetworkCollectionDP
+from deepmd.dpmodel.nn.network import (
     make_embedding_network,
     make_fitting_network,
     make_multilayer_network,

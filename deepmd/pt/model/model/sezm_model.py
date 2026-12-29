@@ -56,7 +56,7 @@ docstring explains each tag in depth.
 The PyTorch ``torch.compile`` workarounds themselves -- the version
 guard, the process-global patches, the post-``make_fx`` FX graph
 repair, the trace-shape selection, and the Inductor option lockdown --
-live in :mod:`deepmd.pt.utils.compile_compat` so they can be reused
+live in :mod:`deepmd.pt_expt.execution.compat` so they can be reused
 independently of this model.
 
 Pipeline for one training batch
@@ -345,12 +345,10 @@ The force autograd endpoint is the per-edge ``edge_vec`` leaf created inside
 ``core_compute`` (NOTE 11), so the runtime forward passes coordinates through
 as-is -- they are never a grad endpoint, and ``edge_vec.detach()`` inside
 ``core_compute`` already severs any upstream graph the batch might carry.
-The trace paths still ``detach()`` their coordinate input: ``compute_fn``
-(via ``_prepare_coord_for_trace``) and the export ``lower_fn`` do so to root
-the make_fx / export graph cleanly at ``edge_vec`` with no stray coordinate
-grad path.  ``autograd.grad`` then computes ``dE/d(edge_vec)`` against a graph
-of known shape and ownership, while the coordinate gather sits outside the
-differentiated region.
+The trace closure calls ``_prepare_coord_for_trace`` to detach its coordinate
+input and root the FX graph at ``edge_vec``.  The inner ``autograd.grad`` then
+computes ``dE/d(edge_vec)`` against a graph of known shape and ownership,
+while the coordinate gather sits outside the differentiated region.
 
 NOTE 10 -- Tail dummy edges
 ---------------------------
@@ -472,8 +470,11 @@ if TYPE_CHECKING:
 
     from jaxtyping import Float, Int
     from torch import Tensor
-    from deepmd.dpmodel.utils.neighbor_list import EdgeNeighborList, NeighborList
+    from deepmd.dpmodel.neighbor.neighbor_list import EdgeNeighborList, NeighborList
 
+from deepmd.config.bridging import (
+    DEFAULT_TRUNCATION,
+)
 from deepmd.dpmodel.atomic_model.inner_potential import (
     check_end_inside_cutoff,
 )
@@ -496,10 +497,7 @@ from deepmd.pt.model.model.transform_output import (
     edge_energy_deriv,
     fit_output_to_model_output,
 )
-from deepmd.pt.utils import (
-    env,
-)
-from deepmd.pt.utils.compile_compat import (
+from deepmd.pt_expt.execution.compat import (
     AM_PREFIX,
     FIT_PREFIX,
     apply_global_compile_patches,
@@ -510,21 +508,20 @@ from deepmd.pt.utils.compile_compat import (
     get_task_buffer_values,
     next_safe_prime,
     rebuild_graph_module,
-    relax_views_to_reshapes,
     strip_saved_tensor_detach,
     trace_pad_dim,
 )
-from deepmd.pt_expt.utils.auto_neighbor_list import (
+from deepmd.pt_expt.neighbor.auto_neighbor_list import (
     AdaptiveNeighborList,
 )
-from deepmd.pt_expt.utils.edge_schema import (
+from deepmd.pt_expt.neighbor.edge_list import (
     edge_schema_from_extended,
 )
-from deepmd.pt_expt.utils.inner_potential import (
+from deepmd.pt_expt.nn.inner_potential import (
     InnerPotential,
 )
-from deepmd.utils.bridging import (
-    DEFAULT_TRUNCATION,
+from deepmd.pt_expt.runtime import (
+    env,
 )
 from deepmd.utils.version import (
     check_version_compatibility,
@@ -666,7 +663,7 @@ class SeZMModel(DPModelCommon, SeZMModel_):
     higher-order force training. Evaluation/inference compile usage is
     controlled by the `DP_COMPILE_INFER` environment variable read at model
     initialization time. This path is experimental and requires a PyTorch
-    release listed in :data:`deepmd.pt.utils.compile_compat.SUPPORTED_COMPILE_TORCH`
+    release listed in :data:`deepmd.pt_expt.execution.compat.SUPPORTED_COMPILE_TORCH`
     and CUDA >= 12.6 on NVIDIA GPUs. It may still expose PyTorch compiler bugs
     and can improve training speed by roughly 2-3x on supported workloads.
     """
@@ -1079,8 +1076,7 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         ``border_op`` between blocks. ``extended_atype`` (shape ``(nf, nall)``)
         is then required so the descriptor can embed ghost atom types; ``atype``
         stays local ``(nf, nloc)`` for fitting and the energy read-out. The
-        parallel path always runs eager: its compiled artifact is produced
-        separately by the ``.pt2`` with-comm export, not by the runtime cache.
+        parallel path always runs eagerly outside the compiled core cache.
         """
         coord, _, fp, ap, inferred_input_prec = self._input_type_cast(
             coord,
@@ -2204,7 +2200,7 @@ class SeZMModel(DPModelCommon, SeZMModel_):
             traced = rebuild_graph_module(traced)
 
         # The conservative Inductor option set that keeps the dynamic edge
-        # graph lowerable is centralised in ``deepmd.pt.utils.compile_compat``;
+        # graph lowerable is centralised in ``deepmd.pt_expt.execution.compat``;
         # subclasses may augment it via ``_inductor_compile_options``.  The
         # inference lowering additionally disables the peak-memory reordering
         # pass, whose cost model is blind to the hint-less edge symbols of the
@@ -2398,268 +2394,6 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         return build_inductor_compile_options(inference=inference)
 
     # =========================================================================
-    # Export Utilities
-    # =========================================================================
-
-    def trace_lower_exportable(
-        self,
-        fn: Any,
-        *sample_inputs: torch.Tensor | None,
-    ) -> torch.nn.Module:
-        """Trace a lower-interface closure into an exportable FX graph."""
-        check_compile_torch_version()
-
-        traced = make_fx(
-            fn,
-            tracing_mode="symbolic",
-            _allow_non_fake_inputs=True,
-            decomposition_table=build_make_fx_decompositions(),
-        )(*sample_inputs)
-        # make_fx can lower a reshape to an unsound aten.view when the fake
-        # stride diverges from the eager stride; relax views back to reshapes.
-        relax_views_to_reshapes(traced)
-        return traced
-
-    def forward_common_lower_exportable(
-        self,
-        coord: torch.Tensor,
-        atype: torch.Tensor,
-        edge_index: torch.Tensor,
-        edge_vec: torch.Tensor,
-        edge_scatter_index: torch.Tensor,
-        edge_mask: torch.Tensor,
-        fparam: torch.Tensor | None = None,
-        aparam: torch.Tensor | None = None,
-        charge_spin: torch.Tensor | None = None,
-    ) -> torch.nn.Module:
-        """Trace ``forward_common_lower`` into an exportable FX ``GraphModule``.
-
-        ``make_fx`` unfolds the inner ``autograd.grad(energy, edge_vec)``
-        that ``edge_energy_deriv`` performs for force and virial, so
-        the returned module can be handed to :func:`torch.export.export`
-        directly.  ``silu_backward`` is decomposed to primitive ops so
-        Inductor never sees an opaque higher-order derivative — the same
-        decomposition the training compile path uses.
-
-        Only the conservative ``ener`` mode is supported: ``dens``
-        emits a direct-force tensor that has no ``DeepPotPTExpt`` consumer.
-        """
-        if self.get_active_mode() == "dens":
-            raise NotImplementedError(
-                "SeZM export supports only the conservative `ener` path."
-            )
-
-        model = self
-
-        def lower_fn(
-            coord_: torch.Tensor,
-            atype_: torch.Tensor,
-            edge_index_: torch.Tensor,
-            edge_vec_: torch.Tensor,
-            edge_scatter_index_: torch.Tensor,
-            edge_mask_: torch.Tensor,
-            fparam_: torch.Tensor | None,
-            aparam_: torch.Tensor | None,
-            charge_spin_: torch.Tensor | None,
-        ) -> dict[str, torch.Tensor]:
-            # Detach INSIDE the traced closure so the exported graph never
-            # captures the upstream LAMMPS tensor.  The force-autograd
-            # endpoint is the per-edge ``edge_vec`` leaf created inside
-            # ``core_compute`` (edge-force scatter), so the coordinates carry
-            # no grad endpoint here.
-            coord_ = coord_.detach()
-            edge_vec_ = edge_vec_.detach()
-            return model.forward_common_lower(
-                coord_,
-                atype_,
-                edge_index_,
-                edge_vec_,
-                edge_scatter_index_,
-                edge_mask_,
-                fparam=fparam_,
-                aparam=aparam_,
-                charge_spin=charge_spin_,
-                # Export tracing must capture the eager lower graph itself.  The
-                # runtime compile cache is a deployment optimisation around that
-                # graph and must not be entered while make_fx is tracing it.
-                use_compile=False,
-            )
-
-        def fn(
-            coord_: torch.Tensor,
-            atype_: torch.Tensor,
-            edge_index_: torch.Tensor,
-            edge_vec_: torch.Tensor,
-            edge_scatter_index_: torch.Tensor,
-            edge_mask_: torch.Tensor,
-            fparam_: torch.Tensor | None,
-            aparam_: torch.Tensor | None,
-            charge_spin_: torch.Tensor | None,
-        ) -> dict[str, torch.Tensor]:
-            return lower_fn(
-                coord_,
-                atype_,
-                edge_index_,
-                edge_vec_,
-                edge_scatter_index_,
-                edge_mask_,
-                fparam_,
-                aparam_,
-                charge_spin_,
-            )
-
-        if self.get_dim_chg_spin() > 0:
-            charge_spin = self.convert_charge_spin(
-                charge_spin,
-                nf=atype.shape[0],
-                dtype=coord.dtype,
-                device=coord.device,
-            )
-        # Always include the charge_spin slot (possibly None) so the traced
-        # module's forward signature matches the freeze pipeline
-        # passes at runtime, regardless of whether the model is conditioned.
-        trace_inputs = (
-            coord,
-            atype,
-            edge_index,
-            edge_vec,
-            edge_scatter_index,
-            edge_mask,
-            fparam,
-            aparam,
-            charge_spin,
-        )
-
-        return self.trace_lower_exportable(
-            fn,
-            *trace_inputs,
-        )
-
-    def forward_common_lower_exportable_with_comm(
-        self,
-        coord: torch.Tensor,
-        atype: torch.Tensor,
-        extended_atype: torch.Tensor,
-        edge_index: torch.Tensor,
-        edge_vec: torch.Tensor,
-        edge_scatter_index: torch.Tensor,
-        edge_mask: torch.Tensor,
-        fparam: torch.Tensor | None,
-        aparam: torch.Tensor | None,
-        charge_spin: torch.Tensor | None,
-        send_list: torch.Tensor,
-        send_proc: torch.Tensor,
-        recv_proc: torch.Tensor,
-        send_num: torch.Tensor,
-        recv_num: torch.Tensor,
-        communicator: torch.Tensor,
-        nlocal: torch.Tensor,
-        nghost: torch.Tensor,
-    ) -> torch.nn.Module:
-        """Trace the parallel lower interface into an exportable FX ``GraphModule``.
-
-        This mirrors :meth:`forward_common_lower_exportable` but threads the
-        extended atom types and the eight ``border_op`` communication tensors as
-        explicit positional inputs, fixing the C++ ABI that ``DeepPotPTExpt``
-        uses for the multi-rank with-comm ``.pt2`` artifact. The opaque
-        ``deepmd_export::border_op`` is registered for tracing before
-        ``make_fx`` runs so its forward and reverse exchanges enter the graph as
-        external calls.
-        """
-        if self.get_active_mode() == "dens":
-            raise NotImplementedError(
-                "SeZM export supports only the conservative `ener` path."
-            )
-        # Imported lazily so plain pt inference never pulls the custom-op
-        # registration module onto its import path.
-        from deepmd.pt_expt.utils.comm import (
-            ensure_comm_registered,
-        )
-
-        ensure_comm_registered()
-
-        model = self
-
-        def fn(
-            coord_: torch.Tensor,
-            atype_: torch.Tensor,
-            extended_atype_: torch.Tensor,
-            edge_index_: torch.Tensor,
-            edge_vec_: torch.Tensor,
-            edge_scatter_index_: torch.Tensor,
-            edge_mask_: torch.Tensor,
-            fparam_: torch.Tensor | None,
-            aparam_: torch.Tensor | None,
-            charge_spin_: torch.Tensor | None,
-            send_list_: torch.Tensor,
-            send_proc_: torch.Tensor,
-            recv_proc_: torch.Tensor,
-            send_num_: torch.Tensor,
-            recv_num_: torch.Tensor,
-            communicator_: torch.Tensor,
-            nlocal_: torch.Tensor,
-            nghost_: torch.Tensor,
-        ) -> dict[str, torch.Tensor]:
-            # Detach inside the closure so the exported graph roots at the
-            # per-edge ``edge_vec`` leaf created in ``core_compute``, never at
-            # the upstream LAMMPS coordinate tensor.
-            coord_ = coord_.detach()
-            edge_vec_ = edge_vec_.detach()
-            comm_dict = {
-                "send_list": send_list_,
-                "send_proc": send_proc_,
-                "recv_proc": recv_proc_,
-                "send_num": send_num_,
-                "recv_num": recv_num_,
-                "communicator": communicator_,
-                "nlocal": nlocal_,
-                "nghost": nghost_,
-            }
-            return model.forward_common_lower(
-                coord_,
-                atype_,
-                edge_index_,
-                edge_vec_,
-                edge_scatter_index_,
-                edge_mask_,
-                fparam=fparam_,
-                aparam=aparam_,
-                comm_dict=comm_dict,
-                extended_atype=extended_atype_,
-                charge_spin=charge_spin_,
-                use_compile=False,
-            )
-
-        if self.get_dim_chg_spin() > 0:
-            charge_spin = self.convert_charge_spin(
-                charge_spin,
-                nf=atype.shape[0],
-                dtype=coord.dtype,
-                device=coord.device,
-            )
-        trace_inputs = (
-            coord,
-            atype,
-            extended_atype,
-            edge_index,
-            edge_vec,
-            edge_scatter_index,
-            edge_mask,
-            fparam,
-            aparam,
-            charge_spin,
-            send_list,
-            send_proc,
-            recv_proc,
-            send_num,
-            recv_num,
-            communicator,
-            nlocal,
-            nghost,
-        )
-        return self.trace_lower_exportable(fn, *trace_inputs)
-
-    # =========================================================================
     # Neighbor List Construction
     # =========================================================================
 
@@ -2718,7 +2452,7 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         The conservative SeZM energy path converts the
         result to :class:`EdgeNeighborList` before entering ``core_compute``.
 
-        Returns the :class:`~deepmd.dpmodel.utils.neighbor_list.NeighborList`
+        Returns the :class:`~deepmd.dpmodel.neighbor.neighbor_list.NeighborList`
         contract order ``(extended_coord, extended_atype, nlist, mapping)``.
         """
         nf, nloc = atype.shape[:2]
@@ -3080,28 +2814,9 @@ class SeZMModel(DPModelCommon, SeZMModel_):
         """Return whether the descriptor performs message passing."""
         return self.atomic_model.has_message_passing()
 
-    def supports_edge_parallel(self) -> bool:
-        """Whether the edge-based LAMMPS multi-rank with-comm artifact applies.
-
-        Delegates to the descriptor capability. Bridging participates: the
-        contact clamp acts on each edge alone and the analytical term reads
-        the extended types, so the parallel path reproduces the folded one.
-        The native spin scheme reuses the edge_vec interface and therefore
-        participates.
-        """
-        descriptor = self.atomic_model.descriptor
-        return bool(descriptor.supports_edge_parallel())
-
     def export_lower_input_kind(self) -> str:
-        """Return the ABI consumed by the exported ``.pt2`` lower graph.
-
-        ``"edge_vec"`` means the graph receives the compact edge schema
-        (``coord``, ``atype``, ``edge_index``, ``edge_vec``,
-        ``edge_scatter_index``, ``edge_mask``) and the neighbor topology is
-        built on the C++ side, matching :class:`DeepPotPTExpt`. The native
-        spin scheme reuses this ABI with one extra per-local-atom spin input.
-        """
-        return "edge_vec"
+        """Preserve every neighbor inside the cutoff in portable model records."""
+        return "graph"
 
     # =========================================================================
     # Mode Management

@@ -4,7 +4,7 @@ import numpy as np
 import paddle
 import paddle.nn as nn
 
-from deepmd.dpmodel.utils.network import LayerNorm as DPLayerNorm
+from deepmd.dpmodel.nn.network import LayerNorm as DPLayerNorm
 from deepmd.pd.model.network.init import (
     normal_,
     ones_,

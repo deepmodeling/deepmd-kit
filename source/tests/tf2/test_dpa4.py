@@ -16,7 +16,7 @@ from deepmd._vendors import ndtensorflow as xp
 from deepmd.dpmodel.array_api import (
     xp_uniform,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     NeighborGraph,
 )
 from deepmd.tf2.common import (
@@ -285,7 +285,7 @@ def test_call_graph_supports_an_empty_edge_list() -> None:
             edge_vec=wrap_tensor(edge_vec),
             edge_mask=wrap_tensor(edge_mask),
         )
-        descrpt, _ = descriptor.call_graph(graph, wrap_tensor(atype))
+        descrpt = descriptor.call_graph(graph, wrap_tensor(atype)).invariant
         return to_tf_tensor(descrpt)
 
     args = (

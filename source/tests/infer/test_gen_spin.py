@@ -28,7 +28,7 @@ def generator(monkeypatch, tmp_path):
     from deepmd import (
         infer,
     )
-    from deepmd.dpmodel.utils import (
+    from deepmd.dpmodel import (
         serialization,
     )
     from deepmd.entrypoints import (
@@ -36,8 +36,7 @@ def generator(monkeypatch, tmp_path):
     )
 
     monkeypatch.setattr(module, "__file__", str(tmp_path / "gen_spin.py"))
-    monkeypatch.setattr(module, "ensure_inductor_compiler", lambda: None)
-    monkeypatch.setattr(module, "load_custom_ops", lambda: None)
+    monkeypatch.setattr(module, "prepare_runtime", lambda: None)
     for name in ("deeppot_dpa_spin.pt2", *_DPA3_MODELS):
         (tmp_path / name).with_suffix(".yaml").write_text("fixture YAML")
     (tmp_path / "deeppot_dpa_spin_md0.pt2").write_bytes(b"model 0 generated this run")
@@ -276,7 +275,7 @@ def test_cli_modes_are_mutually_exclusive(monkeypatch):
 
 def test_committed_model0_reuses_for_baseline_but_seed2_is_rejected(tmp_path):
     pytest.importorskip("torch")
-    from deepmd.dpmodel.utils.serialization import (
+    from deepmd.dpmodel.serialization import (
         load_dp_model,
         model_to_array_records,
     )
@@ -297,7 +296,13 @@ def test_committed_model0_reuses_for_baseline_but_seed2_is_rejected(tmp_path):
             )
             archive.writestr(
                 "model/extra/metadata.json",
-                json.dumps({"lower_input_kind": "nlist", "do_atomic_virial": True}),
+                json.dumps(
+                    {
+                        "lower_input_kind": "nlist",
+                        "full_neighbor_list": False,
+                        "do_atomic_virial": True,
+                    }
+                ),
             )
             archive.writestr(
                 "model/extra/model_def_script.json",

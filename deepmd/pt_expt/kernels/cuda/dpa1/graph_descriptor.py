@@ -2,7 +2,7 @@
 """Bindings for the fused DPA1 graph-lower descriptor operator.
 
 The CUDA operator ``deepmd::dpa1_graph_descriptor`` (see
-``source/op/pt/dpa1_graph_descriptor.cu``) evaluates the whole DPA1
+``source/op/pt/dpa1/graph_descriptor.cu``) evaluates the whole DPA1
 (``se_atten``) attention-free descriptor body from the flat edge stream --
 environment matrix, three-layer embedding MLP, the strip type-pair gate when
 applicable, moment reduction and the ``G^T G`` contraction -- in two mega
@@ -71,7 +71,7 @@ __all__ = [
     "op_available",
 ]
 
-_TILE_EDGES = 128  # matches kTileEdges in dpa1_graph_descriptor.cu
+_TILE_EDGES = 128  # matches kTileEdges in dpa1/graph_common.cuh
 
 
 def op_available() -> bool:

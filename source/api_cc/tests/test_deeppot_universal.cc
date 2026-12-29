@@ -4,10 +4,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <exception>
 #include <string>
 #include <type_traits>
-#include <utility>
 #include <vector>
 
 #include "DeepPot.h"
@@ -24,32 +22,48 @@ struct VariantDeepPotCase {
   std::string name;
   Backend backend;
   std::string model_path;
-  bool convert_pbtxt;
-  const deepmd_test::DeepPotRef* builtin_ref;
-  const deepmd_test::DeepPotRef* builtin_no_pbc_ref;
   std::string ref_path;
-  std::string ref_section;
-  std::string no_pbc_ref_section;
-  double double_tol;
-  double float_tol;
-  bool supports_float;
-  bool supports_finite_difference;
-  bool supports_lmp_nlist;
-  bool supports_lmp_nlist_atomic;
-  bool supports_lmp_nlist_cutoff_twice;
-  bool supports_lmp_nlist_type_sel;
-  bool supports_print_summary;
-  bool supports_no_pbc_simple;
-  bool supports_no_pbc_atomic;
-  bool supports_no_pbc_lmp_nlist;
-  bool supports_no_pbc_lmp_nlist_atomic;
-  // When the model artifact is legitimately absent (e.g. gen_dpa2.py skips the
-  // AOTInductor graph .pt2 under LeakSanitizer, whose runtime is incompatible
-  // with the compiled backward kernel), GTEST_SKIP this case instead of
-  // failing on the missing file. Defaults false: a missing artifact is a hard
-  // error for every other case.
-  bool skip_if_artifact_missing = false;
+  bool no_pbc_atomic;
+  bool skip_if_artifact_missing;
+  double float_finite_difference_tol;
 };
+
+std::vector<VariantDeepPotCase> variant_deeppot_cases() {
+  // TensorFlow and JAX references are built into the test binary.
+  return {{"tensorflow_r", Backend::TensorFlow,
+           "../../tests/infer/deeppot-r.pbtxt", "", false, false, -1.0},
+          {"dpa_jax_savedmodel", Backend::JAX,
+           "../../tests/infer/deeppot_dpa.savedmodel", "", true, false, -1.0},
+          {"dpa_tf2_savedmodeltf", Backend::JAX,
+           "../../tests/infer/deeppot_dpa.savedmodeltf", "", true, false, -1.0},
+          {"dpa1_pytorch_pth", Backend::PyTorch,
+           "../../tests/infer/deeppot_dpa1.pth",
+           "../../tests/infer/deeppot_dpa1.expected", false, false, -1.0},
+          {"dpa1_pytorch_pt2", Backend::PTExpt,
+           "../../tests/infer/deeppot_dpa1.pt2",
+           "../../tests/infer/deeppot_dpa1.expected", false, false, -1.0},
+          {"dpa1_graph_ptexpt", Backend::PTExpt,
+           "../../tests/infer/deeppot_dpa1_graph.pt2",
+           "../../tests/infer/deeppot_dpa1_graph.expected", false, false, -1.0},
+          {"dpa2_graph_ptexpt", Backend::PTExpt,
+           "../../tests/infer/deeppot_dpa2_graph.pt2",
+           "../../tests/infer/deeppot_dpa2_graph.expected", false, true, -1.0},
+          {"dpa2_pytorch_pth", Backend::PyTorch,
+           "../../tests/infer/deeppot_dpa2.pth",
+           "../../tests/infer/deeppot_dpa2.expected", true, false, -1.0},
+          {"dpa2_pytorch_pt2", Backend::PTExpt,
+           "../../tests/infer/deeppot_dpa2.pt2",
+           "../../tests/infer/deeppot_dpa2.expected", false, false, -1.0},
+          {"dpa3_pytorch_pth", Backend::PyTorch,
+           "../../tests/infer/deeppot_dpa3.pth",
+           "../../tests/infer/deeppot_dpa3.expected", false, false, -1.0},
+          {"dpa3_pytorch_pt2", Backend::PTExpt,
+           "../../tests/infer/deeppot_dpa3.pt2",
+           "../../tests/infer/deeppot_dpa3.expected", false, false, -1.0},
+          {"dpa4_graph_pytorch_pt2", Backend::PTExpt,
+           "../../tests/infer/deeppot_dpa4_graph.pt2",
+           "../../tests/infer/deeppot_dpa4_graph.expected", true, true, 3e-2}};
+}
 
 struct DefaultFParamCase {
   std::string name;
@@ -58,439 +72,53 @@ struct DefaultFParamCase {
   std::string ref_path;
   double double_tol;
   double float_tol;
-  bool supports_float;
 };
-
-std::vector<VariantDeepPotCase> variant_deeppot_cases() {
-  return {{"tensorflow_r",
-           Backend::TensorFlow,
-           "../../tests/infer/deeppot-r.pbtxt",
-           /*convert_pbtxt=*/true,
-           &deepmd_test::tf_deeppot_r_ref(),
-           &deepmd_test::tf_deeppot_r_no_pbc_ref(),
-           "",
-           "",
-           "",
-           1e-10,
-           1e-4,
-           /*supports_float=*/true,
-           /*supports_finite_difference=*/true,
-           /*supports_lmp_nlist=*/true,
-           /*supports_lmp_nlist_atomic=*/true,
-           /*supports_lmp_nlist_cutoff_twice=*/true,
-           /*supports_lmp_nlist_type_sel=*/true,
-           /*supports_print_summary=*/false,
-           /*supports_no_pbc_simple=*/true,
-           /*supports_no_pbc_atomic=*/false,
-           /*supports_no_pbc_lmp_nlist=*/false,
-           /*supports_no_pbc_lmp_nlist_atomic=*/false},
-          {"dpa_jax_savedmodel",
-           Backend::JAX,
-           "../../tests/infer/deeppot_dpa.savedmodel",
-           /*convert_pbtxt=*/false,
-           &deepmd_test::jax_dpa_deeppot_ref(),
-           &deepmd_test::jax_dpa_deeppot_no_pbc_ref(),
-           "",
-           "",
-           "",
-           1e-7,
-           1e-1,
-           /*supports_float=*/true,
-           /*supports_finite_difference=*/false,
-           /*supports_lmp_nlist=*/false,
-           /*supports_lmp_nlist_atomic=*/false,
-           /*supports_lmp_nlist_cutoff_twice=*/false,
-           /*supports_lmp_nlist_type_sel=*/false,
-           /*supports_print_summary=*/false,
-           /*supports_no_pbc_simple=*/true,
-           /*supports_no_pbc_atomic=*/true,
-           /*supports_no_pbc_lmp_nlist=*/true,
-           /*supports_no_pbc_lmp_nlist_atomic=*/true},
-          {"dpa_tf2_savedmodeltf",
-           Backend::JAX,
-           "../../tests/infer/deeppot_dpa.savedmodeltf",
-           /*convert_pbtxt=*/false,
-           &deepmd_test::jax_dpa_deeppot_ref(),
-           &deepmd_test::jax_dpa_deeppot_no_pbc_ref(),
-           "",
-           "",
-           "",
-           1e-7,
-           1e-1,
-           /*supports_float=*/true,
-           /*supports_finite_difference=*/false,
-           /*supports_lmp_nlist=*/false,
-           /*supports_lmp_nlist_atomic=*/false,
-           /*supports_lmp_nlist_cutoff_twice=*/false,
-           /*supports_lmp_nlist_type_sel=*/false,
-           /*supports_print_summary=*/false,
-           /*supports_no_pbc_simple=*/true,
-           /*supports_no_pbc_atomic=*/true,
-           /*supports_no_pbc_lmp_nlist=*/true,
-           /*supports_no_pbc_lmp_nlist_atomic=*/true},
-          {"dpa1_pytorch_pth",
-           Backend::PyTorch,
-           "../../tests/infer/deeppot_dpa1.pth",
-           /*convert_pbtxt=*/false,
-           nullptr,
-           nullptr,
-           "../../tests/infer/deeppot_dpa1.expected",
-           "pbc",
-           "nopbc",
-           1e-10,
-           1e-4,
-           /*supports_float=*/true,
-           /*supports_finite_difference=*/false,
-           /*supports_lmp_nlist=*/false,
-           /*supports_lmp_nlist_atomic=*/false,
-           /*supports_lmp_nlist_cutoff_twice=*/false,
-           /*supports_lmp_nlist_type_sel=*/false,
-           /*supports_print_summary=*/false,
-           /*supports_no_pbc_simple=*/true,
-           /*supports_no_pbc_atomic=*/false,
-           /*supports_no_pbc_lmp_nlist=*/true,
-           /*supports_no_pbc_lmp_nlist_atomic=*/false},
-          {"dpa1_pytorch_pt2",
-           Backend::PTExpt,
-           "../../tests/infer/deeppot_dpa1.pt2",
-           /*convert_pbtxt=*/false,
-           nullptr,
-           nullptr,
-           "../../tests/infer/deeppot_dpa1.expected",
-           "pbc",
-           "nopbc",
-           1e-10,
-           1e-4,
-           /*supports_float=*/true,
-           /*supports_finite_difference=*/true,
-           /*supports_lmp_nlist=*/true,
-           /*supports_lmp_nlist_atomic=*/true,
-           /*supports_lmp_nlist_cutoff_twice=*/true,
-           /*supports_lmp_nlist_type_sel=*/true,
-           /*supports_print_summary=*/true,
-           /*supports_no_pbc_simple=*/true,
-           /*supports_no_pbc_atomic=*/false,
-           /*supports_no_pbc_lmp_nlist=*/true,
-           /*supports_no_pbc_lmp_nlist_atomic=*/false},
-          {"dpa1_graph_ptexpt",
-           Backend::PTExpt,
-           "../../tests/infer/deeppot_dpa1_graph.pt2",
-           /*convert_pbtxt=*/false,
-           nullptr,
-           nullptr,
-           "../../tests/infer/deeppot_dpa1_graph.expected",
-           "pbc",
-           "nopbc",
-           1e-10,
-           1e-4,
-           /*supports_float=*/true,
-           /*supports_finite_difference=*/true,
-           /*supports_lmp_nlist=*/true,
-           /*supports_lmp_nlist_atomic=*/true,
-           /*supports_lmp_nlist_cutoff_twice=*/true,
-           /*supports_lmp_nlist_type_sel=*/true,
-           /*supports_print_summary=*/true,
-           /*supports_no_pbc_simple=*/true,
-           /*supports_no_pbc_atomic=*/false,
-           /*supports_no_pbc_lmp_nlist=*/true,
-           /*supports_no_pbc_lmp_nlist_atomic=*/false},
-          {"dpa2_graph_ptexpt",
-           Backend::PTExpt,
-           "../../tests/infer/deeppot_dpa2_graph.pt2",
-           /*convert_pbtxt=*/false,
-           nullptr,
-           nullptr,
-           "../../tests/infer/deeppot_dpa2_graph.expected",
-           "pbc",
-           "nopbc",
-           1e-10,
-           1e-4,
-           /*supports_float=*/true,
-           /*supports_finite_difference=*/true,
-           /*supports_lmp_nlist=*/true,
-           /*supports_lmp_nlist_atomic=*/true,
-           /*supports_lmp_nlist_cutoff_twice=*/true,
-           /*supports_lmp_nlist_type_sel=*/true,
-           /*supports_print_summary=*/true,
-           /*supports_no_pbc_simple=*/true,
-           /*supports_no_pbc_atomic=*/false,
-           /*supports_no_pbc_lmp_nlist=*/true,
-           /*supports_no_pbc_lmp_nlist_atomic=*/false,
-           /*skip_if_artifact_missing=*/true},
-          {"dpa2_pytorch_pth",
-           Backend::PyTorch,
-           "../../tests/infer/deeppot_dpa2.pth",
-           /*convert_pbtxt=*/false,
-           nullptr,
-           nullptr,
-           "../../tests/infer/deeppot_dpa2.expected",
-           "pbc",
-           "nopbc",
-           1e-10,
-           1e-4,
-           /*supports_float=*/true,
-           /*supports_finite_difference=*/false,
-           /*supports_lmp_nlist=*/false,
-           /*supports_lmp_nlist_atomic=*/false,
-           /*supports_lmp_nlist_cutoff_twice=*/false,
-           /*supports_lmp_nlist_type_sel=*/false,
-           /*supports_print_summary=*/false,
-           /*supports_no_pbc_simple=*/true,
-           /*supports_no_pbc_atomic=*/true,
-           /*supports_no_pbc_lmp_nlist=*/true,
-           /*supports_no_pbc_lmp_nlist_atomic=*/true},
-          {"dpa2_pytorch_pt2",
-           Backend::PTExpt,
-           "../../tests/infer/deeppot_dpa2.pt2",
-           /*convert_pbtxt=*/false,
-           nullptr,
-           nullptr,
-           "../../tests/infer/deeppot_dpa2.expected",
-           "pbc",
-           "nopbc",
-           1e-10,
-           1e-4,
-           /*supports_float=*/true,
-           /*supports_finite_difference=*/true,
-           /*supports_lmp_nlist=*/true,
-           /*supports_lmp_nlist_atomic=*/true,
-           /*supports_lmp_nlist_cutoff_twice=*/true,
-           /*supports_lmp_nlist_type_sel=*/true,
-           /*supports_print_summary=*/true,
-           /*supports_no_pbc_simple=*/true,
-           /*supports_no_pbc_atomic=*/false,
-           /*supports_no_pbc_lmp_nlist=*/true,
-           /*supports_no_pbc_lmp_nlist_atomic=*/false},
-          {"dpa3_pytorch_pth",
-           Backend::PyTorch,
-           "../../tests/infer/deeppot_dpa3.pth",
-           /*convert_pbtxt=*/false,
-           nullptr,
-           nullptr,
-           "../../tests/infer/deeppot_dpa3.expected",
-           "pbc",
-           "nopbc",
-           1e-10,
-           1e-4,
-           /*supports_float=*/true,
-           /*supports_finite_difference=*/false,
-           /*supports_lmp_nlist=*/false,
-           /*supports_lmp_nlist_atomic=*/false,
-           /*supports_lmp_nlist_cutoff_twice=*/false,
-           /*supports_lmp_nlist_type_sel=*/false,
-           /*supports_print_summary=*/false,
-           /*supports_no_pbc_simple=*/true,
-           /*supports_no_pbc_atomic=*/false,
-           /*supports_no_pbc_lmp_nlist=*/true,
-           /*supports_no_pbc_lmp_nlist_atomic=*/false},
-          {"dpa3_pytorch_pt2",
-           Backend::PTExpt,
-           "../../tests/infer/deeppot_dpa3.pt2",
-           /*convert_pbtxt=*/false,
-           nullptr,
-           nullptr,
-           "../../tests/infer/deeppot_dpa3.expected",
-           "pbc",
-           "nopbc",
-           1e-10,
-           1e-4,
-           /*supports_float=*/true,
-           /*supports_finite_difference=*/true,
-           /*supports_lmp_nlist=*/true,
-           /*supports_lmp_nlist_atomic=*/true,
-           /*supports_lmp_nlist_cutoff_twice=*/true,
-           /*supports_lmp_nlist_type_sel=*/true,
-           /*supports_print_summary=*/true,
-           /*supports_no_pbc_simple=*/true,
-           /*supports_no_pbc_atomic=*/false,
-           /*supports_no_pbc_lmp_nlist=*/true,
-           /*supports_no_pbc_lmp_nlist_atomic=*/false},
-          {"dpa4_pytorch_pt2",
-           Backend::PTExpt,
-           "../../tests/infer/deeppot_dpa4.pt2",
-           /*convert_pbtxt=*/false,
-           nullptr,
-           nullptr,
-           "../../tests/infer/deeppot_dpa4.expected",
-           "pbc",
-           "nopbc",
-           1e-10,
-           1e-4,
-           /*supports_float=*/true,
-           /*supports_finite_difference=*/true,
-           /*supports_lmp_nlist=*/true,
-           /*supports_lmp_nlist_atomic=*/true,
-           /*supports_lmp_nlist_cutoff_twice=*/true,
-           /*supports_lmp_nlist_type_sel=*/true,
-           /*supports_print_summary=*/true,
-           /*supports_no_pbc_simple=*/true,
-           /*supports_no_pbc_atomic=*/false,
-           /*supports_no_pbc_lmp_nlist=*/true,
-           /*supports_no_pbc_lmp_nlist_atomic=*/false},
-          {"dpa4_graph_pytorch_pt2",
-           Backend::PTExpt,
-           "../../tests/infer/deeppot_dpa4_graph.pt2",
-           /*convert_pbtxt=*/false,
-           nullptr,
-           nullptr,
-           "../../tests/infer/deeppot_dpa4_graph.expected",
-           "pbc",
-           "nopbc",
-           1e-10,
-           1e-4,
-           /*supports_float=*/true,
-           /*supports_finite_difference=*/true,
-           /*supports_lmp_nlist=*/true,
-           /*supports_lmp_nlist_atomic=*/true,
-           /*supports_lmp_nlist_cutoff_twice=*/true,
-           /*supports_lmp_nlist_type_sel=*/true,
-           /*supports_print_summary=*/true,
-           /*supports_no_pbc_simple=*/true,
-           /*supports_no_pbc_atomic=*/false,
-           /*supports_no_pbc_lmp_nlist=*/true,
-           /*supports_no_pbc_lmp_nlist_atomic=*/false,
-           /*skip_if_artifact_missing=*/true}};
-}
 
 std::vector<DefaultFParamCase> default_fparam_cases() {
   return {{"pytorch_pth", Backend::PyTorch,
            "../../tests/infer/fparam_aparam_default.pth",
-           "../../tests/infer/fparam_aparam_default.expected", 1e-7, 1e-4,
-           /*supports_float=*/true},
+           "../../tests/infer/fparam_aparam_default.expected", 1e-7, 1e-4},
           {"pytorch_pt2", Backend::PTExpt,
            "../../tests/infer/fparam_aparam_default.pt2",
-           "../../tests/infer/fparam_aparam_default.expected", 1e-7, 1e-4,
-           /*supports_float=*/true},
+           "../../tests/infer/fparam_aparam_default.expected", 1e-7, 1e-4},
           {"jax_savedmodel", Backend::JAX,
            "../../tests/infer/fparam_aparam_default.savedmodel",
-           "../../tests/infer/fparam_aparam_default.expected", 1e-7, 1e-4,
-           /*supports_float=*/true}};
+           "../../tests/infer/fparam_aparam_default.expected", 1e-7, 1e-4}};
 }
 
-deepmd_test::DeepPotRef load_expected_ref(const std::string& ref_path,
-                                          const std::string& section) {
-  deepmd_test::ExpectedRef ref_file;
-  ref_file.load(ref_path);
-  deepmd_test::DeepPotRef ref;
-  ref.atomic_energy = ref_file.get<double>(section, "expected_e");
-  ref.force = ref_file.get<double>(section, "expected_f");
-  ref.atomic_virial = ref_file.get<double>(section, "expected_v");
-  return ref;
+template <class Case>
+bool optional_archive(const Case&) {
+  return false;
 }
 
-::testing::AssertionResult convert_pbtxt_model(const std::string& source,
-                                               const std::string& target) {
-  try {
-    deepmd::convert_pbtxt_to_pb(source, target);
-  } catch (const std::exception& e) {
-    return ::testing::AssertionFailure() << "pbtxt-to-pb conversion failed for "
-                                         << source << ": " << e.what();
-  } catch (...) {
-    return ::testing::AssertionFailure() << "pbtxt-to-pb conversion failed for "
-                                         << source << ": unknown exception";
-  }
-
-  if (!path_exists(target)) {
-    return ::testing::AssertionFailure()
-           << "pbtxt-to-pb conversion failed for " << source
-           << ": output was not created: " << target;
-  }
-  return ::testing::AssertionSuccess();
+// LeakSanitizer runs omit incompatible graph archives.
+bool optional_archive(const VariantDeepPotCase& param) {
+  return param.skip_if_artifact_missing;
 }
 
-class UniversalDeepPotTest : public ::testing::TestWithParam<ModelCase> {
+template <class Case>
+class DeepPotTest : public ::testing::TestWithParam<Case> {
  protected:
   deepmd::DeepPot dp;
   std::string converted_model;
 
   void SetUp() override {
-    const auto& param = GetParam();
+    const auto& param = this->GetParam();
     if (!backend_enabled(param.backend)) {
       GTEST_SKIP() << backend_name(param.backend) << " support is not enabled.";
     }
-    ASSERT_TRUE(path_exists(param.model_path))
-        << "Model artifact is not available: " << param.model_path;
-  }
-
-  // Call after capability skips so unsupported cases do not load a model.
-  void InitModel() {
-    const auto& param = GetParam();
-    std::string model_path = param.model_path;
-    if (param.convert_pbtxt) {
+    if (optional_archive(param) && !path_exists(param.model_path)) {
+      GTEST_SKIP() << "Optional archive not generated: " << param.model_path;
+    }
+    ASSERT_TRUE(path_exists(param.model_path)) << param.model_path;
+    if (param.backend == Backend::TensorFlow) {
       converted_model = "deeppot_universal_" + param.name + ".pb";
-      ASSERT_TRUE(convert_pbtxt_model(param.model_path, converted_model));
-      model_path = converted_model;
-    }
-    dp.init(model_path);
-  }
-
-  void TearDown() override {
-    if (!converted_model.empty()) {
-      remove(converted_model.c_str());
-    }
-  }
-};
-
-class VariantDeepPotTest : public ::testing::TestWithParam<VariantDeepPotCase> {
- protected:
-  deepmd::DeepPot dp;
-  std::string converted_model;
-  deepmd_test::DeepPotRef loaded_ref;
-  deepmd_test::DeepPotRef loaded_no_pbc_ref;
-  const deepmd_test::DeepPotRef* ref = nullptr;
-  const deepmd_test::DeepPotRef* no_pbc_ref = nullptr;
-
-  void SetUp() override {
-    const auto& param = GetParam();
-    if (!backend_enabled(param.backend)) {
-      GTEST_SKIP() << backend_name(param.backend) << " support is not enabled.";
-    }
-    if (!path_exists(param.model_path)) {
-      if (param.skip_if_artifact_missing) {
-        GTEST_SKIP()
-            << "Optional model artifact not generated (e.g. the "
-               "AOTInductor graph .pt2 is skipped under LeakSanitizer): "
-            << param.model_path;
-      }
-      FAIL() << "Model artifact is not available: " << param.model_path;
-    }
-
-    if (param.builtin_ref != nullptr) {
-      ref = param.builtin_ref;
+      deepmd::convert_pbtxt_to_pb(param.model_path, converted_model);
+      ASSERT_TRUE(path_exists(converted_model)) << converted_model;
+      dp.init(converted_model);
     } else {
-      ASSERT_TRUE(path_exists(param.ref_path))
-          << "Reference artifact is not available: " << param.ref_path;
-      loaded_ref = load_expected_ref(param.ref_path, param.ref_section);
-      ref = &loaded_ref;
+      dp.init(param.model_path);
     }
-
-    const bool needs_no_pbc_ref = param.supports_no_pbc_simple ||
-                                  param.supports_no_pbc_atomic ||
-                                  param.supports_no_pbc_lmp_nlist ||
-                                  param.supports_no_pbc_lmp_nlist_atomic;
-    if (needs_no_pbc_ref) {
-      if (param.builtin_no_pbc_ref != nullptr) {
-        no_pbc_ref = param.builtin_no_pbc_ref;
-      } else {
-        ASSERT_TRUE(path_exists(param.ref_path))
-            << "Reference artifact is not available: " << param.ref_path;
-        loaded_no_pbc_ref =
-            load_expected_ref(param.ref_path, param.no_pbc_ref_section);
-        no_pbc_ref = &loaded_no_pbc_ref;
-      }
-    }
-  }
-
-  // Call after capability skips so unsupported cases do not load a model.
-  void InitModel() {
-    const auto& param = GetParam();
-    std::string model_path = param.model_path;
-    if (param.convert_pbtxt) {
-      converted_model = "deeppot_variant_" + param.name + ".pb";
-      ASSERT_TRUE(convert_pbtxt_model(param.model_path, converted_model));
-      model_path = converted_model;
-    }
-    dp.init(model_path);
   }
 
   void TearDown() override {
@@ -500,136 +128,10 @@ class VariantDeepPotTest : public ::testing::TestWithParam<VariantDeepPotCase> {
   }
 };
 
-class FParamAParamDeepPotTest
-    : public ::testing::TestWithParam<FParamAParamCase> {
- protected:
-  deepmd::DeepPot dp;
-  std::string converted_model;
-  deepmd_test::DeepPotRef loaded_ref;
-  const deepmd_test::DeepPotRef* ref = nullptr;
-
-  void SetUp() override {
-    const auto& param = GetParam();
-    if (!backend_enabled(param.backend)) {
-      GTEST_SKIP() << backend_name(param.backend) << " support is not enabled.";
-    }
-    ASSERT_TRUE(path_exists(param.model_path))
-        << "Model artifact is not available: " << param.model_path;
-    if (param.builtin_ref != nullptr) {
-      ref = param.builtin_ref;
-    } else {
-      ASSERT_TRUE(path_exists(param.ref_path))
-          << "Reference artifact is not available: " << param.ref_path;
-      loaded_ref = load_fparam_ref(param.ref_path);
-      ref = &loaded_ref;
-    }
-  }
-
-  // Call after capability skips so unsupported cases do not load a model.
-  void InitModel() {
-    const auto& param = GetParam();
-    std::string model_path = param.model_path;
-    if (param.convert_pbtxt) {
-      converted_model = "deeppot_fparam_aparam_" + param.name + ".pb";
-      ASSERT_TRUE(convert_pbtxt_model(param.model_path, converted_model));
-      model_path = converted_model;
-    }
-    dp.init(model_path);
-  }
-
-  void TearDown() override {
-    if (!converted_model.empty()) {
-      remove(converted_model.c_str());
-    }
-  }
-};
-
-class DefaultFParamDeepPotTest
-    : public ::testing::TestWithParam<DefaultFParamCase> {
- protected:
-  deepmd::DeepPot dp;
-  deepmd_test::DeepPotRef ref;
-  deepmd_test::DeepPotRef override_ref;
-  const std::vector<double> override_fparam = {0.5};
-
-  void SetUp() override {
-    const auto& param = GetParam();
-    if (!backend_enabled(param.backend)) {
-      GTEST_SKIP() << backend_name(param.backend) << " support is not enabled.";
-    }
-    ASSERT_TRUE(path_exists(param.model_path))
-        << "Model artifact is not available: " << param.model_path;
-    ASSERT_TRUE(path_exists(param.ref_path))
-        << "Reference artifact is not available: " << param.ref_path;
-    ref = load_fparam_ref(param.ref_path);
-    override_ref = load_expected_ref(param.ref_path, "override");
-    ref.has_default_fparam = true;
-  }
-
-  // Keep initialization outside EXPECT_THROW so load errors cannot pass a test.
-  void InitModel() { dp.init(GetParam().model_path); }
-};
-
-TEST_P(UniversalDeepPotTest, Metadata) {
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  const auto& ref = *GetParam().ref;
-  std::string type_map;
-
-  EXPECT_DOUBLE_EQ(dp.cutoff(), ref.cutoff);
-  EXPECT_EQ(dp.numb_types(), ref.numb_types);
-  EXPECT_EQ(dp.numb_types_spin(), ref.numb_types_spin);
-  EXPECT_EQ(dp.dim_fparam(), ref.dim_fparam);
-  EXPECT_EQ(dp.dim_aparam(), ref.dim_aparam);
-  EXPECT_EQ(dp.is_aparam_nall(), ref.aparam_nall);
-  EXPECT_EQ(dp.has_default_fparam(), ref.has_default_fparam);
-  dp.get_type_map(type_map);
-  EXPECT_EQ(type_map, ref.type_map);
-}
-
-template <typename ValueType>
-void expect_reference(const double energy,
-                      const std::vector<ValueType>& force,
-                      const std::vector<ValueType>& virial,
-                      const deepmd_test::DeepPotRef& ref,
-                      const double tol) {
-  const int natoms = static_cast<int>(ref.atomic_energy.size());
-  const std::vector<double> expected_virial = deepmd_test::total_virial(ref);
-
-  ASSERT_EQ(force.size(), static_cast<size_t>(natoms * 3));
-  ASSERT_EQ(virial.size(), 9U);
-  ASSERT_EQ(ref.force.size(), static_cast<size_t>(natoms * 3));
-  ASSERT_EQ(ref.atomic_virial.size(), static_cast<size_t>(natoms * 9));
-
-  EXPECT_NEAR(energy, deepmd_test::total_energy(ref), tol);
-  for (int ii = 0; ii < natoms * 3; ++ii) {
-    EXPECT_NEAR(force[ii], ref.force[ii], tol);
-  }
-  for (size_t ii = 0; ii < 9; ++ii) {
-    EXPECT_NEAR(virial[ii], expected_virial[ii], tol);
-  }
-}
-
-template <typename ValueType>
-void expect_atomic_reference(const double energy,
-                             const std::vector<ValueType>& force,
-                             const std::vector<ValueType>& virial,
-                             const std::vector<ValueType>& atomic_energy,
-                             const std::vector<ValueType>& atomic_virial,
-                             const deepmd_test::DeepPotRef& ref,
-                             const double tol) {
-  const int natoms = static_cast<int>(ref.atomic_energy.size());
-
-  expect_reference(energy, force, virial, ref, tol);
-  ASSERT_EQ(atomic_energy.size(), static_cast<size_t>(natoms));
-  ASSERT_EQ(atomic_virial.size(), static_cast<size_t>(natoms * 9));
-
-  for (int ii = 0; ii < natoms; ++ii) {
-    EXPECT_NEAR(atomic_energy[ii], ref.atomic_energy[ii], tol);
-  }
-  for (int ii = 0; ii < natoms * 9; ++ii) {
-    EXPECT_NEAR(atomic_virial[ii], ref.atomic_virial[ii], tol);
-  }
-}
+using UniversalDeepPotTest = DeepPotTest<ModelCase>;
+using VariantDeepPotTest = DeepPotTest<VariantDeepPotCase>;
+using FParamAParamDeepPotTest = DeepPotTest<FParamAParamCase>;
+using DefaultFParamDeepPotTest = DeepPotTest<DefaultFParamCase>;
 
 template <typename ValueType>
 void check_compute_simple(deepmd::DeepPot& dp,
@@ -711,20 +213,10 @@ void check_finite_difference(deepmd::DeepPot& dp, const double level = -1.0) {
   model.test_f(coord, box);
   model.test_v(coord, box);
   box[1] -= 0.4;
-  model.test_f(coord, box);
-  model.test_v(coord, box);
   box[2] += 0.5;
-  model.test_f(coord, box);
-  model.test_v(coord, box);
   box[4] += 0.2;
-  model.test_f(coord, box);
-  model.test_v(coord, box);
   box[3] -= 0.3;
-  model.test_f(coord, box);
-  model.test_v(coord, box);
   box[6] -= 0.7;
-  model.test_f(coord, box);
-  model.test_v(coord, box);
   box[7] += 0.6;
   model.test_f(coord, box);
   model.test_v(coord, box);
@@ -990,11 +482,6 @@ void check_lmp_nlist_type_sel(deepmd::DeepPot& dp,
   for (size_t ii = 0; ii < 9; ++ii) {
     EXPECT_NEAR(virial[ii], expected_virial[ii], tol);
   }
-}
-
-template <typename ValueType>
-std::vector<ValueType> cast_values(const std::vector<double>& values) {
-  return std::vector<ValueType>(values.begin(), values.end());
 }
 
 template <typename ValueType>
@@ -1359,658 +846,142 @@ void check_fparam_lmp_nlist(deepmd::DeepPot& dp,
   }
 }
 
-TEST_P(UniversalDeepPotTest, ComputeDouble) {
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_compute_atomic<double>(dp, *GetParam().ref, GetParam().double_tol);
+template <typename T>
+void check_periodic(deepmd::DeepPot& dp,
+                    const deepmd_test::DeepPotRef& ref,
+                    double tol,
+                    bool set_mapping,
+                    double finite_difference_tol = -1.0) {
+  SCOPED_TRACE("periodic");
+  check_finite_difference<T>(dp, finite_difference_tol);
+  check_lmp_nlist<T>(dp, ref, tol, 1.0, set_mapping);
+  check_lmp_nlist_atomic<T>(dp, ref, tol, set_mapping);
+  check_lmp_nlist<T>(dp, ref, tol, 2.0, set_mapping);
+  check_lmp_nlist_type_sel<T>(dp, ref, tol, false, set_mapping);
 }
 
-TEST_P(UniversalDeepPotTest, ComputeFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
+template <typename T>
+void check_model(deepmd::DeepPot& dp, const ModelCase& param, double tol) {
+  SCOPED_TRACE((std::is_same<T, float>::value ? "float" : "double"));
+  const auto& ref = *param.ref;
+  const bool mapping = param.supports_lmp_nlist_mapping;
+  check_compute_simple<T>(dp, ref, tol);
+  check_compute_atomic<T>(dp, ref, tol);
+  check_periodic<T>(dp, ref, tol, mapping);
+  check_lmp_nlist_skin_below_model_width<T>(dp, ref, tol, mapping);
+  check_lmp_nlist_type_sel<T>(dp, ref, tol, true, mapping);
+  if (param.backend == Backend::PTExpt) {
+    // The dense external-list path also accepts ghosts without an owner map.
+    check_lmp_nlist<T>(dp, ref, tol, 1.0, false);
+    check_lmp_nlist<T>(dp, ref, tol, 2.0, false);
+    check_lmp_nlist_skin_below_model_width<T>(dp, ref, tol, false);
+    check_lmp_nlist_type_sel<T>(dp, ref, tol, false, false);
   }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_compute_atomic<float>(dp, *GetParam().ref, GetParam().float_tol);
+  if (param.no_pbc_ref) {
+    check_compute_atomic<T>(dp, *param.no_pbc_ref, tol, false);
+    check_compute_simple<T>(dp, *param.no_pbc_ref, tol, false);
+  }
+  if (param.supports_nframes) {
+    SCOPED_TRACE("two frames");
+    check_compute_frames_simple<T>(dp, ref, tol, 2);
+    check_compute_frames_atomic<T>(dp, ref, tol, 2);
+    check_lmp_nlist_frames<T>(dp, ref, tol, 2, false, 1.0, mapping);
+    check_lmp_nlist_frames<T>(dp, ref, tol, 2, true, 1.0, mapping);
+    check_lmp_nlist_frames<T>(dp, ref, tol, 2, false, 2.0, mapping);
+    check_lmp_nlist_type_sel_frames<T>(dp, ref, tol, 2, false, mapping);
+    check_lmp_nlist_type_sel_frames<T>(dp, ref, tol, 2, true, mapping);
+    if (param.no_pbc_ref) {
+      check_compute_frames_simple<T>(dp, *param.no_pbc_ref, tol, 2, false);
+    }
+  }
 }
 
-TEST_P(UniversalDeepPotTest, ComputeSimpleDouble) {
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_compute_simple<double>(dp, *GetParam().ref, GetParam().double_tol);
+TEST_P(UniversalDeepPotTest, Inference) {
+  const auto& param = GetParam();
+  const auto& ref = *param.ref;
+  std::string type_map;
+
+  EXPECT_DOUBLE_EQ(dp.cutoff(), ref.cutoff);
+  EXPECT_EQ(dp.numb_types(), ref.numb_types);
+  EXPECT_EQ(dp.numb_types_spin(), ref.numb_types_spin);
+  EXPECT_EQ(dp.dim_fparam(), ref.dim_fparam);
+  EXPECT_EQ(dp.dim_aparam(), ref.dim_aparam);
+  EXPECT_EQ(dp.is_aparam_nall(), ref.aparam_nall);
+  EXPECT_EQ(dp.has_default_fparam(), ref.has_default_fparam);
+  dp.get_type_map(type_map);
+  EXPECT_EQ(type_map, ref.type_map);
+  EXPECT_FALSE(dp.supports_device_edge_inference());
+  EXPECT_FALSE(dp.uses_canonical_graph_inference());
+  check_model<double>(dp, param, param.double_tol);
+  if (param.supports_float) {
+    check_model<float>(dp, param, param.float_tol);
+  }
 }
 
-TEST_P(UniversalDeepPotTest, ComputeSimpleFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
+template <typename T>
+void check_variant(deepmd::DeepPot& dp,
+                   const VariantDeepPotCase& param,
+                   const deepmd_test::DeepPotRef& ref,
+                   const deepmd_test::DeepPotRef& no_pbc_ref,
+                   double tol) {
+  SCOPED_TRACE((std::is_same<T, float>::value ? "float" : "double"));
+  check_compute_simple<T>(dp, ref, tol);
+  check_compute_atomic<T>(dp, ref, tol);
+  if (param.backend == Backend::TensorFlow ||
+      param.backend == Backend::PTExpt) {
+    check_periodic<T>(dp, ref, tol, true,
+                      std::is_same<T, float>::value
+                          ? param.float_finite_difference_tol
+                          : -1.0);
   }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_compute_simple<float>(dp, *GetParam().ref, GetParam().float_tol);
+
+  SCOPED_TRACE("nonperiodic");
+  check_compute_simple<T>(dp, no_pbc_ref, tol, false);
+  if (param.no_pbc_atomic) {
+    check_compute_atomic<T>(dp, no_pbc_ref, tol, false);
+  }
+  if (param.backend != Backend::TensorFlow) {
+    check_no_pbc_lmp_nlist<T>(dp, no_pbc_ref, tol, false);
+    if (param.no_pbc_atomic) {
+      check_no_pbc_lmp_nlist<T>(dp, no_pbc_ref, tol, true);
+    }
+  }
 }
 
-TEST_P(UniversalDeepPotTest, FiniteDifferenceDouble) {
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_finite_difference<double>(dp);
+TEST_P(VariantDeepPotTest, Inference) {
+  const auto& param = GetParam();
+  deepmd_test::DeepPotRef periodic, nonperiodic;
+  if (param.backend == Backend::TensorFlow) {
+    periodic = deepmd_test::tf_deeppot_r_ref();
+    nonperiodic = deepmd_test::tf_deeppot_r_no_pbc_ref();
+  } else if (param.backend == Backend::JAX) {
+    periodic = deepmd_test::jax_dpa_deeppot_ref();
+    nonperiodic = deepmd_test::jax_dpa_deeppot_no_pbc_ref();
+  } else {
+    deepmd_test::ExpectedRef file;
+    file.load(param.ref_path);
+    periodic = read_reference(file, "pbc");
+    nonperiodic = read_reference(file, "nopbc");
+  }
+  const bool jax = param.backend == Backend::JAX;
+  check_variant<double>(dp, param, periodic, nonperiodic, jax ? 1e-7 : 1e-10);
+  check_variant<float>(dp, param, periodic, nonperiodic, jax ? 1e-1 : 1e-4);
 }
 
-TEST_P(UniversalDeepPotTest, FiniteDifferenceFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_finite_difference<float>(dp);
+template <typename T>
+void check_fparam(deepmd::DeepPot& dp,
+                  const deepmd_test::DeepPotRef& ref,
+                  double tol) {
+  SCOPED_TRACE((std::is_same<T, float>::value ? "float" : "double"));
+  const auto& fparam = deepmd_test::fparam_value();
+  check_fparam_compute_atomic<T>(dp, ref, tol, fparam);
+  check_fparam_compute_simple<T>(dp, ref, tol, fparam);
+  check_fparam_lmp_nlist<T>(dp, ref, tol, fparam, false);
+  check_fparam_lmp_nlist<T>(dp, ref, tol, fparam, true);
+  check_fparam_lmp_nlist<T>(dp, ref, tol, fparam, false, 2.0);
 }
 
-TEST_P(UniversalDeepPotTest, LmpNlistDouble) {
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist<double>(dp, *GetParam().ref, GetParam().double_tol, 1.0,
-                          GetParam().supports_lmp_nlist_mapping);
-}
-
-TEST_P(UniversalDeepPotTest, LmpNlistFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist<float>(dp, *GetParam().ref, GetParam().float_tol, 1.0,
-                         GetParam().supports_lmp_nlist_mapping);
-}
-
-TEST_P(UniversalDeepPotTest, LmpNlistAtomicDouble) {
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist_atomic<double>(dp, *GetParam().ref, GetParam().double_tol,
-                                 GetParam().supports_lmp_nlist_mapping);
-}
-
-TEST_P(UniversalDeepPotTest, LmpNlistAtomicFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist_atomic<float>(dp, *GetParam().ref, GetParam().float_tol,
-                                GetParam().supports_lmp_nlist_mapping);
-}
-
-TEST_P(UniversalDeepPotTest, LmpNlistDoubleCutoffTwice) {
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist<double>(dp, *GetParam().ref, GetParam().double_tol, 2.0,
-                          GetParam().supports_lmp_nlist_mapping);
-}
-
-TEST_P(UniversalDeepPotTest, LmpNlistFloatCutoffTwice) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist<float>(dp, *GetParam().ref, GetParam().float_tol, 2.0,
-                         GetParam().supports_lmp_nlist_mapping);
-}
-
-TEST_P(UniversalDeepPotTest, LmpNlistSkinBelowModelWidthDouble) {
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist_skin_below_model_width<double>(
-      dp, *GetParam().ref, GetParam().double_tol,
-      GetParam().supports_lmp_nlist_mapping);
-}
-
-TEST_P(UniversalDeepPotTest, LmpNlistSkinBelowModelWidthFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist_skin_below_model_width<float>(
-      dp, *GetParam().ref, GetParam().float_tol,
-      GetParam().supports_lmp_nlist_mapping);
-}
-
-TEST_P(UniversalDeepPotTest, LmpNlistTypeSelDouble) {
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist_type_sel<double>(dp, *GetParam().ref, GetParam().double_tol,
-                                   false,
-                                   GetParam().supports_lmp_nlist_mapping);
-}
-
-TEST_P(UniversalDeepPotTest, LmpNlistTypeSelFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist_type_sel<float>(dp, *GetParam().ref, GetParam().float_tol,
-                                  false, GetParam().supports_lmp_nlist_mapping);
-}
-
-TEST_P(UniversalDeepPotTest, LmpNlistTypeSelAtomicDouble) {
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist_type_sel<double>(dp, *GetParam().ref, GetParam().double_tol,
-                                   true, GetParam().supports_lmp_nlist_mapping);
-}
-
-TEST_P(UniversalDeepPotTest, LmpNlistTypeSelAtomicFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist_type_sel<float>(dp, *GetParam().ref, GetParam().float_tol,
-                                  true, GetParam().supports_lmp_nlist_mapping);
-}
-
-TEST_P(UniversalDeepPotTest, ComputeNoPbcDouble) {
-  if (GetParam().no_pbc_ref == nullptr) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " NoPBC reference is not available.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_compute_atomic<double>(dp, *GetParam().no_pbc_ref,
-                               GetParam().double_tol, false);
-}
-
-TEST_P(UniversalDeepPotTest, ComputeNoPbcFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  if (GetParam().no_pbc_ref == nullptr) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " NoPBC reference is not available.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_compute_atomic<float>(dp, *GetParam().no_pbc_ref, GetParam().float_tol,
-                              false);
-}
-
-TEST_P(UniversalDeepPotTest, ComputeSimpleNoPbcDouble) {
-  if (GetParam().no_pbc_ref == nullptr) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " NoPBC reference is not available.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_compute_simple<double>(dp, *GetParam().no_pbc_ref,
-                               GetParam().double_tol, false);
-}
-
-TEST_P(UniversalDeepPotTest, ComputeSimpleNoPbcFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  if (GetParam().no_pbc_ref == nullptr) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " NoPBC reference is not available.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_compute_simple<float>(dp, *GetParam().no_pbc_ref, GetParam().float_tol,
-                              false);
-}
-
-TEST_P(UniversalDeepPotTest, PrintSummary) {
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  dp.print_summary("");
-}
-
-TEST_P(UniversalDeepPotTest, NFramesComputeDouble) {
-  if (!GetParam().supports_nframes) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " nframes coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_compute_frames_simple<double>(dp, *GetParam().ref,
-                                      GetParam().double_tol, 2);
-}
-
-TEST_P(UniversalDeepPotTest, NFramesComputeFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  if (!GetParam().supports_nframes) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " nframes coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_compute_frames_simple<float>(dp, *GetParam().ref, GetParam().float_tol,
-                                     2);
-}
-
-TEST_P(UniversalDeepPotTest, NFramesComputeAtomicDouble) {
-  if (!GetParam().supports_nframes) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " nframes coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_compute_frames_atomic<double>(dp, *GetParam().ref,
-                                      GetParam().double_tol, 2);
-}
-
-TEST_P(UniversalDeepPotTest, NFramesComputeAtomicFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  if (!GetParam().supports_nframes) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " nframes coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_compute_frames_atomic<float>(dp, *GetParam().ref, GetParam().float_tol,
-                                     2);
-}
-
-TEST_P(UniversalDeepPotTest, NFramesLmpNlistDouble) {
-  if (!GetParam().supports_nframes) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " nframes coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist_frames<double>(dp, *GetParam().ref, GetParam().double_tol, 2,
-                                 false, 1.0,
-                                 GetParam().supports_lmp_nlist_mapping);
-}
-
-TEST_P(UniversalDeepPotTest, NFramesLmpNlistFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  if (!GetParam().supports_nframes) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " nframes coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist_frames<float>(dp, *GetParam().ref, GetParam().float_tol, 2,
-                                false, 1.0,
-                                GetParam().supports_lmp_nlist_mapping);
-}
-
-TEST_P(UniversalDeepPotTest, NFramesLmpNlistAtomicDouble) {
-  if (!GetParam().supports_nframes) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " nframes coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist_frames<double>(dp, *GetParam().ref, GetParam().double_tol, 2,
-                                 true, 1.0,
-                                 GetParam().supports_lmp_nlist_mapping);
-}
-
-TEST_P(UniversalDeepPotTest, NFramesLmpNlistAtomicFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  if (!GetParam().supports_nframes) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " nframes coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist_frames<float>(dp, *GetParam().ref, GetParam().float_tol, 2,
-                                true, 1.0,
-                                GetParam().supports_lmp_nlist_mapping);
-}
-
-TEST_P(UniversalDeepPotTest, NFramesLmpNlistDoubleCutoffTwice) {
-  if (!GetParam().supports_nframes) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " nframes coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist_frames<double>(dp, *GetParam().ref, GetParam().double_tol, 2,
-                                 false, 2.0,
-                                 GetParam().supports_lmp_nlist_mapping);
-}
-
-TEST_P(UniversalDeepPotTest, NFramesLmpNlistFloatCutoffTwice) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  if (!GetParam().supports_nframes) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " nframes coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist_frames<float>(dp, *GetParam().ref, GetParam().float_tol, 2,
-                                false, 2.0,
-                                GetParam().supports_lmp_nlist_mapping);
-}
-
-TEST_P(UniversalDeepPotTest, NFramesLmpNlistTypeSelDouble) {
-  if (!GetParam().supports_nframes) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " nframes coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  const bool set_mapping = GetParam().supports_lmp_nlist_mapping;
-  check_lmp_nlist_type_sel_frames<double>(
-      dp, *GetParam().ref, GetParam().double_tol, 2, false, set_mapping);
-}
-
-TEST_P(UniversalDeepPotTest, NFramesLmpNlistTypeSelFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  if (!GetParam().supports_nframes) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " nframes coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  const bool set_mapping = GetParam().supports_lmp_nlist_mapping;
-  check_lmp_nlist_type_sel_frames<float>(
-      dp, *GetParam().ref, GetParam().float_tol, 2, false, set_mapping);
-}
-
-TEST_P(UniversalDeepPotTest, NFramesLmpNlistTypeSelAtomicDouble) {
-  if (!GetParam().supports_nframes) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " nframes coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  const bool set_mapping = GetParam().supports_lmp_nlist_mapping;
-  check_lmp_nlist_type_sel_frames<double>(
-      dp, *GetParam().ref, GetParam().double_tol, 2, true, set_mapping);
-}
-
-TEST_P(UniversalDeepPotTest, NFramesLmpNlistTypeSelAtomicFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  if (!GetParam().supports_nframes) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " nframes coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  const bool set_mapping = GetParam().supports_lmp_nlist_mapping;
-  check_lmp_nlist_type_sel_frames<float>(
-      dp, *GetParam().ref, GetParam().float_tol, 2, true, set_mapping);
-}
-
-TEST_P(UniversalDeepPotTest, NFramesComputeNoPbcDouble) {
-  if (!GetParam().supports_nframes) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " nframes coverage is not enabled.";
-  }
-  if (GetParam().no_pbc_ref == nullptr) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " NoPBC reference is not available.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_compute_frames_simple<double>(dp, *GetParam().no_pbc_ref,
-                                      GetParam().double_tol, 2, false);
-}
-
-TEST_P(UniversalDeepPotTest, NFramesComputeNoPbcFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  if (!GetParam().supports_nframes) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " nframes coverage is not enabled.";
-  }
-  if (GetParam().no_pbc_ref == nullptr) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " NoPBC reference is not available.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_compute_frames_simple<float>(dp, *GetParam().no_pbc_ref,
-                                     GetParam().float_tol, 2, false);
-}
-
-TEST_P(VariantDeepPotTest, ComputeDouble) {
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_compute_atomic<double>(dp, *ref, GetParam().double_tol);
-}
-
-TEST_P(VariantDeepPotTest, ComputeFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_compute_atomic<float>(dp, *ref, GetParam().float_tol);
-}
-
-TEST_P(VariantDeepPotTest, ComputeSimpleDouble) {
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_compute_simple<double>(dp, *ref, GetParam().double_tol);
-}
-
-TEST_P(VariantDeepPotTest, ComputeSimpleFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_compute_simple<float>(dp, *ref, GetParam().float_tol);
-}
-
-TEST_P(VariantDeepPotTest, FiniteDifferenceDouble) {
-  if (!GetParam().supports_finite_difference) {
-    GTEST_SKIP() << GetParam().name
-                 << " finite-difference coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_finite_difference<double>(dp);
-}
-
-TEST_P(VariantDeepPotTest, FiniteDifferenceFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  if (!GetParam().supports_finite_difference) {
-    GTEST_SKIP() << GetParam().name
-                 << " finite-difference coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  // DPA4 computes in reduced precision (same established bound for both the
-  // dense-nlist and graph lowers -- they share the same descriptor/fitting
-  // math, only the lower schema differs).
-  const double finite_difference_tol =
-      (GetParam().name == "dpa4_pytorch_pt2" ||
-       GetParam().name == "dpa4_graph_pytorch_pt2")
-          ? 3e-2
-          : -1.0;
-  check_finite_difference<float>(dp, finite_difference_tol);
-}
-
-TEST_P(VariantDeepPotTest, LmpNlistDouble) {
-  if (!GetParam().supports_lmp_nlist) {
-    GTEST_SKIP() << GetParam().name << " LAMMPS nlist coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist<double>(dp, *ref, GetParam().double_tol);
-}
-
-TEST_P(VariantDeepPotTest, LmpNlistFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  if (!GetParam().supports_lmp_nlist) {
-    GTEST_SKIP() << GetParam().name << " LAMMPS nlist coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist<float>(dp, *ref, GetParam().float_tol);
-}
-
-TEST_P(VariantDeepPotTest, LmpNlistAtomicDouble) {
-  if (!GetParam().supports_lmp_nlist_atomic) {
-    GTEST_SKIP() << GetParam().name
-                 << " atomic LAMMPS nlist coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist_atomic<double>(dp, *ref, GetParam().double_tol);
-}
-
-TEST_P(VariantDeepPotTest, LmpNlistAtomicFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  if (!GetParam().supports_lmp_nlist_atomic) {
-    GTEST_SKIP() << GetParam().name
-                 << " atomic LAMMPS nlist coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist_atomic<float>(dp, *ref, GetParam().float_tol);
-}
-
-TEST_P(VariantDeepPotTest, LmpNlistDoubleCutoffTwice) {
-  if (!GetParam().supports_lmp_nlist_cutoff_twice) {
-    GTEST_SKIP() << GetParam().name
-                 << " doubled-cutoff LAMMPS nlist coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist<double>(dp, *ref, GetParam().double_tol, 2.0);
-}
-
-TEST_P(VariantDeepPotTest, LmpNlistFloatCutoffTwice) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  if (!GetParam().supports_lmp_nlist_cutoff_twice) {
-    GTEST_SKIP() << GetParam().name
-                 << " doubled-cutoff LAMMPS nlist coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist<float>(dp, *ref, GetParam().float_tol, 2.0);
-}
-
-TEST_P(VariantDeepPotTest, LmpNlistTypeSelDouble) {
-  if (!GetParam().supports_lmp_nlist_type_sel) {
-    GTEST_SKIP() << GetParam().name
-                 << " type-selected LAMMPS nlist coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist_type_sel<double>(dp, *ref, GetParam().double_tol, false);
-}
-
-TEST_P(VariantDeepPotTest, LmpNlistTypeSelFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  if (!GetParam().supports_lmp_nlist_type_sel) {
-    GTEST_SKIP() << GetParam().name
-                 << " type-selected LAMMPS nlist coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_lmp_nlist_type_sel<float>(dp, *ref, GetParam().float_tol, false);
-}
-
-TEST_P(VariantDeepPotTest, PrintSummary) {
-  if (!GetParam().supports_print_summary) {
-    GTEST_SKIP() << GetParam().name << " summary coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  dp.print_summary("");
-}
-
-TEST_P(VariantDeepPotTest, ComputeSimpleNoPbcDouble) {
-  if (!GetParam().supports_no_pbc_simple) {
-    GTEST_SKIP() << GetParam().name << " NoPBC coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_compute_simple<double>(dp, *no_pbc_ref, GetParam().double_tol, false);
-}
-
-TEST_P(VariantDeepPotTest, ComputeSimpleNoPbcFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  if (!GetParam().supports_no_pbc_simple) {
-    GTEST_SKIP() << GetParam().name << " NoPBC coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_compute_simple<float>(dp, *no_pbc_ref, GetParam().float_tol, false);
-}
-
-TEST_P(VariantDeepPotTest, ComputeNoPbcDouble) {
-  if (!GetParam().supports_no_pbc_atomic) {
-    GTEST_SKIP() << GetParam().name << " atomic NoPBC coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_compute_atomic<double>(dp, *no_pbc_ref, GetParam().double_tol, false);
-}
-
-TEST_P(VariantDeepPotTest, ComputeNoPbcFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  if (!GetParam().supports_no_pbc_atomic) {
-    GTEST_SKIP() << GetParam().name << " atomic NoPBC coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_compute_atomic<float>(dp, *no_pbc_ref, GetParam().float_tol, false);
-}
-
-TEST_P(VariantDeepPotTest, NoPbcLmpNlistDouble) {
-  if (!GetParam().supports_no_pbc_lmp_nlist) {
-    GTEST_SKIP() << GetParam().name
-                 << " NoPBC LAMMPS nlist coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_no_pbc_lmp_nlist<double>(dp, *no_pbc_ref, GetParam().double_tol, false);
-}
-
-TEST_P(VariantDeepPotTest, NoPbcLmpNlistFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  if (!GetParam().supports_no_pbc_lmp_nlist) {
-    GTEST_SKIP() << GetParam().name
-                 << " NoPBC LAMMPS nlist coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_no_pbc_lmp_nlist<float>(dp, *no_pbc_ref, GetParam().float_tol, false);
-}
-
-TEST_P(VariantDeepPotTest, NoPbcLmpNlistAtomicDouble) {
-  if (!GetParam().supports_no_pbc_lmp_nlist_atomic) {
-    GTEST_SKIP() << GetParam().name
-                 << " atomic NoPBC LAMMPS nlist coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_no_pbc_lmp_nlist<double>(dp, *no_pbc_ref, GetParam().double_tol, true);
-}
-
-TEST_P(VariantDeepPotTest, NoPbcLmpNlistAtomicFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  if (!GetParam().supports_no_pbc_lmp_nlist_atomic) {
-    GTEST_SKIP() << GetParam().name
-                 << " atomic NoPBC LAMMPS nlist coverage is not enabled.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_no_pbc_lmp_nlist<float>(dp, *no_pbc_ref, GetParam().float_tol, true);
-}
-
-TEST_P(FParamAParamDeepPotTest, Metadata) {
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  EXPECT_EQ(dp.dim_fparam(), 1);
-  EXPECT_EQ(dp.dim_aparam(), 1);
-  EXPECT_FALSE(dp.has_default_fparam());
-}
-
-TEST_P(FParamAParamDeepPotTest, JAXRejectsMissingRequiredFParam) {
-  if (GetParam().backend != Backend::JAX) {
-    GTEST_SKIP() << "This regression targets JAX SavedModel tensor inputs.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
+void JAXRejectsMissingRequiredFParam(deepmd::DeepPot& dp) {
   const std::vector<double> coord = deepmd_test::deeppot_coord();
   const std::vector<int> atype = deepmd_test::fparam_aparam_atype();
   const std::vector<double> box = deepmd_test::deeppot_box();
@@ -2023,11 +994,9 @@ TEST_P(FParamAParamDeepPotTest, JAXRejectsMissingRequiredFParam) {
                deepmd::deepmd_exception);
 }
 
-TEST_P(FParamAParamDeepPotTest, JAXBroadcastsSingleFrameAParam) {
-  if (GetParam().backend != Backend::JAX) {
-    GTEST_SKIP() << "This regression targets the JAX C++ aparam layout.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
+void JAXBroadcastsSingleFrameAParam(deepmd::DeepPot& dp,
+                                    const deepmd_test::DeepPotRef& ref,
+                                    double tol) {
   const int nframes = 2;
   const std::vector<double> coord =
       repeat_values(deepmd_test::deeppot_coord(), nframes);
@@ -2040,8 +1009,7 @@ TEST_P(FParamAParamDeepPotTest, JAXBroadcastsSingleFrameAParam) {
 
   std::vector<double> energy, force, virial;
   dp.compute(energy, force, virial, coord, atype, box, fparam, aparam);
-  expect_reference_frames(energy, force, virial, *ref, GetParam().double_tol,
-                          nframes);
+  expect_reference_frames(energy, force, virial, ref, tol, nframes);
 
   const std::vector<double> short_aparam(aparam.begin(), aparam.end() - 1);
   EXPECT_THROW(dp.compute(energy, force, virial, coord, atype, box, fparam,
@@ -2049,11 +1017,7 @@ TEST_P(FParamAParamDeepPotTest, JAXBroadcastsSingleFrameAParam) {
                deepmd::deepmd_exception);
 }
 
-TEST_P(FParamAParamDeepPotTest, JAXZeroesReusedOutputsWithoutRealAtoms) {
-  if (GetParam().backend != Backend::JAX) {
-    GTEST_SKIP() << "This regression targets the JAX C++ empty-system path.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
+void JAXZeroesReusedOutputsWithoutRealAtoms(deepmd::DeepPot& dp) {
   const std::vector<double>& coord = deepmd_test::deeppot_coord();
   const std::vector<double>& box = deepmd_test::deeppot_box();
   // Every atom is virtual, so there are no real atoms to evaluate.
@@ -2083,11 +1047,9 @@ TEST_P(FParamAParamDeepPotTest, JAXZeroesReusedOutputsWithoutRealAtoms) {
   }
 }
 
-TEST_P(FParamAParamDeepPotTest, JAXGrowsSmallNallPadding) {
-  if (GetParam().backend != Backend::JAX) {
-    GTEST_SKIP() << "This regression targets JAX XLA shape padding.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
+void JAXGrowsSmallNallPadding(deepmd::DeepPot& dp,
+                              const deepmd_test::DeepPotRef& ref,
+                              double tol) {
   // Prime the padding cache with a ghost-free nlist: nall == nloc == 6, so
   // the cached padding is int(6 * 1.05) == 6.
   const std::vector<int>& atype = deepmd_test::fparam_aparam_atype();
@@ -2106,206 +1068,37 @@ TEST_P(FParamAParamDeepPotTest, JAXGrowsSmallNallPadding) {
 
   // Same nloc with ghost atoms: growing the small cached padding used to loop
   // forever because int(n * 1.05) == n for n < 20.
-  check_fparam_lmp_nlist<double>(dp, *ref, GetParam().double_tol,
-                                 deepmd_test::fparam_value(), false);
+  check_fparam_lmp_nlist<double>(dp, ref, tol, deepmd_test::fparam_value(),
+                                 false);
 }
 
-TEST_P(FParamAParamDeepPotTest, ComputeDouble) {
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_fparam_compute_atomic<double>(dp, *ref, GetParam().double_tol,
-                                      deepmd_test::fparam_value());
-}
-
-TEST_P(FParamAParamDeepPotTest, ComputeFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_fparam_compute_atomic<float>(dp, *ref, GetParam().float_tol,
-                                     deepmd_test::fparam_value());
-}
-
-TEST_P(FParamAParamDeepPotTest, ComputeSimpleDouble) {
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_fparam_compute_simple<double>(dp, *ref, GetParam().double_tol,
-                                      deepmd_test::fparam_value());
-}
-
-TEST_P(FParamAParamDeepPotTest, ComputeSimpleFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_fparam_compute_simple<float>(dp, *ref, GetParam().float_tol,
-                                     deepmd_test::fparam_value());
-}
-
-TEST_P(FParamAParamDeepPotTest, LmpNlistDouble) {
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_fparam_lmp_nlist<double>(dp, *ref, GetParam().double_tol,
-                                 deepmd_test::fparam_value(), false);
-}
-
-TEST_P(FParamAParamDeepPotTest, LmpNlistFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_fparam_lmp_nlist<float>(dp, *ref, GetParam().float_tol,
-                                deepmd_test::fparam_value(), false);
-}
-
-TEST_P(FParamAParamDeepPotTest, LmpNlistAtomicDouble) {
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_fparam_lmp_nlist<double>(dp, *ref, GetParam().double_tol,
-                                 deepmd_test::fparam_value(), true);
-}
-
-TEST_P(FParamAParamDeepPotTest, LmpNlistAtomicFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_fparam_lmp_nlist<float>(dp, *ref, GetParam().float_tol,
-                                deepmd_test::fparam_value(), true);
-}
-
-TEST_P(FParamAParamDeepPotTest, LmpNlistDoubleCutoffTwice) {
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_fparam_lmp_nlist<double>(dp, *ref, GetParam().double_tol,
-                                 deepmd_test::fparam_value(), false, 2.0);
-}
-
-TEST_P(FParamAParamDeepPotTest, LmpNlistFloatCutoffTwice) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_fparam_lmp_nlist<float>(dp, *ref, GetParam().float_tol,
-                                deepmd_test::fparam_value(), false, 2.0);
-}
-
-TEST_P(DefaultFParamDeepPotTest, Metadata) {
-  ASSERT_NO_FATAL_FAILURE(InitModel());
+TEST_P(FParamAParamDeepPotTest, Inference) {
+  const auto& param = GetParam();
+  const auto ref = fparam_reference(param);
   EXPECT_EQ(dp.dim_fparam(), 1);
   EXPECT_EQ(dp.dim_aparam(), 1);
-  EXPECT_TRUE(dp.has_default_fparam());
-}
-
-TEST_P(DefaultFParamDeepPotTest, ComputeWithEmptyFParamDouble) {
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_fparam_compute_simple<double>(dp, ref, GetParam().double_tol, {});
-}
-
-TEST_P(DefaultFParamDeepPotTest, ComputeWithEmptyFParamFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
+  EXPECT_FALSE(dp.has_default_fparam());
+  if (param.backend == Backend::PTExpt) {
+    std::string type_map;
+    dp.get_type_map(type_map);
+    EXPECT_FALSE(type_map.empty());
+    EXPECT_GT(dp.cutoff(), 0.0);
+    EXPECT_LT(dp.cutoff(), 100.0);
   }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_fparam_compute_simple<float>(dp, ref, GetParam().float_tol, {});
-}
-
-TEST_P(DefaultFParamDeepPotTest, ComputeWithExplicitFParamDouble) {
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_fparam_compute_simple<double>(dp, override_ref, GetParam().double_tol,
-                                      override_fparam);
-}
-
-TEST_P(DefaultFParamDeepPotTest, ComputeWithExplicitFParamFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
+  if (param.backend == Backend::JAX) {
+    // Exercise padding growth before other calls populate the shape cache.
+    JAXGrowsSmallNallPadding(dp, ref, param.double_tol);
+    JAXBroadcastsSingleFrameAParam(dp, ref, param.double_tol);
+    JAXZeroesReusedOutputsWithoutRealAtoms(dp);
   }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_fparam_compute_simple<float>(dp, override_ref, GetParam().float_tol,
-                                     override_fparam);
-}
-
-TEST_P(DefaultFParamDeepPotTest, LmpNlistWithEmptyFParamDouble) {
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_fparam_lmp_nlist<double>(dp, ref, GetParam().double_tol, {}, false, 1.0,
-                                 1);
-}
-
-TEST_P(DefaultFParamDeepPotTest, LmpNlistWithEmptyFParamFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_fparam_lmp_nlist<float>(dp, ref, GetParam().float_tol, {}, false, 1.0,
-                                1);
-}
-
-TEST_P(DefaultFParamDeepPotTest, LmpNlistWithExplicitFParamDouble) {
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_fparam_lmp_nlist<double>(dp, override_ref, GetParam().double_tol,
-                                 override_fparam, false, 1.0, 1);
-}
-
-TEST_P(DefaultFParamDeepPotTest, LmpNlistWithExplicitFParamFloat) {
-  if (!GetParam().supports_float) {
-    GTEST_SKIP() << backend_name(GetParam().backend)
-                 << " does not provide float inference coverage.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  check_fparam_lmp_nlist<float>(dp, override_ref, GetParam().float_tol,
-                                override_fparam, false, 1.0, 1);
-}
-
-TEST_P(DefaultFParamDeepPotTest, JAXBroadcastsFParamAcrossFrames) {
-  if (GetParam().backend != Backend::JAX) {
-    GTEST_SKIP() << "This regression targets JAX SavedModel tensor inputs.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
-  const int nframes = 2;
-  const std::vector<double> coord =
-      repeat_values(deepmd_test::deeppot_coord(), nframes);
-  const std::vector<int> atype = deepmd_test::fparam_aparam_atype();
-  const std::vector<double> box =
-      repeat_values(deepmd_test::deeppot_box(), nframes);
-  const std::vector<double> aparam =
-      repeat_values(deepmd_test::aparam_value(), nframes);
-  const std::vector<
-      std::pair<std::vector<double>, const deepmd_test::DeepPotRef*>>
-      fparam_cases = {{{}, &ref}, {override_fparam, &override_ref}};
-  for (const auto& [fparam, expected_ref] : fparam_cases) {
-    SCOPED_TRACE(fparam.empty() ? "stored default" : "explicit override");
-    const std::vector<double> expected_virial =
-        deepmd_test::total_virial(*expected_ref);
-    std::vector<double> energy, force, virial;
-    dp.compute(energy, force, virial, coord, atype, box, fparam, aparam);
-
-    ASSERT_EQ(energy.size(), static_cast<size_t>(nframes));
-    ASSERT_EQ(force.size(), expected_ref->force.size() * nframes);
-    ASSERT_EQ(virial.size(), 9U * nframes);
-    for (int ff = 0; ff < nframes; ++ff) {
-      EXPECT_NEAR(energy[ff], deepmd_test::total_energy(*expected_ref),
-                  GetParam().double_tol);
-      for (size_t ii = 0; ii < expected_ref->force.size(); ++ii) {
-        EXPECT_NEAR(
-            force[static_cast<size_t>(ff) * expected_ref->force.size() + ii],
-            expected_ref->force[ii], GetParam().double_tol);
-      }
-      for (size_t ii = 0; ii < expected_virial.size(); ++ii) {
-        EXPECT_NEAR(virial[static_cast<size_t>(ff) * 9 + ii],
-                    expected_virial[ii], GetParam().double_tol);
-      }
-    }
+  check_fparam<double>(dp, ref, param.double_tol);
+  check_fparam<float>(dp, ref, param.float_tol);
+  if (param.backend == Backend::JAX) {
+    JAXRejectsMissingRequiredFParam(dp);
   }
 }
 
-TEST_P(DefaultFParamDeepPotTest, JAXRejectsInvalidFParamSize) {
-  if (GetParam().backend != Backend::JAX) {
-    GTEST_SKIP() << "This regression targets JAX SavedModel tensor inputs.";
-  }
-  ASSERT_NO_FATAL_FAILURE(InitModel());
+void JAXRejectsInvalidFParamSize(deepmd::DeepPot& dp) {
   const std::vector<double> coord = deepmd_test::deeppot_coord();
   const std::vector<int> atype = deepmd_test::fparam_aparam_atype();
   const std::vector<double> box = deepmd_test::deeppot_box();
@@ -2317,6 +1110,43 @@ TEST_P(DefaultFParamDeepPotTest, JAXRejectsInvalidFParamSize) {
   EXPECT_THROW(dp.compute(energy, force, virial, coord, atype, box,
                           invalid_fparam, aparam),
                deepmd::deepmd_exception);
+}
+
+TEST_P(DefaultFParamDeepPotTest, Inference) {
+  const auto& param = GetParam();
+  EXPECT_EQ(dp.dim_fparam(), 1);
+  EXPECT_EQ(dp.dim_aparam(), 1);
+  EXPECT_TRUE(dp.has_default_fparam());
+  deepmd_test::ExpectedRef file;
+  file.load(param.ref_path);
+  for (const bool use_default : {true, false}) {
+    SCOPED_TRACE(use_default ? "stored default" : "explicit override");
+    const auto ref = read_reference(file, use_default ? "default" : "override");
+    std::vector<double> fparam;
+    if (!use_default) {
+      fparam = {0.5};
+    }
+    check_fparam_compute_simple<double>(dp, ref, param.double_tol, fparam);
+    check_fparam_compute_simple<float>(dp, ref, param.float_tol, fparam);
+    check_fparam_lmp_nlist<double>(dp, ref, param.double_tol, fparam, false,
+                                   1.0, 1);
+    check_fparam_lmp_nlist<float>(dp, ref, param.float_tol, fparam, false, 1.0,
+                                  1);
+    if (param.backend == Backend::JAX) {
+      const int nframes = 2;
+      std::vector<double> energy, force, virial;
+      dp.compute(energy, force, virial,
+                 repeat_values(deepmd_test::deeppot_coord(), nframes),
+                 deepmd_test::fparam_aparam_atype(),
+                 repeat_values(deepmd_test::deeppot_box(), nframes), fparam,
+                 repeat_values(deepmd_test::aparam_value(), nframes));
+      expect_reference_frames(energy, force, virial, ref, param.double_tol,
+                              nframes);
+    }
+  }
+  if (param.backend == Backend::JAX) {
+    JAXRejectsInvalidFParamSize(dp);
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(

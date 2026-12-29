@@ -6,6 +6,10 @@ from copy import (
 
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4_serialization import (
+    is_dpa4_model,
+    to_pt_dpa4_model,
+)
 from deepmd.pt.model.model import (
     get_model,
 )
@@ -15,39 +19,42 @@ from deepmd.pt.model.model.model import (
 from deepmd.pt.train.wrapper import (
     ModelWrapper,
 )
-from deepmd.pt.utils import (
-    env,
-)
-from deepmd.utils.dpa4_serialization import (
-    is_dpa4_model,
-    to_pt_dpa4_model,
-)
-from deepmd.utils.pt_checkpoint import (
+from deepmd.pt_expt.checkpoint import (
+    CheckpointPath,
     normalize_pt_model_params,
 )
+from deepmd.pt_expt.runtime import (
+    env,
+)
+from deepmd.utils.citation import (
+    model_citation_keys,
+)
 
 
-def serialize_from_file(model_file: str) -> dict:
+def serialize_from_file(model_file: str, *, training: bool = True) -> dict:
     """Serialize the model file to a dictionary.
 
     Parameters
     ----------
     model_file : str
         The model file to be serialized.
+    training : bool, default=True
+        Include portable checkpoint state for a trainable target.
 
     Returns
     -------
     dict
         The serialized model data.
     """
-    training = None
+    training_state = None
+    shared_links = None
     if model_file.endswith(".pth"):
         saved_model = torch.jit.load(model_file, map_location="cpu")
         model_def_script = json.loads(saved_model.model_def_script)
-        model = get_model(model_def_script)
+        model = get_model(deepcopy(model_def_script))
         model.load_state_dict(saved_model.state_dict())
     elif model_file.endswith(".pt"):
-        checkpoint = torch.load(model_file, map_location="cpu", weights_only=True)
+        checkpoint = CheckpointPath.load(model_file, training=training)
         state_dict = checkpoint
         if "model" in state_dict:
             state_dict = state_dict["model"]
@@ -57,11 +64,11 @@ def serialize_from_file(model_file: str) -> dict:
         multi_task = "model_dict" in model_def_script
         model = (
             {
-                key: get_model(params)
+                key: get_model(deepcopy(params))
                 for key, params in model_def_script["model_dict"].items()
             }
             if multi_task
-            else get_model(model_def_script)
+            else get_model(deepcopy(model_def_script))
         )
         branches = model if multi_task else {"Default": model}
         definitions = (
@@ -97,21 +104,33 @@ def serialize_from_file(model_file: str) -> dict:
                 resume=True,
             )
         modelwrapper.load_state_dict(state_dict)
-        training = dict(modelwrapper.train_infos)
-        if modelwrapper.shared_links:
-            training["shared_links"] = modelwrapper.shared_links
-        optimizer_groups = checkpoint.get("optimizer", {}).get("param_groups", [])
-        if optimizer_groups and "muon_mode" in optimizer_groups[0]:
-            from deepmd.pt.utils.checkpoint import (
-                export_training_state,
-            )
+        shared_links = modelwrapper.shared_links
+        if training:
+            training_state = dict(modelwrapper.train_infos)
+            if modelwrapper.shared_links:
+                training_state["shared_links"] = modelwrapper.shared_links
+            optimizer_groups = checkpoint.get("optimizer", {}).get("param_groups", [])
+            if optimizer_groups and "muon_mode" in optimizer_groups[0]:
+                from deepmd.pt.utils.checkpoint import (
+                    export_training_state,
+                )
 
-            training = export_training_state(checkpoint, modelwrapper)
+                training_state = export_training_state(checkpoint, modelwrapper)
         model = modelwrapper.model if multi_task else modelwrapper.model["Default"]
     else:
         raise ValueError("PyTorch backend only supports converting .pth or .pt file")
 
-    multi_task = "model_dict" in model_def_script
+    data = serialize_model(model, model_def_script)
+    if training_state is not None:
+        data["training"] = training_state
+    elif shared_links:
+        data["shared_links"] = shared_links
+    return data
+
+
+def serialize_model(model: torch.nn.Module, model_def_script: dict) -> dict:
+    """Build a portable record from loaded branches and their definitions."""
+    multi_task = isinstance(model, torch.nn.ModuleDict)
     model_dict = (
         {"model_dict": {key: item.serialize() for key, item in model.items()}}
         if multi_task
@@ -132,11 +151,24 @@ def serialize_from_file(model_file: str) -> dict:
         "lower_input_kind": lower_kinds.pop(),
         "@variables": {},
     }
-    if training is not None:
-        data["training"] = training
-    if not multi_task and model.get_min_nbor_dist() is not None:
-        data["@variables"]["min_nbor_dist"] = model.get_min_nbor_dist()
+    if not multi_task and (minimum := model.get_min_nbor_dist()) is not None:
+        data["@variables"]["min_nbor_dist"] = minimum
     return data
+
+
+def save_torchscript(
+    model: torch.jit.ScriptModule,
+    path: str,
+    model_data: dict,
+    *,
+    extra_files: dict[str, str | bytes] | None = None,
+) -> list[str]:
+    """Save a scripted model with the method keys of its selected head."""
+    keys = model_citation_keys(model_data)
+    files = dict(extra_files or {})
+    files["citation_keys"] = "\n".join(keys)
+    torch.jit.save(model, path, files)
+    return keys
 
 
 def deserialize_to_file(
@@ -153,6 +185,9 @@ def deserialize_to_file(
     lower_kind : str, default="auto"
         Required neighbor execution semantics of the source model.
     """
+    minimum = data.get("min_nbor_dist")
+    if minimum is None:
+        minimum = (data.get("@variables") or {}).get("min_nbor_dist")
     if model_file.endswith(".pt"):
         model_definition = deepcopy(data["model_def_script"])
         if "model_dict" in model_definition:
@@ -169,9 +204,6 @@ def deserialize_to_file(
                 data["model"], model_definition
             )
         wrapper = ModelWrapper(model, model_params=model_definition)
-        minimum = data.get(
-            "min_nbor_dist", data.get("@variables", {}).get("min_nbor_dist")
-        )
         if minimum is not None:
             for branch in wrapper.model.values():
                 branch.min_nbor_dist.fill_(float(minimum))
@@ -182,8 +214,9 @@ def deserialize_to_file(
                 data_stat_protect=1e-2,
                 resume=True,
             )
-        for item in wrapper.model.values():
-            _validate_lower_kind(item, lower_kind)
+        if lower_kind != "auto":
+            for item in wrapper.model.values():
+                _validate_lower_kind(item, lower_kind)
         from deepmd.pt.utils.checkpoint import (
             import_training_state,
         )
@@ -198,29 +231,30 @@ def deserialize_to_file(
     model, model_definition = _deserialize_checkpoint_model(
         data["model"], data["model_def_script"]
     )
-    _validate_lower_kind(model, lower_kind)
-    # JIT will happy in this way...
+    if _validate_lower_kind(model, lower_kind) == "graph":
+        raise ValueError(
+            "TorchScript .pth export requires a bounded neighbor list. "
+            "Use PT-expt .pt2 export for a graph model."
+        )
     model.model_def_script = json.dumps(model_definition)
-    if "min_nbor_dist" in data.get("@variables", {}):
+    if minimum is not None:
         model.min_nbor_dist = torch.tensor(
-            float(data["@variables"]["min_nbor_dist"]),
+            float(minimum),
             dtype=env.GLOBAL_PT_FLOAT_PRECISION,
             device=env.DEVICE,
         )
     model = torch.jit.script(model)
-    torch.jit.save(model, model_file)
+    save_torchscript(model, model_file, data["model"])
 
 
-def _validate_lower_kind(model: BaseModel, lower_kind: str) -> None:
-    """Compare neighbor-selection semantics across graph ABI spellings."""
-    canonical = {"edge_vec": "graph"}
-    actual = model.export_lower_input_kind()
-    if lower_kind != "auto" and canonical.get(actual, actual) != canonical.get(
-        lower_kind, lower_kind
-    ):
+def _validate_lower_kind(model: BaseModel, lower_kind: str) -> str:
+    """Return the target lower if it preserves the source neighbor selection."""
+    target = model.export_lower_input_kind()
+    if lower_kind != "auto" and lower_kind != target:
         raise ValueError(
             f"Cannot preserve {lower_kind!r} neighbor semantics in the target PyTorch model."
         )
+    return target
 
 
 def _deserialize_checkpoint_model(

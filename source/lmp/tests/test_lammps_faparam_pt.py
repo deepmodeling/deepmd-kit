@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Test LAMMPS with default_fparam (PyTorch backend)."""
 
-import importlib
+from collections.abc import (
+    Callable,
+)
 from pathlib import (
     Path,
 )
@@ -77,8 +79,6 @@ type_OH = np.array([1, 1, 1, 1, 1, 1])
 
 def setup_module() -> None:
     require_backend("ENABLE_PYTORCH", "PyTorch")
-    # Initialize Python autograd before the LAMMPS C++ backend uses it.
-    importlib.import_module("torch")
     write_lmp_data(box, coord, type_OH, data_file)
 
 
@@ -105,16 +105,18 @@ def lammps():
     lmp.close()
 
 
-def _check_parameters(lammps, fparam, aparam, derivative_source=None) -> None:
+def _check_parameters(
+    lammps: Lammps,
+    reference_eval: Callable[..., tuple[np.ndarray, ...]],
+    fparam: float,
+    aparam: np.ndarray,
+    derivative_source: str | None = None,
+) -> None:
     """Compare LAMMPS with direct model evaluation on the initial coordinates."""
-    from deepmd.infer import (
-        DeepPot,
-    )
 
-    potential = DeepPot(str(pth_file))
-
-    def evaluate(frame_parameter):
-        return potential.eval(
+    def evaluate(frame_parameter: float) -> tuple[np.ndarray, ...]:
+        return reference_eval(
+            pth_file,
             coord.reshape(1, -1),
             np.diag(box[1:6:2]).reshape(1, -1),
             type_OH - 1,
@@ -135,7 +137,11 @@ def _check_parameters(lammps, fparam, aparam, derivative_source=None) -> None:
 
 
 @pytest.mark.parametrize("fparam", [None, 0.5], ids=["default", "explicit"])
-def test_pair_deepmd_default_fparam(lammps, fparam) -> None:
+def test_pair_deepmd_default_fparam(
+    lammps: Lammps,
+    reference_eval: Callable[..., tuple[np.ndarray, ...]],
+    fparam: float | None,
+) -> None:
     """Check the model default and a constant override with the same aparam."""
     aparam = 0.25852028
     options = f"aparam {aparam}"
@@ -150,12 +156,14 @@ def test_pair_deepmd_default_fparam(lammps, fparam) -> None:
             _forces(lammps), expected_f, rtol=1.0e-6, atol=1.0e-8
         )
     else:
-        _check_parameters(lammps, fparam, np.full(len(coord), aparam))
+        _check_parameters(lammps, reference_eval, fparam, np.full(len(coord), aparam))
     lammps.command("run 1")
 
 
 @pytest.mark.parametrize("source", ["compute", "fix", "atom_compute"])
-def test_parameter_source_lookup(lammps, source) -> None:
+def test_parameter_source_lookup(
+    lammps: Lammps, reference_eval: Callable[..., tuple[np.ndarray, ...]], source: str
+) -> None:
     """Read fix/compute parameters through the supported LAMMPS API."""
     # A missing global source must not silently pass via default_fparam.
     fparam = 0.5
@@ -188,4 +196,4 @@ def test_parameter_source_lookup(lammps, source) -> None:
         lammps.command(f"compute dedn all deepmd/fparam/dedn {derivative_source}")
         lammps.command("thermo_style custom step pe c_dedn")
     lammps.command("run 0")
-    _check_parameters(lammps, fparam, aparam, derivative_source)
+    _check_parameters(lammps, reference_eval, fparam, aparam, derivative_source)

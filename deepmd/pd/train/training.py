@@ -28,11 +28,23 @@ from paddle.framework import (
 from deepmd.common import (
     symlink_prefix_files,
 )
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
+from deepmd.dpmodel.stats.output import (
+    ReduStatScanner,
+)
+from deepmd.dpmodel.train.entrypoint import (
+    validate_training_backend,
+)
+from deepmd.dpmodel.train.finetune import (
+    warn_configuration_mismatch_during_finetune,
+)
+from deepmd.dpmodel.train.learning_rate import (
+    BaseLR,
+)
 from deepmd.dpmodel.train.schedule import (
     resolve_step_schedule,
-)
-from deepmd.dpmodel.utils.learning_rate import (
-    BaseLR,
 )
 from deepmd.loggers.training import (
     format_training_message,
@@ -73,15 +85,6 @@ from deepmd.pd.utils.utils import (
     nvprof_context,
     to_numpy_array,
 )
-from deepmd.utils.data import (
-    DataRequirementItem,
-)
-from deepmd.utils.finetune import (
-    warn_configuration_mismatch_during_finetune,
-)
-from deepmd.utils.out_stat import (
-    ReduStatScanner,
-)
 from deepmd.utils.path import (
     DPH5Path,
 )
@@ -109,6 +112,8 @@ class Trainer:
         Args:
         - config: The Dict-like configuration with training options.
         """
+        training_params = config["training"]
+        validate_training_backend(training_params, "pd")
         enable_prim(True)
         if init_model is not None:
             resume_model = init_model
@@ -121,7 +126,6 @@ class Trainer:
         resuming = resume_model is not None
         self.restart_training = restart_model is not None
         model_params = config["model"]
-        training_params = config["training"]
         optimizer_params = config.get("optimizer", {})
         self.multi_task = "model_dict" in model_params
         self.finetune_links = finetune_links

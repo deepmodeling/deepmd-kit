@@ -4,6 +4,9 @@
 import argparse
 import logging
 import os
+from copy import (
+    deepcopy,
+)
 from dataclasses import (
     replace,
 )
@@ -11,16 +14,36 @@ from pathlib import (
     Path,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
 )
 
+from deepmd.data.config import (
+    DataConfig,
+)
+from deepmd.data.lmdb.system import (
+    LmdbDataSystem,
+)
+from deepmd.data.paths import (
+    process_systems,
+)
+from deepmd.data.stat_file import (
+    StatFileSpec,
+)
+from deepmd.data.system import (
+    DeepmdDataSystem,
+    get_data,
+)
 from deepmd.dpmodel.train import (
     AbstractTrainEntrypoint,
     TrainEntrypointOptions,
     TrainingTaskConfig,
-    iter_training_task_configs,
     make_task_maps,
     print_data_summaries,
+)
+from deepmd.dpmodel.train.entrypoint import (
+    update_neighbor_stat,
+    validate_training_backend,
 )
 from deepmd.dpmodel.train.task_sampling import (
     task_sampling_mode,
@@ -28,32 +51,24 @@ from deepmd.dpmodel.train.task_sampling import (
 from deepmd.loggers import (
     is_node_main_process,
 )
-from deepmd.pt_expt.train import (
-    training,
-)
-from deepmd.pt_expt.utils.lmdb_dataset import (
-    LmdbDataSystem,
-)
-from deepmd.utils import random as dp_random
-from deepmd.utils.data_config import (
-    DataConfig,
-)
-from deepmd.utils.data_path import (
-    process_systems,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
-    get_data,
-    get_neighbor_stat_data,
-)
-from deepmd.utils.pt_checkpoint import (
+from deepmd.loggers.summary import SummaryPrinter as BaseSummaryPrinter
+from deepmd.pt_expt.checkpoint import (
     apply_pt_checkpoint_defaults,
     normalize_pt_model_params,
 )
-from deepmd.utils.stat_file import (
-    StatFileSpec,
+from deepmd.pt_expt.train.checkpoint import (
+    TrainingSource,
 )
-from deepmd.utils.summary import SummaryPrinter as BaseSummaryPrinter
+from deepmd.utils import random as dp_random
+from deepmd.utils.bibliography import (
+    log_citations,
+)
+
+if TYPE_CHECKING:
+    from deepmd.pt_expt.train.training import (
+        Trainer,
+    )
+
 
 log = logging.getLogger(__name__)
 
@@ -100,57 +115,6 @@ def _update_changed_model_tensors(
             target_state_dict[key] = source_value
 
 
-def load_checkpoint_model(
-    state_dict: dict[str, Any], branch: str | None = None
-) -> tuple[Any, dict[str, Any]]:
-    """Build the model of a training checkpoint with its weights.
-
-    Parameters
-    ----------
-    state_dict : dict[str, Any]
-        Model state of the checkpoint, which holds the model parameters in
-        ``_extra_state``.
-    branch : str or None
-        Branch of a multi-task checkpoint; None for a single-task checkpoint.
-
-    Returns
-    -------
-    model : torch.nn.Module
-        The model of the checkpoint, or of its branch.
-    model_params : dict[str, Any]
-        The parameters that build this model.
-    """
-    from copy import (
-        deepcopy,
-    )
-
-    from deepmd.pt_expt.model.get_model import (
-        get_model,
-    )
-    from deepmd.pt_expt.train.wrapper import (
-        ModelWrapper,
-    )
-
-    model_params = normalize_pt_model_params(state_dict["_extra_state"]["model_params"])
-    if branch is None:
-        model = get_model(deepcopy(model_params))
-        ModelWrapper(model).load_state_dict(state_dict)
-        return model, model_params
-    # A branch holds every weight it uses under its own prefix, the weights
-    # it shares with other branches included.
-    model_params = model_params["model_dict"][branch]
-    model = get_model(deepcopy(model_params))
-    prefix = f"model.{branch}."
-    ModelWrapper({branch: model}).load_state_dict(
-        {
-            key: value
-            for key, value in state_dict.items()
-            if key == "_extra_state" or key.startswith(prefix)
-        }
-    )
-    return model, model_params
-
-
 def _build_data_system(
     dataset_params: DataConfig,
     type_map: list[str],
@@ -187,18 +151,40 @@ def get_trainer(
     finetune_model: str | None = None,
     finetune_links: dict | None = None,
     shared_links: dict | None = None,
-) -> training.Trainer:
-    """Build a :class:`training.Trainer` from a normalised config."""
+    *,
+    source: TrainingSource | None = None,
+) -> "Trainer":
+    """Build a trainer from a normalized configuration."""
     import torch.distributed as dist
 
+    from deepmd.pt_expt.train.training import (
+        Trainer,
+    )
+
     training_params = config["training"]
+    validate_training_backend(
+        training_params, "pt_expt", optimizer=config.get("optimizer")
+    )
     multi_task = "model_dict" in config["model"]
 
     task_sampling_mode(
         training_params, len(config["model"]["model_dict"]) if multi_task else 1
     )
 
-    data_seed = training_params.get("seed", None)
+    if any(path is not None for path in (init_model, restart_model, finetune_model)):
+        if source is not None:
+            raise ValueError("Specify either a training source or a checkpoint path.")
+        source = TrainingSource.load(
+            init_model=init_model,
+            restart_model=restart_model,
+            finetune_model=finetune_model,
+        )
+        if source is not None and source.mode != "finetune":
+            apply_pt_checkpoint_defaults(config["model"], source.model_params)
+    if source is not None and source.mode == "finetune" and finetune_links is None:
+        raise ValueError("Fine-tuning requires finetune_links from get_finetune_rules.")
+
+    data_seed = training_params.get("seed")
     is_distributed = dist.is_available() and dist.is_initialized()
     rank = dist.get_rank() if is_distributed else 0
     world_size = dist.get_world_size() if is_distributed else 1
@@ -242,18 +228,15 @@ def get_trainer(
         validation_data = validation_data_map[task_key]
         stat_file_spec = stat_file_spec_map[task_key]
 
-    trainer = training.Trainer(
+    return Trainer(
         config,
         train_data,
         stat_file_spec=stat_file_spec,
         validation_data=validation_data,
-        init_model=init_model,
-        restart_model=restart_model,
-        finetune_model=finetune_model,
+        source=source,
         finetune_links=finetune_links,
         shared_links=shared_links,
     )
-    return trainer
 
 
 class SummaryPrinter(BaseSummaryPrinter):
@@ -273,11 +256,11 @@ class SummaryPrinter(BaseSummaryPrinter):
 
     def get_compute_device(self) -> str:
         """Get the selected compute device."""
-        from deepmd.pt_expt.utils.env import (
-            DEVICE,
+        from deepmd.pt_expt.runtime import (
+            env,
         )
 
-        return str(DEVICE)
+        return str(env.DEVICE)
 
     def get_ngpus(self) -> int:
         """Get the number of visible CUDA devices."""
@@ -306,7 +289,10 @@ class SummaryPrinter(BaseSummaryPrinter):
 class PTExptTrainEntrypoint(AbstractTrainEntrypoint):
     """pt_expt implementation of the common training entrypoint pipeline."""
 
+    backend = "pt_expt"
+
     def __init__(self) -> None:
+        self.source: TrainingSource | None = None
         self.finetune_links: dict[str, Any] | None = None
         self.shared_links: dict[str, Any] | None = None
         self._owns_process_group = False
@@ -327,65 +313,59 @@ class PTExptTrainEntrypoint(AbstractTrainEntrypoint):
         config: dict[str, Any],
         options: TrainEntrypointOptions,
     ) -> dict[str, Any]:
-        """Apply pt_expt multi-task, finetune, and pretrained-model preprocessing."""
-        import torch
-
-        from deepmd.pt_expt.utils.env import (
-            DEVICE,
-        )
-
+        """Register training inputs and resolve task and checkpoint settings."""
         self.finetune_links = None
         self.shared_links = None
 
-        if self.is_multi_task(config):
-            from deepmd.pt_expt.utils.multi_task import (
+        self.source = TrainingSource.load(
+            init_model=options.init_model,
+            restart_model=options.restart,
+            finetune_model=options.finetune,
+            use_pretrain_script=options.use_pretrain_script,
+        )
+        inherited = self.source is not None and self.source.inherit_model
+        if inherited:
+            if not self.source.model_params:
+                raise ValueError(
+                    f"Cannot use --use-pretrain-script without model parameters "
+                    f"in '{self.source.path}'."
+                )
+            self.shared_links = self.source.shared_links
+
+        # Expanded checkpoint scripts without a link map need the input
+        # references to identify shared components and their sharing levels.
+        if self.is_multi_task(config) and self.shared_links is None:
+            from deepmd.pt_expt.train.multi_task import (
                 preprocess_shared_params,
             )
 
             config["model"], self.shared_links = preprocess_shared_params(
                 config["model"]
             )
-            if "RANDOM" in config["model"]["model_dict"]:
-                raise ValueError("Model name can not be 'RANDOM' in multi-task mode!")
+        if inherited:
+            config["model"] = normalize_pt_model_params(
+                deepcopy(self.source.model_params)
+            )
+        if "RANDOM" in config["model"].get("model_dict", {}):
+            raise ValueError("Model name can not be 'RANDOM' in multi-task mode!")
 
-        if options.finetune is not None:
-            from deepmd.pt_expt.utils.finetune import (
+        if inherited or self.source is None:
+            return config
+        if self.source.mode == "finetune":
+            from deepmd.pt_expt.train.finetune import (
                 get_finetune_rules,
             )
 
             config["model"], self.finetune_links = get_finetune_rules(
-                options.finetune,
+                self.source,
                 config["model"],
                 model_branch=options.model_branch,
                 change_model_params=options.use_pretrain_script,
             )
-
-        if options.init_model is not None and options.use_pretrain_script:
-            init_state_dict = torch.load(
-                options.init_model, map_location=DEVICE, weights_only=True
-            )
-            if "model" in init_state_dict:
-                init_state_dict = init_state_dict["model"]
-            config["model"] = normalize_pt_model_params(
-                init_state_dict["_extra_state"]["model_params"]
-            )
-
-        # Preserve legacy property-checkpoint semantics before argcheck adds
-        # the constructor default for an omitted ``distinguish_types`` field.
-        if options.init_model is not None or options.restart is not None:
-            resume_path = options.init_model or options.restart
-            if not resume_path.endswith((".pte", ".pt2")):
-                resume_state_dict = torch.load(
-                    resume_path, map_location=DEVICE, weights_only=True
-                )
-                if "model" in resume_state_dict:
-                    resume_state_dict = resume_state_dict["model"]
-                resume_model_params = resume_state_dict.get("_extra_state", {}).get(
-                    "model_params"
-                )
-                if isinstance(resume_model_params, dict):
-                    apply_pt_checkpoint_defaults(config["model"], resume_model_params)
-
+        else:
+            # Omitted property fields depend on the original checkpoint before
+            # argcheck inserts the defaults for a newly constructed model.
+            apply_pt_checkpoint_defaults(config["model"], self.source.model_params)
         return config
 
     def update_neighbor_stat(
@@ -396,56 +376,11 @@ class PTExptTrainEntrypoint(AbstractTrainEntrypoint):
         multi_task: bool,
     ) -> tuple[dict[str, Any], float | dict[str, float | None] | None]:
         """Update pt_expt descriptor selections from neighbor statistics."""
-        log.info(
-            "Calculate neighbor statistics... "
-            "(add --skip-neighbor-stat to skip this step)"
-        )
         from deepmd.pt_expt.model import (
             BaseModel,
         )
 
-        min_nbor_dist: dict[str, float | None] = {}
-        for task_config in iter_training_task_configs(config):
-            type_map = task_config.model_params.get("type_map")
-            train_data = get_neighbor_stat_data(
-                task_config.training_data_params, type_map
-            )
-            model_params = dict(task_config.model_params)
-            # Match BaseModel dispatch, including normalized standard models.
-            model_type = model_params.get("type", "standard")
-            if model_type == "standard":
-                model_type = model_params.get("fitting", {}).get("type", "ener")
-            if (
-                model_type == "ener"
-                and model_params.get("descriptor", {}).get("type") == "dpa4c"
-            ):
-                # The common model implementation uses the dpmodel registry.
-                # DPA4C already supplies a device-aware pt_expt UpdateSel.
-                from deepmd.pt_expt.descriptor.dpa4c import (
-                    DescrptDPA4C,
-                )
-                from deepmd.pt_expt.utils.env import (
-                    DEVICE,
-                )
-
-                log.info("DPA4C neighbor statistics device: %s", DEVICE)
-                descriptor, task_min_nbor_dist = DescrptDPA4C.update_sel(
-                    train_data, type_map, dict(model_params["descriptor"])
-                )
-                model_params["descriptor"] = descriptor
-                updated_model_params = model_params
-            else:
-                updated_model_params, task_min_nbor_dist = BaseModel.update_sel(
-                    train_data, type_map, model_params
-                )
-            min_nbor_dist[task_config.key] = task_min_nbor_dist
-            if multi_task:
-                config["model"]["model_dict"][task_config.key] = updated_model_params
-            else:
-                config["model"] = updated_model_params
-        if multi_task:
-            return config, min_nbor_dist
-        return config, next(iter(min_nbor_dist.values()), None)
+        return update_neighbor_stat(config, BaseModel.update_sel, multi_task=multi_task)
 
     def print_summary(self) -> None:
         """Print pt_expt backend summary."""
@@ -490,12 +425,11 @@ class PTExptTrainEntrypoint(AbstractTrainEntrypoint):
         """Build and run the pt_expt trainer."""
         trainer = get_trainer(
             config,
-            options.init_model,
-            options.restart,
-            finetune_model=options.finetune,
+            source=self.source,
             finetune_links=self.finetune_links,
             shared_links=self.shared_links,
         )
+        self.source = None
         trainer.trace_output.check_paths(Path(options.input_file), Path(options.output))
         # Persist the neighbor statistic on the model so that `dp compress`
         # reads it from the checkpoint instead of rescanning the training data.
@@ -552,31 +486,6 @@ def train(
     )
 
 
-def _default_output_path(output: str, lower_kind: str) -> str:
-    """Default a suffixless frozen-model path from the RESOLVED lower kind.
-
-    Parameters
-    ----------
-    output : str
-        Requested output path. An explicit ``.pte`` / ``.pt2`` suffix is
-        preserved; any other (or missing) suffix is replaced.
-    lower_kind : str
-        The resolved lower kind (after ``freeze``'s native-spin
-        resolution): ``"graph"`` selects ``.pt2`` (an AOTI ``.pt2`` archive
-        is what the C++ graph path consumes), anything else ``.pte``.
-
-    Returns
-    -------
-    str
-        The output path with a definite ``.pte`` / ``.pt2`` suffix.
-    """
-    if not output.endswith((".pte", ".pt2")):
-        return str(
-            Path(output).with_suffix(".pt2" if lower_kind == "graph" else ".pte")
-        )
-    return output
-
-
 def freeze(
     model: str,
     output: str = "frozen_model",
@@ -593,34 +502,14 @@ def freeze(
     model : str
         Path to the checkpoint file (.pt).
     output : str
-        Path for the output file. When it carries no ``.pte``/``.pt2``
-        suffix, the suffix is chosen from the RESOLVED lower kind (after the
-        native-spin resolution below): ``.pt2`` for a graph lower, ``.pte``
-        otherwise.
+        Output path. Without an explicit ``.pte`` or ``.pt2`` suffix, graph
+        inputs select ``.pt2`` and bounded neighbor lists select ``.pte``.
     head : str or None
         Head to freeze in multi-task mode.
     lower_kind : str
-        Lower-level export form: ``"auto"`` (default) resolves to ``"graph"``
-        for a graph-capable model and to ``"nlist"`` otherwise; ``"nlist"``
-        (dense neighbor-list lower) or ``"graph"`` (NeighborGraph edge-list
-        lower) request one, and a requested ``"nlist"`` for a graph-capable
-        model is overridden with a warning. ``"graph"`` is only valid
-        for graph-eligible models (``mixed_types`` and ``uses_graph_lower``:
-        dpa1/se_atten with concat type embedding) and selects the C++ graph inference path;
-        the per-atom virial is enabled for it (near-free in the graph path:
-        one extra scatter off the shared single backward). NOTE: for
-        ``smooth_type_embedding=True`` the carry-all graph attention
-        intentionally drops the dense layout's sel-padding terms from the
-        softmax denominator, so graph-form results are sel-independent and
-        differ from the legacy dense lower by up to ~1e-4 (see
-        ``DescrptDPA1.call_graph``).
-        A NATIVE-spin model (``NativeSpinEnergyModel``) implements ONLY the
-        graph lower, so ``lower_kind`` is resolved to ``"graph"`` for it
-        regardless of the requested value -- before the export ABI and the
-        default output suffix are selected.
-        On a CUDA device, the ``.pt2`` graph lower of a single-precision DPA4
-        model takes the compact canonical schema, which the LAMMPS Kokkos
-        pair styles feed from their device-resident neighbor lists.
+        ``"auto"`` uses a graph when available. ``"graph"`` requests a complete
+        cutoff neighborhood. ``"nlist"`` is valid only for models that support
+        selection-limited neighbor lists.
     with_comm : bool, optional
         Include a communication artifact for models with cross-rank message
         passing, by default True. Disable for single-process inference.
@@ -630,123 +519,19 @@ def freeze(
         schema for eligible ``.pt2`` models without compiling an intermediate
         artifact.
     """
-    import torch
-
-    from deepmd.pt_expt.utils.env import (
-        DEVICE,
-    )
-    from deepmd.pt_expt.utils.serialization import (
-        deserialize_to_file,
+    from deepmd.pt_expt.export.checkpoint import (
+        export_checkpoint,
     )
 
-    state_dict = torch.load(model, map_location=DEVICE, weights_only=True)
-    if "model" in state_dict:
-        state_dict = state_dict["model"]
-
-    extra_state = state_dict.get("_extra_state")
-    if not isinstance(extra_state, dict) or "model_params" not in extra_state:
-        raise ValueError(
-            f"Unsupported checkpoint format at '{model}': missing "
-            "'_extra_state.model_params' in model state dict."
-        )
-    model_params = extra_state["model_params"]
-
-    multi_task = "model_dict" in model_params
-    if multi_task:
-        if head is None:
-            raise ValueError(
-                "Multi-task model requires --task to specify which model to freeze. "
-                f"Available tasks: {list(model_params['model_dict'].keys())}"
-            )
-        if head not in model_params["model_dict"]:
-            raise ValueError(
-                f"Head '{head}' not found. "
-                f"Available: {list(model_params['model_dict'].keys())}"
-            )
-    m, single_model_params = load_checkpoint_model(
-        state_dict, head if multi_task else None
-    )
-    m.eval()
-
-    # A graph-capable model ALWAYS freezes through the NeighborGraph lower.
-    # The dense lower is deprecated here and every DPA model is expected to be
-    # graph-capable, so "can use graph" is deliberately the whole condition --
-    # a separate "graph-required" capability would encode a distinction that
-    # stops existing. It is also load-bearing: for native spin and for an
-    # analytical bridging term no dense lower exists at all. The default
-    # resolves to it silently; only a dense lower the caller requested is
-    # overridden with a warning. Resolved HERE, before the export ABI and
-    # the default output suffix are chosen.
-    from deepmd.pt_expt.model.graph_lower import (
-        model_uses_graph_lower,
-    )
-
-    if lower_kind == "auto":
-        lower_kind = "graph" if model_uses_graph_lower(m) else "nlist"
-    elif lower_kind == "nlist" and model_uses_graph_lower(m):
-        # WARNING, not info: this overrides what the caller asked for, and
-        # the two lowers are not numerically identical (dpa1's graph and
-        # dense attention semantics differ by ~1e-4), so the override must
-        # be visible in the log rather than inferred from the output suffix.
-        log.warning(
-            "Requested lower_kind=%r is being OVERRIDDEN to 'graph': the "
-            "dense (nlist) lower is deprecated in the pt_expt backend and "
-            "this model is graph-lower capable. The frozen artifact will take "
-            "the graph lower or, where it serves the model, the compact "
-            "canonical lower, and its outputs may differ slightly from the "
-            "dense lower.",
-            lower_kind,
-        )
-        lower_kind = "graph"
-
-    output = _default_output_path(output, lower_kind)
-
-    # The graph lower is opt-in and only valid for graph-eligible models
-    # (dpa1 with concat tebd, incl. attention layers and exclude_types
-    # -- the carry-all pair enumeration exports via unbacked SymInts). Fail
-    # fast with a clear message rather than emitting a broken .pt2. Enable the
-    # per-atom virial for the graph form -- it is near-free there (one extra
-    # scatter off the single shared backward).
-    do_atomic_virial = False
-    if lower_kind == "graph":
-        from deepmd.pt_expt.model.graph_lower import (
-            model_uses_graph_lower,
-        )
-
-        if not model_uses_graph_lower(m):
-            raise ValueError(
-                "lower_kind='graph' requires a graph-eligible model "
-                "(mixed_types and a descriptor exposing uses_graph_lower()==True, "
-                "currently dpa1 with tebd_input_mode='concat'). Use lower_kind='nlist' for this model."
-            )
-        do_atomic_virial = True
-
-    if compress:
-        from deepmd.pt_expt.entrypoints.compress import (
-            compress_model,
-        )
-
-        compress_model(
-            m,
-            output,
-            model_def_script=single_model_params,
-            with_comm=with_comm,
-        )
-        return
-
-    model_dict_serialized = m.serialize()
-    # A .pt2 archive of the graph lower takes the compact canonical schema
-    # where that serves the model on the target, as compression selects it.
-    deserialize_to_file(
+    keys = export_checkpoint(
+        model,
         output,
-        {"model": model_dict_serialized, "model_def_script": single_model_params},
-        do_atomic_virial=do_atomic_virial,
-        lower_kind=(
-            "auto" if lower_kind == "graph" and output.endswith(".pt2") else lower_kind
-        ),
+        head=head,
+        lower_kind=lower_kind,
         with_comm=with_comm,
+        compress=compress,
     )
-    log.info("Saved frozen model to %s", output)
+    log_citations(keys)
 
 
 def change_bias(
@@ -776,7 +561,7 @@ def change_bias(
     numb_batch : int
         Number of batches for statistics (0 = all).
     model_branch : str or None
-        Branch name for multi-task models.
+        Branch name or alias for multi-task models.
     output : str or None
         Output file path.
     """
@@ -802,33 +587,29 @@ def change_bias(
     from deepmd.dpmodel.common import (
         to_numpy_array,
     )
-    from deepmd.pt_expt.train.training import (
-        get_additional_data_requirement,
-        get_loss,
-        model_change_out_bias,
+    from deepmd.dpmodel.loss import (
+        EnergyLoss,
     )
-    from deepmd.pt_expt.train.wrapper import (
-        ModelWrapper,
-    )
-    from deepmd.pt_expt.utils.env import (
-        DEVICE,
-    )
-    from deepmd.pt_expt.utils.stat import (
+    from deepmd.dpmodel.stats.samples import (
         make_stat_input,
     )
-
-    old_state_dict = torch.load(input_file, map_location=DEVICE, weights_only=True)
-    if "model" in old_state_dict:
-        model_state_dict = old_state_dict["model"]
-    else:
-        model_state_dict = old_state_dict
-    extra_state = model_state_dict.get("_extra_state")
-    if not isinstance(extra_state, dict) or "model_params" not in extra_state:
-        raise ValueError(
-            f"Unsupported checkpoint format at '{input_file}': missing "
-            "'_extra_state.model_params' in model state dict."
-        )
-    model_params = extra_state["model_params"]
+    from deepmd.dpmodel.train.data import (
+        get_additional_data_requirement,
+    )
+    from deepmd.pt_expt.checkpoint import (
+        load_pt_checkpoint,
+        select_checkpoint_head,
+    )
+    from deepmd.pt_expt.model.checkpoint import (
+        checkpoint_weights,
+        restore_model_state,
+    )
+    from deepmd.pt_expt.model.state import (
+        ModelState,
+    )
+    from deepmd.pt_expt.train.training import (
+        model_change_out_bias,
+    )
 
     if mode == "change":
         bias_adjust_mode = "change-by-statistic"
@@ -837,18 +618,17 @@ def change_bias(
     else:
         raise ValueError(f"Unsupported mode '{mode}'. Expected 'change' or 'set'.")
 
-    branches = model_params.get("model_dict")
-    if branches is not None and model_branch not in branches:
-        raise ValueError(
-            "A multi-task checkpoint requires --task to select the model to "
-            f"change. Available tasks: {list(branches)}"
-        )
-    # The branch of a multi-task checkpoint; a single-task one has none.
-    branch = model_branch if branches is not None else None
+    payload = load_pt_checkpoint(input_file)
+    model_state_dict = checkpoint_weights(
+        payload.get("model", payload), require_dialect=True
+    )
+    selected, _, branch = select_checkpoint_head(
+        model_state_dict, model_branch, require_head=True
+    )
     if branch is not None:
         log.info(f"Changing out bias for model {branch}.")
-    model_to_change, branch_params = load_checkpoint_model(model_state_dict, branch)
-    type_map = branch_params["type_map"]
+    model_to_change = restore_model_state(selected)
+    type_map = model_to_change.get_type_map()
 
     if bias_value is not None:
         if "energy" not in model_to_change.model_output_type():
@@ -882,18 +662,16 @@ def change_bias(
             rcut=model_to_change.get_rcut(),
             type_map=type_map,
         )
-        mock_loss = get_loss({"inference": True}, 1.0, len(type_map), model_to_change)
-        data.add_data_requirements(mock_loss.label_requirement)
+        data.add_data_requirements(
+            EnergyLoss(starter_learning_rate=1.0).label_requirement
+        )
         data.add_data_requirements(get_additional_data_requirement(model_to_change))
-        if numb_batch != 0:
-            nbatches = numb_batch
-        else:
-            # Zero means every frame of every system. Each system is capped
-            # separately at its own pass length, so a short system does not
-            # wrap around and overweight its frames while a long one keeps
-            # contributing all of its frames.
-            nbatches = max(data.get_nbatches())
-        sampled_data = make_stat_input(data, nbatches, one_pass=True)
+        sampled_data = make_stat_input(data, numb_batch, one_pass=True)
+        if not sampled_data:
+            raise ValueError(
+                "No frames available for bias fitting. Check --numb-batch "
+                "and the numb_copy values in the selected systems."
+            )
         model_to_change = model_change_out_bias(
             model_to_change,
             sampled_data,
@@ -906,11 +684,16 @@ def change_bias(
     )
     # The wrapper names the tensors of the model as the checkpoint does,
     # so the other branches of a multi-task checkpoint stay as they are.
-    wrapper = ModelWrapper(
+    wrapper = ModelState(
         model_to_change if branch is None else {branch: model_to_change}
     )
     _update_changed_model_tensors(model_state_dict, wrapper.state_dict())
-    torch.save(old_state_dict, output_path)
+    updated = (
+        {**payload, "model": model_state_dict}
+        if "model" in payload
+        else model_state_dict
+    )
+    torch.save(updated, output_path)
     log.info(f"Saved model to {output_path}")
 
 
@@ -942,45 +725,15 @@ def main(args: list[str] | argparse.Namespace | None = None) -> None:
     log.info("DeePMD-kit backend: pt_expt (PyTorch Exportable)")
 
     if FLAGS.command == "train":
-        train(
-            input_file=FLAGS.INPUT,
-            init_model=FLAGS.init_model,
-            restart=FLAGS.restart,
-            finetune=FLAGS.finetune,
-            model_branch=FLAGS.model_branch,
-            use_pretrain_script=FLAGS.use_pretrain_script,
-            skip_neighbor_stat=FLAGS.skip_neighbor_stat,
-            output=FLAGS.output,
-        )
+        PTExptTrainEntrypoint().run(TrainEntrypointOptions.from_cli(**vars(FLAGS)))
     elif FLAGS.command == "freeze":
-        if Path(FLAGS.checkpoint_folder).is_dir():
-            checkpoint_path = Path(FLAGS.checkpoint_folder)
-            # pt_expt training saves a symlink "model.ckpt.pt" → latest ckpt
-            default_ckpt = checkpoint_path / "model.ckpt.pt"
-            if default_ckpt.exists():
-                FLAGS.model = str(default_ckpt)
-            else:
-                raise FileNotFoundError(
-                    f"Cannot find checkpoint in '{checkpoint_path}'. "
-                    "Expected 'model.ckpt.pt' (created by pt_expt training)."
-                )
-        else:
-            model_path = Path(FLAGS.checkpoint_folder)
-            if not model_path.exists():
-                raise FileNotFoundError(
-                    f"Checkpoint path '{model_path}' does not exist."
-                )
-            FLAGS.model = str(model_path)
-        # Suffix defaulting lives in freeze(): the correct suffix depends on
-        # the RESOLVED lower kind (native-spin models force 'graph'), which
-        # is only known after the checkpoint's model is built there.
         freeze(
-            model=FLAGS.model,
+            model=FLAGS.checkpoint_folder,
             output=FLAGS.output,
             head=FLAGS.head,
-            lower_kind=getattr(FLAGS, "lower_kind", "auto"),
-            compress=getattr(FLAGS, "compress", False),
-            with_comm=not getattr(FLAGS, "no_comm_artifact", False),
+            lower_kind=FLAGS.lower_kind,
+            compress=FLAGS.compress,
+            with_comm=not FLAGS.no_comm_artifact,
         )
     elif FLAGS.command == "change-bias":
         change_bias(
@@ -1006,14 +759,16 @@ def main(args: list[str] | argparse.Namespace | None = None) -> None:
             head=FLAGS.head,
         )
     elif FLAGS.command == "compress":
+        if FLAGS.head is not None:
+            raise ValueError(
+                "dp --pt-expt compress accepts a frozen .pte or .pt2 model with "
+                "a single task. To select a task from a .pt checkpoint, use "
+                "dp --pt-expt freeze --compress -c MODEL.pt --task NAME."
+            )
         from deepmd.pt_expt.entrypoints.compress import (
             enable_compression,
         )
 
-        if not FLAGS.input.endswith((".pte", ".pt2")):
-            FLAGS.input = str(Path(FLAGS.input).with_suffix(".pte"))
-        if not FLAGS.output.endswith((".pte", ".pt2")):
-            FLAGS.output = str(Path(FLAGS.output).with_suffix(".pte"))
         enable_compression(
             input_file=FLAGS.input,
             output=FLAGS.output,

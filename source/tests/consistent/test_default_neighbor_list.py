@@ -10,8 +10,8 @@ from typing import (
 import array_api_compat
 import numpy as np
 
-import deepmd.dpmodel.utils.default_neighbor_list as default_nlist
-from deepmd.dpmodel.utils.exclude_mask import (
+import deepmd.dpmodel.neighbor.default as default_nlist
+from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
 

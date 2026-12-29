@@ -19,11 +19,11 @@ if TYPE_CHECKING:
         Namespace,
     )
 
+    from deepmd.dpmodel.neighbor.statistics import (
+        NeighborStat,
+    )
     from deepmd.infer.deep_eval import (
         DeepEvalBackend,
-    )
-    from deepmd.utils.neighbor_stat import (
-        NeighborStat,
     )
 
 
@@ -43,7 +43,9 @@ class TensorFlow2Backend(Backend):
 
     @classmethod
     def match_filename(cls, filename: str) -> int:
-        return 2 if str(filename).lower().endswith(".savedmodeltf") else 0
+        # TF2 training directories provide portable weights but are not
+        # SavedModel destinations.
+        return 2 if str(filename).lower().endswith((".tf2", ".savedmodeltf")) else 0
 
     def is_available(self) -> bool:
         return find_spec("tensorflow") is not None
@@ -66,7 +68,7 @@ class TensorFlow2Backend(Backend):
 
     @property
     def neighbor_stat(self) -> type["NeighborStat"]:
-        from deepmd.dpmodel.utils.neighbor_stat import (
+        from deepmd.dpmodel.neighbor.neighbor_stat import (
             NeighborStat,
         )
 

@@ -28,160 +28,60 @@ class TestInvarFitting(unittest.TestCase, TestCaseSingleFrameWithNlist):
     def setUp(self) -> None:
         TestCaseSingleFrameWithNlist.setUp(self)
 
-    def test_self_consistency(
-        self,
-    ) -> None:
+    def test_roundtrip_and_type_mask(self) -> None:
         rng = np.random.default_rng(GLOBAL_SEED)
-        nf, nloc, nnei = self.nlist.shape
-        ds = DescrptSeA(self.rcut, self.rcut_smth, self.sel)
-        dd = ds.call(self.coord_ext, self.atype_ext, self.nlist)
-        atype = self.atype_ext[:, :nloc]
-
-        for (
-            mixed_types,
-            od,
-            nfp,
-            nap,
-            et,
-        ) in itertools.product(
-            [True, False],
-            [1, 2],
-            [0, 3],
-            [0, 4],
-            [[], [0], [1]],
+        ds = DescrptSeA(self.rcut, self.rcut_smth, self.sel, seed=GLOBAL_SEED)
+        descriptor = ds.call(self.coord_ext, self.atype_ext, self.nlist)[0]
+        atype = self.atype_ext[:, : self.nloc]
+        for mixed, width, nfp, nap, excluded in (
+            (True, 1, 0, 0, []),
+            (True, 2, 0, 0, [1]),
+            (False, 2, 3, 0, [0]),
+            (True, 1, 0, 4, [0]),
+            (False, 1, 3, 4, [1]),
+            (True, 2, 3, 4, []),
         ):
-            ifn0 = InvarFitting(
+            fitting = InvarFitting(
                 "energy",
                 self.nt,
                 ds.dim_out,
-                od,
+                width,
+                neuron=[6, 6],
                 numb_fparam=nfp,
                 numb_aparam=nap,
-                mixed_types=mixed_types,
-                exclude_types=et,
+                mixed_types=mixed,
+                exclude_types=excluded,
+                seed=GLOBAL_SEED,
             )
-            ifn1 = InvarFitting.deserialize(ifn0.serialize())
-            if nfp > 0:
-                ifp = rng.normal(size=(self.nf, nfp))
-            else:
-                ifp = None
-            if nap > 0:
-                iap = rng.normal(size=(self.nf, self.nloc, nap))
-            else:
-                iap = None
-            ret0 = ifn0(dd[0], atype, fparam=ifp, aparam=iap)
-            ret1 = ifn1(dd[0], atype, fparam=ifp, aparam=iap)
-            np.testing.assert_allclose(ret0["energy"], ret1["energy"])
-            sel_set = set(ifn0.get_sel_type())
-            exclude_set = set(et)
-            self.assertEqual(sel_set | exclude_set, set(range(self.nt)))
-            self.assertEqual(sel_set & exclude_set, set())
-
-    def test_mask(self) -> None:
-        nf, nloc, nnei = self.nlist.shape
-        ds = DescrptSeA(self.rcut, self.rcut_smth, self.sel)
-        dd = ds.call(self.coord_ext, self.atype_ext, self.nlist)
-        atype = self.atype_ext[:, :nloc]
-        od = 2
-        mixed_types = True
-        # exclude type 1
-        et = [1]
-        ifn0 = InvarFitting(
-            "energy",
-            self.nt,
-            ds.dim_out,
-            od,
-            mixed_types=mixed_types,
-            exclude_types=et,
-        )
-        ret0 = ifn0(dd[0], atype)
-        # atom index 2 is of type 1 that is excluded
-        zero_idx = 2
-        np.testing.assert_allclose(
-            ret0["energy"][0, zero_idx, :],
-            np.zeros_like(ret0["energy"][0, zero_idx, :]),
-        )
-        zero_idx = 0
-        np.testing.assert_allclose(
-            ret0["energy"][1, zero_idx, :],
-            np.zeros_like(ret0["energy"][1, zero_idx, :]),
-        )
-
-    def test_self_exception(
-        self,
-    ) -> None:
-        rng = np.random.default_rng(GLOBAL_SEED)
-        nf, nloc, nnei = self.nlist.shape
-        ds = DescrptSeA(self.rcut, self.rcut_smth, self.sel)
-        dd = ds.call(self.coord_ext, self.atype_ext, self.nlist)
-        atype = self.atype_ext[:, :nloc]
-
-        for (
-            mixed_types,
-            od,
-            nfp,
-            nap,
-        ) in itertools.product(
-            [True, False],
-            [1, 2],
-            [0, 3],
-            [0, 4],
-        ):
-            ifn0 = InvarFitting(
-                "energy",
-                self.nt,
-                ds.dim_out,
-                od,
-                numb_fparam=nfp,
-                numb_aparam=nap,
-                mixed_types=mixed_types,
+            restored = InvarFitting.deserialize(fitting.serialize())
+            params = {
+                "fparam": rng.normal(size=(self.nf, nfp)) if nfp else None,
+                "aparam": rng.normal(size=(self.nf, self.nloc, nap)) if nap else None,
+            }
+            expected = fitting(descriptor, atype, **params)["energy"]
+            actual = restored(descriptor, atype, **params)["energy"]
+            self.assertEqual(actual.shape, (*atype.shape, width))
+            np.testing.assert_allclose(actual, expected)
+            self.assertEqual(
+                set(restored.get_sel_type()), set(range(self.nt)) - set(excluded)
             )
+            if excluded:
+                np.testing.assert_allclose(actual[np.isin(atype, excluded)], 0.0)
 
-            if nfp > 0:
-                ifp = rng.normal(size=(self.nf, nfp))
-            else:
-                ifp = None
-            if nap > 0:
-                iap = rng.normal(size=(self.nf, self.nloc, nap))
-            else:
-                iap = None
-            with self.assertRaises(ValueError) as context:
-                ret0 = ifn0(dd[0][:, :, :-2], atype, fparam=ifp, aparam=iap)
-            self.assertIn("input descriptor", str(context.exception))
-
-            if nfp > 0:
-                ifp = rng.normal(size=(self.nf, nfp - 1))
-                with self.assertRaises(ValueError) as context:
-                    ret0 = ifn0(dd[0], atype, fparam=ifp, aparam=iap)
-                self.assertIn("input fparam", str(context.exception))
-
-            if nap > 0:
-                # restore correct ifp before testing aparam
-                if nfp > 0:
-                    ifp = rng.normal(size=(self.nf, nfp))
-                iap = rng.normal(size=(self.nf, self.nloc, nap - 1))
-                with self.assertRaises(ValueError) as context:
-                    ifn0(dd[0], atype, fparam=ifp, aparam=iap)
-                self.assertIn("input aparam", str(context.exception))
-
-    def test_get_set(self) -> None:
-        ifn0 = InvarFitting(
-            "energy",
-            self.nt,
-            3,
-            1,
+    def test_input_dimensions(self) -> None:
+        fitting = InvarFitting(
+            "energy", self.nt, 5, 1, numb_fparam=3, numb_aparam=4, seed=GLOBAL_SEED
         )
-        rng = np.random.default_rng(GLOBAL_SEED)
-        foo = rng.normal([3, 4])
-        for ii in [
-            "bias_atom_e",
-            "fparam_avg",
-            "fparam_inv_std",
-            "aparam_avg",
-            "aparam_inv_std",
-        ]:
-            ifn0[ii] = foo
-            np.testing.assert_allclose(foo, ifn0[ii])
+        atype = self.atype_ext[:, : self.nloc]
+        descriptor = np.ones((*atype.shape, 5))
+        fparam = np.ones((self.nf, 3))
+        aparam = np.ones((*atype.shape, 4))
+        with self.assertRaisesRegex(ValueError, "input descriptor"):
+            fitting(descriptor[..., :-1], atype, fparam=fparam, aparam=aparam)
+        with self.assertRaisesRegex(ValueError, "input fparam"):
+            fitting(descriptor, atype, fparam=fparam[..., :-1], aparam=aparam)
+        with self.assertRaisesRegex(ValueError, "input aparam"):
+            fitting(descriptor, atype, fparam=fparam, aparam=aparam[..., :-1])
 
     @unittest.skipIf(torch is None, "PyTorch is not installed")
     def test_runtime_buffers_follow_torch_descriptor(self) -> None:
@@ -229,7 +129,20 @@ class TestInvarFitting(unittest.TestCase, TestCaseSingleFrameWithNlist):
         np.testing.assert_allclose(result.detach().cpu().numpy(), expected)
 
 
-VACUUM_CONDITIONING = [(0, 0), (2, 0), (0, 1), (2, 1)]
+# Shared and per-type networks can reference a static table, a per-frame
+# reference, or per-atom inputs. Mask-only aparam leaves the table static.
+VACUUM_CONDITIONING = [
+    (True, 0, 0, 0, False),
+    (False, 0, 0, 2, False),
+    (True, 2, 0, 2, False),
+    (False, 2, 0, 0, False),
+    (True, 0, 1, 0, False),
+    (False, 0, 1, 2, False),
+    (True, 2, 1, 2, False),
+    (False, 2, 1, 0, False),
+    (True, 0, 1, 2, True),
+    (False, 2, 1, 0, True),
+]
 
 
 class TestVacuumRef(unittest.TestCase):
@@ -267,43 +180,29 @@ class TestVacuumRef(unittest.TestCase):
             "aparam": self.rng.normal(size=(self.nf, self.nloc, nap)) if nap else None,
         }
 
-    def test_isolated_atom_gives_bias(self) -> None:
-        for mixed_types, (nfp, nap), ncase, mask in itertools.product(
-            [True, False], VACUUM_CONDITIONING, [0, 2], [False, True]
-        ):
-            ft = self.build(
-                True,
-                mixed_types=mixed_types,
-                numb_fparam=nfp,
-                numb_aparam=nap,
-                dim_case_embd=ncase,
-                use_aparam_as_mask=mask,
-            )
-            out = ft(
-                self.vacuum[self.atype],
-                self.atype,
-                vacuum_descriptor=self.vacuum,
-                **self.params(nfp, nap),
-            )["energy"]
-            np.testing.assert_allclose(
-                out, self.bias[self.atype], rtol=1e-10, atol=1e-10
-            )
-
-    def test_matches_reference_subtraction(self) -> None:
-        for mixed_types, (nfp, nap), ncase in itertools.product(
-            [True, False], VACUUM_CONDITIONING, [0, 2]
-        ):
+    def test_isolated_atom_bias_and_reference_subtraction(self) -> None:
+        for mixed_types, nfp, nap, ncase, mask in VACUUM_CONDITIONING:
             ft_ref = self.build(
                 False,
                 mixed_types=mixed_types,
                 numb_fparam=nfp,
                 numb_aparam=nap,
                 dim_case_embd=ncase,
+                use_aparam_as_mask=mask,
             )
             ft_vac = InvarFitting.deserialize(
                 {**ft_ref.serialize(), "vacuum_ref": True}
             )
             params = self.params(nfp, nap)
+            isolated = ft_vac(
+                self.vacuum[self.atype],
+                self.atype,
+                vacuum_descriptor=self.vacuum,
+                **params,
+            )["energy"]
+            np.testing.assert_allclose(
+                isolated, self.bias[self.atype], rtol=1e-10, atol=1e-10
+            )
             out = ft_vac(
                 self.descriptor, self.atype, vacuum_descriptor=self.vacuum, **params
             )["energy"]

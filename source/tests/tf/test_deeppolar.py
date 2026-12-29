@@ -1085,7 +1085,7 @@ class TestDeepPolarNewPBC(unittest.TestCase):
         import shutil
         import tempfile
 
-        from deepmd.utils.data import (
+        from deepmd.data.reader import (
             DeepmdData,
         )
 

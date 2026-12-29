@@ -380,8 +380,17 @@ struct ConvTile {
 /// the normalized weights land in ``alpha_out``. The backward consumes the
 /// finished weights through ``alpha`` and leaves the softmax cotangent to the
 /// caller.
+///
+/// A two-source message gathers ``x[src[e]] + x_dst[dst[e]]`` for every edge.
+/// The forward owns the destination segment, so its destination row is the
+/// segment node's; the backward owns the source segment and reads the
+/// destination row of each peer, storing the per-edge node cotangent in
+/// ``g_edge`` for the destination reduction the host runs afterwards. Both
+/// pointers are null for a one-sided message.
 struct ConvArgs {
   const float* x;          // (N, D, C_wide) node features
+  const float* x_dst;      // (N, D, C_wide) destination operand, may be null
+  float* g_edge;           // (E, D, C_wide) per-edge cotangent, backward only
   const int64_t* order;    // (E,) CSR permutation of the owning endpoint
   const int64_t* row_ptr;  // (N + 1,)
   const int64_t* peer;     // src[e] forward, dst[e] backward
@@ -408,6 +417,8 @@ struct ConvArgs {
   long n_edge;
   int x_sn;
   int x_sd;
+  int xd_sn;
+  int xd_sd;
   int a_se;
   int a_sf;
   int a_sh;

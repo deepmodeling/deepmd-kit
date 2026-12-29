@@ -11,34 +11,60 @@ from __future__ import (
     annotations,
 )
 
+import json
 import logging
+import os
+import re
 import shutil
+import stat
+from contextlib import (
+    ExitStack,
+    contextmanager,
+    nullcontext,
+)
+from dataclasses import (
+    dataclass,
+)
 from math import (
     ceil,
 )
 from pathlib import (
     Path,
 )
+from tempfile import (
+    mkdtemp,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
 )
 
-from deepmd.common import (
-    symlink_prefix_files,
-)
 from deepmd.loggers import (
     is_node_main_process,
 )
 
 if TYPE_CHECKING:
     from collections.abc import (
+        Callable,
+        Iterator,
         Mapping,
+        Sequence,
     )
 
 log = logging.getLogger(__name__)
 
-__all__ = ["CheckpointStore", "build_checkpoint_stores", "resolve_keep_ckpt_count"]
+__all__ = [
+    "CheckpointStore",
+    "build_checkpoint_stores",
+    "checkpoint_files",
+    "publish_checkpoint",
+    "resolve_keep_ckpt_count",
+]
+
+
+def _entry_path(path: Path) -> Path:
+    """Resolve the containing directory without following the entry being replaced."""
+    return path.parent.resolve() / path.name
 
 
 class CheckpointStore:
@@ -85,10 +111,14 @@ class CheckpointStore:
         self.suffix = suffix
         self.pointer_file = Path(pointer_file) if pointer_file is not None else None
 
+    @property
+    def alias(self) -> Path:
+        """Return the stable name of this checkpoint family."""
+        return self.prefix.with_name(self.prefix.name + self.suffix)
+
     def prepare(self) -> None:
-        """Create the directories receiving the checkpoints and the symlinks."""
-        self.directory.mkdir(parents=True, exist_ok=True)
-        self.prefix.parent.mkdir(parents=True, exist_ok=True)
+        """Check the layout before creating any checkpoint directory."""
+        _prepare_stores([self])
 
     def path_for(self, step: int) -> Path:
         """Return the path of the checkpoint recorded at a step.
@@ -157,10 +187,28 @@ class CheckpointStore:
         path : Path
             Checkpoint the prefix-named files resolve to from now on.
         """
-        self.prefix.parent.mkdir(parents=True, exist_ok=True)
-        symlink_prefix_files(str(path.with_suffix("")), str(self.prefix))
+        _check_layout([self])
+        with _checkpoint_transaction() as transaction:
+            self._stage_aliases(transaction, path, path)
+            transaction.publish()
+
+    def _stage_aliases(
+        self, transaction: _CheckpointTransaction, path: Path, source: Path
+    ) -> None:
+        """Stage the stable name and the backend's restart pointer."""
+        alias = self.alias
+        pending = transaction.stage(alias)
+        if os.name != "nt":
+            pending.symlink_to(
+                os.path.relpath(_entry_path(path), alias.parent.resolve())
+            )
+        elif self.suffix in _DIRECTORY_CHECKPOINTS:
+            shutil.copytree(source, pending)
+        else:
+            shutil.copyfile(source, pending)
         if self.pointer_file is not None:
-            self.pointer_file.write_text(str(path))
+            pointer = transaction.stage(self.pointer_file)
+            pointer.write_text(alias.name if self.suffix == ".jax" else str(path))
 
     def prune(self, current: Path) -> None:
         """Drop the checkpoints made obsolete by a fresh one.
@@ -179,18 +227,22 @@ class CheckpointStore:
             does not hold, such as a checkpoint selected by validation, dates
             nothing and claims no slot of the window.
         """
+        with _checkpoint_transaction() as transaction:
+            self._prune(current, transaction)
+
+    def _prune(self, current: Path, transaction: _CheckpointTransaction) -> None:
         if self.max_keep < 1:
             return
         current_step = self.step_of(current) if self.holds(current) else None
         retained: list[tuple[int, Path]] = []
         for path in self.directory.glob(f"*{self.suffix}"):
             step = self.step_of(path)
-            if step is None or path.is_symlink():
+            if step is None or not _is_checkpoint(path):
                 continue
             if current_step is not None and path.name == current.name:
                 continue
             if current_step is not None and step > current_step:
-                _remove_checkpoint(path)
+                transaction.remove(path)
             else:
                 retained.append((step, path))
         retained.sort(key=lambda item: (item[0], item[1].name))
@@ -199,15 +251,226 @@ class CheckpointStore:
         occupied = 1 if current_step is not None else 0
         excess = max(0, len(retained) + occupied - self.max_keep)
         for _, path in retained[:excess]:
-            _remove_checkpoint(path)
+            transaction.remove(path)
 
 
-def _remove_checkpoint(path: Path) -> None:
-    """Remove one managed checkpoint file or directory."""
-    if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path)
-    else:
-        path.unlink(missing_ok=True)
+def _mode(path: Path) -> int:
+    """Inspect the directory entry itself, including a dangling symlink."""
+    try:
+        return path.lstat().st_mode
+    except FileNotFoundError:
+        return 0
+
+
+def _is_orbax_checkpoint(path: Path) -> bool:
+    # All live, EMA and merged JAX models contain these two Orbax items.
+    # Check each component separately so no symlink supplies their identity.
+    return (
+        stat.S_ISDIR(_mode(path / "state"))
+        and stat.S_ISREG(_mode(path / "state" / "_METADATA"))
+        and stat.S_ISDIR(_mode(path / "model_def_script"))
+        and stat.S_ISREG(_mode(path / "model_def_script" / "metadata"))
+    )
+
+
+def _is_tf2_checkpoint(path: Path) -> bool:
+    """Identify a single DeePMD CheckpointManager save without loading TF."""
+    files = {entry.name for entry in path.iterdir()}
+    metadata = {"checkpoint", "training_state.json"}
+    if not metadata <= files or any(
+        not stat.S_ISREG(_mode(path / name)) for name in files
+    ):
+        return False
+
+    # Re-ranking renames the directory but keeps the manager's relative prefix.
+    try:
+        pointer = (path / "checkpoint").read_text().partition("\n")[0]
+        state = json.loads((path / "training_state.json").read_text())
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    match = re.fullmatch(r'model_checkpoint_path: "([^"/\\]+)"', pointer)
+    if (
+        match is None
+        or not isinstance(state, dict)
+        or state.get("backend") != "TensorFlow2"
+        or not isinstance(state.get("model_def_script"), dict)
+    ):
+        return False
+    prefix = match.group(1)
+    # Only a complete set of shards belongs to this save. Extra entries may
+    # contain unrelated user data and prevent replacement or pruning.
+    expected = metadata | {f"{prefix}.index"}
+    shards = len(files) - len(expected)
+    expected.update(
+        f"{prefix}.data-{index:05d}-of-{shards:05d}" for index in range(shards)
+    )
+    return shards > 0 and files == expected
+
+
+_DIRECTORY_CHECKPOINTS = {".jax": _is_orbax_checkpoint, ".tf2": _is_tf2_checkpoint}
+
+
+def _is_checkpoint(path: Path) -> bool:
+    """Require the checkpoint type and directory layout declared by the suffix."""
+    mode = _mode(path)
+    recognize = _DIRECTORY_CHECKPOINTS.get(path.suffix)
+    if recognize is None:
+        return stat.S_ISREG(mode)
+    return stat.S_ISDIR(mode) and recognize(path)
+
+
+def _check_destination(path: Path, *, directory: bool) -> int:
+    """Return the entry mode if publishing the requested type is safe."""
+    mode = _mode(path)
+    if not mode or stat.S_ISLNK(mode):
+        return mode
+    if directory and stat.S_ISDIR(mode) and _is_checkpoint(path):
+        return mode
+    if not directory and stat.S_ISREG(mode):
+        return mode
+    if stat.S_ISDIR(mode):
+        raise IsADirectoryError(
+            f"Refusing to replace directory {path} with a checkpoint"
+        )
+    raise FileExistsError(f"Incompatible checkpoint destination: {path}")
+
+
+def _check_layout(
+    stores: Sequence[CheckpointStore], step: int | None = None
+) -> set[Path]:
+    """Return the required directories after reserving every output name."""
+    outputs: list[tuple[Path, bool]] = []
+    for store in stores:
+        if store.pointer_file is not None:
+            outputs.append((store.pointer_file, False))
+        directory = store.suffix in _DIRECTORY_CHECKPOINTS
+        outputs.append((store.alias, os.name == "nt" and directory))
+        if step is not None:
+            outputs.append((store.path_for(step), directory))
+
+    # Resolve parents only. Resolving an alias itself would conflate a valid
+    # existing symlink with the numbered checkpoint it points to.
+    reserved: set[Path] = set()
+    for path, _ in outputs:
+        entry = _entry_path(path)
+        if entry in reserved:
+            raise ValueError(f"Duplicate checkpoint output: {path}")
+        reserved.add(entry)
+    folders = {s.directory for s in stores} | {s.prefix.parent for s in stores}
+    # A prefix inside a numbered checkpoint would be lost when it is pruned.
+    for folder in folders:
+        for parent in (folder, *folder.parents):
+            if _entry_path(parent) in reserved or any(
+                store.holds(parent) for store in stores
+            ):
+                raise ValueError(
+                    f"Checkpoint directory {folder} conflicts with output {parent}"
+                )
+    for path, directory in outputs:
+        _check_destination(path, directory=directory)
+    return folders
+
+
+def _prepare_stores(stores: Sequence[CheckpointStore]) -> None:
+    for folder in _check_layout(stores):
+        folder.mkdir(parents=True, exist_ok=True)
+
+
+@dataclass
+class _CheckpointTransaction:
+    """Keep every displaced entry recoverable until the entire save succeeds."""
+
+    workspace: ExitStack
+    rollback: ExitStack
+    pending: list[tuple[Path, Path]]
+
+    def _temporary(self, target: Path) -> Path:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        directory = mkdtemp(dir=target.parent, prefix=".checkpoint-")
+        self.workspace.callback(shutil.rmtree, directory)
+        return Path(directory) / target.name
+
+    def stage(self, target: Path) -> Path:
+        source = self._temporary(target)
+        self.pending.append((source, target))
+        return source
+
+    def publish(self) -> None:
+        for source, target in self.pending:
+            publish_checkpoint(source, target, transaction=self)
+
+    def move(self, source: Path, target: Path) -> None:
+        source.replace(target)
+        self.rollback.callback(target.rename, source)
+
+    def remove(self, path: Path) -> None:
+        """Keep displaced checkpoints recoverable until publication succeeds."""
+        previous = self._temporary(path)
+        self.move(path, previous)
+        if not previous.is_symlink() and not _is_checkpoint(previous):
+            raise FileExistsError(f"Refusing to remove unrecognized checkpoint {path}")
+
+
+@contextmanager
+def _checkpoint_transaction() -> Iterator[_CheckpointTransaction]:
+    workspace = ExitStack()
+    rollback = ExitStack()
+    try:
+        yield _CheckpointTransaction(workspace, rollback, [])
+        rollback.pop_all()
+    finally:
+        # If the filesystem also rejects restoration, retain the displaced
+        # checkpoints in their staging directories for recovery.
+        rollback.close()
+        workspace.close()
+
+
+@contextmanager
+def checkpoint_files(
+    stores: Sequence[CheckpointStore], step: int
+) -> Iterator[list[Path]]:
+    """Publish live and EMA checkpoints, stable names and retention together."""
+    _check_layout(stores, step)
+    paths = [store.path_for(step) for store in stores]
+    with _checkpoint_transaction() as transaction:
+        staged = [transaction.stage(path) for path in paths]
+        yield staged
+        # The first family owns the restart pointer, published last.
+        for index in reversed(range(len(stores))):
+            stores[index]._stage_aliases(transaction, paths[index], staged[index])
+        transaction.publish()
+        for store, path in zip(stores, paths, strict=True):
+            store._prune(path, transaction)
+
+
+def publish_checkpoint(
+    staged: Path,
+    destination: Path,
+    *,
+    transaction: _CheckpointTransaction | None = None,
+) -> None:
+    """Publish a complete checkpoint alone or as part of a larger save."""
+    mode = staged.lstat().st_mode
+    if not stat.S_ISLNK(mode) and not _is_checkpoint(staged):
+        raise ValueError(f"Unrecognized staged checkpoint: {staged}")
+    directory = stat.S_ISDIR(mode)
+    existing = _check_destination(destination, directory=directory)
+    scope = (
+        _checkpoint_transaction() if transaction is None else nullcontext(transaction)
+    )
+    with scope as updates:
+        if existing and directory:
+            # A directory cannot replace a non-empty directory or a symlink.
+            updates.remove(destination)
+        if existing and not directory:
+            # Keep the old inode for rollback without a gap in the public name.
+            # A symlink is backed up as a link, never its target.
+            previous = updates._temporary(destination)
+            os.link(destination, previous, follow_symlinks=False)
+            staged.replace(destination)
+            updates.rollback.callback(previous.replace, destination)
+        else:
+            updates.move(staged, destination)
 
 
 def resolve_keep_ckpt_count(
@@ -254,6 +517,7 @@ def build_checkpoint_stores(
     ema_prefix: str | Path,
     rank: int = 0,
     suffix: str = ".pt",
+    run_on_chief: Callable[..., None] | None = None,
 ) -> tuple[CheckpointStore, CheckpointStore]:
     """Build the checkpoint stores of a training run.
 
@@ -280,6 +544,8 @@ def build_checkpoint_stores(
         retention is reported by each node's local chief when available.
     suffix : str, optional
         Backend checkpoint suffix, including the leading dot.
+    run_on_chief : callable, optional
+        Execute layout preparation on rank zero and synchronize failures.
 
     Returns
     -------
@@ -310,11 +576,12 @@ def build_checkpoint_stores(
             )
 
     directory = Path(save_dir) if save_dir else None
+    prefix = Path(training_params.get("save_ckpt", "model.ckpt"))
     store = CheckpointStore(
-        training_params.get("save_ckpt", "model.ckpt"),
+        prefix,
         save_dir=directory,
         max_keep=max_keep,
-        pointer_file="checkpoint",
+        pointer_file=prefix.parent / "checkpoint" if suffix == ".jax" else "checkpoint",
         suffix=suffix,
     )
     ema_store = CheckpointStore(
@@ -323,6 +590,11 @@ def build_checkpoint_stores(
         max_keep=ema_max_keep,
         suffix=suffix,
     )
-    if rank == 0:
-        store.prepare()
+    stores = [store, ema_store] if training_params.get("enable_ema") else [store]
+    if run_on_chief is not None:
+        run_on_chief(
+            lambda: _prepare_stores(stores), operation="checkpoint layout preparation"
+        )
+    elif rank == 0:
+        _prepare_stores(stores)
     return store, ema_store

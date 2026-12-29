@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Complete neighbor lists for JAX models whose selection sets normalization."""
+"""Complete neighbor lists for JAX models requiring every cutoff neighbor."""
 
 from typing import (
     TYPE_CHECKING,
 )
 
-from deepmd.dpmodel.utils.neighbor_list import (
+from deepmd.dpmodel.neighbor.neighbor_list import (
     NeighborList,
 )
-from deepmd.dpmodel.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     build_neighbor_list,
     extend_coord_with_ghosts,
 )
-from deepmd.dpmodel.utils.region import (
+from deepmd.dpmodel.neighbor.region import (
     normalize_coord,
 )
 from deepmd.jax.env import (
@@ -21,7 +21,7 @@ from deepmd.jax.env import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.utils.exclude_mask import (
+    from deepmd.dpmodel.neighbor.exclusions import (
         PairExcludeMask,
     )
 
@@ -31,8 +31,8 @@ class FullNeighborList(NeighborList):
 
     Eager construction chooses the smallest power-of-two row capacity that
     contains all neighbors. A traced, nonperiodic construction uses the total
-    atom count as a static upper bound. Model evaluation receives fixed shapes;
-    the descriptor's ``sel`` remains a normalization constant.
+    atom count as a static upper bound. Model evaluation receives fixed shapes
+    independent of the descriptor's ``sel`` value.
     """
 
     def build(

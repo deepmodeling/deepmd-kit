@@ -11,9 +11,6 @@ import torch
 from deepmd.dpmodel.atomic_model.dp_atomic_model import (
     _extend_graph_aparam,
 )
-from deepmd.pt.utils import (
-    env,
-)
 from deepmd.pt_expt.descriptor.dpa1 import (
     DescrptDPA1,
 )
@@ -22,6 +19,9 @@ from deepmd.pt_expt.fitting import (
 )
 from deepmd.pt_expt.model import (
     EnergyModel,
+)
+from deepmd.pt_expt.runtime import (
+    env,
 )
 
 from ...seed import (
@@ -97,38 +97,8 @@ class TestGraphRagged:
             _make_ragged_graph(self.device)
         )
 
-    def test_flat_energy_shapes(self) -> None:
-        """forward_common_lower_graph returns flat (N,1) energy, (nf,1) energy_redu."""
-        ret = self.model.forward_common_lower_graph(
-            self.atype,
-            self.n_node,
-            self.n_node,
-            self.edge_index,
-            self.edge_vec,
-            self.edge_mask,
-            do_atomic_virial=False,
-        )
-        N = int(self.n_node.sum())  # 5
-        nf = int(self.n_node.shape[0])  # 2
-        # per-atom energy: flat (N, *shap) = (5, 1)
-        assert ret["energy"].shape == (N, 1), (
-            f"expected (5,1) got {ret['energy'].shape}"
-        )
-        # reduced energy: per-frame (nf, *shap) = (2, 1)
-        assert ret["energy_redu"].shape == (nf, 1), (
-            f"expected (2,1) got {ret['energy_redu'].shape}"
-        )
-        # force: flat leading dim N
-        assert ret["energy_derv_r"].shape[0] == N, (
-            f"expected leading dim 5 got {ret['energy_derv_r'].shape}"
-        )
-        # all finite
-        assert torch.isfinite(ret["energy"]).all()
-        assert torch.isfinite(ret["energy_redu"]).all()
-        assert torch.isfinite(ret["energy_derv_r"]).all()
-
-    def test_flat_atom_virial_shapes(self) -> None:
-        """With do_atomic_virial=True, atom_virial is also flat (N,1,9)."""
+    def test_flat_output_shapes(self) -> None:
+        """Atomic outputs use the flat node axis and reductions use the frame axis."""
         ret = self.model.forward_common_lower_graph(
             self.atype,
             self.n_node,
@@ -138,15 +108,21 @@ class TestGraphRagged:
             self.edge_mask,
             do_atomic_virial=True,
         )
-        N = int(self.n_node.sum())  # 5
-        nf = int(self.n_node.shape[0])  # 2
-        assert ret["energy"].shape == (N, 1)
-        assert ret["energy_redu"].shape == (nf, 1)
-        assert ret["energy_derv_r"].shape[0] == N
-        assert ret["energy_derv_c"].shape[0] == N
-        assert ret["energy_derv_c_redu"].shape[0] == nf
-        assert torch.isfinite(ret["energy_derv_c"]).all()
-        assert torch.isfinite(ret["energy_derv_c_redu"]).all()
+        nodes = self.atype.numel()
+        frames = self.n_node.numel()
+        assert ret["energy"].shape == (nodes, 1)
+        assert ret["energy_redu"].shape == (frames, 1)
+        assert ret["energy_derv_r"].shape[0] == nodes
+        assert ret["energy_derv_c"].shape[0] == nodes
+        assert ret["energy_derv_c_redu"].shape[0] == frames
+        for key in (
+            "energy",
+            "energy_redu",
+            "energy_derv_r",
+            "energy_derv_c",
+            "energy_derv_c_redu",
+        ):
+            assert torch.isfinite(ret[key]).all()
 
     def test_halo_nodes_do_not_contribute_atomic_energy(self) -> None:
         n_local = torch.tensor([2, 1], dtype=torch.int64, device=self.device)

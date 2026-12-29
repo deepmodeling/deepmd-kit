@@ -30,6 +30,8 @@ from deepmd.pt.utils.nlist import (
 )
 from deepmd.pt.utils.utils import (
     to_numpy_array,
+)
+from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
 )
 
@@ -442,7 +444,7 @@ class TestDipoleModel(unittest.TestCase):
         import shutil
         import tempfile
 
-        from deepmd.utils.data import (
+        from deepmd.data.reader import (
             DeepmdData,
         )
 

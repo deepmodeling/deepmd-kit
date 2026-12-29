@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import copy
 import os
 import shutil
 import unittest
@@ -199,49 +198,35 @@ class TestData(unittest.TestCase):
             self.assertEqual(data["type"][ii][1], 1)
         self.assertEqual(data["find_coord"], 1)
         self._comp_np_mat2(data["coord"], self.coord)
-        self.assertEqual(data["find_test_atom"], 1)
-        self._comp_np_mat2(data["test_atom"], self.test_atomic)
+        self.assertEqual(data["find_test_atomic"], 1)
+        self._comp_np_mat2(data["test_atomic"], self.test_atomic)
         self.assertEqual(data["find_test_frame"], 1)
         self._comp_np_mat2(data["test_frame"], self.test_frame)
         self.assertEqual(data["find_test_null"], 0)
         self._comp_np_mat2(data["test_null"], self.test_null)
 
     def test_shuffle(self) -> None:
-        dd = (
-            DeepmdData(self.data_name)
-            .add("test_atomic", 7, atomic=True, must=True)
-            .add("test_frame", 5, atomic=False, must=True)
-        )
-        data = dd._load_set(os.path.join(self.data_name, "set.foo"))
-        data_bk = copy.deepcopy(data)
-        data, idx = dd._shuffle_data(data)
-        self._comp_np_mat2(data_bk["coord"][idx, :], data["coord"])
-        self._comp_np_mat2(data_bk["test_atom"][idx, :], data["test_atom"])
-        self._comp_np_mat2(data_bk["test_frame"][idx, :], data["test_frame"])
-
-    def test_shuffle_with_numb_copy(self) -> None:
-        path = os.path.join(self.data_name, "set.foo", "numb_copy.npy")
-        prob = np.arange(self.nframes)
-        np.save(path, prob)
-        dd = (
-            DeepmdData(self.data_name)
-            .add("test_atomic", 7, atomic=True, must=True)
-            .add("test_frame", 5, atomic=False, must=True)
-        )
-        data = dd._load_set(os.path.join(self.data_name, "set.foo"))
-        data_bk = copy.deepcopy(data)
-        data, idx = dd._shuffle_data(data)
-        assert idx.size == np.sum(prob)
-        self._comp_np_mat2(data_bk["coord"][idx, :], data["coord"])
-        self._comp_np_mat2(data_bk["test_atom"][idx, :], data["test_atom"])
-        self._comp_np_mat2(data_bk["test_frame"][idx, :], data["test_frame"])
+        """Atomic and global labels follow each occurrence of a source frame."""
+        for counts in (np.ones(self.nframes, dtype=int), np.arange(self.nframes)):
+            np.save(os.path.join(self.data_name, "set.foo", "numb_copy.npy"), counts)
+            data = DeepmdData(self.data_name)
+            data.add("test_atomic", 7, atomic=True)
+            data.add("test_frame", 5, must=True)
+            data.get_batch(100)
+            batch = data.get_batch(100)
+            expected = np.repeat(np.arange(self.nframes), counts)
+            expected = expected[np.argsort(self.coord[expected, 0])]
+            order = np.argsort(batch["coord"][:, 0])
+            self._comp_np_mat2(batch["coord"][order], self.coord[expected])
+            self._comp_np_mat2(batch["test_atomic"][order], self.test_atomic[expected])
+            self._comp_np_mat2(batch["test_frame"][order], self.test_frame[expected])
 
     def test_reduce(self) -> None:
         dd = DeepmdData(self.data_name).add("test_atomic", 7, atomic=True, must=True)
         dd.reduce("redu", "test_atomic")
         data = dd._load_set(os.path.join(self.data_name, "set.foo"))
-        self.assertEqual(data["find_test_atom"], 1)
-        self._comp_np_mat2(data["test_atom"], self.test_atomic)
+        self.assertEqual(data["find_test_atomic"], 1)
+        self._comp_np_mat2(data["test_atomic"], self.test_atomic)
         self.assertEqual(data["find_redu"], 1)
         self._comp_np_mat2(data["redu"], self.redu_atomic)
 
@@ -249,9 +234,9 @@ class TestData(unittest.TestCase):
         dd = DeepmdData(self.data_name).add("test_atomic_1", 7, atomic=True, must=False)
         dd.reduce("redu", "test_atomic_1")
         data = dd._load_set(os.path.join(self.data_name, "set.foo"))
-        self.assertEqual(data["find_test_atom_1"], 0)
+        self.assertEqual(data["find_test_atomic_1"], 0)
         self._comp_np_mat2(
-            data["test_atom_1"], np.zeros([self.nframes, self.natoms * 7])
+            data["test_atomic_1"], np.zeros([self.nframes, self.natoms * 7])
         )
         self.assertEqual(data["find_redu"], 0)
         self._comp_np_mat2(data["redu"], np.zeros([self.nframes, 7]))
@@ -464,12 +449,9 @@ class TestH5Data(unittest.TestCase):
     def setUp(self) -> None:
         self.data_name = str(tests_path / "test.hdf5")
 
-    def test_init(self) -> None:
+    def test_load_batch(self) -> None:
         dd = DeepmdData(self.data_name)
         self.assertEqual(dd.idx_map[0], 0)
         self.assertEqual(dd.type_map, ["X"])
         self.assertEqual(dd.dirs[0], self.data_name + "#/set.000")
-
-    def test_get_batch(self) -> None:
-        dd = DeepmdData(self.data_name)
-        data = dd.get_batch(5)
+        self.assertEqual(dd.get_batch(5)["coord"].shape, (1, 60))

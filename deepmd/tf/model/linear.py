@@ -12,6 +12,12 @@ from typing import (
     Any,
 )
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.tf.env import (
     GLOBAL_TF_FLOAT_PRECISION,
     MODEL_VERSION,
@@ -25,12 +31,6 @@ from deepmd.tf.loss.loss import (
 )
 from deepmd.tf.utils.learning_rate import (
     LearningRateExp,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 from deepmd.utils.path import (
     DPPath,

@@ -119,9 +119,8 @@ do not replace it blindly with a newer v20260911 preset.
 ## Parameters to choose deliberately
 
 - `rcut` sets the local environment cutoff.
-- On the conservative energy path, `sel` is an initial neighbor-search capacity
-  that grows on demand; it does not truncate the neighbor list. It may also be
-  set to `auto` or `auto:factor` from training data.
+- For energy models, keep the default `sel`. The graph includes all neighbors
+  within `rcut`. Changing `sel` has no effect on normalization or predictions.
 - `lmax`/`l_schedule` and `mmax`/`m_schedule` control angular resolution and are
   primary accuracy-cost levers.
 - `n_blocks` controls depth; `channels` and `n_radial` control width.
@@ -146,18 +145,19 @@ the `deepmd-finetune-dpa4` skill.
 
 ## Freeze and test
 
-DPA4 checkpoints are `.pt`, but deployment uses an AOTInductor `.pt2` archive.
-Read `../../deepmd-python-inference/references/dpa4-freeze-policy.md` and choose
-the freeze-time inference policy before exporting:
+Choose the [inference settings](../../deepmd-python-inference/references/dpa4-freeze-policy.md)
+before export. For a single-precision PyTorch DPA4/SeZM energy checkpoint
+without spin or zone bridging, run
 
 ```bash
 dp --pt freeze -c model.ckpt.pt -o frozen_model
 dp test -m frozen_model.pt2 -s /path/to/test_system -n 30
 ```
 
-The command detects DPA4/SeZM and appends `.pt2`. DPA4 does not use the ordinary
-TorchScript `.pth` freeze path and does not support model compression. Validate
-the exported archive in the target inference or LAMMPS environment.
+The command automatically uses PyTorch Exportable to write `frozen_model.pt2`.
+For native spin or zone bridging, train and freeze with `dp --pt-expt`.
+DPA4 does not support compression. Validate the archive in the target
+inference or LAMMPS environment.
 
 If the checkpoint is multi-task, inspect its branches and pass the selected
 head during export:

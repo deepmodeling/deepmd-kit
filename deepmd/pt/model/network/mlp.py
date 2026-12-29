@@ -9,17 +9,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from deepmd.pt.utils import (
-    env,
-)
-
-device = env.DEVICE
-
-from deepmd.dpmodel.utils import (
+from deepmd.dpmodel.nn.network import (
     NativeLayer,
 )
-from deepmd.dpmodel.utils import NetworkCollection as DPNetworkCollection
-from deepmd.dpmodel.utils import (
+from deepmd.dpmodel.nn.network import NetworkCollection as DPNetworkCollection
+from deepmd.dpmodel.nn.network import (
     make_embedding_network,
     make_fitting_network,
     make_multilayer_network,
@@ -30,20 +24,25 @@ from deepmd.pt.model.network.init import (
     trunc_normal_,
     xavier_uniform_,
 )
-from deepmd.pt.utils.env import (
-    DEFAULT_PRECISION,
-    PRECISION_DICT,
-)
 from deepmd.pt.utils.utils import (
     ActivationFn,
     get_generator,
     to_numpy_array,
+)
+from deepmd.pt_expt.runtime import (
+    env,
+)
+from deepmd.pt_expt.runtime.env import (
+    DEFAULT_PRECISION,
+    PRECISION_DICT,
+)
+from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
 )
 
 
 def empty_t(shape: tuple[int, ...], precision: torch.dtype) -> torch.Tensor:
-    return torch.empty(shape, dtype=precision, device=device)
+    return torch.empty(shape, dtype=precision, device=env.DEVICE)
 
 
 class Identity(nn.Module):
@@ -212,8 +211,6 @@ class MLPLayer(nn.Module):
                 yy = yy + xx
             elif 2 * xx.shape[-1] == yy.shape[-1]:
                 yy = yy + torch.concat([xx, xx], dim=-1)
-            else:
-                yy = yy
         if not env.DP_DTYPE_PROMOTION_STRICT:
             yy = yy.to(ori_prec)
         return yy

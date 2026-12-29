@@ -17,6 +17,9 @@ from unittest import (
 import numpy as np
 import torch
 
+from deepmd.data.reader import (
+    DeepmdData,
+)
 from deepmd.entrypoints.test import test as dp_test
 from deepmd.infer.deep_eval import (
     DeepEval,
@@ -29,9 +32,6 @@ from deepmd.pt.entrypoints.main import (
 )
 from deepmd.pt.utils.utils import (
     to_numpy_array,
-)
-from deepmd.utils.data import (
-    DeepmdData,
 )
 
 from .model.test_permutation import (

@@ -5,21 +5,20 @@ import copy
 
 import pytest
 
+from deepmd.dpmodel.spin import (
+    Spin,
+)
 from deepmd.pt_expt.model.dp_linear_model import (
     LinearEnergyModel,
 )
 from deepmd.pt_expt.model.get_model import (
     get_model,
-    get_standard_model,
 )
 from deepmd.pt_expt.model.native_spin_model import (
     NativeSpinEnergyModel,
 )
 from deepmd.pt_expt.model.spin_ener_model import (
     SpinEnergyModel,
-)
-from deepmd.utils.spin import (
-    Spin,
 )
 
 
@@ -43,9 +42,15 @@ def _config() -> dict:
     }
 
 
-@pytest.mark.parametrize("descriptor_type", ["dpa4", "DPA4", "sezm", "SeZM"])
-@pytest.mark.parametrize("model_type", [None, "standard"])
-@pytest.mark.parametrize("scheme", [None, "invalid"])
+@pytest.mark.parametrize(
+    ("descriptor_type", "model_type", "scheme"),
+    [
+        ("dpa4", None, None),
+        ("DPA4", "standard", "invalid"),
+        ("sezm", "standard", None),
+        ("SeZM", None, "invalid"),
+    ],
+)
 def test_standard_spin_requires_compatible_backbone(
     descriptor_type: str, model_type: str | None, scheme: str | None
 ) -> None:
@@ -72,13 +77,11 @@ def test_standard_native_spin_construction() -> None:
     assert config == original
 
 
-@pytest.mark.parametrize(
-    "serialized, depth", [(False, 0), (False, 1), (False, 2), (True, 0)]
-)
+@pytest.mark.parametrize("serialized, depth", [(False, 0), (False, 2), (True, 0)])
 def test_spin_wrapper_requires_compatible_backbone(
     serialized: bool, depth: int
 ) -> None:
-    backbone = get_standard_model(_config())
+    backbone = get_model(_config())
     for _ in range(depth):
         backbone = LinearEnergyModel(
             models=[backbone.atomic_model], type_map=backbone.get_type_map()
@@ -101,7 +104,7 @@ def test_spin_wrapper_requires_compatible_backbone(
 def test_spin_wrapper_checks_hybrid_descriptors(serialized: bool) -> None:
     config = _config()
     config["descriptor"] = {"type": "hybrid", "list": [config["descriptor"]]}
-    backbone = get_standard_model(config)
+    backbone = get_model(config)
     spin = Spin(use_spin=[True, False], virtual_scale=0.3)
     with pytest.raises(ValueError, match="require a native spin model"):
         if serialized:

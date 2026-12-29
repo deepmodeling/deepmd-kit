@@ -9,14 +9,15 @@ from typing import (
 
 import numpy as np
 
-from deepmd.dpmodel.utils.multi_task import (
-    apply_shared_links,
-)
-from deepmd.dpmodel.utils.multi_task import (
+from deepmd.config.multi_task import (
     preprocess_shared_params as preprocess_shared_params_common,
 )
-from deepmd.dpmodel.utils.multi_task import (
+from deepmd.dpmodel.sharing import (
+    apply_shared_links,
     set_descriptor_component,
+)
+from deepmd.dpmodel.stats.env_mat import (
+    merge_descriptor_stats,
 )
 from deepmd.jax.descriptor.base_descriptor import (
     BaseDescriptor,
@@ -171,7 +172,7 @@ def _share_descriptor_component(
         raise AssertionError("Only descriptors of the same type can share params!")
     if shared_level == 0:
         if not resume:
-            _merge_descriptor_stats(base_class, link_class, model_prob)
+            merge_descriptor_stats(base_class, link_class, model_prob)
         return
     if shared_level == 1 and hasattr(base_class, "type_embedding"):
         link_class.type_embedding = base_class.type_embedding
@@ -182,40 +183,6 @@ def _share_descriptor_component(
         f"JAX shared_dict does not support descriptor shared_level={shared_level} "
         f"for {type(base_class).__name__}."
     )
-
-
-def _merge_descriptor_stats(
-    base_class: Any,
-    link_class: Any,
-    model_prob: float,
-) -> None:
-    from deepmd.dpmodel.utils.env_mat_stat import (
-        merge_env_stat,
-    )
-
-    merge_env_stat(base_class, link_class, model_prob)
-    for attr in (
-        "se_atten",
-        "seat",
-        "se_ttebd",
-        "repinit",
-        "repinit_three_body",
-        "repformers",
-        "repflows",
-    ):
-        if hasattr(base_class, attr) and hasattr(link_class, attr):
-            _merge_descriptor_stats(
-                getattr(base_class, attr),
-                getattr(link_class, attr),
-                model_prob,
-            )
-    if hasattr(base_class, "descrpt_list") and hasattr(link_class, "descrpt_list"):
-        for base_item, link_item in zip(
-            base_class.descrpt_list,
-            link_class.descrpt_list,
-            strict=True,
-        ):
-            _merge_descriptor_stats(base_item, link_item, model_prob)
 
 
 def _share_fitting_component(

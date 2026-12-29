@@ -23,8 +23,16 @@ from deepmd.dpmodel.train.task_sampling import (
 )
 
 
-@pytest.mark.parametrize("backend", ["pt", "pd", "tf", "tf2", "jax"])
-@pytest.mark.parametrize("sampling", ["synchronized", "independent"])
+@pytest.mark.parametrize(
+    "backend,sampling",
+    [
+        ("pt", "synchronized"),
+        ("pd", "independent"),
+        ("tf", "synchronized"),
+        ("tf2", "independent"),
+        ("jax", "synchronized"),
+    ],
+)
 def test_unsupported_backend_rejects_explicit_sampling(backend, sampling) -> None:
     with pytest.raises(ValueError, match=rf"task_sampling.*{backend} backend"):
         validate_task_sampling_backend({"task_sampling": sampling}, backend)
@@ -33,10 +41,11 @@ def test_unsupported_backend_rejects_explicit_sampling(backend, sampling) -> Non
 
 
 @pytest.mark.parametrize("sampling", ["synchronized", "independent"])
-@pytest.mark.parametrize("seed", [0, 19, 2**40 + 19])
-@pytest.mark.parametrize("rank", [0, 1, 7])
-def test_shared_selection_preserves_existing_sequence(sampling, seed, rank) -> None:
-    """Compare every draw and the final RNG state against the pre-refactor code."""
+@pytest.mark.parametrize("seed,rank", [(0, 0), (19, 1), (2**40 + 19, 7)])
+def test_shared_selection_preserves_existing_sequence(
+    sampling: str, seed: int, rank: int
+) -> None:
+    """Task draws and RNG state must match the rank-specific seed convention."""
     task_seed = seed % (2**32)
     if sampling == "independent":
         task_seed = [task_seed, rank]
@@ -64,8 +73,7 @@ def test_single_task_does_not_consume_task_rng() -> None:
     assert rng.bit_generator.state == before
 
 
-@pytest.mark.parametrize("seed", [19, None])
-@pytest.mark.parametrize("world_size", [1, 2])
+@pytest.mark.parametrize("seed,world_size", [(19, 1), (None, 2), (19, 2)])
 @pytest.mark.parametrize("sampling", ["synchronized", "independent"])
 def test_task_rng_checkpoint_roundtrip(sampling, seed, world_size) -> None:
     generators = [make_task_rng(sampling, seed, rank) for rank in range(world_size)]

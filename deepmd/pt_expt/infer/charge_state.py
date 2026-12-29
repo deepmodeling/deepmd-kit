@@ -25,8 +25,9 @@ from typing import (
 import numpy as np
 import torch
 
-from deepmd.utils.charge_state import (
-    validate_charge_state,
+from deepmd.config.charge_state import (
+    CHARGE_STATE_WIDTH,
+    validate_charge_states,
 )
 
 if TYPE_CHECKING:
@@ -64,10 +65,12 @@ def charge_states(charge_spin: Any, width: int) -> np.ndarray:
             f"charge_spin carries {values.size} values, which is not a positive "
             f"whole number of {width}-wide charge states."
         )
-    return np.array(
-        [validate_charge_state(state) for state in values.reshape(-1, width)],
-        dtype=np.float64,
-    )
+    if width != CHARGE_STATE_WIDTH:
+        raise ValueError(
+            f"Expected charge states of width {CHARGE_STATE_WIDTH}, got {width}"
+        )
+    validate_charge_states(values)
+    return values.reshape(-1, width)
 
 
 def charge_states_per_frame(
@@ -159,109 +162,50 @@ class ChargeStateFold:
 
     Parameters
     ----------
-    model_file : str
-        Path to the ``.pt2`` archive.
     metadata : dict[str, Any]
         Parsed archive metadata.
     target : AOTICompiledModel
         The lower whose constants carry the condition.
+    rebuild : AOTICompiledModel
+        The nested program that rebuilds those constants.
     device : torch.device
-        The device both lowers run on.
+        The device both programs run on.
 
     Attributes
     ----------
     width : int
         Number of values in a charge state this fold accepts.
-
-    Raises
-    ------
-    ValueError
-        If the archive declares a fold it cannot supply, or names no width
-        for a charge state.
     """
 
     def __init__(
         self,
-        model_file: str,
         metadata: dict[str, Any],
         target: AOTICompiledModel,
+        rebuild: AOTICompiledModel,
         device: torch.device,
     ) -> None:
-        import tempfile
-        import zipfile
-
-        from torch._inductor import (
-            aoti_load_package,
-        )
-
-        from deepmd.pt_expt.utils.serialization import (
-            PT2_EXTRA_PREFIX,
-        )
-
         self._constants = [str(name) for name in metadata["charge_state_constants"]]
-        # The lower reads no condition, so what the model accepts is the state
-        # the snapshot was frozen against, which is also the layout the rebuild
-        # consumes.
-        default_chg_spin = metadata.get("default_chg_spin")
-        if not default_chg_spin:
-            raise ValueError(
-                f"'{model_file}' ships a charge-state fold but names no "
-                "default_chg_spin, so the width of a charge state is unknown."
-            )
-        self.width = len(default_chg_spin)
-
-        entry = PT2_EXTRA_PREFIX + "charge_state.pt2"
-        with zipfile.ZipFile(model_file, "r") as zf:
-            if entry not in zf.namelist():
-                raise ValueError(
-                    f"Invalid .pt2 file '{model_file}': it declares "
-                    f"charge_state_constants but carries no '{entry}', so it "
-                    "cannot serve a runtime charge state."
-                )
-            archive = zf.read(entry)
-        # ``aoti_load_package`` reads a path, so the nested archive is extracted
-        # to a temporary file that this object owns and releases with itself.
-        self._archive = tempfile.NamedTemporaryFile(suffix=".pt2")
-        self._archive.write(archive)
-        self._archive.flush()
-        self._runner = aoti_load_package(self._archive.name)
+        self.width = len(metadata["default_chg_spin"])
+        self._runner = rebuild
         self._target = target
         self._device = device
         self._applied: tuple[float, ...] | None = None
 
-    @classmethod
-    def load(
-        cls,
-        model_file: str,
-        metadata: dict[str, Any],
-        target: AOTICompiledModel,
-        device: torch.device,
-    ) -> ChargeStateFold | None:
-        """Load the rebuild an archive declares, if it declares one.
+    @property
+    def current(self) -> tuple[float, ...] | None:
+        """Return the condition in the active constant buffer."""
+        return self._applied
 
-        The constant-name field is the archive's claim that the rebuild ships
-        with it, so an archive that declares the names and cannot supply the
-        rebuild is malformed and fails here rather than degrading silently.
-
-        Parameters
-        ----------
-        model_file : str
-            Path to the ``.pt2`` archive.
-        metadata : dict[str, Any]
-            Parsed archive metadata.
-        target : AOTICompiledModel
-            The lower whose constants carry the condition.
-        device : torch.device
-            The device both lowers run on.
-
-        Returns
-        -------
-        ChargeStateFold or None
-            The fold, or ``None`` when the archive declares none.
-        """
-        if "charge_state_constants" not in metadata:
-            return None
-        return cls(model_file, metadata, target, device)
+    def resolve(self, charge_spin: Any) -> tuple[float, ...]:
+        """Reuse the validated state when a frame repeats the active condition."""
+        if self._applied is not None:
+            values = np.asarray(charge_spin, dtype=np.float64)
+            if (
+                values.size == self.width
+                and tuple(values.reshape(-1).tolist()) == self._applied
+            ):
+                return self._applied
+        return single_charge_state(charge_spin, self.width)
 
     def apply(self, charge_spin: tuple[float, ...]) -> None:
         """Rebuild the tables for a condition and write them over the constants.
@@ -285,11 +229,27 @@ class ChargeStateFold:
         """
         if charge_spin == self._applied:
             return
+        # AOTI copies its constants on the legacy stream. Run the rebuild
+        # there as well. The submitting stream already orders all uses of
+        # this model, including any preceding replay on another stream.
+        if self._device.type == "cuda":
+            caller = torch.cuda.current_stream(self._device)
+            legacy = torch.cuda.default_stream(self._device)
+            if caller != legacy:
+                legacy.wait_stream(caller)
+            with torch.cuda.stream(legacy):
+                self._replace_tables(charge_spin)
+            if caller != legacy:
+                caller.wait_stream(legacy)
+        else:
+            self._replace_tables(charge_spin)
+        self._applied = charge_spin
+
+    def _replace_tables(self, charge_spin: tuple[float, ...]) -> None:
         # The rebuild consumes the condition in the (1, width) float32 layout
         # the inference lower would receive.
-        tables = self._runner(
-            torch.tensor([charge_spin], dtype=torch.float32, device=self._device)
-        )
+        state = torch.tensor([charge_spin], dtype=torch.float32, device="cpu")
+        tables = self._runner(state.to(self._device, non_blocking=True))
         if len(tables) != len(self._constants):
             raise RuntimeError(
                 f"The charge-state fold returned {len(tables)} tables but the "
@@ -302,4 +262,3 @@ class ChargeStateFold:
             {name: table for name, table in zip(self._constants, tables) if name},
             check_full_update=False,
         )
-        self._applied = charge_spin

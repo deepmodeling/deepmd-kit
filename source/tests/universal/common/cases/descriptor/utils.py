@@ -6,11 +6,11 @@ from copy import (
 
 import numpy as np
 
-from deepmd.dpmodel.utils import (
-    PairExcludeMask,
-)
-from deepmd.utils.finetune import (
+from deepmd.config.type_map import (
     get_index_between_two_maps,
+)
+from deepmd.dpmodel.neighbor.exclusions import (
+    PairExcludeMask,
 )
 
 from .....seed import (

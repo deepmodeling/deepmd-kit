@@ -2,13 +2,6 @@
 import json
 from collections.abc import (
     Callable,
-    Mapping,
-)
-from copy import (
-    deepcopy,
-)
-from pathlib import (
-    Path,
 )
 from typing import (
     Any,
@@ -18,6 +11,9 @@ import numpy as np
 import tensorflow as tf
 
 from deepmd._vendors import ndtensorflow as xp
+from deepmd.dpmodel.model.base_model import (
+    model_output_kind,
+)
 from deepmd.dpmodel.train import (
     DEFAULT_TASK_KEY,
 )
@@ -30,20 +26,14 @@ from deepmd.tf2.model.base_model import (
 from deepmd.tf2.model.make_model import (
     model_call_from_call_lower,
 )
-from deepmd.tf2.model.model import (
-    get_model,
-)
-from deepmd.tf2.train.trainer import (
-    TF2_TRAINING_STATE_FILE,
-)
 from deepmd.tf2.utils._dpmodel import (
     format_nlist,
 )
+from deepmd.tf2.utils.checkpoint import (
+    CheckpointSource,
+)
 from deepmd.tf2.utils.jit import (
     default_jit_compile,
-)
-from deepmd.tf2.utils.multi_task import (
-    apply_shared_links,
 )
 
 
@@ -278,11 +268,38 @@ def deserialize_to_savedmodel(
     # Import model registrations before deserializing the dpmodel payload.
     import deepmd.tf2.model.model  # noqa: F401
 
-    model = BaseModel.deserialize(data["model"])
-    _freeze_tf2_variables_for_export(model)
     model_def_script = data["model_def_script"]
+    if "model_dict" in model_def_script:
+        raise ValueError(
+            "TF2 SavedModel requires a single task. Select one with --task."
+        )
+    if model_def_script.get("hessian_mode"):
+        raise NotImplementedError("TF2 SavedModel does not support the Hessian.")
+    model = BaseModel.deserialize(data["model"])
+    if model.has_chg_spin_ebd() and model.get_default_chg_spin() is None:
+        raise NotImplementedError(
+            "TF2 SavedModel cannot accept a required charge_spin."
+        )
+    _freeze_tf2_variables_for_export(model)
 
     tf_model = tf.Module()
+
+    # The C++ interface resolves each of the four function names directly.
+    sites = [
+        tf.TensorSpec([None, None, 3], tf.float64),
+        tf.TensorSpec([None, None], tf.int32),
+    ]
+    params = [
+        tf.TensorSpec([None, model.get_dim_fparam()], tf.float64),
+        tf.TensorSpec([None, None, model.get_dim_aparam()], tf.float64),
+    ]
+    lower_signature = [
+        *sites,
+        tf.TensorSpec([None, None, None], tf.int64),
+        tf.TensorSpec([None, None], tf.int64),
+        *params,
+    ]
+    call_signature = [*sites, tf.TensorSpec([None, None, None], tf.float64), *params]
 
     def call_lower_with_fixed_do_atomic_virial(
         do_atomic_virial: bool,
@@ -312,14 +329,7 @@ def deserialize_to_savedmodel(
     @tf.function(
         autograph=True,
         jit_compile=jit_compile,
-        input_signature=[
-            tf.TensorSpec([None, None, 3], tf.float64),
-            tf.TensorSpec([None, None], tf.int32),
-            tf.TensorSpec([None, None, None], tf.int64),
-            tf.TensorSpec([None, None], tf.int64),
-            tf.TensorSpec([None, model.get_dim_fparam()], tf.float64),
-            tf.TensorSpec([None, None, model.get_dim_aparam()], tf.float64),
-        ],
+        input_signature=lower_signature,
     )
     def call_lower_without_atomic_virial(
         coord: tf.Tensor,
@@ -339,14 +349,7 @@ def deserialize_to_savedmodel(
     @tf.function(
         autograph=True,
         jit_compile=jit_compile,
-        input_signature=[
-            tf.TensorSpec([None, None, 3], tf.float64),
-            tf.TensorSpec([None, None], tf.int32),
-            tf.TensorSpec([None, None, None], tf.int64),
-            tf.TensorSpec([None, None], tf.int64),
-            tf.TensorSpec([None, model.get_dim_fparam()], tf.float64),
-            tf.TensorSpec([None, None, model.get_dim_aparam()], tf.float64),
-        ],
+        input_signature=lower_signature,
     )
     def call_lower_with_atomic_virial(
         coord: tf.Tensor,
@@ -377,9 +380,7 @@ def deserialize_to_savedmodel(
             fparam: tf.Tensor,
             aparam: tf.Tensor,
         ) -> dict[str, tf.Tensor]:
-            # exclusion is a nlist-BUILD transform (decision #18/A4); the
-            # traced lower consumes a pre-excluded nlist. Guard atomic_model
-            # too: test doubles (DummyModel) lack it.
+            # The neighbor-list builder applies exclusions before the lower call.
             am = getattr(model, "atomic_model", None)
             return unwrap_value(
                 model_call_from_call_lower(
@@ -402,13 +403,7 @@ def deserialize_to_savedmodel(
 
     @tf.function(
         autograph=True,
-        input_signature=[
-            tf.TensorSpec([None, None, 3], tf.float64),
-            tf.TensorSpec([None, None], tf.int32),
-            tf.TensorSpec([None, None, None], tf.float64),
-            tf.TensorSpec([None, model.get_dim_fparam()], tf.float64),
-            tf.TensorSpec([None, None, model.get_dim_aparam()], tf.float64),
-        ],
+        input_signature=call_signature,
     )
     def call_with_atomic_virial(
         coord: tf.Tensor,
@@ -425,13 +420,7 @@ def deserialize_to_savedmodel(
 
     @tf.function(
         autograph=True,
-        input_signature=[
-            tf.TensorSpec([None, None, 3], tf.float64),
-            tf.TensorSpec([None, None], tf.int32),
-            tf.TensorSpec([None, None, None], tf.float64),
-            tf.TensorSpec([None, model.get_dim_fparam()], tf.float64),
-            tf.TensorSpec([None, None, model.get_dim_aparam()], tf.float64),
-        ],
+        input_signature=call_signature,
     )
     def call_without_atomic_virial(
         coord: tf.Tensor,
@@ -494,11 +483,14 @@ def deserialize_to_savedmodel(
 
     tf_model.mixed_types = mixed_types
 
-    if model.get_min_nbor_dist() is not None:
+    min_nbor_dist = data.get("min_nbor_dist")
+    if min_nbor_dist is None:
+        min_nbor_dist = model.get_min_nbor_dist()
+    if min_nbor_dist is not None:
 
         @tf.function
         def get_min_nbor_dist() -> tf.Tensor:
-            return tf.constant(model.get_min_nbor_dist(), dtype=tf.double)
+            return tf.constant(min_nbor_dist, dtype=tf.double)
 
         tf_model.get_min_nbor_dist = get_min_nbor_dist
 
@@ -510,12 +502,7 @@ def deserialize_to_savedmodel(
 
     @tf.function
     def get_pair_exclude_types() -> tf.Tensor:
-        # Model-level pair_exclude_types, exported FLAT [ti0, tj0, ti1, tj1, ...]
-        # so the C++ ingestion seam (DeepPotJAX, which also consumes the tf2
-        # ``.savedmodel``) can fold exclusion into the LAMMPS nlist before the
-        # traced call_lower_* consumes it (decision #18/A4). The compiled ``call``
-        # already pre-excludes its freshly built nlist. Guard atomic_model: test
-        # doubles may lack it.
+        # C++ consumes flat pairs and excludes them before the lower call.
         am = getattr(model, "atomic_model", None)
         pet = am.get_pair_exclude_types() if am is not None else []
         flat = [int(t) for pair in (pet or []) for t in pair]
@@ -553,14 +540,16 @@ def deserialize_to_savedmodel(
 
     tf_model.get_default_fparam = get_default_fparam
 
-    # property models: persist the output name/dimension/intensiveness so the
-    # evaluator can dispatch to DeepProperty and reshape the output.
-    # ``get_var_name`` is declared on every model with a concrete default
-    # of ``None`` for non-property models (issue #5897), so a bare
-    # ``hasattr`` check is always true; gate on the actual return value
-    # instead, mirroring deepmd/jax/jax2tf/serialization.py.
-    is_property_model = model.get_var_name() is not None
-    if is_property_model:
+    kind = model_output_kind(model)
+    if kind == "dos":
+
+        @tf.function
+        def get_numb_dos() -> tf.Tensor:
+            return tf.constant(model.get_numb_dos(), dtype=tf.int64)
+
+        tf_model.get_numb_dos = get_numb_dos
+
+    elif kind == "property":
 
         @tf.function
         def get_var_name() -> tf.Tensor:
@@ -587,159 +576,26 @@ def deserialize_to_savedmodel(
     )
 
 
-def serialize_from_file(model_file: str) -> dict:
-    """Serialize a TF2 training checkpoint to a DeePMD model dictionary.
-
-    TensorFlow SavedModel exports are inference artifacts and do not currently
-    carry enough structured variable metadata to round-trip back to DeePMD's
-    dictionary format.  The lossless source for TF2 is the ``.tf2``
-    CheckpointManager directory written by ``dp --tf2 train``.
-    """
-    path = Path(model_file)
-    if str(path).lower().endswith(".savedmodeltf"):
-        raise ValueError(
-            "TF2 SavedModel files cannot be serialized back to a DeePMD model "
-            "dict. Use the .tf2 training checkpoint directory or checkpoint "
-            "prefix instead."
-        )
-    checkpoint_path, state = _load_checkpoint_state(path)
-    model_def_script = state["model_def_script"]
-    models = _restore_models_from_checkpoint(checkpoint_path, model_def_script, state)
-    model_payload = _serialize_models(models, model_def_script)
-    min_nbor_dist = _normalize_json_value(state.get("min_nbor_dist"))
+def serialize_from_file(model_file: str | CheckpointSource) -> dict[str, Any]:
+    """Serialize one selected TF2 training checkpoint to a portable model record."""
+    source = CheckpointSource.resolve(model_file)
+    models, checkpoint = source.restore_models()
+    model_def_script = source.model_def_script
+    payload = (
+        {"model_dict": {key: model.serialize() for key, model in models.items()}}
+        if "model_dict" in model_def_script
+        else models[DEFAULT_TASK_KEY].serialize()
+    )
     data = {
         "backend": "TensorFlow2",
-        "model": model_payload,
+        "model": payload,
         "model_def_script": model_def_script,
         "lower_input_kind": "nlist",
-        "shared_links": state.get("shared_links"),
-        "@variables": {
-            "current_step": int(state.get("current_step", 0)),
-        },
-        "min_nbor_dist": min_nbor_dist,
+        "shared_links": source.metadata.get("shared_links"),
+        "@variables": {"current_step": int(checkpoint.step.numpy())},
+        "min_nbor_dist": source.metadata.get("min_nbor_dist"),
     }
-    if state.get("full_validation"):
-        data["full_validation"] = state["full_validation"]
+    history = source.validation_history(checkpoint)
+    if history:
+        data["full_validation"] = history
     return data
-
-
-class _TaskModelContainer(tf.Module):
-    """Track task-keyed TF modules with the same object graph as training."""
-
-    def __init__(self, models: Mapping[str, tf.Module]) -> None:
-        super().__init__(name="models")
-        self.task_keys = tuple(models)
-        for index, key in enumerate(self.task_keys):
-            setattr(self, f"task_{index}", models[key])
-
-
-def _load_checkpoint_state(path: Path) -> tuple[str, dict[str, Any]]:
-    checkpoint_path, state_dir = _resolve_checkpoint_path(path)
-    state_path = state_dir / TF2_TRAINING_STATE_FILE
-    if not state_path.is_file():
-        raise FileNotFoundError(
-            f"Cannot find TF2 checkpoint metadata {state_path!s}. "
-            "Only checkpoints produced by the TF2 trainer can be frozen or "
-            "compressed losslessly."
-        )
-    with state_path.open() as fp:
-        state = json.load(fp)
-    if state.get("backend") != "TensorFlow2":
-        raise ValueError(f"{state_path!s} is not a TensorFlow2 training state file.")
-    if "model_def_script" not in state:
-        raise ValueError(f"{state_path!s} does not contain model_def_script.")
-    return checkpoint_path, state
-
-
-def _resolve_checkpoint_path(path: Path) -> tuple[str, Path]:
-    candidates = [path]
-    if not str(path).endswith(".tf2"):
-        candidates.append(Path(f"{path}.tf2"))
-    for candidate in candidates:
-        if candidate.is_dir():
-            latest = tf.train.latest_checkpoint(str(candidate))
-            if latest is not None:
-                return latest, candidate
-    for candidate in candidates:
-        if candidate.is_dir():
-            raise FileNotFoundError(
-                f"Cannot find a latest TF2 checkpoint in directory {str(candidate)!r}."
-            )
-    if path.is_file() or Path(f"{path}.index").is_file():
-        return str(path), path.parent
-    raise FileNotFoundError(
-        f"Cannot find TF2 checkpoint {str(path)!r}. Expected a CheckpointManager "
-        "directory ending with .tf2 or a checkpoint prefix."
-    )
-
-
-def _restore_models_from_checkpoint(
-    checkpoint_path: str,
-    model_def_script: dict[str, Any],
-    state: dict[str, Any],
-) -> dict[str, BaseModel]:
-    models = _build_models(model_def_script)
-    _set_min_nbor_dist(models, state.get("min_nbor_dist"))
-    apply_shared_links(models, state.get("shared_links"), resume=True)
-    container = _TaskModelContainer(models)
-    checkpoint = tf.train.Checkpoint(model=container)
-    _materialize_module_variables(container)
-    restore_status = checkpoint.restore(checkpoint_path).expect_partial()
-    _materialize_module_variables(container)
-    restore_status.assert_existing_objects_matched()
-    return models
-
-
-def _materialize_module_variables(module: tf.Module) -> None:
-    """Touch tracked variables before validating checkpoint restore status."""
-    tuple(module.variables)
-    tuple(module.trainable_variables)
-
-
-def _build_models(model_def_script: dict[str, Any]) -> dict[str, BaseModel]:
-    if "model_dict" in model_def_script:
-        return {
-            model_key: get_model(deepcopy(model_def_script["model_dict"][model_key]))
-            for model_key in model_def_script["model_dict"]
-        }
-    return {DEFAULT_TASK_KEY: get_model(deepcopy(model_def_script))}
-
-
-def _serialize_models(
-    models: dict[str, BaseModel],
-    model_def_script: dict[str, Any],
-) -> dict[str, Any]:
-    if "model_dict" in model_def_script:
-        return {
-            "model_dict": {
-                model_key: models[model_key].serialize()
-                for model_key in model_def_script["model_dict"]
-            }
-        }
-    return models[DEFAULT_TASK_KEY].serialize()
-
-
-def _set_min_nbor_dist(
-    models: dict[str, BaseModel],
-    min_nbor_dist: Any,
-) -> None:
-    if min_nbor_dist is None:
-        return
-    if isinstance(min_nbor_dist, Mapping):
-        for model_key, value in min_nbor_dist.items():
-            if value is not None and model_key in models:
-                models[model_key].min_nbor_dist = float(value)
-        return
-    models[DEFAULT_TASK_KEY].min_nbor_dist = float(min_nbor_dist)
-
-
-def _normalize_json_value(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {key: _normalize_json_value(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_normalize_json_value(item) for item in value]
-    if value is None:
-        return None
-    if hasattr(value, "item"):
-        return value.item()
-    return value

@@ -3,7 +3,7 @@
 import torch
 import torch.nn as nn
 
-from deepmd.dpmodel.utils.seed import (
+from deepmd.dpmodel.nn.seed import (
     child_seed,
 )
 from deepmd.pt.model.descriptor.repformer_layer import (
@@ -18,12 +18,14 @@ from deepmd.pt.model.network.mlp import (
 from deepmd.pt.model.network.utils import (
     aggregate,
 )
-from deepmd.pt.utils.env import (
-    PRECISION_DICT,
-)
 from deepmd.pt.utils.utils import (
     ActivationFn,
     to_numpy_array,
+)
+from deepmd.pt_expt.runtime.env import (
+    PRECISION_DICT,
+)
+from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
 )
 from deepmd.utils.version import (

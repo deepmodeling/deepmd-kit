@@ -55,8 +55,8 @@ from torch.fx.experimental.proxy_tensor import make_fx
 
 from deepmd.dpmodel.descriptor import DescrptYourName as DPDescrptYourName
 from deepmd.pt_expt.descriptor.your_name import DescrptYourName
-from deepmd.pt_expt.utils import env
-from deepmd.pt_expt.utils.env import PRECISION_DICT
+from deepmd.pt_expt.runtime import env
+from deepmd.pt_expt.runtime.env import PRECISION_DICT
 
 from ...pt.model.test_env_mat import TestCaseSingleFrameWithNlist
 from ...pt.model.test_mlp import get_tols

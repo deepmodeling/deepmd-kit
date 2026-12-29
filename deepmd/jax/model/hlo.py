@@ -10,6 +10,9 @@ from typing import (
     Any,
 )
 
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.dpmodel.model.make_model import (
     model_call_from_call_lower,
 )
@@ -24,9 +27,6 @@ from deepmd.jax.env import (
 )
 from deepmd.jax.model.base_model import (
     BaseModel,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 
 OUTPUT_DEFS = {
@@ -136,7 +136,7 @@ class HLO(BaseModel):
         # nlist and never re-applies it.
         import json
 
-        from deepmd.dpmodel.utils.exclude_mask import (
+        from deepmd.dpmodel.neighbor.exclusions import (
             PairExcludeMask,
         )
 
@@ -264,6 +264,15 @@ class HLO(BaseModel):
         )
 
     def _output_var_def(self, name: str) -> OutputVariableDef:
+        if self._var_name is not None and name == self._var_name:
+            return OutputVariableDef(
+                self._var_name,
+                shape=[self._task_dim],
+                reducible=True,
+                r_differentiable=False,
+                c_differentiable=False,
+                intensive=self._intensive,
+            )
         if name == "energy" and json.loads(self.model_def_script).get(
             "hessian_mode", False
         ):
@@ -275,17 +284,6 @@ class HLO(BaseModel):
             if name == "energy":
                 definition.magnetic = self._is_spin
             return definition
-        # property models carry a user-defined output name (``var_name``) that
-        # is not in the fixed table; rebuild its def from the persisted metadata.
-        if self._var_name is not None and name == self._var_name:
-            return OutputVariableDef(
-                self._var_name,
-                shape=[self._task_dim],
-                reducible=True,
-                r_differentiable=False,
-                c_differentiable=False,
-                intensive=self._intensive,
-            )
         raise KeyError(f"Unknown model output variable {name!r}")
 
     def call_lower(

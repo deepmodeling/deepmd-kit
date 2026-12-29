@@ -7,7 +7,7 @@ import pytest
 from deepmd.dpmodel.model.model import (
     get_model,
 )
-from deepmd.dpmodel.utils.serialization import (
+from deepmd.dpmodel.serialization import (
     save_dp_model,
 )
 from deepmd.infer.deep_eval import (

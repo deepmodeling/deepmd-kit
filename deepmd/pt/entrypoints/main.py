@@ -25,8 +25,26 @@ from deepmd.common import (
     expand_sys_str,
     j_loader,
 )
-from deepmd.dpmodel.train.task_sampling import (
-    validate_task_sampling_backend,
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
+from deepmd.config.presets import (
+    expand_model_preset,
+)
+from deepmd.data.group import (
+    GroupedDataset,
+)
+from deepmd.data.paths import (
+    process_systems,
+)
+from deepmd.data.stat_file import (
+    StatFileSpec,
+)
+from deepmd.data.system import (
+    get_neighbor_stat_data,
+)
+from deepmd.dpmodel.train.entrypoint import (
+    validate_training_backend,
 )
 from deepmd.env import (
     GLOBAL_CONFIG,
@@ -35,11 +53,9 @@ from deepmd.loggers.loggers import (
     is_node_main_process,
     set_log_handles,
 )
+from deepmd.loggers.summary import SummaryPrinter as BaseSummaryPrinter
 from deepmd.main import (
     parse_args,
-)
-from deepmd.pt.cxx_op import (
-    ENABLE_CUSTOMIZED_OP,
 )
 from deepmd.pt.entrypoints.compress import (
     enable_compression,
@@ -59,15 +75,9 @@ from deepmd.pt.train import (
 from deepmd.pt.train.wrapper import (
     ModelWrapper,
 )
-from deepmd.pt.utils import (
-    env,
-)
 from deepmd.pt.utils.dataloader import (
     DpLoaderSet,
     create_dataset,
-)
-from deepmd.pt.utils.env import (
-    DEVICE,
 )
 from deepmd.pt.utils.finetune import (
     get_finetune_rules,
@@ -78,38 +88,32 @@ from deepmd.pt.utils.lmdb_dataset import (
 from deepmd.pt.utils.multi_task import (
     preprocess_shared_params,
 )
+from deepmd.pt.utils.serialization import (
+    save_torchscript,
+    serialize_model,
+)
 from deepmd.pt.utils.stat import (
     make_stat_input,
 )
 from deepmd.pt.utils.utils import (
     to_numpy_array,
 )
-from deepmd.utils.argcheck import (
-    normalize,
-)
-from deepmd.utils.compat import (
-    update_deepmd_input,
-)
-from deepmd.utils.data_group import (
-    GroupedDataset,
-)
-from deepmd.utils.data_path import (
-    process_systems,
-)
-from deepmd.utils.data_system import (
-    get_neighbor_stat_data,
-)
-from deepmd.utils.model_preset import (
-    expand_model_preset,
-)
-from deepmd.utils.pt_checkpoint import (
+from deepmd.pt_expt.checkpoint import (
     apply_pt_checkpoint_defaults,
     normalize_pt_model_params,
 )
-from deepmd.utils.stat_file import (
-    StatFileSpec,
+from deepmd.pt_expt.runtime import (
+    env,
 )
-from deepmd.utils.summary import SummaryPrinter as BaseSummaryPrinter
+from deepmd.pt_expt.runtime.cxx_op import (
+    ENABLE_CUSTOMIZED_OP,
+)
+from deepmd.utils.argcheck import (
+    normalize,
+)
+from deepmd.utils.bibliography import (
+    log_citations,
+)
 
 log = logging.getLogger(__name__)
 
@@ -156,7 +160,7 @@ def get_trainer(
     shared_links: dict[str, Any] | None = None,
     finetune_links: dict[str, Any] | None = None,
 ) -> training.Trainer:
-    validate_task_sampling_backend(config.get("training", {}), "pt")
+    validate_training_backend(config.get("training", {}), "pt")
     multi_task = "model_dict" in config.get("model", {})
 
     def prepare_trainer_input_single(
@@ -173,7 +177,7 @@ def get_trainer(
         modifier = None
         modifier_params = model_params_single.get("modifier")
         if modifier_params is not None:
-            modifier = get_data_modifier(modifier_params).to(DEVICE)
+            modifier = get_data_modifier(modifier_params).to(env.DEVICE)
 
         training_dataset_params = data_dict_single["training_data"]
         validation_dataset_params = data_dict_single.get("validation_data")
@@ -262,7 +266,7 @@ class SummaryPrinter(BaseSummaryPrinter):
 
     def get_compute_device(self) -> str:
         """Get Compute device."""
-        return str(DEVICE)
+        return str(env.DEVICE)
 
     def get_ngpus(self) -> int:
         """Get the number of GPUs."""
@@ -315,7 +319,7 @@ def train(
     if is_node_main_process():
         SummaryPrinter()()
     config = j_loader(input_file)
-    validate_task_sampling_backend(config.get("training", {}), "pt")
+    validate_training_backend(config.get("training", {}), "pt")
     config["model"] = expand_model_preset(config["model"])
     # ensure suffix, as in the command line help, we say "path prefix of checkpoint files"
     if init_model is not None and not init_model.endswith(".pt"):
@@ -346,7 +350,7 @@ def train(
     if (init_model is not None or init_frz_model is not None) and use_pretrain_script:
         if init_model is not None:
             init_state_dict = torch.load(
-                init_model, map_location=DEVICE, weights_only=True
+                init_model, map_location=env.DEVICE, weights_only=True
             )
             if "model" in init_state_dict:
                 init_state_dict = init_state_dict["model"]
@@ -356,7 +360,7 @@ def train(
         else:
             config["model"] = json.loads(
                 torch.jit.load(
-                    init_frz_model, map_location=DEVICE
+                    init_frz_model, map_location=env.DEVICE
                 ).get_model_def_script()
             )
 
@@ -370,7 +374,7 @@ def train(
         else:
             resume_path = init_model or restart
             resume_state_dict = torch.load(
-                resume_path, map_location=DEVICE, weights_only=True
+                resume_path, map_location=env.DEVICE, weights_only=True
             )
             if "model" in resume_state_dict:
                 resume_state_dict = resume_state_dict["model"]
@@ -382,7 +386,7 @@ def train(
 
     # argcheck
     config = update_deepmd_input(config, warning=True, dump="input_v2_compat.json")
-    config = normalize(config, multi_task=multi_task)
+    config = normalize(config, multi_task=multi_task, backend="pt")
 
     # do neighbor stat
     min_nbor_dist = None
@@ -434,12 +438,12 @@ def train(
     if min_nbor_dist is not None:
         if not multi_task:
             trainer.model.min_nbor_dist = torch.tensor(
-                min_nbor_dist, dtype=torch.float64, device=DEVICE
+                min_nbor_dist, dtype=torch.float64, device=env.DEVICE
             )
         else:
             for model_item in min_nbor_dist:
                 trainer.model[model_item].min_nbor_dist = torch.tensor(
-                    min_nbor_dist[model_item], dtype=torch.float64, device=DEVICE
+                    min_nbor_dist[model_item], dtype=torch.float64, device=env.DEVICE
                 )
     trainer.run()
     if dist.is_available() and dist.is_initialized():
@@ -451,23 +455,26 @@ def freeze(
     output: str = "frozen_model.pth",
     head: str | None = None,
 ) -> None:
-    # DPA4 / SeZM checkpoints are routed to the AOTInductor .pt2 exporter
-    from deepmd.pt.entrypoints.freeze_pt2 import (
-        freeze_sezm_to_pt2,
-        is_sezm_checkpoint,
-    )
-
+    """Freeze the selected head with its native neighbor semantics."""
+    tester = inference.Tester(model, head=head)
     output_path = Path(output)
-    if is_sezm_checkpoint(model):
-        out_pt2 = str(output_path.with_suffix(".pt2"))
-        log.debug("Detected DPA4/SeZM checkpoint %s", model)
-        freeze_sezm_to_pt2(model, out_pt2, head=head)
+    if tester.model.export_lower_input_kind() == "graph":
+        from deepmd.pt_expt.export.serialization import (
+            deserialize_to_file,
+        )
+
+        data = serialize_model(tester.model, tester.model_params)
+        del tester
+        keys = deserialize_to_file(
+            str(output_path.with_suffix(".pt2")),
+            data,
+            lower_kind="auto",
+            with_comm=True,
+        )
+        log_citations(keys)
         return
 
-    # TorchScript frozen models use the .pth suffix by convention.
     output = str(output_path.with_suffix(".pth"))
-
-    tester = inference.Tester(model, head=head)
     model = tester.model
     model.eval()
     model = torch.jit.script(model)
@@ -483,12 +490,9 @@ def freeze(
             buffer,
         )
         extra_files = {dm_output: buffer.getvalue()}
-    torch.jit.save(
-        model,
-        output,
-        extra_files,
-    )
+    keys = save_torchscript(model, output, tester.model_params, extra_files=extra_files)
     log.info(f"Saved frozen model to {output}")
+    log_citations(keys)
 
 
 def change_bias(
@@ -510,7 +514,10 @@ def change_bias(
             model_state_dict["_extra_state"]["model_params"]
         )
     elif input_file.endswith(".pth"):
-        old_model = torch.jit.load(input_file, map_location=env.DEVICE)
+        extra_files = {"citation_keys": ""}
+        old_model = torch.jit.load(
+            input_file, map_location=env.DEVICE, _extra_files=extra_files
+        )
         model_params_string = old_model.get_model_def_script()
         model_params = json.loads(model_params_string)
         old_state_dict = old_model.state_dict()
@@ -531,7 +538,7 @@ def change_bias(
             f"Available options are : {list(model_params['model_dict'].keys())}."
         )
         log.info(f"Changing out bias for model {model_branch}.")
-    model = training.get_model_for_wrapper(model_params)
+    model = training.get_model_for_wrapper(model_params, resuming=True)
     type_map = (
         model_params["type_map"]
         if not multi_task
@@ -619,11 +626,7 @@ def change_bias(
             output if output is not None else input_file.replace(".pth", "_updated.pth")
         )
         model = torch.jit.script(model)
-        torch.jit.save(
-            model,
-            output_path,
-            {},
-        )
+        torch.jit.save(model, output_path, extra_files)
     log.info(f"Saved model to {output_path}")
 
 
@@ -662,9 +665,6 @@ def main(args: list[str] | argparse.Namespace | None = None) -> None:
             FLAGS.model = str(checkpoint_path.joinpath(latest_ckpt_file))
         else:
             FLAGS.model = FLAGS.checkpoint_folder
-        # Output suffix is decided inside freeze(): SeZM checkpoints
-        # produce ``.pt2`` (AOTInductor), every other backend produces
-        # the legacy ``.pth`` (TorchScript).
         freeze(model=FLAGS.model, output=FLAGS.output, head=FLAGS.head)
     elif FLAGS.command == "change-bias":
         change_bias(

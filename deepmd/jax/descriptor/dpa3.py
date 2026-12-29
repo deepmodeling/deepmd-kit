@@ -9,9 +9,12 @@ from deepmd.jax.common import (
 from deepmd.jax.descriptor.base_descriptor import (
     BaseDescriptor,
 )
+from deepmd.jax.utils.update_sel import (
+    UpdateSel,
+)
 
 
 @BaseDescriptor.register("dpa3")
 @flax_module
 class DescrptDPA3(DescrptDPA3DP):
-    pass
+    _update_sel_cls = UpdateSel

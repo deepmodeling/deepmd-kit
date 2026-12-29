@@ -16,20 +16,20 @@ from unittest.mock import (
 import numpy as np
 import torch
 
-from deepmd.pt.utils import (
-    nv_nlist,
-)
 from deepmd.pt.utils.nlist import (
     extend_input_and_build_neighbor_list,
 )
-from deepmd.pt.utils.nv_nlist import (
+from deepmd.pt_expt.neighbor import (
+    nv_nlist,
+)
+from deepmd.pt_expt.neighbor.edge_list import (
+    edge_schema_from_extended,
+)
+from deepmd.pt_expt.neighbor.nv_nlist import (
     NvNeighborList,
     _input_device_context,
 )
-from deepmd.pt_expt.utils.edge_schema import (
-    edge_schema_from_extended,
-)
-from deepmd.pt_expt.utils.vesin_neighbor_list import (
+from deepmd.pt_expt.neighbor.vesin_neighbor_list import (
     VesinNeighborList,
     is_vesin_torch_available,
 )

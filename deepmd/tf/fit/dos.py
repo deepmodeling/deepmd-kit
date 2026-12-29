@@ -7,6 +7,12 @@ from typing import (
 
 import numpy as np
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
+from deepmd.dpmodel.stats.output import (
+    compute_stats_from_redu,
+)
 from deepmd.tf.common import (
     cast_precision,
     get_activation_func,
@@ -49,12 +55,6 @@ from deepmd.tf.utils.network import one_layer as one_layer_deepmd
 from deepmd.tf.utils.network import (
     one_layer_rand_seed_shift,
 )
-from deepmd.utils.data import (
-    DataRequirementItem,
-)
-from deepmd.utils.out_stat import (
-    compute_stats_from_redu,
-)
 from deepmd.utils.path import (
     DPPath,
 )
@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     from deepmd.tf.utils.learning_rate import (
         LearningRateExp,
     )
+
 from deepmd.utils.version import (
     check_version_compatibility,
 )

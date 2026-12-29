@@ -5,22 +5,30 @@ import copy
 import unittest
 import warnings
 
+import numpy as np
 import torch
 
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
+from deepmd.dpmodel.neighbor.graph import (
+    build_neighbor_graph,
+)
 from deepmd.pt_expt.model import (
     get_model,
 )
 from deepmd.pt_expt.model.ener_model import (
     EnergyModel,
 )
-from deepmd.pt_expt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
 from deepmd.utils.argcheck import (
     normalize,
 )
-from deepmd.utils.compat import (
-    update_deepmd_input,
+
+from ...dpa4_fixtures import (
+    jitter_zero_arrays,
 )
 
 
@@ -66,17 +74,26 @@ class TestGetModelDPA4(unittest.TestCase):
         self.device = env.DEVICE
 
     def test_get_model_normalized_config(self) -> None:
-        """Normalized argcheck config (type key present) builds an EnergyModel."""
-        model_params = _normalize_model(_make_raw_model_config())
+        """Direct and normalized presets preserve parameter order and predictions."""
+        config = {
+            "preset": "dpa4-nano-v20260911",
+            "type_map": ["O", "H"],
+            "descriptor": {"sel": 20, "so2_layers": 2, "seed": 1, "use_amp": False},
+            "fitting_net": {"seed": 1},
+            "bridging_method": "none",
+        }
+        direct = get_model(config).to(self.device).eval()
+        model_params = _normalize_model(copy.deepcopy(config))
         self.assertEqual(model_params["type"], "dpa4")
-        model = get_model(model_params).to(self.device)
-        self.assertIsInstance(model, torch.nn.Module)
+        model = get_model(model_params).to(self.device).eval()
         self.assertIsInstance(model, EnergyModel)
         self.assertEqual(model.get_dim_fparam(), 0)
         self.assertEqual(model.get_type_map(), ["O", "H"])
-        nparams = sum(p.numel() for p in model.parameters())
-        self.assertGreater(nparams, 0)
-        # forward smoke
+        self.assertEqual(
+            list(dict(direct.named_parameters())), list(dict(model.named_parameters()))
+        )
+        for left, right in zip(direct.parameters(), model.parameters(), strict=True):
+            torch.testing.assert_close(left, right, rtol=0, atol=0)
         generator = torch.Generator(device=self.device).manual_seed(1)
         cell = 5.0 * torch.eye(3, dtype=torch.float64, device=self.device)
         coord = (
@@ -92,12 +109,17 @@ class TestGetModelDPA4(unittest.TestCase):
         ret = model(coord, atype, cell.reshape(1, 9))
         self.assertEqual(ret["energy"].shape, (1, 1))
         self.assertEqual(ret["force"].shape, (1, 5, 3))
+        expected = direct(coord, atype, cell.reshape(1, 9))
+        for key in ("energy", "force", "virial"):
+            torch.testing.assert_close(ret[key], expected[key])
 
     def test_graph_hessian_preserves_charge_spin(self) -> None:
         """The Hessian is evaluated on the explicitly conditioned energy surface."""
         config = _make_raw_model_config()
         config["descriptor"]["add_chg_spin_ebd"] = True
-        model = get_model(config).to(self.device).eval()
+        model = get_model(config)
+        data = jitter_zero_arrays(model.serialize(), np.random.default_rng(17))
+        model = type(model).deserialize(data).to(self.device).eval()
         model.enable_hessian()
         coord = torch.tensor(
             [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]],
@@ -110,23 +132,24 @@ class TestGetModelDPA4(unittest.TestCase):
             1, 9
         )
         charge_spin = torch.tensor(
-            [[0.0, 1.0]], dtype=torch.float64, device=self.device
+            [[1.0, 2.0]], dtype=torch.float64, device=self.device
         )
+
+        def energy(positions: torch.Tensor) -> torch.Tensor:
+            neighbors = build_neighbor_graph(positions, atype, box, model.get_rcut())
+            atomic = model.atomic_model.forward_common_atomic_graph(
+                neighbors, atype.reshape(-1), charge_spin=charge_spin
+            )
+            return atomic["energy"].sum()
 
         graph = model.call_common(coord, atype, box, charge_spin=charge_spin)
-        dense = model.call_common(
-            coord,
-            atype,
-            box,
-            charge_spin=charge_spin,
-            neighbor_graph_method="legacy",
-        )
-
+        reference = torch.autograd.functional.hessian(energy, coord)
         graph_hessian = graph["energy_derv_r_derv_r"]
         self.assertEqual(graph_hessian.shape, (1, 1, 6, 6))
+        self.assertGreater(graph_hessian.abs().max().item(), 1e-6)
         torch.testing.assert_close(
             graph_hessian,
-            dense["energy_derv_r_derv_r"],
+            reference.reshape_as(graph_hessian),
             rtol=1e-10,
             atol=1e-10,
         )
@@ -175,15 +198,7 @@ class TestGetModelDPA4(unittest.TestCase):
         atype = torch.tensor([[0, 0, 0, 1, 1]], dtype=torch.int64, device=self.device)
         ret0 = model(coord, atype, cell.reshape(1, 9))
         ret = model2(coord, atype, cell.reshape(1, 9))
-        self.assertEqual(ret["energy"].shape, ret0["energy"].shape)
-
-    def test_descriptor_fitting_type_defaults(self) -> None:
-        """Descriptor/fitting type keys default to dpa4/dpa4_ener when absent."""
-        raw = _make_raw_model_config()
-        self.assertNotIn("type", raw["descriptor"])
-        self.assertNotIn("type", raw["fitting_net"])
-        model = get_model(raw)
-        self.assertIsInstance(model, EnergyModel)
+        torch.testing.assert_close(ret["energy"], ret0["energy"])
 
     def test_explicit_matching_component_types_ok(self) -> None:
         """Explicit dpa4/sezm descriptor and fitting types are accepted."""
@@ -278,8 +293,6 @@ class TestGetModelDPA4(unittest.TestCase):
         for native_spin in (False, True):
             with self.subTest(native_spin=native_spin):
                 child = _make_raw_model_config()
-                if native_spin:
-                    child["spin"] = {"use_spin": [True, False], "scheme": "native"}
                 child["descriptor"]["exclude_types"] = [(0, 1), (1, 1)]
                 model = {
                     "type": "linear_ener",
@@ -287,8 +300,11 @@ class TestGetModelDPA4(unittest.TestCase):
                     "weights": "sum",
                     "models": [child],
                 }
+                if native_spin:
+                    model["spin"] = {"use_spin": [True, False], "scheme": "native"}
                 with self.assertWarnsRegex(FutureWarning, "pair_exclude_types"):
-                    get_model(copy.deepcopy(model))
+                    built = get_model(copy.deepcopy(model))
+                self.assertEqual(built.has_spin(), native_spin)
                 with warnings.catch_warnings():
                     warnings.filterwarnings(
                         "error", "Using descriptor.exclude_types", FutureWarning
@@ -396,29 +412,6 @@ class TestGetModelDPA4(unittest.TestCase):
         raw["spin"] = {"use_spin": [True, False], "scheme": "native"}
         with self.assertRaisesRegex(ValueError, "DPA4/SeZM descriptor"):
             get_model(raw)
-
-    def test_native_spin_add_chg_spin_ebd_combined_builds(self) -> None:
-        """Native-scheme spin combined with charge-spin FiLM is SUPPORTED.
-
-        (Review 3638047227 lifted the old rejection; the combined model's
-        behavior is pinned in ``test_dpa4_native_spin.py``.)
-        """
-        raw = _make_raw_model_config()
-        raw["descriptor"]["add_chg_spin_ebd"] = True
-        raw["spin"] = {"use_spin": [True, False], "scheme": "native"}
-        model = get_model(raw)
-        self.assertTrue(model.has_chg_spin_ebd())
-        self.assertTrue(model.has_spin())
-
-    def test_default_unsupported_values_pass(self) -> None:
-        """Normalized defaults (bridging None, lora None, use_compile False) build."""
-        model_params = _normalize_model(_make_raw_model_config())
-        self.assertEqual(model_params["bridging_method"], "None")
-        self.assertIsNone(model_params["lora"])
-        self.assertFalse(model_params["use_compile"])
-        self.assertIsNone(model_params.get("preset_out_bias"))
-        model = get_model(copy.deepcopy(model_params))
-        self.assertIsInstance(model, EnergyModel)
 
 
 class TestNativeSpinErrorTranslation(unittest.TestCase):

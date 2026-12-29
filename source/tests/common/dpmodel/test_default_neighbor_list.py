@@ -8,8 +8,8 @@ from typing import (
 import numpy as np
 import pytest
 
-import deepmd.dpmodel.utils.default_neighbor_list as default_nlist
-from deepmd.dpmodel.utils.exclude_mask import (
+import deepmd.dpmodel.neighbor.default as default_nlist
+from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
 

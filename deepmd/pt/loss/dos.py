@@ -5,6 +5,9 @@ from typing import (
 
 import torch
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
 from deepmd.dpmodel.loss.reduction import (
     masked_atom_mean,
     masked_global_rmse,
@@ -12,11 +15,8 @@ from deepmd.dpmodel.loss.reduction import (
 from deepmd.pt.loss.loss import (
     TaskLoss,
 )
-from deepmd.pt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
 )
 from deepmd.utils.version import (
     check_version_compatibility,

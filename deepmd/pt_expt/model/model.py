@@ -2,6 +2,12 @@
 from deepmd.dpmodel.model.base_model import (
     make_base_model,
 )
+from deepmd.pt_expt import (
+    _load_plugins,
+)
+from deepmd.pt_expt.descriptor.base_descriptor import (
+    BaseDescriptor,
+)
 
 
 class BaseModel(make_base_model()):
@@ -19,3 +25,6 @@ class BaseModel(make_base_model()):
     deepmd.dpmodel.model.base_model.BaseBaseModel
         Backend-independent BaseModel class.
     """
+
+    _descriptor_base = BaseDescriptor
+    _plugin_loader = staticmethod(_load_plugins)

@@ -5,11 +5,11 @@ from typing import (
 
 import torch
 
+from deepmd.config.output_bias import (
+    preset_assigns,
+)
 from deepmd.pt.model.task.dipole import (
     DipoleFittingNet,
-)
-from deepmd.utils.preset_out_bias import (
-    preset_assigns,
 )
 
 from .dp_atomic_model import (

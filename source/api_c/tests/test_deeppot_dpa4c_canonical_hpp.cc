@@ -3,13 +3,11 @@
 // canonical lower, through deepmd::hpp::DeepPot and
 // deepmd::hpp::DeepSpin and so through DP_DPA4ComputeCanonicalGraphGPU and
 // DP_DPA4SpinComputeCanonicalGraphGPU of the C API (see
-// source/api_cc/tests/dpa4c_canonical_test_common.h for the cases).
+// dpa4c_canonical_test_common.h for the cases).
 #include <gtest/gtest.h>
 
 #include "deepmd.hpp"
-#include "test_utils.h"
-// The shared cases follow the helpers of test_utils.h, which they call.
-#include "../../api_cc/tests/dpa4c_canonical_test_common.h"
+#include "dpa4c_canonical_test_common.h"
 
 namespace deepmd_test {
 namespace dpa4c_canonical {

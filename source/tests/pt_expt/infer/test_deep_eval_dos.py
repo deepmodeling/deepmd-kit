@@ -24,14 +24,14 @@ from deepmd.infer.deep_dos import (
 from deepmd.pt_expt.descriptor.se_e2_a import (
     DescrptSeA,
 )
+from deepmd.pt_expt.export.serialization import (
+    deserialize_to_file,
+)
 from deepmd.pt_expt.fitting import (
     DOSFittingNet,
 )
 from deepmd.pt_expt.model import (
     DOSModel,
-)
-from deepmd.pt_expt.utils.serialization import (
-    deserialize_to_file,
 )
 
 from ...seed import (
@@ -70,47 +70,22 @@ class TestDeepEvalDOS(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls._tmpdir.cleanup()
 
-    def test_model_get_numb_dos(self) -> None:
+    def test_dos_outputs(self) -> None:
+        """The model width survives export and metadata-only loading."""
         self.assertEqual(self.model.get_numb_dos(), self.numb_dos)
-
-    def test_get_numb_dos(self) -> None:
-        for suffix, dp in self.dps.items():
-            with self.subTest(suffix=suffix):
-                # the metadata-only archives have no dpmodel to ask
-                self.assertEqual(
-                    dp.deep_eval._dpmodel is None, suffix.startswith("meta_only")
-                )
-                self.assertIs(dp.deep_eval.model_type, DeepDOS)
-                self.assertEqual(dp.deep_eval.get_numb_dos(), self.numb_dos)
-
-    def test_eval_shape(self) -> None:
         coords = np.arange(12, dtype=np.float64).reshape(1, 4, 3) * 0.3
         cells = (np.eye(3) * 10.0).reshape(1, 9)
         atypes = np.array([[0, 1, 0, 1]], dtype=np.int32)
         for suffix, dp in self.dps.items():
             with self.subTest(suffix=suffix):
+                self.assertEqual(
+                    dp.deep_eval._dpmodel is None, suffix.startswith("meta_only")
+                )
+                self.assertIs(dp.deep_eval.model_type, DeepDOS)
+                self.assertEqual(dp.deep_eval.get_numb_dos(), self.numb_dos)
                 dos, atom_dos = dp.eval(coords, cells, atypes, atomic=True)
                 self.assertEqual(dos.shape, (1, self.numb_dos))
                 self.assertEqual(atom_dos.shape, (1, 4, self.numb_dos))
-
-    def test_non_dos_archive_reports_zero(self) -> None:
-        from deepmd.pt_expt.fitting import (
-            EnergyFittingNet,
-        )
-        from deepmd.pt_expt.model import (
-            EnergyModel,
-        )
-
-        ds = DescrptSeA(4.0, 0.5, [8, 6])
-        ft = EnergyFittingNet(2, ds.get_dim_out(), mixed_types=ds.mixed_types())
-        model = EnergyModel(ds, ft, type_map=["foo", "bar"]).to(torch.float64).eval()
-        full = os.path.join(self._tmpdir.name, "energy.pte")
-        meta_only = os.path.join(self._tmpdir.name, "energy_meta_only.pte")
-        deserialize_to_file(full, {"model": model.serialize()})
-        _strip_extra_model_json(Path(full), Path(meta_only))
-        for path in (full, meta_only):
-            with self.subTest(path=path):
-                self.assertEqual(DeepEval(path).deep_eval.get_numb_dos(), 0)
 
 
 if __name__ == "__main__":

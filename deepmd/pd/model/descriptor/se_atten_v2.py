@@ -2,7 +2,7 @@
 
 import paddle
 
-from deepmd.dpmodel.utils import EnvMat as DPEnvMat
+from deepmd.dpmodel.neighbor.env_mat import EnvMat as DPEnvMat
 from deepmd.pd.model.descriptor.dpa1 import (
     DescrptDPA1,
 )

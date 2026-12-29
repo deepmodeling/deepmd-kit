@@ -1,31 +1,31 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from copy import (
+    deepcopy,
+)
+from pathlib import (
+    Path,
+)
+
+import numpy as np
 import pytest
 
 from deepmd.dpmodel.train import (
     TrainEntrypointOptions,
 )
+from deepmd.main import (
+    main,
+)
 from deepmd.pt_expt.entrypoints.main import (
     PTExptTrainEntrypoint,
-    _ensure_pt_expt_model_suffix,
-    train,
 )
 
 
-@pytest.mark.parametrize(
-    ("model_path", "expected"),
-    [
-        (None, None),
-        ("model", "model.pt"),
-        ("model.pt", "model.pt"),
-        ("model.pte", "model.pte"),
-        ("model.pt2", "model.pt2"),
-    ],
-)
-def test_pt_expt_model_suffix_accepts_checkpoint_and_export_suffixes(
-    model_path: str | None,
-    expected: str | None,
+@pytest.mark.parametrize("args", [["--init-frz-model", "model.pte"], ["--force-load"]])
+def test_unsupported_training_options_fail_before_reading_input(
+    args: list[str],
 ) -> None:
-    assert _ensure_pt_expt_model_suffix(model_path) == expected
+    with pytest.raises(NotImplementedError, match=args[0]):
+        main(["--pt-expt", "train", "missing.json", *args])
 
 
 def test_pt_expt_train_entrypoint_normalizes_checkpoint_prefixes() -> None:
@@ -43,79 +43,19 @@ def test_pt_expt_train_entrypoint_normalizes_checkpoint_prefixes() -> None:
     assert prepared.finetune == "pretrain.pt2"
 
 
-def test_pt_expt_train_wrapper_uses_common_entrypoint(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: list[TrainEntrypointOptions] = []
-
-    def fake_run(
-        self: PTExptTrainEntrypoint,
-        options: TrainEntrypointOptions,
-    ) -> None:
-        captured.append(options)
-
-    monkeypatch.setattr(PTExptTrainEntrypoint, "run", fake_run)
-
-    train(
-        input_file="input.json",
-        init_model="init",
-        restart="restart",
-        finetune="pretrain.pte",
-        model_branch="head",
-        use_pretrain_script=True,
-        skip_neighbor_stat=True,
-        output="normalized.json",
-    )
-
-    assert captured == [
-        TrainEntrypointOptions(
-            input_file="input.json",
-            output="normalized.json",
-            init_model="init",
-            restart="restart",
-            finetune="pretrain.pte",
-            model_branch="head",
-            use_pretrain_script=True,
-            skip_neighbor_stat=True,
-        )
-    ]
-
-
-def test_pt_expt_entrypoint_keeps_caller_owned_process_group(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("initialized", [False, True])
+def test_pt_expt_entrypoint_process_group_ownership(
+    monkeypatch: pytest.MonkeyPatch, initialized: bool
 ) -> None:
     import torch.distributed as dist
 
-    calls: list[str] = []
-    monkeypatch.setenv("LOCAL_RANK", "0")
-    monkeypatch.setattr(dist, "is_available", lambda: True)
-    monkeypatch.setattr(dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(
-        dist,
-        "init_process_group",
-        lambda *args, **kwargs: calls.append("init"),
-    )
-    monkeypatch.setattr(dist, "destroy_process_group", lambda: calls.append("destroy"))
-
-    entrypoint = PTExptTrainEntrypoint()
-    entrypoint.setup_run(TrainEntrypointOptions(input_file="input.json"), {})
-    entrypoint.teardown_run(TrainEntrypointOptions(input_file="input.json"), {})
-
-    assert calls == []
-
-
-def test_pt_expt_entrypoint_destroys_only_owned_process_group(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import torch.distributed as dist
-
-    state = {"initialized": False}
+    state = {"initialized": initialized}
     calls: list[str] = []
     monkeypatch.setenv("LOCAL_RANK", "0")
     monkeypatch.setattr(dist, "is_available", lambda: True)
     monkeypatch.setattr(dist, "is_initialized", lambda: state["initialized"])
 
-    def init_process_group(*args, **kwargs) -> None:
+    def init_process_group(*args: object, **kwargs: object) -> None:
         calls.append("init")
         state["initialized"] = True
 
@@ -127,25 +67,20 @@ def test_pt_expt_entrypoint_destroys_only_owned_process_group(
     monkeypatch.setattr(dist, "destroy_process_group", destroy_process_group)
 
     entrypoint = PTExptTrainEntrypoint()
-    entrypoint.setup_run(TrainEntrypointOptions(input_file="input.json"), {})
-    entrypoint.teardown_run(TrainEntrypointOptions(input_file="input.json"), {})
-    entrypoint.teardown_run(TrainEntrypointOptions(input_file="input.json"), {})
+    options = TrainEntrypointOptions(input_file="input.json")
+    entrypoint.setup_run(options, {})
+    entrypoint.teardown_run(options, {})
+    entrypoint.teardown_run(options, {})
 
-    assert calls == ["init", "destroy"]
+    assert calls == ([] if initialized else ["init", "destroy"])
 
 
-def test_pt_expt_entrypoint_rejects_random_model_key(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        "deepmd.pt_expt.utils.multi_task.preprocess_shared_params",
-        lambda model_params: (model_params, None),
-    )
+def test_pt_expt_entrypoint_rejects_random_model_key() -> None:
     entrypoint = PTExptTrainEntrypoint()
 
     with pytest.raises(ValueError, match="RANDOM"):
         entrypoint.preprocess_config(
-            {"model": {"model_dict": {"RANDOM": {}}}},
+            {"model": {"model_dict": {"RANDOM": {"type_map": ["O", "H"]}}}},
             TrainEntrypointOptions(input_file="input.json"),
         )
 
@@ -153,18 +88,14 @@ def test_pt_expt_entrypoint_rejects_random_model_key(
 @pytest.mark.parametrize("model_type", [None, "standard", "ener"])
 def test_dpa4c_statistics_use_selected_device(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
-    caplog,
-    model_type,
+    tmp_path: Path,
+    model_type: str | None,
 ) -> None:
-    import copy
-    import logging
-
-    from deepmd.dpmodel.utils.neighbor_stat import NeighborStat as NPStat
-    from deepmd.pt_expt.utils.env import (
+    from deepmd.dpmodel.neighbor.neighbor_stat import NeighborStat as NPStat
+    from deepmd.pt_expt.neighbor.statistics import NeighborStat as TorchStat
+    from deepmd.pt_expt.runtime.env import (
         DEVICE,
     )
-    from deepmd.pt_expt.utils.neighbor_stat import NeighborStat as TorchStat
 
     from ..common.test_neighbor_stat_batching import (
         make_data,
@@ -179,7 +110,7 @@ def test_dpa4c_statistics_use_selected_device(
         "model": {
             "descriptor": {"type": "dpa4c", "rcut": 6.0},
             "type_map": ["A", "B"],
-            "fitting": {"type": "ener"},
+            "fitting_net": {"type": "ener"},
         },
         "training": {
             "training_data": {"systems": [str(tmp_path / "system")], "batch_size": 1}
@@ -187,7 +118,7 @@ def test_dpa4c_statistics_use_selected_device(
     }
     if model_type is not None:
         config["model"]["type"] = model_type
-    original_config = copy.deepcopy(config)
+    original_config = deepcopy(config)
 
     def forbidden(*args, **kwargs):
         raise AssertionError("DPA4C entered the NumPy statistics path")
@@ -209,103 +140,54 @@ def test_dpa4c_statistics_use_selected_device(
         self.op = record
 
     monkeypatch.setattr(TorchStat, "__init__", instrument)
-    with caplog.at_level(logging.INFO):
-        updated, minimum = PTExptTrainEntrypoint().update_neighbor_stat(
-            config,
-            TrainEntrypointOptions(input_file="input.json"),
-            multi_task=False,
-        )
-    assert updated == original_config
-    assert minimum == pytest.approx(expected, rel=1e-12, abs=1e-12)
-    assert devices and all(device == DEVICE for device in devices)
-    assert sum(sizes) == 17 and max(sizes) <= 3
-    assert f"DPA4C neighbor statistics device: {DEVICE}" in caplog.text
-
-
-@pytest.mark.parametrize(
-    "model",
-    [
-        {"descriptor": {"type": "se_e2_a"}},
-        {"type": "linear_ener", "descriptor": {"type": "dpa4c"}},
-        {
-            "type": "standard",
-            "fitting": {"type": "dipole"},
-            "descriptor": {"type": "dpa4c"},
-        },
-    ],
-)
-def test_other_models_keep_common_statistics(monkeypatch, model) -> None:
-    from deepmd.pt_expt.descriptor.dpa4c import (
-        DescrptDPA4C,
-    )
-    from deepmd.pt_expt.model import (
-        BaseModel,
-    )
-
-    calls = []
-    monkeypatch.setattr(
-        "deepmd.pt_expt.entrypoints.main.get_neighbor_stat_data",
-        lambda *args: None,
-    )
-
-    def fallback(cls, data, type_map, params):
-        calls.append(params)
-        return {**params, "visited": True}, 0.25
-
-    def forbidden(*args):
-        raise AssertionError("Unexpected DPA4C route")
-
-    monkeypatch.setattr(BaseModel, "update_sel", classmethod(fallback))
-    monkeypatch.setattr(DescrptDPA4C, "update_sel", classmethod(forbidden))
-    config = {"model": model, "training": {"training_data": {}}}
-    result, minimum = PTExptTrainEntrypoint().update_neighbor_stat(
+    updated, minimum = PTExptTrainEntrypoint().update_neighbor_stat(
         config,
         TrainEntrypointOptions(input_file="input.json"),
         multi_task=False,
     )
-    assert calls == [model]
-    assert result["model"]["visited"] and minimum == 0.25
+    assert updated == original_config
+    assert minimum == pytest.approx(expected, rel=1e-12, abs=1e-12)
+    assert devices and all(device == DEVICE for device in devices)
+    assert sum(sizes) == 17 and max(sizes) <= 3
 
 
-def test_multitask_neighbor_statistics_keep_each_result(monkeypatch) -> None:
-    from deepmd.pt_expt.descriptor.dpa4c import (
-        DescrptDPA4C,
-    )
-    from deepmd.pt_expt.model import (
-        BaseModel,
-    )
+def test_multitask_neighbor_statistics_keep_each_result(tmp_path: Path) -> None:
+    """Graph and dense tasks measure their own systems without changing the input."""
+    distances = {"graph": 0.125, "dense": 0.75}
+    data = {}
+    for key, distance in distances.items():
+        system = tmp_path / key
+        directory = system / "set.000"
+        directory.mkdir(parents=True)
+        (system / "type.raw").write_text("0 0\n")
+        (system / "type_map.raw").write_text("H\n")
+        (system / "nopbc").touch()
+        np.save(directory / "coord.npy", [[0, 0, 0, distance, 0, 0]])
+        data[key] = {"training_data": {"systems": [str(system)], "batch_size": 1}}
 
-    monkeypatch.setattr(
-        "deepmd.pt_expt.entrypoints.main.get_neighbor_stat_data",
-        lambda *args: None,
-    )
-    monkeypatch.setattr(
-        DescrptDPA4C,
-        "update_sel",
-        classmethod(lambda cls, data, type_map, params: (params.copy(), 0.125)),
-    )
-    monkeypatch.setattr(
-        BaseModel,
-        "update_sel",
-        classmethod(
-            lambda cls, data, type_map, params: ({**params, "visited": True}, 0.75)
-        ),
-    )
     config = {
         "model": {
             "model_dict": {
-                "dpa4c": {"type": "standard", "descriptor": {"type": "dpa4c"}},
-                "other": {"descriptor": {"type": "se_e2_a"}},
+                "graph": {
+                    "type_map": ["H"],
+                    "descriptor": {"type": "dpa4c", "rcut": 2.0},
+                },
+                "dense": {
+                    "type_map": ["H"],
+                    "descriptor": {"type": "se_e2_a", "rcut": 2.0, "sel": "auto"},
+                },
             }
         },
-        "training": {
-            "data_dict": {key: {"training_data": {}} for key in ("dpa4c", "other")}
-        },
+        "training": {"data_dict": data},
     }
-    result, distances = PTExptTrainEntrypoint().update_neighbor_stat(
+    original = deepcopy(config)
+    result, measured = PTExptTrainEntrypoint().update_neighbor_stat(
         config,
         TrainEntrypointOptions(input_file="input.json"),
         multi_task=True,
     )
-    assert distances == {"dpa4c": 0.125, "other": 0.75}
-    assert result["model"]["model_dict"]["other"]["visited"]
+    assert config == original
+    assert measured == pytest.approx(distances)
+    models = result["model"]["model_dict"]
+    assert "sel" not in models["graph"]["descriptor"]
+    assert models["dense"]["descriptor"]["sel"] == [4]

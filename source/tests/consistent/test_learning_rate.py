@@ -10,7 +10,7 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
-from deepmd.dpmodel.utils.learning_rate import (
+from deepmd.dpmodel.train.learning_rate import (
     BaseLR,
 )
 
@@ -23,7 +23,7 @@ from .common import (
 )
 
 if INSTALLED_PT:
-    from deepmd.pt.utils.utils import (
+    from deepmd.pt_expt.runtime.tensor import (
         to_torch_tensor,
     )
 

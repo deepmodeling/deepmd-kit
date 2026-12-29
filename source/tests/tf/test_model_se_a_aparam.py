@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import numpy as np
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
 from deepmd.tf.descriptor import (
     DescrptSeA,
 )
@@ -12,9 +15,6 @@ from deepmd.tf.fit import (
 )
 from deepmd.tf.model import (
     EnerModel,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
 )
 
 from .common import (

@@ -6,7 +6,7 @@ or if you use only the ordinary pair style, compare the first suspect
 configuration with reference data. Model deviation can help you choose
 configurations to check.
 
-For the comparison, use an edge- or graph-input `.pt2` model on one MPI rank.
+For the comparison, use a graph model frozen to `.pt2` on CUDA and run on one MPI rank.
 Models with dense neighbor-list input require the ordinary pair style.
 For periodic systems with a [long-range module](../model/long-range.md),
 the Kokkos style requires a compressed DPA4C model frozen for a CUDA device.

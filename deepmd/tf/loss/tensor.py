@@ -6,15 +6,15 @@ from typing import (
 
 import numpy as np
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
 from deepmd.tf.env import (
     global_cvt_2_tf_float,
     tf,
 )
 from deepmd.tf.utils.sess import (
     run_sess,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
 )
 
 from .loss import (

@@ -12,8 +12,9 @@ import orbax.checkpoint as ocp
 from deepmd.backend.backend import (
     Backend,
 )
-from deepmd.dpmodel.utils.serialization import (
+from deepmd.dpmodel.serialization import (
     load_dp_model,
+    model_constants,
     save_dp_model,
 )
 from deepmd.jax.common import (
@@ -51,6 +52,33 @@ def resolve_checkpoint_path(model_file: str | Path) -> Path:
             raise ValueError(f"Checkpoint pointer {pointer} is empty.")
         path = pointer.parent / target
     return path.resolve()
+
+
+def read_training_metadata(checkpoint_path: Path) -> dict[str, Any]:
+    """Read the native trainer's JSON metadata independently of array state."""
+    with ocp.Checkpointer(ocp.JsonCheckpointHandler()) as checkpointer:
+        return checkpointer.restore(checkpoint_path / "training_metadata")
+
+
+def read_checkpoint_shared_links(checkpoint_path: Path) -> dict[str, Any] | None:
+    """Recover sharing for an expanded model script without loading optimizer or EMA arrays."""
+    if (checkpoint_path / "training_metadata").is_dir():
+        return read_training_metadata(checkpoint_path).get("shared_links")
+    portable = checkpoint_path / "portable_training_state"
+    if not portable.is_dir():
+        return None
+    handler = ocp.PyTreeCheckpointHandler()
+    with ocp.Checkpointer(handler) as checkpointer:
+        links = handler.metadata(portable).get("shared_links")
+        if not links:
+            return None
+        state = checkpointer.restore(
+            portable,
+            args=ocp.args.PyTreeRestore(
+                item={"shared_links": links}, partial_restore=True
+            ),
+        )
+        return state["shared_links"]
 
 
 def _normalize_restored_state_keys(
@@ -158,24 +186,19 @@ def _to_optional_float(value: Any) -> float | None:
     return float(np.asarray(getattr(value, "value", value)))
 
 
+def _saved_min_nbor_dist(data: dict[str, Any]) -> float | None:
+    """Read the minimum distance from portable, native or deployment metadata."""
+    for record in (data, data.get("@variables"), data.get("constants")):
+        if record is not None and record.get("min_nbor_dist") is not None:
+            return _to_optional_float(record["min_nbor_dist"])
+    return _to_optional_float(data.get("model_def_script", {}).get("_min_nbor_dist"))
+
+
 def _set_model_min_nbor_dist_from_data(model: BaseModel, data: dict) -> None:
-    if model.get_min_nbor_dist() is not None:
-        return
-    min_nbor_dist = _to_optional_float(data.get("min_nbor_dist"))
-    if min_nbor_dist is None:
-        min_nbor_dist = _to_optional_float(
-            data.get("@variables", {}).get("min_nbor_dist")
-        )
-    if min_nbor_dist is None:
-        min_nbor_dist = _to_optional_float(
-            data.get("constants", {}).get("min_nbor_dist")
-        )
-    if min_nbor_dist is None:
-        min_nbor_dist = _to_optional_float(
-            data.get("model_def_script", {}).get("_min_nbor_dist")
-        )
-    if min_nbor_dist is not None:
-        model.min_nbor_dist = min_nbor_dist
+    if model.get_min_nbor_dist() is None:
+        minimum = _saved_min_nbor_dist(data)
+        if minimum is not None:
+            model.min_nbor_dist = minimum
 
 
 def _find_compressed_type_two_side_descriptors(data: Any) -> list[str]:
@@ -226,8 +249,6 @@ def _prepare_hessian_model_def_script(
 
 def _validate_lower_kind(model: BaseModel, lower_kind: str) -> None:
     """Require graph-source semantics to remain graph-native after conversion."""
-    if lower_kind == "edge_vec":
-        lower_kind = "graph"
     if lower_kind not in ("auto", "nlist", "graph"):
         raise ValueError(f"Unsupported JAX lower input kind {lower_kind!r}.")
     if lower_kind == "graph" and not model.uses_full_neighbor_list():
@@ -265,15 +286,7 @@ def deserialize_to_file(
             data["model_def_script"],
             hessian,
         )
-        min_nbor_dist = _to_optional_float(data.get("min_nbor_dist"))
-        if min_nbor_dist is None:
-            min_nbor_dist = _to_optional_float(
-                data.get("@variables", {}).get("min_nbor_dist")
-            )
-        if min_nbor_dist is None:
-            min_nbor_dist = _to_optional_float(
-                data.get("constants", {}).get("min_nbor_dist")
-            )
+        min_nbor_dist = _saved_min_nbor_dist(data)
         if min_nbor_dist is not None:
             model_def_script["_min_nbor_dist"] = min_nbor_dist
         if "training" in data:
@@ -330,8 +343,9 @@ def deserialize_to_file(
         call_lower = model.call_common_lower
 
         full_neighbor_list = model.uses_full_neighbor_list()
-        is_spin = model.has_spin()
-        dim_chg_spin = model.get_dim_chg_spin()
+        constants = model_constants(model)
+        is_spin = constants["is_spin"]
+        dim_chg_spin = constants["dim_chg_spin"]
         conditioned = is_spin or dim_chg_spin > 0
         nf, nloc, nghost, nnei = jax_export.symbolic_shape("nf, nloc, nghost, nnei")
         precision_policy = MatmulPrecisionPolicy()
@@ -424,39 +438,21 @@ def deserialize_to_file(
 
         data = data.copy()
         data["model_def_script"] = model_def_script
-        data.setdefault("@variables", {})
-        data["@variables"]["stablehlo"] = np.void(serialized)
-        data["@variables"]["stablehlo_atomic_virial"] = np.void(
-            serialized_atomic_virial
-        )
-        data["@variables"]["stablehlo_no_ghost"] = np.void(serialized_no_ghost)
-        data["@variables"]["stablehlo_atomic_virial_no_ghost"] = np.void(
-            serialized_atomic_virial_no_ghost
-        )
-        is_property_model = model.get_var_name() is not None
+        data["@variables"] = {
+            **data.get("@variables", {}),
+            "stablehlo": np.void(serialized),
+            "stablehlo_atomic_virial": np.void(serialized_atomic_virial),
+            "stablehlo_no_ghost": np.void(serialized_no_ghost),
+            "stablehlo_atomic_virial_no_ghost": np.void(
+                serialized_atomic_virial_no_ghost
+            ),
+        }
         data["constants"] = {
-            "type_map": model.get_type_map(),
-            "rcut": model.get_rcut(),
+            **constants,
             "numb_dos": model.get_numb_dos(),
-            "dim_fparam": model.get_dim_fparam(),
-            "dim_aparam": model.get_dim_aparam(),
-            "sel_type": model.get_sel_type(),
             "is_aparam_nall": model.is_aparam_nall(),
             "model_output_type": model.model_output_type(),
-            "mixed_types": model.mixed_types(),
             "min_nbor_dist": model.get_min_nbor_dist(),
-            "sel": model.get_sel(),
-            "has_default_fparam": model.has_default_fparam(),
-            "default_fparam": model.get_default_fparam(),
-            # property models: the output name/dimension/intensiveness cannot be
-            # recovered from the StableHLO alone, so persist them for the
-            # evaluator (None for non-property models).
-            "var_name": model.get_var_name(),
-            "task_dim": model.get_task_dim() if is_property_model else None,
-            "intensive": model.get_intensive() if is_property_model else False,
-            "is_spin": is_spin,
-            "dim_chg_spin": dim_chg_spin,
-            "default_chg_spin": model.get_default_chg_spin(),
             "full_neighbor_list": full_neighbor_list,
         }
         save_dp_model(filename=model_file, model_dict=data)
@@ -481,6 +477,39 @@ def deserialize_to_file(
         raise ValueError("Unsupported file extension")
 
 
+def restore_checkpoint_models(
+    checkpoint_path: Path,
+) -> tuple[dict[str, Any], dict[str, BaseModel]]:
+    """Restore native model state, including variables absent from portable weights.
+
+    The path must be an absolute, resolved Orbax directory. Each task's
+    state uses its constructor as the template for empty arrays. The training
+    metadata determines which modules share parameters after restoration.
+    """
+    with ocp.Checkpointer(ocp.JsonCheckpointHandler()) as checkpointer:
+        script = checkpointer.restore(checkpoint_path / "model_def_script")
+    state = read_checkpoint_state(checkpoint_path / "state")
+    _normalize_restored_state_keys(state, script)
+    if "model_dict" in script:
+        params = script["model_dict"]
+        states = state.get("models", state)
+    else:
+        params = {"Default": script}
+        states = {"Default": state}
+    models = {}
+    for key, definition in params.items():
+        model = get_model(definition)
+        _restore_compression_slots_from_state(model, states[key])
+        graph, template = nnx.split(model)
+        values = restore_checkpoint_state(states[key], to_pure_dict(template))
+        replace_by_pure_dict(template, values)
+        model = nnx.merge(graph, template)
+        if definition.get("_min_nbor_dist") is not None:
+            model.min_nbor_dist = float(definition["_min_nbor_dist"])
+        models[key] = model
+    return script, models
+
+
 def serialize_from_file(model_file: str, *, training: bool = True) -> dict:
     """Serialize the model file to a dictionary.
 
@@ -501,44 +530,18 @@ def serialize_from_file(model_file: str, *, training: bool = True) -> dict:
     model_file = str(resolve_checkpoint_path(model_file))
     if model_file.endswith(".jax"):
         checkpoint_path = Path(model_file).absolute()
-        with ocp.Checkpointer(ocp.JsonCheckpointHandler()) as checkpointer:
-            model_def_script = checkpointer.restore(
-                checkpoint_path / "model_def_script",
-            )
-        state = read_checkpoint_state(checkpoint_path / "state")
-        _normalize_restored_state_keys(state, model_def_script)
+        model_def_script, models = restore_checkpoint_models(checkpoint_path)
         min_nbor_dist = None
-
-        def restore_model(model_params: dict, model_state: dict) -> BaseModel:
-            abstract_model = get_model(model_params)
-            _restore_compression_slots_from_state(abstract_model, model_state)
-            graphdef, abstract_state = nnx.split(abstract_model)
-            model_state = restore_checkpoint_state(
-                model_state, to_pure_dict(abstract_state)
-            )
-            replace_by_pure_dict(abstract_state, model_state)
-            return nnx.merge(graphdef, abstract_state)
-
-        full_neighbor_models = []
-        models = {}
         if "model_dict" in model_def_script:
-            state_by_model = state.get("models", state)
-            model_dict = {"model_dict": {}}
-            for model_key, model_params in model_def_script["model_dict"].items():
-                model = restore_model(model_params, state_by_model[model_key])
-                models[model_key] = model
-                full_neighbor_models.append(model.uses_full_neighbor_list())
-                model_dict["model_dict"][model_key] = model.serialize()
+            model_dict = {
+                "model_dict": {
+                    name: model.serialize() for name, model in models.items()
+                }
+            }
         else:
-            model = restore_model(model_def_script, state)
-            models["Default"] = model
-            full_neighbor_models.append(model.uses_full_neighbor_list())
+            model = models["Default"]
             model_dict = model.serialize()
             min_nbor_dist = _to_optional_float(model.get_min_nbor_dist())
-            if min_nbor_dist is None:
-                min_nbor_dist = _to_optional_float(
-                    model_def_script.get("_min_nbor_dist")
-                )
         data = {
             "backend": "JAX",
             "jax_version": jax.__version__,
@@ -546,7 +549,7 @@ def serialize_from_file(model_file: str, *, training: bool = True) -> dict:
             "model_def_script": model_def_script,
             "lower_input_kind": (
                 "graph"
-                if full_neighbor_models and all(full_neighbor_models)
+                if all(model.uses_full_neighbor_list() for model in models.values())
                 else "nlist"
             ),
             "@variables": {},
@@ -569,8 +572,7 @@ def serialize_from_file(model_file: str, *, training: bool = True) -> dict:
                 share_jax_model_params,
             )
 
-            with ocp.Checkpointer(ocp.JsonCheckpointHandler()) as checkpointer:
-                metadata = checkpointer.restore(checkpoint_path / "training_metadata")
+            metadata = read_training_metadata(checkpoint_path)
             if metadata.get("shared_links"):
                 share_jax_model_params(
                     models,
@@ -588,7 +590,14 @@ def serialize_from_file(model_file: str, *, training: bool = True) -> dict:
     elif model_file.endswith(".hlo"):
         data = load_dp_model(model_file)
         constants = data.pop("constants")
-        data["@variables"].pop("stablehlo")
+        data.pop("training", None)
+        data["@variables"] = {
+            key: value
+            for key, value in data["@variables"].items()
+            if not key.startswith("stablehlo")
+        }
+        if constants.get("min_nbor_dist") is not None:
+            data["min_nbor_dist"] = constants["min_nbor_dist"]
         data["lower_input_kind"] = (
             "graph" if constants.get("full_neighbor_list", False) else "nlist"
         )
@@ -601,4 +610,4 @@ def serialize_from_file(model_file: str, *, training: bool = True) -> dict:
     else:
         # Fine-tuning and initialization read the models of every backend;
         # the JAX suffixes are handled above.
-        return Backend.detect_backend_by_model(model_file)().serialize_hook(model_file)
+        return Backend.read_model(model_file, training=training)

@@ -7,14 +7,14 @@ from typing import (
 import torch
 import torch.nn.functional as F
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
 from deepmd.pt.loss.loss import (
     TaskLoss,
 )
-from deepmd.pt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
 )
 from deepmd.utils.version import (
     check_version_compatibility,

@@ -725,6 +725,16 @@ __global__ __launch_bounds__(T::NT,
           for (int j = 0; j < S::DIM; ++j) {
             xv[j] = xp[static_cast<long>(j) * a.x_sd];
           }
+          if (a.x_dst != nullptr) {
+            // The destination row of a two-source message is the segment
+            // node's own, shared by every edge of the block.
+            const float* dp = a.x_dst + static_cast<long>(node) * a.xd_sn +
+                              focus * CF + cb * kWarp + lane;
+#pragma unroll
+            for (int j = 0; j < S::DIM; ++j) {
+              xv[j] += dp[static_cast<long>(j) * a.xd_sd];
+            }
+          }
           float xl[S::RED];  // (RED,) reduced local-frame coefficients
           rotate_to_local<L>(xv, sm.wig + (warp * T::TM + i) * S::NW, xl);
           float y[S::RED];
@@ -1111,8 +1121,23 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
         }
 #pragma unroll
         for (int cb = 0; cb < S::CFB; ++cb) {
+          // The gathered input of the edge: the segment's source row, plus the
+          // peer's destination row for a two-source message.
+          float xin[S::DIM];
+#pragma unroll
+          for (int d = 0; d < S::DIM; ++d) {
+            xin[d] = xnode[cb][d];
+          }
+          if (a.x_dst != nullptr) {
+            const float* dp = a.x_dst + peer_s[e] * static_cast<long>(a.xd_sn) +
+                              focus * CF + cb * kWarp + lane;
+#pragma unroll
+            for (int d = 0; d < S::DIM; ++d) {
+              xin[d] += dp[static_cast<long>(d) * a.xd_sd];
+            }
+          }
           float xl[S::RED];
-          rotate_to_local<L>(xnode[cb], sm.wig + e * S::NW, xl);
+          rotate_to_local<L>(xin, sm.wig + e * S::NW, xl);
           float g_y[S::RED];
 #pragma unroll
           for (int r = 0; r < S::RED; ++r) {
@@ -1128,6 +1153,16 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
           for (int d = 0; d < S::DIM; ++d) {
             gx_acc[cb][d] += g_packed[d];
           }
+          if (a.g_edge != nullptr) {
+            // Every (edge, channel) pair is visited once, by the block owning
+            // the edge's source and the focus stream owning the channel.
+            float* gp = a.g_edge + edge_s[e] * S::DIM * a.c_wide + focus * CF +
+                        cb * kWarp + lane;
+#pragma unroll
+            for (int d = 0; d < S::DIM; ++d) {
+              gp[static_cast<long>(d) * a.c_wide] = g_packed[d];
+            }
+          }
           accumulate_mixer_grad<L>(g_y, xl, mix, lane, ob,
                                    g_kc + edge_s[e] * a.kc_len);
 #pragma unroll
@@ -1136,7 +1171,7 @@ __global__ __launch_bounds__(T::NT, T::OCC) void so2_conv_bwd_kernel(
           }
 #pragma unroll
           for (int d = 0; d < S::DIM; ++d) {
-            ob[(S::RED + d) * kStageStride + lane] = xnode[cb][d];
+            ob[(S::RED + d) * kStageStride + lane] = xin[d];
           }
           __syncwarp();
           accumulate_wigner_grad<L>(ob, ob + S::RED * kStageStride, lane,

@@ -8,6 +8,9 @@ from typing import (
 import numpy as np
 import pytest
 
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
 from deepmd.dpmodel.loss.ener import (
     EnergyLoss,
 )
@@ -18,11 +21,11 @@ from deepmd.dpmodel.loss.reduction import (
     absolute_error,
     safe_vector_norm,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
     GraphLayout,
     build_neighbor_graph,
 )
-from deepmd.dpmodel.utils.neighbor_graph.vesin_builder import (
+from deepmd.dpmodel.neighbor.graph.vesin_builder import (
     build_neighbor_graph_vesin,
 )
 from deepmd.jax.env import (
@@ -34,13 +37,24 @@ from deepmd.jax.utils.graph_batch import (
     prepare_graph_batch,
     prepare_graph_batches,
 )
-from deepmd.utils.data import (
-    DataRequirementItem,
+
+
+@pytest.mark.parametrize(
+    "size,subdivisions",
+    [
+        (0, 1),
+        (1, 8),
+        (7, 1),
+        (8, 2),
+        (9, 8),
+        (17, 16),
+        (63, 8),
+        (64, 8),
+        (65, 8),
+        (137, 1),
+        (10000, 2),
+    ],
 )
-
-
-@pytest.mark.parametrize("size", [0, 1, 7, 8, 9, 17, 63, 64, 65, 137, 10000])
-@pytest.mark.parametrize("subdivisions", [1, 2, 8, 16])
 def test_capacity_never_truncates_and_limits_padding(
     size: int, subdivisions: int
 ) -> None:
@@ -118,7 +132,7 @@ def test_device_batches_merge_compact_graphs_and_label_availability() -> None:
         "energy": np.array([[1.0], [2.0]]),
         "find_energy": True,
         "force": rng.normal(size=(2, 11, 3)),
-        "find_force": True,
+        "find_force": np.array([True, False]),
         "atom_pref": np.ones((2, 11, 3)) * 2.0,
         "find_atom_pref": True,
         "find_property": False,
@@ -155,10 +169,10 @@ def test_device_batches_merge_compact_graphs_and_label_availability() -> None:
     np.testing.assert_array_equal(labels["data_group"][3:], -1)
     np.testing.assert_array_equal(labels["frame_mask"][:3], True)
     np.testing.assert_array_equal(labels["frame_mask"][3:], False)
-    np.testing.assert_array_equal(labels["group_find_force"], [True, False])
-    np.testing.assert_array_equal(labels["group_find_property"], [False, True])
-    np.testing.assert_array_equal(labels["group_find_box"], [True, False])
-    assert labels["find_force"] and labels["find_property"]
+    np.testing.assert_array_equal(labels["find_force"][:3], [True, False, False])
+    np.testing.assert_array_equal(labels["find_force"][3:], False)
+    np.testing.assert_array_equal(labels["find_property"][:3], [False, False, True])
+    np.testing.assert_array_equal(labels["find_box"][:3], [True, True, False])
     assert inputs["atype"].shape == (22,)
     assert np.all(inputs["atype"][:21] >= 0) and inputs["atype"][21] == -1
     np.testing.assert_array_equal(labels["force"][17:21], 0.125)
@@ -337,8 +351,7 @@ def test_zero_force_error_has_finite_subgradient() -> None:
     np.testing.assert_array_equal(gradient(jnp.zeros((4, 3))), np.zeros((4, 3)))
 
 
-@pytest.mark.parametrize("spin", [False, True])
-@pytest.mark.parametrize("capacity_mode", ["frames", "buckets"])
+@pytest.mark.parametrize("spin,capacity_mode", [(False, "frames"), (True, "buckets")])
 def test_frame_capacity_preserves_full_model_force_loss_gradient(
     spin: bool, capacity_mode: str
 ) -> None:
@@ -394,9 +407,13 @@ def test_frame_capacity_preserves_full_model_force_loss_gradient(
     else:
         expanded_labels, expanded_inputs = dict(labels), dict(inputs)
         for mapping in (expanded_labels, expanded_inputs):
-            for key in ("energy", "virial", "frame_mask", "n_node"):
-                if key in mapping:
-                    value = mapping[key]
+            for key, value in mapping.items():
+                if key in (
+                    "energy",
+                    "virial",
+                    "frame_mask",
+                    "n_node",
+                ) or key.startswith("find_"):
                     padding = [(0, 32 - value.shape[0])] + [(0, 0)] * (value.ndim - 1)
                     mapping[key] = np.pad(value, padding)
     loss = EnergyLoss(

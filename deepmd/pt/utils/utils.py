@@ -4,21 +4,18 @@ from typing import (
     overload,
 )
 
-import ml_dtypes
 import numpy as np
 import torch
 import torch.nn.functional as F
 
 from deepmd.dpmodel.common import PRECISION_DICT as NP_PRECISION_DICT
-from deepmd.pt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-
-from .env import (
-    DEVICE,
+from deepmd.pt_expt.runtime.env import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
-from .env import PRECISION_DICT as PT_PRECISION_DICT
+from deepmd.pt_expt.runtime.env import PRECISION_DICT as PT_PRECISION_DICT
 
 
 def silut_forward(
@@ -262,46 +259,17 @@ def to_numpy_array(
     return xx.detach().cpu().numpy().astype(prec)
 
 
-@overload
-def to_torch_tensor(xx: np.ndarray) -> torch.Tensor: ...
-
-
-@overload
-def to_torch_tensor(xx: None) -> None: ...
-
-
-def to_torch_tensor(
-    xx: np.ndarray | None,
-) -> torch.Tensor | None:
-    if xx is None:
-        return None
-    assert xx is not None
-    if not isinstance(xx, np.ndarray):
-        return xx
-    # Create a reverse mapping of NP_PRECISION_DICT
-    reverse_precision_dict = {v: k for k, v in NP_PRECISION_DICT.items()}
-    # Use the reverse mapping to find keys with the desired value
-    prec = reverse_precision_dict.get(xx.dtype.type)
-    prec = PT_PRECISION_DICT.get(prec, None)
-    if prec is None:
-        raise ValueError(f"unknown precision {xx.dtype}")
-    if xx.dtype == ml_dtypes.bfloat16:
-        # https://github.com/pytorch/pytorch/issues/109873
-        xx = xx.astype(np.float32)
-    return torch.tensor(xx, dtype=prec, device=DEVICE)
-
-
 def dict_to_device(sample_dict: dict[str, Any]) -> None:
     for key in sample_dict:
         if isinstance(sample_dict[key], list):
-            sample_dict[key] = [item.to(DEVICE) for item in sample_dict[key]]
+            sample_dict[key] = [item.to(env.DEVICE) for item in sample_dict[key]]
         if isinstance(sample_dict[key], np.float32):
             sample_dict[key] = (
-                torch.ones(1, dtype=torch.float32, device=DEVICE) * sample_dict[key]
+                torch.ones(1, dtype=torch.float32, device=env.DEVICE) * sample_dict[key]
             )
         else:
             if sample_dict[key] is not None:
-                sample_dict[key] = sample_dict[key].to(DEVICE)
+                sample_dict[key] = sample_dict[key].to(env.DEVICE)
 
 
 # https://github.com/numpy/numpy/blob/a4cddb60489f821a1a4dffc16cd5c69755d43bdb/numpy/random/bit_generator.pyx#L58-L63
@@ -346,7 +314,7 @@ def get_generator(
     if seed is not None:
         if isinstance(seed, list):
             seed = mix_entropy(seed)
-        generator = torch.Generator(device=DEVICE)
+        generator = torch.Generator(device=env.DEVICE)
         generator.manual_seed(seed)
         return generator
     else:

@@ -218,7 +218,7 @@ class DeepPotBackend : public DeepBaseModelBackend {
    * compiled kernel bounds-checks the row, so a value outside a table reads
    * past it and a fractional value is truncated onto a neighbouring row,
    * both of which answer for a state the caller never asked for. The bounds
-   * mirror ``deepmd/utils/charge_state.py``, which holds the same contract
+   * mirror ``deepmd/config/charge_state.py``, which holds the same contract
    * for the Python boundaries.
    *
    * Both tests are relational rather than equalities, which keeps them exact
@@ -441,7 +441,8 @@ class DeepPotBackend : public DeepBaseModelBackend {
       const std::int64_t nloc,
       const std::int64_t nall_nodes,
       const std::int64_t edge_storage,
-      void* stream);
+      void* stream,
+      const DP_CanonicalStep* step = nullptr);
   virtual bool supports_device_edge_inference() const;
   virtual bool uses_fp32_edge_vectors() const;
   virtual bool uses_canonical_graph_inference() const;
@@ -483,14 +484,15 @@ class DeepPot : public DeepBaseModel {
 
   /**
    * @brief Evaluate the energy, force and virial by using this DP.
-   * @param[out] ener The system energy.
+   * @param[out] ener System energy. A scalar requires exactly one frame.
+   * A vector receives one energy per frame.
    * @param[out] force The force on each atom.
    * @param[out] virial The virial.
    * @param[in] coord The coordinates of atoms. The array should be of size
    *nframes x natoms x 3.
    * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9.
+   * @param[in] box Cell vectors of size nframes x 9, or empty for a
+   * nonperiodic system.
    * @param[in] fparam The frame parameter. The array can be of size :
    * nframes x dim_fparam.
    * dim_fparam. Then all frames are assumed to be provided with the same
@@ -528,14 +530,15 @@ class DeepPot : public DeepBaseModel {
   /** @} */
   /**
    * @brief Evaluate the energy, force and virial by using this DP.
-   * @param[out] ener The system energy.
+   * @param[out] ener System energy. A scalar requires exactly one frame.
+   * A vector receives one energy per frame.
    * @param[out] force The force on each atom.
    * @param[out] virial The virial.
    * @param[in] coord The coordinates of atoms. The array should be of size
    *nframes x natoms x 3.
    * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9.
+   * @param[in] box Cell vectors of size nframes x 9, or empty for a
+   * nonperiodic system.
    * @param[in] nghost The number of ghost atoms.
    * @param[in] inlist The input neighbour list.
    * @param[in] ago Update the internal neighbour list if ago is 0.
@@ -583,7 +586,8 @@ class DeepPot : public DeepBaseModel {
   /**
    * @brief Evaluate the energy, force, virial, atomic energy, and atomic virial
    *by using this DP.
-   * @param[out] ener The system energy.
+   * @param[out] ener System energy. A scalar requires exactly one frame.
+   * A vector receives one energy per frame.
    * @param[out] force The force on each atom.
    * @param[out] virial The virial.
    * @param[out] atom_energy The atomic energy.
@@ -591,8 +595,8 @@ class DeepPot : public DeepBaseModel {
    * @param[in] coord The coordinates of atoms. The array should be of size
    *nframes x natoms x 3.
    * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9.
+   * @param[in] box Cell vectors of size nframes x 9, or empty for a
+   * nonperiodic system.
    * @param[in] fparam The frame parameter. The array can be of size :
    * nframes x dim_fparam.
    * dim_fparam. Then all frames are assumed to be provided with the same
@@ -636,7 +640,8 @@ class DeepPot : public DeepBaseModel {
   /**
    * @brief Evaluate the energy, force, virial, atomic energy, and atomic virial
    *by using this DP.
-   * @param[out] ener The system energy.
+   * @param[out] ener System energy. A scalar requires exactly one frame.
+   * A vector receives one energy per frame.
    * @param[out] force The force on each atom.
    * @param[out] virial The virial.
    * @param[out] atom_energy The atomic energy.
@@ -644,8 +649,8 @@ class DeepPot : public DeepBaseModel {
    * @param[in] coord The coordinates of atoms. The array should be of size
    *nframes x natoms x 3.
    * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9.
+   * @param[in] box Cell vectors of size nframes x 9, or empty for a
+   * nonperiodic system.
    * @param[in] nghost The number of ghost atoms.
    * @param[in] lmp_list The input neighbour list.
    * @param[in] ago Update the internal neighbour list if ago is 0.
@@ -697,7 +702,8 @@ class DeepPot : public DeepBaseModel {
   /**
    * @brief Evaluate the energy, force, and virial with the mixed type
    *by using this DP.
-   * @param[out] ener The system energy.
+   * @param[out] ener System energy. A scalar requires exactly one frame.
+   * A vector receives one energy per frame.
    * @param[out] force The force on each atom.
    * @param[out] virial The virial.
    * @param[in] nframes The number of frames.
@@ -705,8 +711,8 @@ class DeepPot : public DeepBaseModel {
    *nframes x natoms x 3.
    * @param[in] atype The atom types. The array should be of size nframes x
    *natoms.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9.
+   * @param[in] box Cell vectors of size nframes x 9, or empty for a
+   * nonperiodic system.
    * @param[in] fparam The frame parameter. The array can be of size :
    * nframes x dim_fparam.
    * dim_fparam. Then all frames are assumed to be provided with the same
@@ -749,7 +755,8 @@ class DeepPot : public DeepBaseModel {
   /**
    * @brief Evaluate the energy, force, and virial with the mixed type
    *by using this DP.
-   * @param[out] ener The system energy.
+   * @param[out] ener System energy. A scalar requires exactly one frame.
+   * A vector receives one energy per frame.
    * @param[out] force The force on each atom.
    * @param[out] virial The virial.
    * @param[out] atom_energy The atomic energy.
@@ -759,8 +766,8 @@ class DeepPot : public DeepBaseModel {
    *nframes x natoms x 3.
    * @param[in] atype The atom types. The array should be of size nframes x
    *natoms.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9.
+   * @param[in] box Cell vectors of size nframes x 9, or empty for a
+   * nonperiodic system.
    * @param[in] fparam The frame parameter. The array can be of size :
    * nframes x dim_fparam.
    * dim_fparam. Then all frames are assumed to be provided with the same
@@ -806,8 +813,7 @@ class DeepPot : public DeepBaseModel {
   /** @} */
 
   /**
-   * @brief Fully device-resident inference for exported edge-input or
-   * graph-input .pt2 models.
+   * @brief Fully device-resident inference for graph-input .pt2 models.
    *
    * Forwards to the PyTorch Exportable (.pt2) backend's GPU edge path; raising
    * if the active backend is not ``DeepPotPTExpt``.  All pointers reference GPU
@@ -971,7 +977,7 @@ class DeepPot : public DeepBaseModel {
    * sized by the nodes or by the edge storage may then be null. A model with
    * further message-passing blocks (canonical_graph_requires_halo())
    * exchanges the features of halo nodes through it with the ranks of
-   * ``halo``. Every other model ignores it.
+   * ``halo``. A collective force return uses the same communicator.
    * @param[in] halo The halo exchange of the node set, in host memory with
    * its send list on the model device, or null for a node set without halo
    * nodes. A model with further message-passing blocks reads features of the
@@ -983,9 +989,12 @@ class DeepPot : public DeepBaseModel {
    * the contributions of this rank, which the caller folds onto their
    * owners. Every rank of the decomposition then calls the model at every
    * step, a rank without owned nodes included, and the messages travel on
-   * ``world``. Such a node set is evaluated without replay, and the host
-   * waits for the stream once before every swap with another rank. Every
-   * other model rejects a halo exchange.
+   * ``world``. A collective border plan permits coordinated replay on
+   * the partition with NCCL when every rank has nodes. MPI exchanges run
+   * eagerly, with a stream wait per group of independent transfers.
+   * A local model accepts a halo
+   * only for a collective engine step explicitly bound to return forces
+   * to their owners. The consumer then reads the owned prefix.
    * @param[in] box The cell of a periodic system in host memory, nine values
    * in the length unit of the model, row-major with the lattice vectors as
    * rows, or null for a non-periodic system. A model with a long-range
@@ -996,30 +1005,31 @@ class DeepPot : public DeepBaseModel {
    * @param[in] nall_nodes Total local-plus-halo node count.
    * @param[in] edge_storage Number of edge storage slots.
    * @param[in] stream Accelerator stream (``cudaStream_t``) of the model device
-   * on which the inputs were produced and the outputs will be consumed; a
-   * non-null stream requires a CUDA build. The evaluation is enqueued on it
-   * without a synchronization of the stream. A graph without halo nodes is
-   * captured into a CUDA graph on the second consecutive call with the same
-   * buffers and extents and replayed while they stay the same, except where a
-   * model with a long-range module receives a communicator. A model whose
-   * module serves periodic systems copies the cell into memory of its own,
-   * which a replay reads, and the mesh size of the cell counts as an extent: a
-   * call with another cell than the previous call first waits for the earlier
-   * evaluations, consecutive evaluations on different streams run in call
-   * order, and after the mesh size changes, the model evaluates without replay
-   * for 64 calls, after which the capture follows as for new extents. The host
-   * waits for the device when a call captures or releases a graph, which
-   * happens on that second call and on a call whose buffers or extents change.
-   * set_charge_spin waits for the work in flight on the model device before it
-   * replaces the constants and for the replacement before it returns, and the
-   * caller completes the work on its stream before it destroys the model. A
-   * null stream runs on the current stream of the calling thread for the model
-   * device and waits for that stream before returning. Models in different
-   * threads of one process evaluate concurrently, and their captures, releases
-   * of graphs and charge-state updates, which wait for the whole device, take
-   * turns; CUDA work outside DeePMD-kit that waits for the whole device while a
-   * capture is under way invalidates it, and the model then evaluates without
-   * replay.
+   * on which the inputs were produced and the outputs will be consumed.
+   * A non-null stream requires a CUDA build. The evaluation is ordered on
+   * that stream and may still be in flight on return. A null stream selects
+   * the calling thread's current stream for the model device and waits for
+   * it before returning. The caller completes work on its stream before
+   * destroying the model.
+   *
+   * Eligible evaluations without halo exchange can be captured on the second
+   * consecutive call with the same stream, buffers and extents and replayed
+   * while they stay the same. A periodic long-range model keeps a copy of
+   * the cell for replay. Changing the cell waits for prior evaluations to
+   * finish reading it. Evaluations on different streams run in call order.
+   * A mesh change suspends single-domain replay for 64 calls. With a
+   * collective border plan, ranks agree on replay for each mesh size.
+   * Before capture the host waits for the submitting stream. Releasing a
+   * graph after a change of buffers or extents waits only for work on this
+   * model. set_charge_spin waits for work on the model device before it
+   * replaces the constants and for the replacement before returning.
+   * Models in different threads of one process evaluate concurrently.
+   * Graph capture and device-wide waits for charge-state updates are
+   * serialized. A device-wide wait outside DeePMD-kit during capture can
+   * invalidate it. The model then evaluates without replay.
+   * @param[in] step Optional engine callbacks that enqueue the input fill
+   * and consume the force on the same stream as the evaluation. With this
+   * argument the force, energy and virial output pointers may be null.
    */
   void compute_canonical_graph_gpu(double* d_atom_energy,
                                    double* d_force,
@@ -1039,7 +1049,8 @@ class DeepPot : public DeepBaseModel {
                                    const std::int64_t nloc,
                                    const std::int64_t nall_nodes,
                                    const std::int64_t edge_storage,
-                                   void* stream = nullptr);
+                                   void* stream = nullptr,
+                                   const DP_CanonicalStep* step = nullptr);
 
   int dim_chg_spin() const;
 
@@ -1098,9 +1109,10 @@ class DeepPotModelDevi : public DeepBaseModelDevi {
    * DeepPot::has_long_range().
    **/
   bool has_long_range() const {
-    return std::any_of(dps.begin(), dps.end(), [](const auto& model) {
-      return model->has_long_range();
-    });
+    return std::any_of(dps.begin(), dps.end(),
+                       [](const std::shared_ptr<DeepPot>& model) {
+                         return model->has_long_range();
+                       });
   };
 
   /**
@@ -1117,27 +1129,16 @@ class DeepPotModelDevi : public DeepBaseModelDevi {
 
   /**
    * @brief Evaluate the energy, force and virial by using these DP models.
-   * @param[out] all_ener The system energies of all models.
+   * @param[out] all_ener One system energy per model for a single frame.
    * @param[out] all_force The forces on each atom of all models.
    * @param[out] all_virial The virials of all models.
-   * @param[in] coord The coordinates of atoms. The array should be of size
-   *nframes x natoms x 3.
-   * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9.
-   * @param[in] fparam The frame parameter. The array can be of size :
-   * nframes x dim_fparam.
-   * dim_fparam. Then all frames are assumed to be provided with the same
-   *fparam.
-   * @param[in] aparam The atomic parameter The array can be of size :
-   * nframes x natoms x dim_aparam.
-   * natoms x dim_aparam. Then all frames are assumed to be provided with the
-   *same aparam. dim_aparam. Then all frames and atoms are provided with the
-   *same aparam.
-   * @param[in] charge_spin The charge/spin parameter. The array can be of size
-   *nframes x dim_chg_spin.
-   * dim_chg_spin. Then all frames are assumed to be provided with the same
-   *charge_spin. Leave it empty to use the model's stored default_chg_spin.
+   * @param[in] coord Atomic coordinates of size natoms x 3.
+   * @param[in] atype Atom types of size natoms.
+   * @param[in] box Nine cell components, or empty for a nonperiodic system.
+   * @param[in] fparam Frame parameters of size dim_fparam.
+   * @param[in] aparam Atomic parameters of size natoms x dim_aparam.
+   * @param[in] charge_spin Charge/spin input of size dim_chg_spin. Leave it
+   * empty to use the stored default_chg_spin.
    **/
   template <typename VALUETYPE>
   void compute(std::vector<ENERGYTYPE>& all_ener,
@@ -1153,29 +1154,18 @@ class DeepPotModelDevi : public DeepBaseModelDevi {
   /**
    * @brief Evaluate the energy, force, virial, atomic energy, and atomic virial
    *by using these DP models.
-   * @param[out] all_ener The system energies of all models.
+   * @param[out] all_ener One system energy per model for a single frame.
    * @param[out] all_force The forces on each atom of all models.
    * @param[out] all_virial The virials of all models.
    * @param[out] all_atom_energy The atomic energies of all models.
    * @param[out] all_atom_virial The atomic virials of all models.
-   * @param[in] coord The coordinates of atoms. The array should be of size
-   *nframes x natoms x 3.
-   * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9.
-   * @param[in] fparam The frame parameter. The array can be of size :
-   * nframes x dim_fparam.
-   * dim_fparam. Then all frames are assumed to be provided with the same
-   *fparam.
-   * @param[in] aparam The atomic parameter The array can be of size :
-   * nframes x natoms x dim_aparam.
-   * natoms x dim_aparam. Then all frames are assumed to be provided with the
-   *same aparam. dim_aparam. Then all frames and atoms are provided with the
-   *same aparam.
-   * @param[in] charge_spin The charge/spin parameter. The array can be of size
-   *nframes x dim_chg_spin.
-   * dim_chg_spin. Then all frames are assumed to be provided with the same
-   *charge_spin. Leave it empty to use the model's stored default_chg_spin.
+   * @param[in] coord Atomic coordinates of size natoms x 3.
+   * @param[in] atype Atom types of size natoms.
+   * @param[in] box Nine cell components, or empty for a nonperiodic system.
+   * @param[in] fparam Frame parameters of size dim_fparam.
+   * @param[in] aparam Atomic parameters of size natoms x dim_aparam.
+   * @param[in] charge_spin Charge/spin input of size dim_chg_spin. Leave it
+   * empty to use the stored default_chg_spin.
    **/
   template <typename VALUETYPE>
   void compute(std::vector<ENERGYTYPE>& all_ener,
@@ -1192,30 +1182,20 @@ class DeepPotModelDevi : public DeepBaseModelDevi {
 
   /**
    * @brief Evaluate the energy, force and virial by using these DP models.
-   * @param[out] all_ener The system energies of all models.
+   * @param[out] all_ener One system energy per model for a single frame.
    * @param[out] all_force The forces on each atom of all models.
    * @param[out] all_virial The virials of all models.
-   * @param[in] coord The coordinates of atoms. The array should be of size
-   *nframes x natoms x 3.
-   * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9.
-   * @param[in] nghost The number of ghost atoms.
+   * @param[in] coord Atomic coordinates of size natoms x 3.
+   * @param[in] atype Atom types of size natoms.
+   * @param[in] box Nine cell components, or empty for a nonperiodic system.
+   * @param[in] nghost Number of ghost atoms included in natoms.
    * @param[in] lmp_list The input neighbour list.
    * @param[in] ago Update the internal neighbour list if ago is 0.
-   * @param[in] fparam The frame parameter. The array can be of size :
-   * nframes x dim_fparam.
-   * dim_fparam. Then all frames are assumed to be provided with the same
-   *fparam.
-   * @param[in] aparam The atomic parameter The array can be of size :
-   * nframes x natoms x dim_aparam.
-   * natoms x dim_aparam. Then all frames are assumed to be provided with the
-   *same aparam. dim_aparam. Then all frames and atoms are provided with the
-   *same aparam.
-   * @param[in] charge_spin The charge/spin parameter. The array can be of size
-   *nframes x dim_chg_spin.
-   * dim_chg_spin. Then all frames are assumed to be provided with the same
-   *charge_spin. Leave it empty to use the model's stored default_chg_spin.
+   * @param[in] fparam Frame parameters of size dim_fparam.
+   * @param[in] aparam Atomic parameters of size nsites x dim_aparam.
+   * nsites is natoms if is_aparam_nall() is true and natoms - nghost otherwise.
+   * @param[in] charge_spin Charge/spin input of size dim_chg_spin. Leave it
+   * empty to use the stored default_chg_spin.
    **/
   template <typename VALUETYPE>
   void compute(std::vector<ENERGYTYPE>& all_ener,
@@ -1233,32 +1213,22 @@ class DeepPotModelDevi : public DeepBaseModelDevi {
   /**
    * @brief Evaluate the energy, force, virial, atomic energy, and atomic virial
    *by using these DP models.
-   * @param[out] all_ener The system energies of all models.
+   * @param[out] all_ener One system energy per model for a single frame.
    * @param[out] all_force The forces on each atom of all models.
    * @param[out] all_virial The virials of all models.
    * @param[out] all_atom_energy The atomic energies of all models.
    * @param[out] all_atom_virial The atomic virials of all models.
-   * @param[in] coord The coordinates of atoms. The array should be of size
-   *nframes x natoms x 3.
-   * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9.
-   * @param[in] nghost The number of ghost atoms.
+   * @param[in] coord Atomic coordinates of size natoms x 3.
+   * @param[in] atype Atom types of size natoms.
+   * @param[in] box Nine cell components, or empty for a nonperiodic system.
+   * @param[in] nghost Number of ghost atoms included in natoms.
    * @param[in] lmp_list The input neighbour list.
    * @param[in] ago Update the internal neighbour list if ago is 0.
-   * @param[in] fparam The frame parameter. The array can be of size :
-   * nframes x dim_fparam.
-   * dim_fparam. Then all frames are assumed to be provided with the same
-   *fparam.
-   * @param[in] aparam The atomic parameter The array can be of size :
-   * nframes x natoms x dim_aparam.
-   * natoms x dim_aparam. Then all frames are assumed to be provided with the
-   *same aparam. dim_aparam. Then all frames and atoms are provided with the
-   *same aparam.
-   * @param[in] charge_spin The charge/spin parameter. The array can be of size
-   *nframes x dim_chg_spin.
-   * dim_chg_spin. Then all frames are assumed to be provided with the same
-   *charge_spin. Leave it empty to use the model's stored default_chg_spin.
+   * @param[in] fparam Frame parameters of size dim_fparam.
+   * @param[in] aparam Atomic parameters of size nsites x dim_aparam.
+   * nsites is natoms if is_aparam_nall() is true and natoms - nghost otherwise.
+   * @param[in] charge_spin Charge/spin input of size dim_chg_spin. Leave it
+   * empty to use the stored default_chg_spin.
    **/
   template <typename VALUETYPE>
   void compute(std::vector<ENERGYTYPE>& all_ener,

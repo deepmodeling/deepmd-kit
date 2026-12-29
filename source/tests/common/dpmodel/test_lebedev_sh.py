@@ -2,8 +2,8 @@
 import numpy as np
 import pytest
 
-import deepmd.dpmodel.utils.lebedev as lebedev_module
-from deepmd.dpmodel.utils.spherical_harmonics import (
+import deepmd.dpmodel.math.lebedev as lebedev_module
+from deepmd.dpmodel.math.spherical_harmonics import (
     real_spherical_harmonics,
 )
 

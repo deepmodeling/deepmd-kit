@@ -8,10 +8,10 @@ import torch
 from deepmd.pt.loss.ener import (
     EnergyStdLoss,
 )
-from deepmd.pt.utils import (
+from deepmd.pt_expt.runtime import (
     env,
 )
-from deepmd.pt.utils.env import (
+from deepmd.pt_expt.runtime.env import (
     GLOBAL_PT_FLOAT_PRECISION,
 )
 from deepmd.utils.version import (

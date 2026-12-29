@@ -7,23 +7,29 @@ import torch
 from deepmd.common import (
     j_loader,
 )
-from deepmd.pt.cxx_op import (
-    ENABLE_CUSTOMIZED_OP,
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
+from deepmd.data.system import (
+    get_data,
 )
 from deepmd.pt.model.model import (
     get_model,
 )
-from deepmd.pt.utils import (
-    env,
+from deepmd.pt.utils.serialization import (
+    save_torchscript,
 )
 from deepmd.pt.utils.update_sel import (
     UpdateSel,
 )
-from deepmd.utils.compat import (
-    update_deepmd_input,
+from deepmd.pt_expt.runtime import (
+    env,
 )
-from deepmd.utils.data_system import (
-    get_data,
+from deepmd.pt_expt.runtime.cxx_op import (
+    ENABLE_CUSTOMIZED_OP,
+)
+from deepmd.utils.bibliography import (
+    log_citations,
 )
 
 log = logging.getLogger(__name__)
@@ -107,4 +113,5 @@ def enable_compression(
     )
 
     model = torch.jit.script(model)
-    torch.jit.save(model, output)
+    keys = save_torchscript(model, output, model_def_script)
+    log_citations(keys)

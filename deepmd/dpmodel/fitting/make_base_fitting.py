@@ -21,7 +21,7 @@ from deepmd.utils.plugin import (
 )
 
 if TYPE_CHECKING:
-    from deepmd.dpmodel.utils.expert_route import (
+    from deepmd.dpmodel.nn.expert_route import (
         ExpertScenario,
     )
 
@@ -61,9 +61,9 @@ def make_base_fitting(
 
             MoE makes the weights of a linear map depend on the
             task of the model and on the element of the atom (see
-            :mod:`deepmd.dpmodel.utils.expert_linear`). Declaring ``True``
+            :mod:`deepmd.dpmodel.nn.expert_linear`). Declaring ``True``
             obliges the forward to accept a ``condition`` keyword carrying
-            the :class:`~deepmd.dpmodel.utils.expert_route.ExpertCondition`
+            the :class:`~deepmd.dpmodel.nn.expert_route.ExpertCondition`
             of the atoms, and obliges the fitting to implement
             :meth:`merge_experts` and :meth:`expert_options`. Concrete default
             ``False``.
@@ -129,6 +129,10 @@ def make_base_fitting(
             orthogonalized step, which moves every row at the same rate, would
             grow them beyond what the data measure. Concrete default ``[]``.
             """
+            return []
+
+        def adamw_route_patterns(self) -> list[str]:
+            """Return fitting-relative explicit AdamW override patterns for HybridMuon."""
             return []
 
         def __new__(cls: type, *args: Any, **kwargs: Any) -> Any:

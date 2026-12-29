@@ -17,6 +17,9 @@ from deepmd.jax.common import (
 from deepmd.jax.descriptor.base_descriptor import (
     BaseDescriptor,
 )
+from deepmd.jax.utils.update_sel import (
+    UpdateSel,
+)
 
 
 @flax_module
@@ -43,4 +46,4 @@ class DescrptBlockSeAtten(DescrptBlockSeAttenDP):
 @BaseDescriptor.register("se_atten")
 @flax_module
 class DescrptDPA1(DescrptDPA1DP):
-    pass
+    _update_sel_cls = UpdateSel

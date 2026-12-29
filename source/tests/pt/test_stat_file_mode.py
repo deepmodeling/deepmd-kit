@@ -19,6 +19,16 @@ from dargs.dargs import (
     ArgumentValueError,
 )
 
+from deepmd.data.stat_file import (
+    StatFileSpec,
+    _output_scan_versions,
+    open_stat_file,
+)
+from deepmd.dpmodel.stats.output import (
+    ReduScanResult,
+    ReduStatAccumulator,
+    ReduStatScanner,
+)
 from deepmd.pt.entrypoints.main import (
     get_trainer,
 )
@@ -37,16 +47,6 @@ from deepmd.pt.utils.stat import (
 )
 from deepmd.utils.argcheck import (
     normalize,
-)
-from deepmd.utils.out_stat import (
-    ReduScanResult,
-    ReduStatAccumulator,
-    ReduStatScanner,
-)
-from deepmd.utils.stat_file import (
-    StatFileSpec,
-    _output_scan_versions,
-    open_stat_file,
 )
 
 
@@ -688,11 +688,11 @@ def test_residual_fit_with_excluded_frame(distinguish):
 
 
 def test_full_intensive_scan_masks_before_normalization(monkeypatch):
+    from deepmd.dpmodel.stats.output import (
+        ReduStatScanner,
+    )
     from deepmd.pt.utils import (
         stat,
-    )
-    from deepmd.utils.out_stat import (
-        ReduStatScanner,
     )
 
     batch = {

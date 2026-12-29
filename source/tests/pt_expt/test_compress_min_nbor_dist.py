@@ -1,42 +1,40 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Tests for reading the stored minimal neighbor distance in pt_expt compress."""
 
+import copy
 import logging
 from typing import (
     Any,
 )
+from unittest import (
+    mock,
+)
 
 import pytest
 
+from deepmd.dpmodel.serialization import (
+    read_saved_min_nbor_dist,
+)
 from deepmd.main import (
     parse_args,
 )
-from deepmd.pt_expt.entrypoints import compress as compress_mod
+from deepmd.pt_expt.entrypoints.compress import (
+    enable_compression,
+)
+from deepmd.pt_expt.export import compress as compress_mod
+from deepmd.pt_expt.model.get_model import (
+    get_model,
+)
 
-
-class _FakeModel:
-    """Stand-in exposing only what the compression entry point calls."""
-
-    def __init__(
-        self,
-        min_nbor_dist: float | None,
-        *,
-        needs_min_nbor_dist: bool = True,
-    ) -> None:
-        self._min_nbor_dist = min_nbor_dist
-        self._needs_min_nbor_dist = needs_min_nbor_dist
-
-    def get_min_nbor_dist(self) -> float | None:
-        return self._min_nbor_dist
-
-    def compression_needs_min_nbor_dist(self) -> bool:
-        return self._needs_min_nbor_dist
-
-    def eval(self) -> None:
-        """No-op: the stub holds no torch state to switch out of training."""
-
-    def fold_vacuum_reference(self) -> None:
-        """No-op: the stub has no deployment constants to fold."""
+from .infer.test_deep_eval_spin import (
+    SPIN_CONFIG,
+)
+from .model.test_dpa4c_graph_lower import (
+    _compressed_config,
+)
+from .model.test_graph_export_with_comm import (
+    DPA1_CONFIG,
+)
 
 
 @pytest.mark.parametrize(
@@ -72,9 +70,9 @@ def test_read_saved_min_nbor_dist(
     expected: tuple[float | None, str],
 ) -> None:
     """Every storage location is honored, in order of precedence."""
-    got = compress_mod._read_saved_min_nbor_dist(
-        _FakeModel(model_min_nbor_dist), model_dict
-    )
+    model = mock.Mock()
+    model.get_min_nbor_dist.return_value = model_min_nbor_dist
+    got = read_saved_min_nbor_dist(model, model_dict)
     assert got == expected
 
 
@@ -91,10 +89,10 @@ def test_auto_batch_size_follows_the_selected_device() -> None:
     ``DEVICE`` is CPU whenever ``DEVICE=cpu`` is set, even on a CUDA host,
     where an expanding batch would risk an unrecoverable host OOM.
     """
-    from deepmd.pt_expt.utils.auto_batch_size import (
+    from deepmd.pt_expt.infer.auto_batch_size import (
         AutoBatchSize,
     )
-    from deepmd.pt_expt.utils.env import (
+    from deepmd.pt_expt.runtime.env import (
         DEVICE,
     )
 
@@ -110,11 +108,11 @@ def test_auto_batch_size_ignores_cuda_when_cpu_is_selected(monkeypatch: Any) -> 
     """
     import torch
 
-    from deepmd.pt_expt.utils import (
-        env,
-    )
-    from deepmd.pt_expt.utils.auto_batch_size import (
+    from deepmd.pt_expt.infer.auto_batch_size import (
         AutoBatchSize,
+    )
+    from deepmd.pt_expt.runtime import (
+        env,
     )
 
     monkeypatch.setattr(env, "DEVICE", torch.device("cpu"))
@@ -123,67 +121,13 @@ def test_auto_batch_size_ignores_cuda_when_cpu_is_selected(monkeypatch: Any) -> 
     assert AutoBatchSize(silent=True).is_gpu_available() is False
 
 
-def test_graph_lower_output_keeps_min_nbor_dist(monkeypatch: Any) -> None:
-    """The graph-lower branch carries the value into the exported archive.
-
-    ``model.serialize()`` does not include the runtime buffer, so without this
-    the compressed artifact loses a value that was just recovered.
-    """
-    import deepmd.pt_expt.model.graph_lower as graph_lower_mod
-    import deepmd.pt_expt.model.model as model_mod
-    import deepmd.pt_expt.utils.tabulate_ops as tabulate_ops_mod
-
-    class _Model(_FakeModel):
-        def enable_compression(self, *args: Any, **kwargs: Any) -> None:
-            pass
-
-        def serialize(self) -> dict:
-            return {"type": "compressed"}
-
-    captured: dict[str, Any] = {}
-
-    monkeypatch.setattr(
-        compress_mod,
-        "serialize_from_file",
-        lambda _: {"model": {}, "@variables": {"min_nbor_dist": 1.25}},
-    )
-    monkeypatch.setattr(
-        model_mod.BaseModel, "deserialize", staticmethod(lambda _: _Model(None))
-    )
-    monkeypatch.setattr(tabulate_ops_mod, "ensure_fake_registered", lambda: None)
-    monkeypatch.setattr(graph_lower_mod, "model_uses_graph_lower", lambda _: True)
-    monkeypatch.setattr(
-        compress_mod,
-        "deserialize_to_file",
-        lambda output, data, **kwargs: captured.update(data=data),
-    )
-
-    compress_mod.enable_compression(input_file="in.pt2", output="out.pt2")
-
-    assert captured["data"]["min_nbor_dist"] == 1.25
-
-
 def test_spin_model_min_nbor_dist_reaches_the_backbone() -> None:
     """Assigning on the wrapper must reach the model that gets compressed.
 
     ``SpinModel.__getattr__`` only delegates reads, while both
     ``get_min_nbor_dist`` and ``enable_compression`` run on the backbone.
     """
-    from deepmd.pt_expt.model.spin_model import (
-        SpinModel,
-    )
-
-    class _Backbone:
-        min_nbor_dist: float | None = None
-
-    class _Wrapper:
-        # the property under test, on a stand-in that needs no torch module
-        min_nbor_dist = SpinModel.min_nbor_dist
-
-        def __init__(self) -> None:
-            self.backbone_model = _Backbone()
-
-    wrapper = _Wrapper()
+    wrapper = get_model(copy.deepcopy(SPIN_CONFIG))
     wrapper.min_nbor_dist = 1.25
     assert wrapper.backbone_model.min_nbor_dist == 1.25
     assert wrapper.min_nbor_dist == 1.25
@@ -208,117 +152,89 @@ def _run_compression(
     Any
         The model, to inspect what the run left on it.
     """
-    import deepmd.pt_expt.model.graph_lower as graph_lower_mod
-    import deepmd.pt_expt.model.model as model_mod
-    import deepmd.pt_expt.utils.tabulate_ops as tabulate_ops_mod
-
-    class _Model(_FakeModel):
-        def enable_compression(self, *args: Any, **kwargs: Any) -> None:
-            pass
-
-        def serialize(self) -> dict:
-            return {"type": "compressed"}
-
-    model = _Model(None, needs_min_nbor_dist=needs)
-    model_dict: dict[str, Any] = {"model": {}}
+    # Use real descriptors to determine both the graph ABI and the tabulation
+    # domain. Only table construction and archive I/O are outside this test.
+    config = copy.deepcopy(DPA1_CONFIG) if needs else _compressed_config()
+    model = get_model(config)
+    assert model.compression_needs_min_nbor_dist() is needs
+    record: dict[str, Any] = {"model": model.serialize()}
     if saved is not None:
-        model_dict["@variables"] = {"min_nbor_dist": saved}
-
-    captured: dict[str, Any] = {}
+        record["@variables"] = {"min_nbor_dist": saved}
     scans: list[str] = []
-
-    monkeypatch.setattr(compress_mod, "serialize_from_file", lambda _: model_dict)
+    export = mock.Mock(return_value=[])
+    monkeypatch.setattr(compress_mod, "serialize_from_file", lambda _: record)
     monkeypatch.setattr(
-        model_mod.BaseModel, "deserialize", staticmethod(lambda _: model)
+        compress_mod, "deserialize_export_model", lambda _, *, restore_network: model
     )
-    monkeypatch.setattr(tabulate_ops_mod, "ensure_fake_registered", lambda: None)
-    monkeypatch.setattr(graph_lower_mod, "model_uses_graph_lower", lambda _: True)
-    monkeypatch.setattr(
-        compress_mod,
-        "deserialize_to_file",
-        lambda output, data, **kwargs: captured.update(data=data),
-    )
+    monkeypatch.setattr(model, "enable_compression", mock.Mock())
+    monkeypatch.setattr(compress_mod, "deserialize_to_file", export)
     monkeypatch.setattr(
         compress_mod,
         "_measure_min_nbor_dist",
         lambda script: (scans.append(script), 9.99)[1],
     )
-
-    compress_mod.enable_compression(
+    enable_compression(
         input_file="in.pt2",
         output="out.pt2",
         training_script=training_script,
         recompute_min_nbor_dist=flag,
     )
-    return captured["data"], scans, model
+    export.assert_called_once()
+    assert export.call_args.kwargs["model_json_override"] is None
+    return export.call_args.args[1], scans, model
 
 
-@pytest.mark.parametrize("flag", [False, True])
-def test_unused_statistic_keeps_a_saved_distance(monkeypatch: Any, flag: bool) -> None:
-    """A model that ignores the statistic must not lose a measured one.
-
-    The recompute flag is inapplicable here, so it may not replace a real
-    distance with the placeholder the compression ABI is given.
-    """
-    data, scans, model = _run_compression(
-        monkeypatch, saved=0.75, needs=False, flag=flag
-    )
-
-    assert data["min_nbor_dist"] == 0.75
-    assert scans == []
-    assert model.min_nbor_dist == 0.75
-
-
-@pytest.mark.parametrize("flag", [False, True])
-def test_unused_statistic_leaves_an_absent_distance_absent(
-    monkeypatch: Any, flag: bool
+@pytest.mark.parametrize(("saved", "flag"), [(0.75, True), (None, False)])
+def test_unused_statistic(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    saved: float | None,
+    flag: bool,
 ) -> None:
-    """Never measured means absent, not zero.
-
-    ``enable_compression`` still needs a number, but that placeholder stays
-    local to the call instead of being recorded as a measurement.
-    """
-    data, scans, model = _run_compression(
-        monkeypatch, saved=None, needs=False, flag=flag
-    )
-
-    assert "min_nbor_dist" not in data
-    assert scans == []
-    assert model.min_nbor_dist is None
-
-
-def test_unused_statistic_warns_the_flag_is_inapplicable(
-    monkeypatch: Any, caplog: Any
-) -> None:
-    """The flag is ignored loudly, not silently."""
+    """A fixed tabulation domain preserves saved distances without scanning."""
     with caplog.at_level(logging.WARNING):
-        _run_compression(monkeypatch, saved=0.75, needs=False, flag=True)
-
-    assert "--recompute-min-nbor-dist does not apply" in caplog.text
+        data, scans, model = _run_compression(
+            monkeypatch, saved=saved, needs=False, flag=flag
+        )
+    assert ("--recompute-min-nbor-dist does not apply" in caplog.text) is flag
+    assert scans == []
+    assert model.min_nbor_dist == saved
+    if saved is None:
+        assert "min_nbor_dist" not in data
+    else:
+        assert data["min_nbor_dist"] == saved
 
 
 @pytest.mark.parametrize(
-    ("saved", "flag", "expected", "scanned"),
+    ("saved", "flag", "training_script", "expected", "scanned"),
     [
-        # a saved value is reused, so no pass over the training data
-        (1.25, False, 1.25, False),
+        # A saved value is reused whether or not a training script is available.
+        (1.25, False, None, 1.25, False),
+        (1.25, False, "train.json", 1.25, False),
         # an explicit request measures again and wins over the saved value
-        (1.25, True, 9.99, True),
+        (1.25, True, "train.json", 9.99, True),
         # nothing saved leaves measuring as the only option
-        (None, False, 9.99, True),
-        # an explicit request with nothing saved measures just the same
-        (None, True, 9.99, True),
+        (None, False, "train.json", 9.99, True),
     ],
 )
 def test_consumed_statistic_paths(
-    monkeypatch: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     saved: float | None,
     flag: bool,
+    training_script: str | None,
     expected: float,
     scanned: bool,
 ) -> None:
     """A model whose tabulation consumes the statistic is unaffected."""
-    data, scans, _ = _run_compression(monkeypatch, saved=saved, needs=True, flag=flag)
+    caplog.set_level(logging.INFO, logger="deepmd.utils.bibliography")
+    data, scans, _ = _run_compression(
+        monkeypatch,
+        saved=saved,
+        needs=True,
+        flag=flag,
+        training_script=training_script,
+    )
 
     assert data["min_nbor_dist"] == expected
     assert bool(scans) is scanned

@@ -8,17 +8,17 @@ from typing import (
 import numpy as np
 import torch
 
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.pt.model.descriptor.base_descriptor import (
     BaseDescriptor,
 )
 from deepmd.pt.utils.nlist import (
     nlist_distinguish_types,
 )
-from deepmd.pt.utils.utils import (
+from deepmd.pt_expt.runtime.tensor import (
     to_torch_tensor,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 from deepmd.utils.path import (
     DPPath,
@@ -106,6 +106,10 @@ class DescrptHybrid(BaseDescriptor, torch.nn.Module):
             ).astype(np.int64)
             self.nlist_cut_idx.append(to_torch_tensor(cut_idx))
 
+    def requires_full_neighbor_list(self) -> bool:
+        """Retain every neighbor required by any component descriptor."""
+        return any(child.requires_full_neighbor_list() for child in self.descrpt_list)
+
     def get_dim_chg_spin(self) -> int:
         """Returns the dimension of charge_spin input (0 if not supported)."""
         # JIT-compiled via DPAtomicModel.get_dim_chg_spin; avoid generator
@@ -183,6 +187,14 @@ class DescrptHybrid(BaseDescriptor, torch.nn.Module):
             f"descrpt_list.{index}.{pattern}"
             for index, descriptor in enumerate(self.descrpt_list)
             for pattern in descriptor.adam_route_patterns()
+        ]
+
+    def adamw_route_patterns(self) -> list[str]:
+        """Collect child explicit AdamW override patterns under their indexed parameter paths."""
+        return [
+            f"descrpt_list.{index}.{pattern}"
+            for index, descriptor in enumerate(self.descrpt_list)
+            for pattern in descriptor.adamw_route_patterns()
         ]
 
     def get_dim_out(self) -> int:

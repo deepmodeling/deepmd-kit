@@ -2,11 +2,11 @@
 
 import paddle
 
+from deepmd.data.system import (
+    DeepmdDataSystem,
+)
 from deepmd.pd.model.descriptor.base_descriptor import (
     BaseDescriptor,
-)
-from deepmd.utils.data_system import (
-    DeepmdDataSystem,
 )
 
 

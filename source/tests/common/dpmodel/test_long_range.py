@@ -23,14 +23,23 @@ from deepmd.dpmodel.long_range import (
     LESKernel,
     SOGKernel,
 )
+from deepmd.dpmodel.long_range.multipole import (
+    MultipoleOperator,
+)
+from deepmd.dpmodel.long_range.reciprocal import (
+    prepare_reciprocal,
+)
 from deepmd.dpmodel.model.model import (
     get_model,
 )
-from deepmd.dpmodel.utils.exclude_mask import (
+from deepmd.dpmodel.neighbor.exclusions import (
     PairExcludeMask,
 )
-from deepmd.dpmodel.utils.neighbor_graph import (
+from deepmd.dpmodel.neighbor.graph import (
+    ALL_PAIRS,
     K_BLOCK,
+    K_GRID,
+    PME_MESH,
     build_k_grid,
     build_pair_graph,
     build_topologies,
@@ -257,6 +266,17 @@ def test_constraint_shifts_one_channel_over_the_charged_atoms() -> None:
     np.testing.assert_array_equal(constrained[~node_mask], 0.0)
     totals = np.bincount(frame_id, weights=constrained[:, 1], minlength=2)
     np.testing.assert_allclose(totals, [1.5, -2.0], rtol=1e-12)
+    # Only relative weights count, including when a frame's sum is below one.
+    weights = np.array([0.1, 0.2, 0.9, 0.3, 0.05, 0.15, 0.4])
+    weighted = long_range._constrain(
+        charge, node_mask, frame_id, n_node, fparam, None, weights
+    )
+    expected = charge.copy()
+    for frame, target in enumerate(fparam[:, 0]):
+        keep = (frame_id == frame) & node_mask
+        error = target - charge[keep, 1].sum()
+        expected[keep, 1] += error * weights[keep] / weights[keep].sum()
+    np.testing.assert_allclose(weighted, expected, rtol=1e-12)
     # A frame without charged atoms is left as it is.
     empty = long_range._constrain(
         charge * 0.0,
@@ -385,11 +405,6 @@ def test_build_k_grid_orthogonality_and_guards() -> None:
 
 def test_build_topologies_periodic_branching() -> None:
     """A cell switches the pair topology to guards and the k grid on, and back."""
-    from deepmd.dpmodel.utils.neighbor_graph import (
-        ALL_PAIRS,
-        K_GRID,
-    )
-
     coord = np.random.default_rng(1).normal(size=(4, 3))
     atype = np.array([0, 1, 1, 0])
     n_node = np.array([4])
@@ -407,6 +422,17 @@ def test_build_topologies_periodic_branching() -> None:
     )
     assert without_box[ALL_PAIRS].mask.any()
     assert not without_box[K_GRID].mask.any()  # guards only
+    # Even a masked gather needs a valid endpoint on the compact node axis.
+    for cell in (None, box):
+        empty = build_topologies(
+            names,
+            coord[:0],
+            np.array([0]),
+            cell,
+            atype=atype[:0],
+            topology_params=params,
+        )
+        assert empty[ALL_PAIRS].index.shape == (2, 0)
     # a pair-only declaration still rejects a cell loudly
     with pytest.raises(NotImplementedError, match="non-periodic"):
         build_topologies((ALL_PAIRS,), coord, n_node, box, atype=atype)
@@ -501,10 +527,10 @@ def test_kspace_energy_keeps_the_self_term_without_wave_numbers() -> None:
         kspace_energy,
         mesh_energy,
     )
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         build_mesh_grid,
     )
-    from deepmd.dpmodel.utils.neighbor_graph.reciprocal_graph import (
+    from deepmd.dpmodel.neighbor.graph.reciprocal_graph import (
         build_fixed_k_grid,
         empty_k_grid,
     )
@@ -592,7 +618,7 @@ def test_enumerate_k_grid_bounds() -> None:
 
 def test_fixed_k_grid_matches_ragged_enumeration() -> None:
     """The masked points of the fixed grid are exactly the ragged k points."""
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         build_fixed_k_grid,
         enumerate_k_grid_bounds,
         k_grid_bounds_of_cells,
@@ -620,7 +646,7 @@ def test_fixed_k_grid_matches_ragged_enumeration() -> None:
 
 def test_fixed_k_grid_truncates_oversized_cells() -> None:
     """A cell beyond the grid is served by the grid alone (truncated k-sum), with a warning."""
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         build_fixed_k_grid,
         enumerate_k_grid_bounds,
         k_grid_bounds_of_cells,
@@ -680,7 +706,7 @@ def test_fixed_k_grid_stats_size_the_grid() -> None:
         [{"box": _cells()[:1].reshape(1, 9)}, {"box": _cells()}]
     )
     k_max = long_range.kernel.kspace_cutoff(long_range.kspace_tolerance)
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         k_grid_bounds_of_cells,
     )
 
@@ -815,9 +841,7 @@ def _pme_long_range(**kwargs: object) -> LatentChargeLongRange:
 
 def test_pme_mesh_grid_build_and_flatten() -> None:
     """The mesh grid packs the cells and the mesh, flags the frames and flattens."""
-    from deepmd.dpmodel.utils.neighbor_graph import (
-        PME_MESH,
-        build_topologies,
+    from deepmd.dpmodel.neighbor.graph import (
         flatten_topologies,
         mesh_dims_of_cells,
         unflatten_topologies,
@@ -871,7 +895,7 @@ def test_pme_mesh_grid_build_and_flatten() -> None:
 
 def test_pme_mesh_dims_resolve_every_cell() -> None:
     """The mesh is the smallest even 7-smooth one resolving every cell."""
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         mesh_dims_of_cells,
     )
 
@@ -902,7 +926,7 @@ def _pme_energy(module, charge, coord, box) -> float:
     from deepmd.dpmodel.long_range.reciprocal import (
         mesh_energy,
     )
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         build_mesh_grid,
     )
 
@@ -957,7 +981,7 @@ def test_pme_energy_converges_to_direct_reference() -> None:
 
 def test_pme_mesh_follows_the_cells_of_the_batch() -> None:
     """The mesh of a batch resolves its cells at the spacing, without statistics."""
-    from deepmd.dpmodel.utils.neighbor_graph import (
+    from deepmd.dpmodel.neighbor.graph import (
         mesh_dims_of_cells,
     )
 
@@ -1020,3 +1044,114 @@ def test_pme_round_trip() -> None:
     assert restored.pme_spacing == 1.0
     # the default order is recorded too, so that it survives a change of default
     assert _periodic_long_range().serialize()["pme_order"] == 8
+
+
+# ---------------------------------------------------------------------------
+# Charge-dipole interactions
+# ---------------------------------------------------------------------------
+
+
+def test_elemental_polarizabilities() -> None:
+    """The table follows atom-type order and uses atomic units."""
+    from deepmd.dpmodel.long_range.polarizability import (
+        polarizabilities_from_type_map,
+    )
+
+    np.testing.assert_array_equal(
+        polarizabilities_from_type_map(["Og", "Fe", "H", "Fe"]),
+        [58.0, 62.0, 4.50711, 62.0],
+    )
+    with pytest.raises(ValueError, match="Xx"):
+        polarizabilities_from_type_map(["O", "Xx"])
+
+
+@pytest.mark.parametrize(
+    "kernel",
+    [LESKernel(alpha=0.7), SOGKernel(amplitude=[0.7, -0.2], width=[0.8, 1.7])],
+)
+def test_multipole_pair_fields(kernel: BaseInteractionKernel) -> None:
+    """A dipole is the limit of two opposite charges displaced along its moment."""
+    rng = np.random.default_rng(13)
+    coord = rng.normal(size=(6, 3))
+    coord[0] = coord[1]
+    coord[2] = coord[3] + 1e-7
+    source = rng.normal(size=(6, 4))
+    pairs = build_pair_graph(coord, np.array([2, 2, 2]), np.zeros(6, dtype=int))
+    frame = np.repeat(np.arange(3), 2)
+    op = MultipoleOperator.prepare(pairs, frame, kernel, source.dtype)
+    # The two nodes of each frame see one another's fields.
+    partner = np.array([1, 0, 3, 2, 5, 4])
+    q, p = source[partner, 0], source[partner, 1:]
+    step = 2e-4
+
+    def value(vec: np.ndarray) -> np.ndarray:
+        return kernel(np.sum(vec * vec, axis=-1))
+
+    def potential(offset: np.ndarray) -> np.ndarray:
+        r = coord - coord[partner] + offset
+        return q * value(r) + (value(r - step * p) - value(r + step * p)) / (2 * step)
+
+    gradient = [(potential(d) - potential(-d)) / (2 * step) for d in step * np.eye(3)]
+    expected = np.stack([potential(np.zeros(3)), *gradient], axis=1)
+    np.testing.assert_allclose(op.apply(source), expected, atol=2e-7)
+    np.testing.assert_allclose(
+        op.interaction(source), (source * expected).sum(-1), atol=3e-7
+    )
+
+
+@pytest.mark.parametrize("mode", ["ragged", "pme"])
+def test_multipole_periodic_fields(mode: str) -> None:
+    """Charge and dipole fields agree with the complex Fourier projection."""
+    rng = np.random.default_rng(17)
+    coord = rng.uniform(0.0, 5.0, (5, 3))
+    mask = np.array([False, True, True, False, True])
+    source, left = rng.normal(size=(2, 5, 4))
+    coord[~mask] = source[~mask] = left[~mask] = np.nan
+    box = _cells()[:1]
+    alpha = 0.4
+    kernel = LESKernel(alpha=alpha)
+    top = build_topologies(
+        (ALL_PAIRS, K_GRID, PME_MESH),
+        coord,
+        np.array([5]),
+        box,
+        mask,
+        atype=np.zeros(5, dtype=int),
+        topology_params={
+            K_GRID: {"k_max": kernel.kspace_cutoff(1e-13)},
+            PME_MESH: {"spacing": 0.25},
+        },
+    )
+    frame = np.zeros(5, dtype=np.int64)
+    lattice = prepare_reciprocal(
+        top, mode, frame, kernel, order=8, dipoles=True, node_mask=mask
+    )
+    op = MultipoleOperator.prepare(
+        top[ALL_PAIRS], frame, kernel, source.dtype, lattice, mask
+    )
+
+    # Each row maps all physical moments to a complex structure factor
+    # through (q + i k·p) exp(i k·r). Its adjoint gives the node response.
+    grid = top[K_GRID]
+    wave = grid.vec[grid.mask]
+    phase = np.exp(1j * (wave @ coord[mask].T))
+    basis = np.column_stack([np.ones(len(wave)), 1j * wave])
+    projection = (phase[:, :, None] * basis[:, None, :]).reshape(len(wave), -1)
+    density = projection @ source[mask].ravel()
+    weight = kernel.kspace(np.sum(wave * wave, axis=-1)) / grid.volume[0]
+    field = (projection.conj().T @ (weight * density)).real.reshape(-1, 4)
+    dipole = 2 * alpha**2 / 3
+    contact = 2 * alpha / np.sqrt(np.pi) * np.array([1.0, dipole, dipole, dipole])
+    expected = np.zeros_like(source)
+    expected[mask] = field - contact * source[mask]
+    np.testing.assert_allclose(op.apply(source), expected, atol=1e-8)
+    for probe in (None, left):
+        moments = np.where(mask[:, None], source if probe is None else probe, 0.0)
+        np.testing.assert_allclose(
+            op.interaction(source, probe), (moments * expected).sum(-1), atol=1e-8
+        )
+    np.testing.assert_allclose(
+        op.interaction(source, left).sum(),
+        op.interaction(left, source).sum(),
+        atol=1e-12,
+    )

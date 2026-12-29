@@ -55,6 +55,7 @@ jobs:
         run: |
           tar -tzf libdeepmd_c.tar.gz | tee libdeepmd_c.contents
           grep -q 'libdeepmd_c/lib/libdeepmd_backend_tf.so' libdeepmd_c.contents
+          grep -q 'libdeepmd_c/lib/libdeepmd_backend_jax.so' libdeepmd_c.contents
           grep -q 'libdeepmd_c/lib/libdeepmd_backend_pt.so' libdeepmd_c.contents
           grep -q 'libdeepmd_c/lib/libdeepmd_backend_ptexpt.so' libdeepmd_c.contents
           grep -q 'libdeepmd_c/lib/libdeepmd_op_pt.so' libdeepmd_c.contents

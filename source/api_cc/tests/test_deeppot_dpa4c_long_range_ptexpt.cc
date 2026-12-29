@@ -27,7 +27,7 @@
 #include <limits>
 #include <string>
 
-#include "../src/longRangePTExpt.h"
+#include "../src/pt_expt/longRangePTExpt.h"
 #include "commonPT.h"
 #ifdef DEEPMD_TORCH_HAS_CUDA
 #include <ATen/cuda/Sleep.h>

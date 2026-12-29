@@ -6,7 +6,9 @@
 // edge-major activation:
 //
 //   1. rotate to the local frame over the structural block-diagonal
-//      non-zeros of the Wigner-D matrix (m-major reduced rows |m| <= 1),
+//      non-zeros of the Wigner-D matrix (m-major reduced rows |m| <= 1);
+//      a two-source message first adds the destination row of a second node
+//      operand to the gathered source row,
 //   2. apply the edge-conditioned radial degree mixing,
 //   3. form the cross-focus competition weight from the l = 0 scalars
 //      (identity pass-through, optional per-focus RMS normalization with
@@ -27,11 +29,8 @@
 // competition weight alpha). The backward recomputes u0 from x and the
 // Wigner matrix, exactly as the standalone rotate-mix backward does.
 //
-// The attention span downstream of this operator (segmented softmax, flash
-// aggregation, head gate) runs as the Triton operator composition inside
-// the traced graph, where the compiler fuses it with its neighbours; a
-// fused CUDA form of that span was built, measured slower at equal memory,
-// and removed (see dpa4_cuda.md section 12).
+// The traced graph composes segmented softmax, flash aggregation and the
+// head gate with the downstream Triton operators.
 //
 // The mathematics mirrors ``_TritonSO2ValuePath.__call__`` composed of
 // ``_rotate_mix_reference``, ``_focus_alpha`` and
@@ -97,6 +96,7 @@ void check_value_inputs(const at::Tensor& x,
                         const at::Tensor& src,
                         const at::Tensor& runs,
                         const at::Tensor& kc,
+                        const at::Tensor& cb,
                         const at::Tensor& w0_all,
                         int64_t lmax,
                         int64_t n_focus,
@@ -121,13 +121,17 @@ void check_value_inputs(const at::Tensor& x,
   TORCH_CHECK(
       x.size(2) <= kThreads || (lmax == 6 && x.size(2) <= kWideChannelLanes),
       who, ": channel width exceeds the supported block lane count");
+  TORCH_CHECK(src.dim() == 1 && src.scalar_type() == at::kLong &&
+                  src.device() == x.device(),
+              who, ": src must be an int64 vector on the node device");
   const int64_t dim = (lmax + 1) * (lmax + 1);
   TORCH_CHECK(runs.is_contiguous() && runs.dim() == 2 &&
                   runs.size(0) == src.size(0) && runs.size(1) == 3 * dim - 2,
               who, ": runs must be contiguous (E, 3 * DIM - 2)");
-  TORCH_CHECK(src.scalar_type() == at::kLong, who, ": src must be int64");
   TORCH_CHECK(kc.dim() >= 1 && kc.size(0) == src.size(0), who,
               ": degree-kernel edge count must match src");
+  dpa4_sezm_kernels::check_mixer_layout(kc.size(0), x.size(2), kc, cb, lmax,
+                                        rank, who);
   TORCH_CHECK(w0_all.dim() == 4, who, ": stacked block weights expected");
   TORCH_CHECK(softmax_tau > 0.0, who, ": softmax_tau must be positive");
   TORCH_CHECK(0.0 <= label_smoothing && label_smoothing < 1.0, who,
@@ -151,6 +155,107 @@ void dispatch_l_sc(int64_t lmax, const F& f) {
     default:
       TORCH_CHECK(false, "sezm_so2_value_fwd: unsupported lmax");
   }
+}
+
+// ---------------------------------------------------------------------------
+// Dual-source operand. A two-source message adds the destination rows of a
+// second node tensor to the gathered source rows before the rotation:
+//
+//   x_in[e] = x[src[e]] + x_dst[dst[e]]
+//
+// A common edge cotangent then reduces to each endpoint over its own CSR.
+// ---------------------------------------------------------------------------
+using dpa4_sezm::EdgeOperand;
+
+void check_destination(const at::Tensor& x,
+                       const at::Tensor& src,
+                       const c10::optional<at::Tensor>& x_dst,
+                       const c10::optional<at::Tensor>& dst,
+                       const char* who) {
+  if (!x_dst.has_value()) {
+    return;
+  }
+  TORCH_CHECK(dst.has_value(), who, ": x_dst requires the destination index");
+  TORCH_CHECK(x_dst->sizes() == x.sizes() &&
+                  x_dst->scalar_type() == x.scalar_type() &&
+                  x_dst->device() == x.device() && x_dst->stride(2) == 1,
+              who,
+              ": x_dst must match x in shape, dtype and device, with unit "
+              "channel stride");
+  TORCH_CHECK(dst->device() == x.device(), who,
+              ": endpoint indices must share the node device");
+  TORCH_CHECK(dst->scalar_type() == at::kLong && dst->dim() == 1 &&
+                  dst->size(0) == src.size(0),
+              who, ": dst must be int64 with one index per edge");
+}
+
+EdgeOperand edge_operand(
+    const at::Tensor& x,
+    const at::Tensor& src,
+    const c10::optional<at::Tensor>& x_dst,
+    const c10::optional<at::Tensor>& dst,
+    const at::Tensor& h = {},
+    const c10::optional<at::Tensor>& h_dst = c10::nullopt) {
+  const auto channel_rows = [&](const at::Tensor& field) {
+    if (!field.defined()) {
+      return field;
+    }
+    TORCH_CHECK(field.sizes() == x.sizes() && field.device() == x.device() &&
+                    field.scalar_type() == x.scalar_type(),
+                "The node cotangent must match the feature shape, device "
+                "and dtype");
+    return field.stride(2) == 1 ? field : field.contiguous();
+  };
+  return {x,
+          src.contiguous(),
+          x_dst.value_or(at::Tensor()),
+          x_dst ? dst->contiguous() : at::Tensor(),
+          channel_rows(h),
+          channel_rows(h_dst.value_or(at::Tensor()))};
+}
+
+// The single-table traversal consumes pre-gathered sums for channel widths
+// above the paired launch bound and for a cotangent supplied at only one
+// endpoint.
+void prepare_rotation(EdgeOperand& operand, int64_t lmax) {
+  if (!operand.destination.defined()) {
+    return;
+  }
+  const int width = (int)operand.x.size(2);
+  if (width <= paired_max_channels((int)lmax) &&
+      (!operand.h.defined() || operand.h_destination.defined())) {
+    return;
+  }
+  const auto gather = [&](const at::Tensor& src, const at::Tensor& dst) {
+    auto edge = src.index_select(0, operand.index);
+    if (dst.defined()) {
+      edge.add_(dst.index_select(0, operand.destination_index));
+    }
+    return edge;
+  };
+  auto sum = gather(operand.x, operand.destination);
+  auto h = operand.h.defined() ? gather(operand.h, operand.h_destination)
+                               : at::Tensor();
+  auto index = at::arange(operand.index.size(0), operand.index.options());
+  operand = {sum, index, {}, {}, h, {}};
+}
+
+// Segment-sum per-edge node rows onto the destination nodes, or an empty
+// placeholder for a one-sided call.
+at::Tensor destination_reduce(const at::Tensor& rows,
+                              const at::Tensor& x,
+                              const c10::optional<at::Tensor>& x_dst,
+                              const c10::optional<at::Tensor>& dst_order,
+                              const c10::optional<at::Tensor>& dst_rowptr) {
+  if (!x_dst.has_value()) {
+    return at::empty({0}, x.options());
+  }
+  TORCH_CHECK(dst_order.has_value() && dst_rowptr.has_value(),
+              "sezm_so2_value: x_dst requires the destination CSR view");
+  if (rows.size(0) == 0) {
+    return at::zeros(x.sizes(), x.options());
+  }
+  return dpa4_sezm::segment_sum_csr(rows, *dst_order, *dst_rowptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -345,7 +450,7 @@ __global__ void competition_bwd_kernel(
 // Value span forward (rotation, degree mixing, competition, gated stack)
 // ---------------------------------------------------------------------------
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> value_fwd(
-    const at::Tensor& x_in,
+    const at::Tensor& x,
     const at::Tensor& src,
     const at::Tensor& runs_in,
     const at::Tensor& kc_in,
@@ -362,14 +467,16 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> value_fwd(
     bool apply_alpha,
     double softmax_tau,
     double label_smoothing,
-    double norm_eps) {
-  check_value_inputs(x_in, src, runs_in, kc_in, w0_in, lmax, n_focus, rank,
+    double norm_eps,
+    const c10::optional<at::Tensor>& x_dst,
+    const c10::optional<at::Tensor>& dst) {
+  check_value_inputs(x, src, runs_in, kc_in, cb_in, w0_in, lmax, n_focus, rank,
                      softmax_tau, label_smoothing, "sezm_so2_value_fwd");
+  check_destination(x, src, x_dst, dst, "sezm_so2_value_fwd");
   TORCH_CHECK(!apply_alpha || w_fc.has_value(),
               "sezm_so2_value_fwd: competition weights required");
   const bool has_norm = apply_alpha && norm_scale.has_value();
-  const c10::cuda::CUDAGuard guard(x_in.device());
-  const at::Tensor x = x_in.stride(2) == 1 ? x_in : x_in.contiguous();
+  const c10::cuda::CUDAGuard guard(x.device());
   const at::Tensor runs = runs_in.contiguous();
   const at::Tensor kc = kc_in.contiguous();
   const at::Tensor cb = cb_in.contiguous();
@@ -437,9 +544,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> value_fwd(
   const bool use_composed_path =
       !resident_supported ||
       (x.scalar_type() != at::kDouble && (te < 8 || blackwell_wide));
+  auto operand = edge_operand(x, src, x_dst, dst);
   if (use_composed_path && n_edge > 0) {
+    prepare_rotation(operand, lmax);
     auto u0 =
-        dpa4_sezm::rotate_mix_fwd(x, src, runs, kc, cb, lmax, n_focus, rank);
+        dpa4_sezm::rotate_mix_fwd(operand, runs, kc, cb, lmax, n_focus, rank);
     at::Tensor alpha_t;
     if (apply_alpha) {
       alpha_t = at::empty({n_edge, n_focus}, alpha_opts);
@@ -479,19 +588,17 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> value_fwd(
     dispatch_l_sc(lmax, [&](auto lc) {
       using acc_t = typename acc_type<scalar_t>::type;
       status = launch_so2_value_fwd<scalar_t, decltype(lc)::value>(
-          x.data_ptr<scalar_t>(), src.data_ptr<long>(),
-          runs.data_ptr<scalar_t>(), kc.data_ptr<scalar_t>(),
-          cb.data_ptr<scalar_t>(), w_fc_t.data_ptr<scalar_t>(),
-          fc_bias_t.data_ptr<scalar_t>(),
+          operand.rows<scalar_t>(), runs.data_ptr<scalar_t>(),
+          kc.data_ptr<scalar_t>(), cb.data_ptr<scalar_t>(),
+          w_fc_t.data_ptr<scalar_t>(), fc_bias_t.data_ptr<scalar_t>(),
           has_norm ? norm_scale_t.data_ptr<scalar_t>() : nullptr,
           w0_all.data_ptr<scalar_t>(), w1_all.data_ptr<scalar_t>(),
           gw_all.data_ptr<scalar_t>(), x_out.data_ptr<scalar_t>(),
           z_all.data_ptr<scalar_t>(), u_final.data_ptr<scalar_t>(),
-          alpha.data_ptr<acc_t>(), n_edge, x.stride(0), x.stride(1), cf,
-          (int)n_focus, (int)n_gated, apply_alpha, has_bias,
-          w1_all.size(-1) == lmax * cf, (acc_t)(1.0 / softmax_tau),
-          (acc_t)label_smoothing, (acc_t)norm_eps, (int)rank, te, n_blocks,
-          smem_bytes, stream);
+          alpha.data_ptr<acc_t>(), n_edge, cf, (int)n_focus, (int)n_gated,
+          apply_alpha, has_bias, w1_all.size(-1) == lmax * cf,
+          (acc_t)(1.0 / softmax_tau), (acc_t)label_smoothing, (acc_t)norm_eps,
+          (int)rank, te, n_blocks, smem_bytes, stream);
     });
   });
   TORCH_CHECK(
@@ -511,6 +618,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> value_fwd(
 // norm scales), and the rotation gradients reduce over the source CSR view.
 // ---------------------------------------------------------------------------
 std::tuple<at::Tensor,
+           at::Tensor,
            at::Tensor,
            at::Tensor,
            at::Tensor,
@@ -554,9 +662,14 @@ value_bwd(const at::Tensor& grad_x_local,
           double label_smoothing,
           double norm_eps,
           bool keep_state,
-          bool with_weights) {
-  check_value_inputs(x, src, runs, kc, w0_all, lmax, n_focus, rank, softmax_tau,
-                     label_smoothing, "sezm_so2_value_bwd");
+          bool with_weights,
+          const c10::optional<at::Tensor>& x_dst,
+          const c10::optional<at::Tensor>& dst,
+          const c10::optional<at::Tensor>& dst_order,
+          const c10::optional<at::Tensor>& dst_rowptr) {
+  check_value_inputs(x, src, runs, kc, cb, w0_all, lmax, n_focus, rank,
+                     softmax_tau, label_smoothing, "sezm_so2_value_bwd");
+  check_destination(x, src, x_dst, dst, "sezm_so2_value_bwd");
   TORCH_CHECK(!apply_alpha || w_fc.has_value(),
               "sezm_so2_value_bwd: competition weights required");
   const bool has_norm = apply_alpha && norm_scale.has_value();
@@ -564,8 +677,10 @@ value_bwd(const at::Tensor& grad_x_local,
   const int cf = (int)(x.size(2) / n_focus);
 
   // === Step 1. Recompute the rotated input (never stored) ===
+  auto operand = edge_operand(x, src, x_dst, dst);
+  prepare_rotation(operand, lmax);
   auto u0 =
-      dpa4_sezm::rotate_mix_fwd(x, src, runs, kc, cb, lmax, n_focus, rank);
+      dpa4_sezm::rotate_mix_fwd(operand, runs, kc, cb, lmax, n_focus, rank);
 
   // === Step 2. Mixing traversal ===
   // Under ``keep_state`` (the force regime, where a second differentiation
@@ -663,11 +778,13 @@ value_bwd(const at::Tensor& grad_x_local,
     }
   }
 
-  // === Step 4. Rotation gradients and the CSR node reduction ===
-  auto rot = dpa4_sezm::rotate_mix_bwd(grad_u0, x, src, runs, kc, cb, lmax,
+  // === Step 4. Rotation gradients and the CSR node reductions ===
+  auto rot = dpa4_sezm::rotate_mix_bwd(grad_u0, operand, runs, kc, cb, lmax,
                                        n_focus, rank);
   auto grad_x =
       dpa4_sezm::segment_sum_csr(std::get<0>(rot), src_order, src_rowptr);
+  auto grad_x_dst =
+      destination_reduce(std::get<0>(rot), x, x_dst, dst_order, dst_rowptr);
 
   return {grad_x,           std::get<1>(rot),
           std::get<2>(rot), std::get<3>(rot),
@@ -676,7 +793,7 @@ value_bwd(const at::Tensor& grad_x_local,
           grad_gw,          keep_state ? grad_u0 : at::empty({0}, x.options()),
           kept_upstream,    kept_grad_z,
           kept_gate_logit,  kept_grad_alpha_mix,
-          grad_scale};
+          grad_scale,       grad_x_dst};
 }
 
 // ---------------------------------------------------------------------------
@@ -693,6 +810,7 @@ value_bwd(const at::Tensor& grad_x_local,
 // first-order operator.
 // ---------------------------------------------------------------------------
 std::tuple<at::Tensor,
+           at::Tensor,
            at::Tensor,
            at::Tensor,
            at::Tensor,
@@ -739,9 +857,15 @@ value_bwd2(const at::Tensor& h_gx,
            bool apply_alpha,
            double softmax_tau,
            double label_smoothing,
-           double norm_eps) {
-  check_value_inputs(x, src, runs, kc, w0_all, lmax, n_focus, rank, softmax_tau,
-                     label_smoothing, "sezm_so2_value_bwd2");
+           double norm_eps,
+           const c10::optional<at::Tensor>& h_gxd,
+           const c10::optional<at::Tensor>& x_dst,
+           const c10::optional<at::Tensor>& dst,
+           const c10::optional<at::Tensor>& dst_order,
+           const c10::optional<at::Tensor>& dst_rowptr) {
+  check_value_inputs(x, src, runs, kc, cb, w0_all, lmax, n_focus, rank,
+                     softmax_tau, label_smoothing, "sezm_so2_value_bwd2");
+  check_destination(x, src, x_dst, dst, "sezm_so2_value_bwd2");
   TORCH_CHECK(!apply_alpha || w_fc.has_value(),
               "sezm_so2_value_bwd2: competition weights required");
   const bool has_norm = apply_alpha && norm_scale.has_value();
@@ -757,8 +881,10 @@ value_bwd2(const at::Tensor& h_gx,
   // edges in place), the run gradient with its cotangent in the run
   // slot, and the degree-kernel gradient with its cotangent in the kernel
   // slot. The paired kernel evaluates u0 and that sum in one traversal.
-  auto pair = dpa4_sezm::rotate_mix_fwd_pair(x, h_gx, src, runs, h_gruns, kc,
-                                             h_gkc, cb, lmax, n_focus, rank);
+  auto operand = edge_operand(x, src, x_dst, dst, h_gx, h_gxd);
+  prepare_rotation(operand, lmax);
+  auto pair = dpa4_sezm::rotate_mix_fwd_pair(operand, runs, h_gruns, kc, h_gkc,
+                                             cb, lmax, n_focus, rank);
   auto u0 = std::get<0>(pair);
   auto h_gu0 = std::get<1>(pair);
 
@@ -933,8 +1059,8 @@ value_bwd2(const at::Tensor& h_gx,
   // differentiate) against the shared upstream grad_u0; grad_u0 itself is
   // flat in x at fixed anchors, so the node curvature comes only from the
   // run and kernel cotangents.
-  auto rot2 = dpa4_sezm::rotate_mix_bwd2(grad_u0, x, h_gx, src, runs, h_gruns,
-                                         kc, h_gkc, cb, lmax, n_focus, rank);
+  auto rot2 = dpa4_sezm::rotate_mix_bwd2(grad_u0, operand, runs, h_gruns, kc,
+                                         h_gkc, cb, lmax, n_focus, rank);
   auto gruns2 = std::get<1>(rot2);
   auto gkc2 = std::get<2>(rot2);
   auto gcb2 = rank > 0 ? std::get<3>(rot2) : at::empty({0}, x.options());
@@ -942,6 +1068,7 @@ value_bwd2(const at::Tensor& h_gx,
   auto gx2 = gx2_edge.size(0) > 0
                  ? dpa4_sezm::segment_sum_csr(gx2_edge, src_order, src_rowptr)
                  : at::zeros(x.sizes(), x.options());
+  auto gxd2 = destination_reduce(gx2_edge, x, x_dst, dst_order, dst_rowptr);
 
   // The head-Hessian gradient lives in u0 space; u0 is multilinear in
   // (x, runs, kc, cb), so one rotation backward maps it onto their
@@ -949,10 +1076,14 @@ value_bwd2(const at::Tensor& h_gx,
   if (gu0_head.defined() && gu0_head.size(0) > 0) {
     auto gu0_full = at::zeros_like(grad_u0);
     gu0_full.narrow(2, 0, cf).copy_(gu0_head.permute({1, 0, 2}));
-    auto rot_head = dpa4_sezm::rotate_mix_bwd(gu0_full, x, src, runs, kc, cb,
+    auto rot_head = dpa4_sezm::rotate_mix_bwd(gu0_full, operand, runs, kc, cb,
                                               lmax, n_focus, rank);
     gx2 = gx2 + dpa4_sezm::segment_sum_csr(std::get<0>(rot_head), src_order,
                                            src_rowptr);
+    if (x_dst.has_value()) {
+      gxd2 = gxd2 + destination_reduce(std::get<0>(rot_head), x, x_dst,
+                                       dst_order, dst_rowptr);
+    }
     gruns2 = gruns2 + std::get<1>(rot_head);
     gkc2 = gkc2 + std::get<2>(rot_head);
     if (rank > 0) {
@@ -974,7 +1105,8 @@ value_bwd2(const at::Tensor& h_gx,
           gxl2_out,
           galpha2,
           gz2,
-          guf2};
+          guf2,
+          gxd2};
 }
 
 // Reports whether this build compiled the float64 validation kernels.
@@ -989,7 +1121,7 @@ TORCH_LIBRARY_FRAGMENT(deepmd, m) {
       "Tensor w0_all, "
       "Tensor w1_all, Tensor gw_all, int lmax, int n_focus, int rank, "
       "bool apply_alpha, float softmax_tau, float label_smoothing, "
-      "float norm_eps) "
+      "float norm_eps, Tensor? x_dst=None, Tensor? dst=None) "
       "-> (Tensor x_out, Tensor z_all, Tensor u_final, Tensor alpha)");
   m.def(
       "sezm_so2_value_bwd(Tensor grad_x_local, Tensor x, Tensor src, "
@@ -1000,13 +1132,14 @@ TORCH_LIBRARY_FRAGMENT(deepmd, m) {
       "Tensor u_final, Tensor alpha, Tensor? h_z, Tensor? h_uf, "
       "Tensor? h_alpha, int lmax, int n_focus, int rank, bool apply_alpha, "
       "float softmax_tau, float label_smoothing, float norm_eps, "
-      "bool keep_state, bool with_weights) "
+      "bool keep_state, bool with_weights, Tensor? x_dst=None, "
+      "Tensor? dst=None, Tensor? dst_order=None, Tensor? dst_rowptr=None) "
       "-> (Tensor grad_x, Tensor grad_runs, Tensor grad_kc, "
       "Tensor grad_cb, Tensor grad_w_fc, Tensor grad_bias, "
       "Tensor grad_w0_all, Tensor grad_w1_all, Tensor grad_gw_all, "
       "Tensor kept_grad_u0, Tensor kept_upstream, Tensor kept_grad_z, "
       "Tensor kept_gate_logit, Tensor kept_grad_alpha_mix, "
-      "Tensor grad_scale)");
+      "Tensor grad_scale, Tensor grad_x_dst)");
   m.def(
       "sezm_so2_value_bwd2(Tensor h_gx, Tensor? h_gruns, Tensor? h_gkc, "
       "Tensor grad_x_local, Tensor x, "
@@ -1019,11 +1152,13 @@ TORCH_LIBRARY_FRAGMENT(deepmd, m) {
       "Tensor? kept_grad_alpha_mix, "
       "int lmax, int n_focus, int rank, "
       "bool apply_alpha, float softmax_tau, float label_smoothing, "
-      "float norm_eps) "
+      "float norm_eps, Tensor? h_gxd=None, Tensor? x_dst=None, "
+      "Tensor? dst=None, Tensor? dst_order=None, Tensor? dst_rowptr=None) "
       "-> (Tensor grad_grad_x_local, Tensor gx2, Tensor gruns2, Tensor gkc2, "
       "Tensor gcb2, Tensor gwfc2, Tensor gbias2, Tensor gscale2, "
       "Tensor gw02, Tensor gw12, "
-      "Tensor ggw2, Tensor gxl2, Tensor galpha2, Tensor gz2, Tensor guf2)");
+      "Tensor ggw2, Tensor gxl2, Tensor galpha2, Tensor gz2, Tensor guf2, "
+      "Tensor gxd2)");
   m.def("sezm_so2_value_supports_float64() -> bool", &value_supports_float64);
 }
 

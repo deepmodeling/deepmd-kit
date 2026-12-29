@@ -16,7 +16,10 @@ if TYPE_CHECKING:
 from deepmd.common import (
     j_get_type,
 )
-from deepmd.dpmodel.utils.network import (
+from deepmd.data.fields import (
+    DataRequirementItem,
+)
+from deepmd.dpmodel.nn.network import (
     FittingNet,
     NetworkCollection,
 )
@@ -32,9 +35,6 @@ from deepmd.tf.utils import (
 )
 from deepmd.tf.utils.learning_rate import (
     LearningRateExp,
-)
-from deepmd.utils.data import (
-    DataRequirementItem,
 )
 from deepmd.utils.plugin import (
     make_plugin_registry,

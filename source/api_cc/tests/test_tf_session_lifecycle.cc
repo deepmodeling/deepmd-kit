@@ -2,33 +2,29 @@
 #include <gtest/gtest.h>
 #include <sys/stat.h>
 
-#ifdef BUILD_TENSORFLOW
-#define TF_PRIVATE
-
 #include <cstdio>
 #include <string>
 
-#include "DataModifierTF.h"
 #ifdef BUILD_JAX
 #include "DeepPotJAX.h"
 #endif
+#ifdef BUILD_TENSORFLOW
+#define TF_PRIVATE
+#include "DataModifierTF.h"
 #include "DeepPotTF.h"
 #include "DeepSpinTF.h"
 #include "DeepTensorTF.h"
 #include "common.h"
+#endif
 #include "errors.h"
 
 namespace {
 
+#ifdef BUILD_TENSORFLOW
 std::string empty_model_content() {
   tensorflow::GraphDef graph;
   graph.mutable_versions()->set_producer(1);
   return graph.SerializeAsString();
-}
-
-bool path_exists(const std::string& path) {
-  struct stat stat_buffer;
-  return stat(path.c_str(), &stat_buffer) == 0;
 }
 
 TEST(TestTensorFlowSessionLifecycle, failed_init_can_be_retried) {
@@ -102,7 +98,14 @@ TEST(TestTensorFlowSessionLifecycle, successful_init_is_destroyed_normally) {
   std::remove("lifecycle_modifier.pb");
 }
 
+#endif  // BUILD_TENSORFLOW
+
 #ifdef BUILD_JAX
+bool path_exists(const std::string& path) {
+  struct stat stat_buffer;
+  return stat(path.c_str(), &stat_buffer) == 0;
+}
+
 TEST(TestTensorFlowSessionLifecycle, jax_failed_init_can_be_retried) {
   deepmd::DeepPotJAX model;
   EXPECT_THROW(model.init("_no_such_savedmodel"), deepmd::deepmd_exception);
@@ -121,4 +124,3 @@ TEST(TestTensorFlowSessionLifecycle,
 #endif  // BUILD_JAX
 
 }  // namespace
-#endif  // BUILD_TENSORFLOW

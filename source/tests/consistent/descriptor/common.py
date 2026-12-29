@@ -4,9 +4,6 @@ from typing import (
 )
 
 import numpy as np
-from dargs import (
-    Argument,
-)
 
 from deepmd.common import (
     make_default_mesh,
@@ -14,9 +11,12 @@ from deepmd.common import (
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
-from deepmd.dpmodel.utils.nlist import (
+from deepmd.dpmodel.neighbor.nlist import (
     build_neighbor_list,
     extend_coord_with_ghosts,
+)
+from deepmd.env import (
+    GLOBAL_NP_FLOAT_PRECISION,
 )
 
 from ..common import (
@@ -27,16 +27,17 @@ from ..common import (
     INSTALLED_PT_EXPT,
     INSTALLED_TF,
     INSTALLED_TF2,
+    CommonTest,
 )
 
 if INSTALLED_PT or INSTALLED_PT_EXPT:
     import torch
 
-    from deepmd.pt.utils.env import DEVICE as PT_DEVICE
     from deepmd.pt.utils.nlist import build_neighbor_list as build_neighbor_list_pt
     from deepmd.pt.utils.nlist import (
         extend_coord_with_ghosts as extend_coord_with_ghosts_pt,
     )
+    from deepmd.pt_expt.runtime.env import DEVICE as PT_DEVICE
 if INSTALLED_TF:
     from deepmd.tf.env import (
         GLOBAL_TF_FLOAT_PRECISION,
@@ -63,21 +64,60 @@ if INSTALLED_PD:
     )
 
 
-class DescriptorTest:
-    """Useful utilities for descriptor tests."""
+class DescriptorTest(CommonTest):
+    """Compare descriptors on the same water geometry and neighbor layout."""
 
-    def build_tf_descriptor(
-        self,
-        obj: Any,
-        natoms: np.ndarray,
-        coords: np.ndarray,
-        atype: np.ndarray,
-        box: np.ndarray,
-        suffix: str,
+    mixed_types = False
+    charge_spin: np.ndarray | None = None
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.ntypes = 2
+        self.coords = np.array(
+            [
+                12.83,
+                2.56,
+                2.18,
+                12.09,
+                2.87,
+                2.74,
+                00.25,
+                3.32,
+                1.68,
+                3.36,
+                3.00,
+                1.81,
+                3.51,
+                2.51,
+                2.60,
+                4.27,
+                3.22,
+                1.56,
+            ],
+            dtype=GLOBAL_NP_FLOAT_PRECISION,
+        )
+        self.atype = np.array([0, 1, 1, 0, 1, 1], dtype=np.int32)
+        self.box = np.array(
+            [13.0, 0.0, 0.0, 0.0, 13.0, 0.0, 0.0, 0.0, 13.0],
+            dtype=GLOBAL_NP_FLOAT_PRECISION,
+        )
+        self.natoms = np.array([6, 6, 2, 4], dtype=np.int32)
+
+        precision = self.data.get("precision", "float64")
+        if precision == "float32":
+            self.rtol = self.atol = 1e-4
+        elif precision != "float64":
+            raise ValueError(f"Unknown precision: {precision}")
+
+    def extract_ret(self, ret: Any, backend: Any) -> tuple[np.ndarray, ...]:
+        return (ret[0],)
+
+    def build_tf(
+        self, obj: Any, suffix: str
     ) -> tuple[list[Any], dict[Any, np.ndarray]]:
         t_coord = tf.placeholder(GLOBAL_TF_FLOAT_PRECISION, [None], name="i_coord")
         t_type = tf.placeholder(tf.int32, [None], name="i_type")
-        t_natoms = tf.placeholder(tf.int32, natoms.shape, name="i_natoms")
+        t_natoms = tf.placeholder(tf.int32, self.natoms.shape, name="i_natoms")
         t_box = tf.placeholder(GLOBAL_TF_FLOAT_PRECISION, [9], name="i_box")
         t_mesh = tf.placeholder(tf.int32, [None], name="i_mesh")
         t_des = obj.build(
@@ -90,79 +130,56 @@ class DescriptorTest:
             suffix=suffix,
         )
         # ensure get_dim_out gives the correct shape
-        t_des = tf.reshape(t_des, [1, natoms[0], obj.get_dim_out()])
+        t_des = tf.reshape(t_des, [1, self.natoms[0], obj.get_dim_out()])
         return [t_des, obj.get_rot_mat()], {
-            t_coord: coords,
-            t_type: atype,
-            t_natoms: natoms,
-            t_box: box,
+            t_coord: self.coords,
+            t_type: self.atype,
+            t_natoms: self.natoms,
+            t_box: self.box,
             t_mesh: make_default_mesh(True, False),
         }
 
-    def eval_dp_descriptor(
-        self,
-        dp_obj: Any,
-        natoms: np.ndarray,
-        coords: np.ndarray,
-        atype: np.ndarray,
-        box: np.ndarray,
-        mixed_types: bool = False,
-        fparam: np.ndarray | None = None,
-        charge_spin: np.ndarray | None = None,
-    ) -> Any:
+    def eval_dp(self, dp_obj: Any) -> Any:
         ext_coords, ext_atype, mapping = extend_coord_with_ghosts(
-            coords.reshape(1, -1, 3),
-            atype.reshape(1, -1),
-            box.reshape(1, 3, 3),
+            self.coords.reshape(1, -1, 3),
+            self.atype.reshape(1, -1),
+            self.box.reshape(1, 3, 3),
             dp_obj.get_rcut(),
         )
         nlist = build_neighbor_list(
             ext_coords,
             ext_atype,
-            natoms[0],
+            self.natoms[0],
             dp_obj.get_rcut(),
             dp_obj.get_sel(),
-            distinguish_types=(not mixed_types),
+            distinguish_types=not self.mixed_types,
         )
-        kwargs = {"nlist": nlist, "mapping": mapping, "fparam": fparam}
+        kwargs = {"nlist": nlist, "mapping": mapping, "fparam": None}
         if hasattr(dp_obj, "get_dim_chg_spin") and dp_obj.get_dim_chg_spin() > 0:
-            kwargs["charge_spin"] = charge_spin
+            kwargs["charge_spin"] = self.charge_spin
         return dp_obj(ext_coords, ext_atype, **kwargs)
 
-    def eval_pt_descriptor(
-        self,
-        pt_obj: Any,
-        natoms: np.ndarray,
-        coords: np.ndarray,
-        atype: np.ndarray,
-        box: np.ndarray,
-        mixed_types: bool = False,
-        fparam: np.ndarray | None = None,
-        charge_spin: np.ndarray | None = None,
-    ) -> Any:
+    def eval_pt(self, pt_obj: Any) -> Any:
         ext_coords, ext_atype, mapping = extend_coord_with_ghosts_pt(
-            torch.from_numpy(coords).to(PT_DEVICE).reshape(1, -1, 3),
-            torch.from_numpy(atype).to(PT_DEVICE).reshape(1, -1),
-            torch.from_numpy(box).to(PT_DEVICE).reshape(1, 3, 3),
+            torch.from_numpy(self.coords).to(PT_DEVICE).reshape(1, -1, 3),
+            torch.from_numpy(self.atype).to(PT_DEVICE).reshape(1, -1),
+            torch.from_numpy(self.box).to(PT_DEVICE).reshape(1, 3, 3),
             pt_obj.get_rcut(),
         )
         nlist = build_neighbor_list_pt(
             ext_coords,
             ext_atype,
-            natoms[0],
+            self.natoms[0],
             pt_obj.get_rcut(),
             pt_obj.get_sel(),
-            distinguish_types=(not mixed_types),
-        )
-        fparam_pt = (
-            torch.from_numpy(fparam).to(PT_DEVICE) if fparam is not None else None
+            distinguish_types=not self.mixed_types,
         )
         charge_spin_pt = (
-            torch.from_numpy(charge_spin).to(PT_DEVICE)
-            if charge_spin is not None
+            torch.from_numpy(self.charge_spin).to(PT_DEVICE)
+            if self.charge_spin is not None
             else None
         )
-        kwargs = {"nlist": nlist, "mapping": mapping, "fparam": fparam_pt}
+        kwargs = {"nlist": nlist, "mapping": mapping, "fparam": None}
         if hasattr(pt_obj, "get_dim_chg_spin") and pt_obj.get_dim_chg_spin() > 0:
             kwargs["charge_spin"] = charge_spin_pt
         return [
@@ -170,40 +187,27 @@ class DescriptorTest:
             for x in pt_obj(ext_coords, ext_atype, **kwargs)
         ]
 
-    def eval_pt_expt_descriptor(
-        self,
-        pt_expt_obj: Any,
-        natoms: np.ndarray,
-        coords: np.ndarray,
-        atype: np.ndarray,
-        box: np.ndarray,
-        mixed_types: bool = False,
-        fparam: np.ndarray | None = None,
-        charge_spin: np.ndarray | None = None,
-    ) -> Any:
+    def eval_pt_expt(self, pt_expt_obj: Any) -> Any:
         ext_coords, ext_atype, mapping = extend_coord_with_ghosts(
-            torch.from_numpy(coords).to(PT_DEVICE).reshape(1, -1, 3),
-            torch.from_numpy(atype).to(PT_DEVICE).reshape(1, -1),
-            torch.from_numpy(box).to(PT_DEVICE).reshape(1, 3, 3),
+            torch.from_numpy(self.coords).to(PT_DEVICE).reshape(1, -1, 3),
+            torch.from_numpy(self.atype).to(PT_DEVICE).reshape(1, -1),
+            torch.from_numpy(self.box).to(PT_DEVICE).reshape(1, 3, 3),
             pt_expt_obj.get_rcut(),
         )
         nlist = build_neighbor_list(
             ext_coords,
             ext_atype,
-            natoms[0],
+            self.natoms[0],
             pt_expt_obj.get_rcut(),
             pt_expt_obj.get_sel(),
-            distinguish_types=(not mixed_types),
-        )
-        fparam_pt = (
-            torch.from_numpy(fparam).to(PT_DEVICE) if fparam is not None else None
+            distinguish_types=not self.mixed_types,
         )
         charge_spin_pt = (
-            torch.from_numpy(charge_spin).to(PT_DEVICE)
-            if charge_spin is not None
+            torch.from_numpy(self.charge_spin).to(PT_DEVICE)
+            if self.charge_spin is not None
             else None
         )
-        kwargs = {"nlist": nlist, "mapping": mapping, "fparam": fparam_pt}
+        kwargs = {"nlist": nlist, "mapping": mapping, "fparam": None}
         if (
             hasattr(pt_expt_obj, "get_dim_chg_spin")
             and pt_expt_obj.get_dim_chg_spin() > 0
@@ -214,38 +218,28 @@ class DescriptorTest:
             for x in pt_expt_obj(ext_coords, ext_atype, **kwargs)
         ]
 
-    def eval_tf2_descriptor(
-        self,
-        tf2_obj: Any,
-        natoms: np.ndarray,
-        coords: np.ndarray,
-        atype: np.ndarray,
-        box: np.ndarray,
-        mixed_types: bool = False,
-        fparam: np.ndarray | None = None,
-        charge_spin: np.ndarray | None = None,
-    ) -> Any:
+    def eval_tf2(self, tf2_obj: Any) -> Any:
         ext_coords, ext_atype, mapping = extend_coord_with_ghosts(
-            coords.reshape(1, -1, 3),
-            atype.reshape(1, -1),
-            box.reshape(1, 3, 3),
+            self.coords.reshape(1, -1, 3),
+            self.atype.reshape(1, -1),
+            self.box.reshape(1, 3, 3),
             tf2_obj.get_rcut(),
         )
         nlist = build_neighbor_list(
             ext_coords,
             ext_atype,
-            natoms[0],
+            self.natoms[0],
             tf2_obj.get_rcut(),
             tf2_obj.get_sel(),
-            distinguish_types=(not mixed_types),
+            distinguish_types=not self.mixed_types,
         )
         kwargs = {
             "nlist": to_tensorflow_array(nlist),
             "mapping": to_tensorflow_array(mapping),
-            "fparam": to_tensorflow_array(fparam),
+            "fparam": None,
         }
         if hasattr(tf2_obj, "get_dim_chg_spin") and tf2_obj.get_dim_chg_spin() > 0:
-            kwargs["charge_spin"] = to_tensorflow_array(charge_spin)
+            kwargs["charge_spin"] = to_tensorflow_array(self.charge_spin)
         return [
             to_numpy_array(x)
             for x in tf2_obj(
@@ -255,34 +249,25 @@ class DescriptorTest:
             )
         ]
 
-    def eval_jax_descriptor(
-        self,
-        jax_obj: Any,
-        natoms: np.ndarray,
-        coords: np.ndarray,
-        atype: np.ndarray,
-        box: np.ndarray,
-        mixed_types: bool = False,
-        fparam: np.ndarray | None = None,
-        charge_spin: np.ndarray | None = None,
-    ) -> Any:
+    def eval_jax(self, jax_obj: Any) -> Any:
         ext_coords, ext_atype, mapping = extend_coord_with_ghosts(
-            jnp.array(coords).reshape(1, -1, 3),
-            jnp.array(atype).reshape(1, -1),
-            jnp.array(box).reshape(1, 3, 3),
+            jnp.array(self.coords).reshape(1, -1, 3),
+            jnp.array(self.atype).reshape(1, -1),
+            jnp.array(self.box).reshape(1, 3, 3),
             jax_obj.get_rcut(),
         )
         nlist = build_neighbor_list(
             ext_coords,
             ext_atype,
-            natoms[0],
+            self.natoms[0],
             jax_obj.get_rcut(),
             jax_obj.get_sel(),
-            distinguish_types=(not mixed_types),
+            distinguish_types=not self.mixed_types,
         )
-        fparam_jax = jnp.array(fparam) if fparam is not None else None
-        charge_spin_jax = jnp.array(charge_spin) if charge_spin is not None else None
-        kwargs = {"nlist": nlist, "mapping": mapping, "fparam": fparam_jax}
+        charge_spin_jax = (
+            jnp.array(self.charge_spin) if self.charge_spin is not None else None
+        )
+        kwargs = {"nlist": nlist, "mapping": mapping, "fparam": None}
         if hasattr(jax_obj, "get_dim_chg_spin") and jax_obj.get_dim_chg_spin() > 0:
             kwargs["charge_spin"] = charge_spin_jax
         return [
@@ -290,34 +275,24 @@ class DescriptorTest:
             for x in jax_obj(ext_coords, ext_atype, **kwargs)
         ]
 
-    def eval_pd_descriptor(
-        self,
-        pd_obj: Any,
-        natoms: np.ndarray,
-        coords: np.ndarray,
-        atype: np.ndarray,
-        box: np.ndarray,
-        mixed_types: bool = False,
-        fparam: np.ndarray | None = None,
-        charge_spin: np.ndarray | None = None,
-    ) -> Any:
+    def eval_pd(self, pd_obj: Any) -> Any:
         ext_coords, ext_atype, mapping = extend_coord_with_ghosts_pd(
-            paddle.to_tensor(coords).to(PD_DEVICE).reshape([1, -1, 3]),
-            paddle.to_tensor(atype).to(PD_DEVICE).reshape([1, -1]),
-            paddle.to_tensor(box).to(PD_DEVICE).reshape([1, 3, 3]),
+            paddle.to_tensor(self.coords).to(PD_DEVICE).reshape([1, -1, 3]),
+            paddle.to_tensor(self.atype).to(PD_DEVICE).reshape([1, -1]),
+            paddle.to_tensor(self.box).to(PD_DEVICE).reshape([1, 3, 3]),
             pd_obj.get_rcut(),
         )
         nlist = build_neighbor_list_pd(
             ext_coords,
             ext_atype,
-            natoms[0],
+            self.natoms[0],
             pd_obj.get_rcut(),
             pd_obj.get_sel(),
-            distinguish_types=(not mixed_types),
+            distinguish_types=not self.mixed_types,
         )
         charge_spin_pd = (
-            paddle.to_tensor(charge_spin).to(PD_DEVICE)
-            if charge_spin is not None
+            paddle.to_tensor(self.charge_spin).to(PD_DEVICE)
+            if self.charge_spin is not None
             else None
         )
         kwargs = {"nlist": nlist, "mapping": mapping}
@@ -332,38 +307,27 @@ class DescriptorTest:
             )
         ]
 
-    def eval_array_api_strict_descriptor(
-        self,
-        array_api_strict_obj: Any,
-        natoms: np.ndarray,
-        coords: np.ndarray,
-        atype: np.ndarray,
-        box: np.ndarray,
-        mixed_types: bool = False,
-        fparam: np.ndarray | None = None,
-        charge_spin: np.ndarray | None = None,
-    ) -> Any:
+    def eval_array_api_strict(self, array_api_strict_obj: Any) -> Any:
         ext_coords, ext_atype, mapping = extend_coord_with_ghosts(
-            array_api_strict.asarray(coords.reshape(1, -1, 3)),
-            array_api_strict.asarray(atype.reshape(1, -1)),
-            array_api_strict.asarray(box.reshape(1, 3, 3)),
+            array_api_strict.asarray(self.coords.reshape(1, -1, 3)),
+            array_api_strict.asarray(self.atype.reshape(1, -1)),
+            array_api_strict.asarray(self.box.reshape(1, 3, 3)),
             array_api_strict_obj.get_rcut(),
         )
         nlist = build_neighbor_list(
             ext_coords,
             ext_atype,
-            natoms[0],
+            self.natoms[0],
             array_api_strict_obj.get_rcut(),
             array_api_strict_obj.get_sel(),
-            distinguish_types=(not mixed_types),
-        )
-        fparam_array_api = (
-            array_api_strict.asarray(fparam) if fparam is not None else None
+            distinguish_types=not self.mixed_types,
         )
         charge_spin_array_api = (
-            array_api_strict.asarray(charge_spin) if charge_spin is not None else None
+            array_api_strict.asarray(self.charge_spin)
+            if self.charge_spin is not None
+            else None
         )
-        kwargs = {"nlist": nlist, "mapping": mapping, "fparam": fparam_array_api}
+        kwargs = {"nlist": nlist, "mapping": mapping, "fparam": None}
         if (
             hasattr(array_api_strict_obj, "get_dim_chg_spin")
             and array_api_strict_obj.get_dim_chg_spin() > 0
@@ -376,46 +340,11 @@ class DescriptorTest:
 
 
 class DescriptorAPITest:
-    """Base mixin class for testing consistency of BaseDescriptor API methods across backends.
+    """Compare the dpmodel and PyTorch descriptor interfaces."""
 
-    Subclasses should set dp_class, pt_class, pt_expt_class, args, and
-    provide a ``data`` property returning the constructor kwargs dict.
-    """
-
-    dp_class = None
-    pt_class = None
-    pt_expt_class = None
-    args = None
-    ntypes = 2
-
-    @property
-    def data(self) -> dict:
-        raise NotImplementedError
-
-    @property
-    def skip_pt(self) -> bool:
-        return not INSTALLED_PT
-
-    @property
-    def skip_pt_expt(self) -> bool:
-        return not INSTALLED_PT_EXPT
-
-    def _init_descriptor(self, cls):
-        """Initialize a descriptor from the test data."""
-        if self.args is None:
-            data = self.data
-        else:
-            if isinstance(self.args, list):
-                base = Argument("arg", dict, sub_fields=self.args)
-            elif isinstance(self.args, Argument):
-                base = self.args
-            else:
-                raise ValueError("Invalid type for args")
-            data = base.normalize_value(self.data, trim_pattern="_*")
-            base.check_value(data, strict=True)
-        return cls(**data)
-
-    def _assert_method_equal(self, ref_obj, obj, method_name, err_msg=""):
+    def _assert_method_equal(
+        self, ref_obj: Any, obj: Any, method_name: str, err_msg: str
+    ) -> None:
         """Assert a method returns the same value on both objects.
 
         Handles the case where a method raises NotImplementedError or
@@ -440,7 +369,9 @@ class DescriptorAPITest:
         if not ref_raised:
             self.assertEqual(ref_val, obj_val, msg=f"{err_msg}: {method_name}")
 
-    def _assert_descriptor_api_equal(self, ref_obj, obj, err_msg=""):
+    def _assert_descriptor_api_equal(
+        self, ref_obj: Any, obj: Any, err_msg: str
+    ) -> None:
         """Assert that all BaseDescriptor API methods return consistent values."""
         for method_name in [
             "get_rcut",
@@ -459,18 +390,15 @@ class DescriptorAPITest:
         ]:
             self._assert_method_equal(ref_obj, obj, method_name, err_msg=err_msg)
 
-    def test_dp_pt_api(self) -> None:
-        """Test whether DP and PT descriptor APIs are consistent."""
-        if self.skip_pt:
-            self.skipTest("PT not installed or skipped")
-        dp_obj = self._init_descriptor(self.dp_class)
-        pt_obj = self._init_descriptor(self.pt_class)
-        self._assert_descriptor_api_equal(dp_obj, pt_obj, err_msg="DP vs PT")
-
-    def test_dp_pt_expt_api(self) -> None:
-        """Test whether DP and PT exportable descriptor APIs are consistent."""
-        if self.skip_pt_expt:
-            self.skipTest("PT_EXPT not installed or skipped")
-        dp_obj = self._init_descriptor(self.dp_class)
-        pt_expt_obj = self._init_descriptor(self.pt_expt_class)
-        self._assert_descriptor_api_equal(dp_obj, pt_expt_obj, err_msg="DP vs PT_EXPT")
+    def test_descriptor_api(self) -> None:
+        if self.skip_dp or (self.skip_pt and self.skip_pt_expt):
+            self.skipTest("Requires dpmodel and a supported PyTorch backend")
+        dp = self.init_backend_cls(self.dp_class)
+        if not self.skip_pt:
+            self._assert_descriptor_api_equal(
+                dp, self.init_backend_cls(self.pt_class), "DP vs PT"
+            )
+        if not self.skip_pt_expt:
+            self._assert_descriptor_api_equal(
+                dp, self.init_backend_cls(self.pt_expt_class), "DP vs PT_EXPT"
+            )

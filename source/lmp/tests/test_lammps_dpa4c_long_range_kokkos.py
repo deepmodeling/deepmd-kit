@@ -134,6 +134,8 @@ def test_pair_deepmd_kokkos_long_range(
     runner_args = ["--boundary", boundary, "--kokkos"]
     if pair_extra:
         runner_args += ["--pair-extra", pair_extra]
+    if nprocs == 2 and section == "periodic" and "bridged" not in stem:
+        runner_args.append("--check-mesh-reentry")
     result = run_mpi_pair_runner(
         _RUNNER,
         data,

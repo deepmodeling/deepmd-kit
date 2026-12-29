@@ -2,78 +2,61 @@
 
 import numpy as np
 
-from deepmd.utils.data import (
-    DataRequirementItem,
-)
-
 from .....seed import (
     GLOBAL_SEED,
 )
 
 
+def _huber(error: np.ndarray, delta: float) -> np.ndarray:
+    magnitude = np.abs(error)
+    quadratic = np.minimum(magnitude, delta)
+    return 0.5 * quadratic**2 + delta * (magnitude - quadratic)
+
+
 class LossTestCase:
-    """Common test case for loss function."""
+    """Check required labels and the weighted objective at the starting rate."""
 
-    def setUp(self):
-        pass
-
-    def test_label_keys(self):
-        module = self.forward_wrapper(self.module)
-        label_requirement = self.module.label_requirement
-        label_dict = {item.key: item for item in label_requirement}
-        label_keys = sorted(label_dict.keys())
-        label_keys_expected = sorted(
-            [key for key in self.key_to_pref_map if self.key_to_pref_map[key] > 0]
+    def test_forward(self) -> None:
+        requirements = self.module.label_requirement
+        weights = self.key_to_pref_map
+        assert sorted(item.key for item in requirements) == sorted(
+            key for key, weight in weights.items() if weight > 0
         )
-        np.testing.assert_equal(label_keys_expected, label_keys)
+        nframes, natoms = 2, 5
+        rng = np.random.default_rng(GLOBAL_SEED)
+        labels = {}
+        predictions = {}
+        prediction_keys = {"atom_ener": "atom_energy"}
+        if "tensor_name" in self.inputs:
+            name = self.inputs["tensor_name"]
+            prediction_keys.update({f"atom_{name}": name, name: f"global_{name}"})
 
-    def test_forward(self):
-        module = self.forward_wrapper(self.module)
-        label_requirement = self.module.label_requirement
-        label_dict = {item.key: item for item in label_requirement}
-        label_keys = sorted(label_dict.keys())
-        natoms = 5
-        nframes = 2
-
-        def fake_model():
-            model_predict = {
-                data_key: fake_input(
-                    label_dict[data_key], natoms=natoms, nframes=nframes
-                )
-                for data_key in label_keys
-            }
-            if "atom_ener" in model_predict:
-                model_predict["atom_energy"] = model_predict.pop("atom_ener")
-            model_predict.update(
-                {"mask_mag": np.ones([nframes, natoms, 1], dtype=np.bool_)}
+        expected = 0.0
+        for item in requirements:
+            shape = (
+                (nframes, natoms, item.ndof) if item.atomic else (nframes, item.ndof)
             )
-            return model_predict
+            target, prediction = rng.random((2, *shape))
+            # The data loader normalizes the atomic_ prefix to atom_.
+            key = item.key.replace("atomic_", "atom_")
+            labels[key] = target
+            labels[f"find_{key}"] = 1.0
+            predictions[prediction_keys.get(key, key)] = prediction
+            expected += weights[item.key] * self._term(key, prediction - target, natoms)
+        if "force_mag" in predictions:
+            predictions["mask_mag"] = np.ones((nframes, natoms, 1), dtype=bool)
 
-        labels = {
-            data_key: fake_input(label_dict[data_key], natoms=natoms, nframes=nframes)
-            for data_key in label_keys
-        }
-        labels.update({"find_" + data_key: 1.0 for data_key in label_keys})
+        module = self.forward_wrapper(self.module)
+        rate = self.inputs.get("starter_learning_rate", 1.0)
+        _, loss, _ = module({}, lambda: predictions, labels, natoms, rate)
+        assert expected > 0
+        np.testing.assert_allclose(loss, expected, rtol=1e-6)
 
-        _, loss, more_loss = module(
-            {},
-            fake_model,
-            labels,
-            natoms,
-            1.0,
-        )
-
-
-def fake_input(data_item: DataRequirementItem, natoms=5, nframes=2) -> np.ndarray:
-    ndof = data_item.ndof
-    atomic = data_item.atomic
-    repeat = data_item.repeat
-    rng = np.random.default_rng(seed=GLOBAL_SEED)
-    dtype = data_item.dtype if data_item.dtype is not None else np.float64
-    if atomic:
-        data = rng.random([nframes, natoms, ndof], dtype)
-    else:
-        data = rng.random([nframes, ndof], dtype)
-    if repeat != 1:
-        data = np.repeat(data, repeat).reshape([nframes, -1])
-    return data
+    def _term(self, key: str, error: np.ndarray, natoms: int) -> float:
+        if "out_std" in self.inputs:
+            # Property smooth L1 sums standardized per-atom errors over all tasks.
+            return _huber(error / natoms / self.inputs["out_std"], 1.0).sum()
+        norm = natoms if key in ("energy", "virial") else 1
+        if self.inputs.get("use_huber"):
+            return _huber(error / norm, 0.01).mean()
+        return np.square(error).mean() / norm

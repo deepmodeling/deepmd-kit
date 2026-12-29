@@ -15,15 +15,15 @@ from jsonschema import (
     Draft202012Validator,
 )
 
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
+from deepmd.config.presets import (
+    MODEL_PRESETS,
+)
 from deepmd.utils.argcheck import (
     gen_json_schema,
     normalize,
-)
-from deepmd.utils.compat import (
-    update_deepmd_input,
-)
-from deepmd.utils.model_preset import (
-    MODEL_PRESETS,
 )
 
 

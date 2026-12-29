@@ -33,36 +33,70 @@ import msgpack
 import numpy as np
 import pytest
 
-from deepmd.dpmodel.utils import lmdb_data as lmdb_data_module
-from deepmd.dpmodel.utils.dist_check import (
+from deepmd.data.distance import (
     compute_min_pair_margin_single,
     pair_half_thresholds,
 )
-from deepmd.dpmodel.utils.lmdb_data import (
-    DistributedLmdbBatchSampler,
-    LmdbBatchIterator,
-    LmdbBatchSampler,
-    LmdbDataReader,
-    LmdbDecodeConfig,
-    LmdbTestData,
-    LmdbTestDataNlocView,
-    _chop_mixed_nloc,
-    _merge_lmdb_chunks,
-    _resample_indices_by_blocks,
-    collate_lmdb_frames,
-    collect_lmdb_sampling_groups,
-    compute_block_targets,
-    decode_lmdb_batch,
-    decode_lmdb_frame,
-    is_lmdb,
-    make_neighbor_stat_data,
-    merge_lmdb,
-    system_block_lookup,
-)
-from deepmd.utils import random as dp_random
-from deepmd.utils.data import (
+from deepmd.data.fields import (
     DataRequirementItem,
 )
+from deepmd.data.lmdb import (
+    availability,
+)
+from deepmd.data.lmdb import batch as lmdb_batch
+from deepmd.data.lmdb import (
+    fields,
+)
+from deepmd.data.lmdb import legacy as scalar_plans
+from deepmd.data.lmdb import (
+    prefetch,
+    storage,
+    validation,
+    workers,
+)
+from deepmd.data.lmdb.batch import (
+    _merge_lmdb_chunks,
+    collate_lmdb_frames,
+    decode_lmdb_batch,
+)
+from deepmd.data.lmdb.fields import (
+    LmdbDecodeConfig,
+    decode_lmdb_frame,
+)
+from deepmd.data.lmdb.layout import (
+    resolve_per_atom_keys,
+)
+from deepmd.data.lmdb.merge import (
+    merge_lmdb,
+)
+from deepmd.data.lmdb.prefetch import (
+    LmdbBatchIterator,
+)
+from deepmd.data.lmdb.reader import (
+    LmdbDataReader,
+    make_neighbor_stat_data,
+)
+from deepmd.data.lmdb.sampling import (
+    DistributedLmdbBatchSampler,
+    LmdbBatchSampler,
+    _chop_mixed_nloc,
+    _resample_indices_by_blocks,
+    collect_lmdb_sampling_groups,
+    compute_block_targets,
+    system_block_lookup,
+)
+from deepmd.data.lmdb.validation import (
+    LmdbTestData,
+    LmdbTestDataNlocView,
+)
+from deepmd.data.paths import (
+    is_lmdb,
+)
+from deepmd.env import (
+    GLOBAL_ENER_FLOAT_PRECISION,
+    GLOBAL_NP_FLOAT_PRECISION,
+)
+from deepmd.utils import random as dp_random
 
 # ============================================================
 # LMDB creation helpers
@@ -173,6 +207,42 @@ def _create_mixed_nloc_lmdb(path: str) -> str:
                 idx += 1
     env.close()
     return path
+
+
+def _expected_mixed_nloc_batch(indices: list[int], nlocs: list[int]) -> dict:
+    """Build padded arrays from the original fixture records in draw order."""
+    size, width = len(indices), max(nlocs)
+    coord = np.zeros((size, width, 3), dtype=GLOBAL_NP_FLOAT_PRECISION)
+    force = np.zeros_like(coord)
+    atype = np.full((size, width), -1, dtype=np.int64)
+    energy = np.empty((size, 1), dtype=GLOBAL_ENER_FLOAT_PRECISION)
+    box = np.empty((size, 9), dtype=GLOBAL_NP_FLOAT_PRECISION)
+    counts = np.empty((size, 4), dtype=np.int64)
+    for row, (index, nloc) in enumerate(zip(indices, nlocs, strict=True)):
+        frame = _make_frame(nloc, seed=index)
+        atype[row, :nloc] = np.frombuffer(frame["atom_types"]["data"], dtype=np.int64)
+        coord[row, :nloc] = np.frombuffer(frame["coords"]["data"]).reshape(nloc, 3)
+        force[row, :nloc] = np.frombuffer(frame["forces"]["data"]).reshape(nloc, 3)
+        energy[row] = np.frombuffer(frame["energies"]["data"])
+        box[row] = np.frombuffer(frame["cells"]["data"])
+        counts[row] = [nloc, nloc, *np.bincount(atype[row, :nloc])]
+
+    return {
+        "atype": atype,
+        "coord": coord,
+        "force": force,
+        "energy": energy,
+        "box": box,
+        "natoms": counts,
+        "real_natoms_vec": counts,
+        "find_energy": np.float32(1.0),
+        "find_force": np.float32(1.0),
+        "find_fparam": np.float32(0.0),
+        "find_aparam": np.float32(0.0),
+        "find_spin": np.float32(0.0),
+        "find_charge_spin": np.float32(0.0),
+        "sid": np.array([0], dtype=np.int64),
+    }
 
 
 def _create_mix_probe_lmdb(path: str) -> str:
@@ -517,7 +587,7 @@ class TestLmdbDataReader(unittest.TestCase):
         reader = LmdbDataReader(path, self._type_map, batch_size=1)
         reader.add_data_requirement(requirement)
         with mock.patch.object(
-            lmdb_data_module,
+            scalar_plans,
             "_raw_frame_availability",
             side_effect=AssertionError("mandatory fields must fail during decode"),
         ):
@@ -646,7 +716,7 @@ class TestLmdbDataReader(unittest.TestCase):
             with (
                 self.subTest(guard=f"frame {guard}"),
                 mock.patch.object(
-                    lmdb_data_module,
+                    lmdb_batch,
                     "decode_lmdb_frame",
                     side_effect=(first_frame, second_frame),
                 ),
@@ -654,161 +724,76 @@ class TestLmdbDataReader(unittest.TestCase):
             ):
                 decode_lmdb_batch(transaction, [0, 1], "012d", config)
 
-    def test_merged_chunks_demote_partial_labels(self):
-        """Merging keeps only what every worker chunk supplies."""
-        first_chunk = {
-            "find_energy": np.float32(1.0),
-            "coord": np.zeros((1, 6, 3)),
-            "fid": [0],
-            "sid": np.array([0], dtype=np.int64),
-        }
+    def test_unregistered_force_keeps_mask_and_atom_axes(self) -> None:
+        """Masked force payloads cannot supply values or axes to statistics."""
+        path = _create_lmdb(f"{self._tmpdir.name}/masked.lmdb", nframes=3, natoms=2)
+        with lmdb.open(path) as env, env.begin(write=True) as txn:
+            for index, shape in enumerate(((1, 2, 3), (6,)), start=1):
+                frame = _make_frame(natoms=2, seed=index)
+                frame["forces"]["shape"] = shape
+                frame["forces"]["data"] = np.full(shape, np.nan).tobytes()
+                frame["find_force"] = 0.0
+                txn.put(format(index, "012d").encode(), msgpack.packb(frame))
 
-        without_coord = {
-            key: value for key, value in first_chunk.items() if key != "coord"
-        }
-        merged = _merge_lmdb_chunks([first_chunk, {**without_coord, "fid": [1]}])
-        self.assertNotIn("coord", merged)
-
-        merged = _merge_lmdb_chunks(
-            [first_chunk, {**first_chunk, "find_energy": np.float32(0.0), "fid": [1]}]
+        reader = LmdbDataReader(path, self._type_map, batch_size=3)
+        self.addCleanup(reader.close)
+        reader.add_data_requirement(
+            [DataRequirementItem("energy", 1)], select_fields=True
         )
-        self.assertEqual(float(merged["find_energy"]), 0.0)
-        self.assertEqual(merged["coord"].shape, (2, 6, 3))
-
-    def test_batch_demotes_mixed_label_availability(self):
-        """A label only some frames carry is unavailable to the whole batch.
-
-        A scalar ``find_*`` flag cannot say "available for frame 0 only", so
-        the batch reports the label absent and falls back to the requirement's
-        default fill. That keeps the fill out of the loss, which is what a
-        partial label would otherwise be mistaken for.
-        """
-        path = _create_lmdb(
-            f"{self._tmpdir.name}/mixed_availability.lmdb",
-            nframes=2,
-            natoms=6,
-        )
-        frame = _make_frame(natoms=6, seed=0)
-        frame["custom"] = {
-            "type": "float64",
-            "shape": [1],
-            "data": np.array([1.0], dtype=np.float64).tobytes(),
-        }
-        environment = lmdb.open(path, readonly=False, lock=False)
-        with environment.begin(write=True) as transaction:
-            transaction.put(
-                b"000000000000",
-                msgpack.packb(frame, use_bin_type=True),
+        for order in ([0, 1, 2], [2, 1, 0]):
+            batch = reader.decode_batch(order)
+            labeled = np.asarray(order) == 0
+            np.testing.assert_array_equal(batch["find_force"], labeled)
+            np.testing.assert_array_equal(
+                batch["force"][labeled], reader[0]["force"][None]
             )
-        environment.close()
+            np.testing.assert_array_equal(batch["force"][~labeled], 0.0)
 
-        requirement = DataRequirementItem("custom", ndof=1, default=0.0)
-        config = LmdbDecodeConfig(
-            ntypes=2,
-            natoms=6,
-            type_remap=None,
-            data_requirements={"custom": requirement},
+    def test_sparse_labels_follow_frame_order_across_chunks(self) -> None:
+        """Repeated indices retain explicit and missing flags in every layout."""
+        path = _create_lmdb(f"{self._tmpdir.name}/sparse.lmdb", nframes=768)
+        with lmdb.open(path) as env, env.begin(write=True) as txn:
+            for index in (1, 2):
+                key = format(index, "012d").encode()
+                frame = msgpack.unpackb(txn.get(key), raw=False)
+                if index == 1:
+                    del frame["forces"]
+                    frame["find_force"] = 1.0
+                else:
+                    frame["find_force"] = 0.0
+                txn.put(key, msgpack.packb(frame, use_bin_type=True))
+        reader = LmdbDataReader(path, self._type_map, batch_size=4)
+        self.addCleanup(reader.close)
+        reader.add_data_requirement(
+            [DataRequirementItem("force", 3, atomic=True, default=7.0)]
         )
-        environment = lmdb.open(path, readonly=True, lock=False)
-        with environment.begin() as transaction:
-            batch = decode_lmdb_batch(transaction, [0, 1], "012d", config)
-            single = decode_lmdb_batch(transaction, [0], "012d", config)
-            frames = [
-                decode_lmdb_frame(
-                    transaction.get(format(index, "012d").encode()),
-                    index,
-                    config,
-                    copy_arrays=True,
-                )
-                for index in (0, 1)
-            ]
-        environment.close()
-
-        self.assertEqual(float(batch["find_custom"]), 0.0)
-        # The label survives in a batch where every frame carries it.
-        self.assertEqual(float(single["find_custom"]), 1.0)
-
-        # The generic collation path must reach the same verdict, so that a
-        # batch is the same mapping whichever path decoded it.
-        collated = collate_lmdb_frames(frames)
-        self.assertEqual(float(collated["find_custom"]), 0.0)
-        self.assertEqual(sorted(collated), sorted(batch))
-        np.testing.assert_allclose(collated["custom"], batch["custom"])
-
-    def test_availability_scan_normalizes_atomic_label_prefix(self):
-        """Availability and frame decoding share the atomic-label aliases."""
-        raw = msgpack.packb(
-            {
-                "atomic_dipole": np.ones(3).tolist(),
-                "find_atomic_dipole": 1.0,
-            },
-            use_bin_type=True,
-        )
-
-        availability = lmdb_data_module._raw_frame_availability(raw, {"atom_dipole": 1})
-
-        self.assertEqual(availability, 1)
-
-    def test_availability_probe_is_deferred_until_requirements_are_registered(self):
-        """Reader construction must not inspect labels before their use is known.
-
-        The trainer registers loss and model requirements after constructing
-        the data system. Inspecting raw labels earlier both performs needless
-        I/O and lets fields unused by the run influence the partition.
-        """
-        with mock.patch.object(
-            lmdb_data_module,
-            "_raw_frame_availability",
-            wraps=lmdb_data_module._raw_frame_availability,
-        ) as probe:
-            reader = LmdbDataReader(self._lmdb_path, self._type_map, batch_size=2)
-            self.assertEqual(probe.call_count, 0)
-            reader.add_data_requirement(
-                [
-                    DataRequirementItem("energy", 1, atomic=False),
-                    DataRequirementItem("force", 3, atomic=True),
-                ]
-            )
+        with mock.patch.object(reader, "_transaction", side_effect=AssertionError):
             groups = collect_lmdb_sampling_groups(reader)
-            batches = list(LmdbBatchSampler(reader, shuffle=False))
+            self.assertEqual(len(groups), 1)
+            self.assertEqual(len(LmdbBatchSampler(reader)), 192)
 
-        self.assertLessEqual(
-            probe.call_count, lmdb_data_module._AVAILABILITY_PROBE_FRAMES
-        )
-        self.assertEqual(
-            sorted(index for _nloc, indices in groups for index in indices),
-            list(range(len(reader))),
-        )
-        self.assertEqual(
-            sorted(index for batch in batches for index in batch),
-            list(range(len(reader))),
-        )
-
-    def test_availability_probe_samples_a_bounded_number_of_frames(self):
-        """The construction-time probe must not scale with the dataset."""
-        nframes = lmdb_data_module._AVAILABILITY_PROBE_FRAMES * 3
-        path = _create_lmdb(
-            f"{self._tmpdir.name}/probe_bound.lmdb", nframes=nframes, natoms=6
-        )
-        with mock.patch.object(
-            lmdb_data_module,
-            "_raw_frame_availability",
-            wraps=lmdb_data_module._raw_frame_availability,
-        ) as probe:
-            reader = LmdbDataReader(path, self._type_map, batch_size=2)
-            self.assertEqual(probe.call_count, 0)
-            reader.add_data_requirement(
-                [DataRequirementItem("energy", 1, atomic=False)]
-            )
-            collect_lmdb_sampling_groups(reader)
-        self.assertEqual(len(reader), nframes)
-        self.assertLessEqual(
-            probe.call_count, lmdb_data_module._AVAILABILITY_PROBE_FRAMES
-        )
+        order = [1, 0, 2, 0, 3]
+        expected = [0, 1, 0, 1, 1]
+        batches = [
+            reader.decode_batch(order),
+            collate_lmdb_frames([reader[index] for index in order]),
+            _merge_lmdb_chunks(
+                [reader.decode_batch(order[:3]), reader.decode_batch(order[3:])]
+            ),
+            reader.test_data().get_test_by_indices(order),
+        ]
+        for batch in batches:
+            np.testing.assert_array_equal(batch["find_force"], expected)
+            force = batch["force"].reshape(len(order), 6, 3)
+            np.testing.assert_array_equal(force[[0, 2]], 7.0)
+            np.testing.assert_array_equal(force[1], reader[0]["force"])
+            np.testing.assert_array_equal(force[1], force[3])
+        self.assertEqual(reader.decode_batch([1, 2])["find_force"], 0.0)
+        self.assertEqual(reader.decode_batch([0, 3])["find_force"], 1.0)
 
     def test_valid_default_does_not_trigger_exact_partition(self):
         """Present values and valid defaults may share one batch safely."""
-        nframes = lmdb_data_module._AVAILABILITY_PROBE_FRAMES * 3
+        nframes = scalar_plans._AVAILABILITY_PROBE_FRAMES * 3
         path = _create_lmdb(
             f"{self._tmpdir.name}/valid_default.lmdb",
             nframes=nframes,
@@ -826,12 +811,12 @@ class TestLmdbDataReader(unittest.TestCase):
                 }
                 frame["fparam"] = {
                     "type": "<f8",
-                    "shape": (2,),
+                    "shape": (1, 2) if index == 0 else (2,),
                     "data": np.array([2.0, 3.0], dtype=np.float64).tobytes(),
                 }
                 frame["charge_spin"] = {
                     "type": "<f8",
-                    "shape": (2,),
+                    "shape": (1, 2) if index == 2 else (2,),
                     "data": np.array([4.0, 5.0], dtype=np.float64).tobytes(),
                 }
                 if index == 2:
@@ -866,9 +851,9 @@ class TestLmdbDataReader(unittest.TestCase):
             ),
         ]
         with mock.patch.object(
-            lmdb_data_module,
+            scalar_plans,
             "_raw_frame_availability",
-            wraps=lmdb_data_module._raw_frame_availability,
+            wraps=scalar_plans._raw_frame_availability,
         ) as inspect_availability:
             reader = LmdbDataReader(path, self._type_map, batch_size=2)
             self.assertEqual(inspect_availability.call_count, 0)
@@ -876,10 +861,7 @@ class TestLmdbDataReader(unittest.TestCase):
             groups = collect_lmdb_sampling_groups(reader)
             batch = reader.decode_batch([0, 1, 2])
 
-        self.assertLessEqual(
-            inspect_availability.call_count,
-            lmdb_data_module._AVAILABILITY_PROBE_FRAMES,
-        )
+        inspect_availability.assert_not_called()
         self.assertEqual(len(groups), 1)
         np.testing.assert_array_equal(groups[0][1], np.arange(nframes))
         np.testing.assert_array_equal(batch["atom_pref"][0], np.full(18, 2.0))
@@ -914,118 +896,46 @@ class TestLmdbDataReader(unittest.TestCase):
         self.assertEqual(float(stacked["find_fparam"]), 1.0)
         self.assertEqual(float(stacked["find_charge_spin"]), 1.0)
 
-    def test_mixed_dataset_is_partitioned_by_label_availability(self):
-        """A dataset the probe finds mixed still groups by availability.
-
-        Demoting a mixed batch keeps it correct but costs the label for
-        training, so a dataset that genuinely interleaves labels is worth
-        partitioning exactly.
-        """
-        path = f"{self._tmpdir.name}/interleaved.lmdb"
-        environment = lmdb.open(path, map_size=10 * 1024 * 1024)
-        nframes = 8
-        with environment.begin(write=True) as transaction:
-            transaction.put(
-                b"__metadata__",
-                msgpack.packb(
-                    {
-                        "nframes": nframes,
-                        "frame_idx_fmt": "012d",
-                        "system_info": {"natoms": [2, 4]},
-                        "frame_nlocs": [6] * nframes,
-                    },
-                    use_bin_type=True,
-                ),
-            )
-            for index in range(nframes):
-                frame = _make_frame(natoms=6, seed=index)
-                # Alternate frames drop the forces, so exactly half the
-                # dataset supplies that label.
-                if index % 2:
-                    frame.pop("forces")
-                    if index == 1:
-                        frame["find_force"] = 1.0
-                transaction.put(
-                    format(index, "012d").encode(),
-                    msgpack.packb(frame, use_bin_type=True),
-                )
-        environment.close()
+    def test_restore_scalar_sampler_groups(self) -> None:
+        """A v1 mid-pass cursor retains its original label-group order."""
+        path = _create_lmdb(f"{self._tmpdir.name}/mixed.lmdb", nframes=8)
+        with lmdb.open(path) as environment, environment.begin(write=True) as txn:
+            for index in range(1, 8, 2):
+                key = format(index, "012d").encode()
+                frame = msgpack.unpackb(txn.get(key), raw=False)
+                if index % 4 == 1:
+                    frame["atomic_dipole"] = frame["forces"]
+                del frame["forces"]
+                txn.put(key, msgpack.packb(frame, use_bin_type=True))
 
         reader = LmdbDataReader(path, self._type_map, batch_size=2)
-        sampler = LmdbBatchSampler(reader, shuffle=False)
-        sampler.batches()
+        self.addCleanup(reader.close)
         reader.add_data_requirement(
-            [DataRequirementItem("force", 3, atomic=True, must=False)]
+            [
+                DataRequirementItem("force", 3, atomic=True),
+                DataRequirementItem("atomic_dipole", 3, atomic=True),
+            ]
         )
-        opens = []
-        real_open = lmdb.open
-
-        def recording_open(path, **kwargs):
-            opens.append(kwargs.get("readahead"))
-            return real_open(path, **kwargs)
-
-        with mock.patch.object(lmdb_data_module.lmdb, "open", recording_open):
-            with mock.patch.object(
-                lmdb_data_module,
-                "_raw_frame_availability",
-                wraps=lmdb_data_module._raw_frame_availability,
-            ) as inspect_availability:
-                with self.assertLogs(lmdb_data_module.log, level="INFO") as captured:
-                    groups = collect_lmdb_sampling_groups(reader)
-                exact_scan_reads = inspect_availability.call_count
-                batches = list(sampler)
-                self.assertEqual(inspect_availability.call_count, exact_scan_reads)
-        self.assertGreaterEqual(exact_scan_reads, nframes)
-        self.assertLessEqual(
-            exact_scan_reads,
-            nframes + lmdb_data_module._AVAILABILITY_PROBE_FRAMES,
+        sampler = LmdbBatchSampler(reader, shuffle=False)
+        batches = LmdbBatchIterator(reader, sampler, num_workers=0)
+        self.addCleanup(batches.close)
+        state = batches.state_dict()
+        self.assertEqual(next(batches)["fid"], [0, 1])
+        config = {**state["config"], "availability_keys": ["atomic_dipole", "force"]}
+        batches.load_state_dict(
+            {**state, "version": 1, "batch_index": 1, "config": config}
         )
-        self.assertFalse(reader._uniform_availability)
-        self.assertIsNotNone(reader._availability_index)
-        self.assertEqual(reader._availability_index.ids.dtype, np.uint8)
-        self.assertEqual(reader._availability_index.ids.nbytes, nframes)
-        self.assertEqual(reader._availability_index.signature_count, 2)
-        self.assertEqual(opens, [True, False])
-        self.assertFalse(reader._env.flags()["readahead"])
-        self.assertTrue(
-            any(
-                "label-availability scan started" in message
-                and "frames=8" in message
-                and "force" in message
-                for message in captured.output
-            )
-        )
-        self.assertEqual(
-            sorted(sorted(indices) for _nloc, indices in groups),
-            [[0, 2, 4, 6], [1, 3, 5, 7]],
-        )
-        # Every batch therefore agrees on the label, and none is demoted.
-        for batch in batches:
-            self.assertEqual(len({index % 2 for index in batch}), 1)
-        reader.close()
-
-        test_data = LmdbTestData(path, type_map=self._type_map, shuffle_test=False)
-        test_data.add_data_requirement(
-            [DataRequirementItem("force", 3, atomic=True, must=False)]
-        )
-        frame_indices = next(iter(test_data.nloc_groups.values()))
-        with mock.patch.object(
-            lmdb_data_module,
-            "_raw_frame_availability",
-            wraps=lmdb_data_module._raw_frame_availability,
-        ) as inspect_test_availability:
-            first_groups = test_data.availability_groups(frame_indices)
-            first_scan_reads = inspect_test_availability.call_count
-            second_groups = test_data.availability_groups(frame_indices)
-            self.assertEqual(
-                inspect_test_availability.call_count,
-                first_scan_reads,
-            )
-        self.assertGreaterEqual(first_scan_reads, nframes)
-        self.assertEqual(
-            [indices.tolist() for indices in first_groups],
-            [indices.tolist() for indices in second_groups],
-        )
+        batch = next(batches)
+        self.assertEqual(batch["fid"], [1, 3])
+        np.testing.assert_array_equal(batch["find_atom_dipole"], [1, 0])
+        saved = batches.state_dict()
+        self.assertEqual(next(batches)["fid"], [4, 6])
+        batches.load_state_dict(saved)
+        self.assertEqual(next(batches)["fid"], [4, 6])
+        self.assertEqual(next(batches)["fid"], [5, 7])
+        self.assertEqual(next(batches)["fid"], [0, 2])
+        batches.load_state_dict(state)
+        self.assertEqual(next(batches)["fid"], [0, 1])
 
     def test_stored_availability_projects_active_labels_without_probing(self):
         path = _create_lmdb(f"{self._tmpdir.name}/indexed.lmdb", nframes=4, natoms=6)
@@ -1047,18 +957,13 @@ class TestLmdbDataReader(unittest.TestCase):
             reader.add_data_requirement(
                 [DataRequirementItem("force", 3, atomic=True, must=False)]
             )
-            with mock.patch.object(
-                lmdb_data_module,
-                "_probe_uniform_availability",
-                side_effect=AssertionError,
-            ):
-                groups = reader.availability_groups(np.arange(4))
+            groups = reader.availability_groups(np.arange(4))
             self.assertEqual(sorted(sorted(g) for g in groups), [[0, 2, 3], [1]])
             if isinstance(reader, LmdbDataReader):
                 reader.close()
 
     def test_stored_signature_encoding(self):
-        parse = lmdb_data_module._StoredAvailability.from_metadata
+        parse = availability._StoredAvailability.from_metadata
         base = {
             "version": 1,
             "signatures": [["energy"], ["force"]],
@@ -1116,7 +1021,7 @@ class TestLmdbDataReader(unittest.TestCase):
                 del frame["forces" if rows[index] == ["energy"] else "energies"]
                 txn.put(key, msgpack.packb(frame, use_bin_type=True))
             if not legacy:
-                meta = lmdb_data_module._read_metadata(txn)
+                meta = storage._read_metadata(txn)
                 meta["label_availability"] = {
                     "version": 1,
                     "signatures": rows,
@@ -1129,8 +1034,8 @@ class TestLmdbDataReader(unittest.TestCase):
         src = self._merge_source("bad", invalid=True)
         dst = _create_lmdb(f"{self._tmpdir.name}/destination", nframes=3)
         with self.assertRaisesRegex(ValueError, "frame_ids"):
-            lmdb_data_module.merge_lmdb([src], dst)
-        self.assertEqual(lmdb_data_module._read_metadata_of(dst)["nframes"], 3)
+            merge_lmdb([src], dst)
+        self.assertEqual(storage._read_metadata_of(dst)["nframes"], 3)
 
     def test_merge_label_availability(self):
         for legacy in (True, False):
@@ -1138,11 +1043,9 @@ class TestLmdbDataReader(unittest.TestCase):
                 self._merge_source(f"source-{legacy}"),
                 self._merge_source(f"reverse-{legacy}", reverse=True, legacy=legacy),
             ]
-            dst = lmdb_data_module.merge_lmdb(
-                paths, f"{self._tmpdir.name}/merge-{legacy}"
-            )
+            dst = merge_lmdb(paths, f"{self._tmpdir.name}/merge-{legacy}")
             self.assertEqual(
-                "label_availability" in lmdb_data_module._read_metadata_of(dst),
+                "label_availability" in storage._read_metadata_of(dst),
                 not legacy,
             )
             reader = LmdbDataReader(dst, self._type_map)
@@ -1151,11 +1054,11 @@ class TestLmdbDataReader(unittest.TestCase):
                     [DataRequirementItem("force", 3, atomic=True, must=False)]
                 )
                 groups = reader.availability_groups(np.arange(4))
-                self.assertEqual(sorted(sorted(g) for g in groups), [[0, 3], [1, 2]])
-                for group in groups:
-                    self.assertEqual(
-                        len({float(reader[i]["find_force"]) for i in group}), 1
-                    )
+                expected = [[0, 1, 2, 3]] if legacy else [[0, 3], [1, 2]]
+                self.assertEqual(sorted(sorted(g) for g in groups), expected)
+                np.testing.assert_array_equal(
+                    reader.decode_batch([0, 1, 2, 3])["find_force"], [0, 1, 1, 0]
+                )
             finally:
                 reader.close()
 
@@ -1188,7 +1091,7 @@ class TestLmdbDataReader(unittest.TestCase):
 
     def test_invalid_stored_availability_id(self):
         with self.assertRaisesRegex(ValueError, "frame_ids"):
-            lmdb_data_module._StoredAvailability.from_metadata(
+            availability._StoredAvailability.from_metadata(
                 {
                     "label_availability": {
                         "version": 1,
@@ -1218,8 +1121,9 @@ class TestLmdbDataReader(unittest.TestCase):
         reader.add_data_requirement(
             [DataRequirementItem("force", 3, atomic=True, must=False)]
         )
+        reader._use_scalar_groups(True)
         with mock.patch.object(
-            lmdb_data_module,
+            scalar_plans,
             "_scan_availability_index",
             side_effect=RuntimeError("scan failed"),
         ):
@@ -1234,11 +1138,11 @@ class TestLmdbDataReader(unittest.TestCase):
         """Nonzero local ranks suppress duplicate node-local scan progress."""
         raw = msgpack.packb(_make_frame(natoms=6, seed=0), use_bin_type=True)
         with mock.patch.dict(os.environ, {"LOCAL_RANK": "1"}):
-            with mock.patch.object(lmdb_data_module.log, "info") as log_info:
-                index = lmdb_data_module._scan_availability_index(
+            with mock.patch.object(scalar_plans.log, "info") as log_info:
+                index = scalar_plans._scan_availability_index(
                     1,
                     lambda _position: raw,
-                    ("force",),
+                    {"forces": 1},
                     "ranked.lmdb",
                 )
 
@@ -1261,7 +1165,7 @@ class TestLmdbDataReader(unittest.TestCase):
             opens.append(kwargs.get("readahead"))
             return real_open(path, **kwargs)
 
-        with mock.patch.object(lmdb_data_module.lmdb, "open", recording_open):
+        with mock.patch.object(lmdb, "open", recording_open):
             reader = LmdbDataReader(self._lmdb_path, self._type_map, batch_size=2)
 
         self.assertEqual(len(reader), 10)
@@ -1284,7 +1188,7 @@ class TestLmdbDataReader(unittest.TestCase):
             opens.append(kwargs.get("readahead"))
             return real_open(path, **kwargs)
 
-        with mock.patch.object(lmdb_data_module.lmdb, "open", recording_open):
+        with mock.patch.object(lmdb, "open", recording_open):
             LmdbDataReader(self._lmdb_path, self._type_map, batch_size=2)
             # Metadata first with readahead, then the shuffled-order frames
             # without it.
@@ -1304,7 +1208,7 @@ class TestLmdbDataReader(unittest.TestCase):
             frame = _make_frame()
             frame["cells"]["data"] = (np.eye(3) * 1.00000001e-8).tobytes()
             txn.put(b"000000000000", msgpack.packb(frame, use_bin_type=True))
-        with patch.object(lmdb_data_module, "GLOBAL_NP_FLOAT_PRECISION", np.float32):
+        with patch.object(fields, "GLOBAL_NP_FLOAT_PRECISION", np.float32):
             data = LmdbTestData(path, self._type_map, shuffle_test=False)
             data.get_test()
             self.assertFalse(data.pbc)
@@ -1395,7 +1299,7 @@ class TestLmdbDataReader(unittest.TestCase):
         reader = LmdbDataReader(self._lmdb_path, self._type_map, batch_size=2)
 
         with mock.patch.object(
-            lmdb_data_module,
+            validation,
             "_read_metadata_of",
             side_effect=RuntimeError("metadata unreadable"),
         ):
@@ -1422,6 +1326,80 @@ class TestLmdbDataReader(unittest.TestCase):
         self.assertEqual(sum(c["coord"].shape[0] for c in chunked), len(subset))
         np.testing.assert_allclose(
             np.concatenate([c["coord"] for c in chunked]), whole["coord"]
+        )
+
+    def test_optional_hessian_runs_follow_selected_frames(self) -> None:
+        """Budget and label availability bound runs in sampled order."""
+        path = _create_lmdb(f"{self._tmpdir.name}/hessian", nframes=7, natoms=2)
+        with lmdb.open(path) as env, env.begin(write=True) as txn:
+            meta = msgpack.unpackb(txn.get(b"__metadata__"), raw=False)
+            meta["frame_nlocs"] = [2] * 7
+            txn.put(b"__metadata__", msgpack.packb(meta))
+            for index in range(6):
+                frame = _make_frame(natoms=2, seed=index)
+                frame["hessian"] = {
+                    "type": "<f8",
+                    "shape": (6, 6),
+                    "data": np.full((6, 6), float(index)).tobytes(),
+                }
+                frame["find_hessian"] = float(index != 1)
+                if index == 3:
+                    frame["find_force"] = 0.0
+                if index == 4:
+                    frame["fparam"] = frame["energies"]
+                txn.put(format(index, "012d").encode(), msgpack.packb(frame))
+        data = LmdbTestData(path, self._type_map, shuffle_test=False)
+        data.add("hessian", 1, must=False, special_shape="hessian")
+        data.add("force", 3, atomic=True, must=False)
+        data.add("fparam", 1, must=False)
+        view = LmdbTestDataNlocView(data, 2, [5, 5, 4, 3, 2, 1, 6, 0])
+        with mock.patch.object(
+            validation, "decode_lmdb_frame", wraps=decode_lmdb_frame
+        ) as decode:
+            chunks = view.iter_test(chunk_atoms=20, numb_test=7)
+            first = next(chunks)
+            self.assertEqual(decode.call_count, 1)
+            runs = [first, *chunks]
+            self.assertEqual(decode.call_count, 7)
+        self.assertEqual([len(run["type"]) for run in runs], [1, 1, 1, 1, 1, 2])
+        self.assertNotIn("hessian", runs[-1])
+        # A model with a mandatory matrix output pays its cost without a label.
+        sizes = [
+            len(chunk["type"])
+            for chunk in view.iter_test(
+                chunk_atoms=20, numb_test=7, hessian_output=True
+            )
+        ]
+        self.assertEqual(sizes, [1] * 7)
+
+        runs = list(view.iter_test(chunk_atoms=1_000_000, numb_test=7))
+        self.assertEqual([run["find_hessian"] for run in runs], [1, 1, 1, 1, 0])
+        self.assertEqual([run["find_force"] for run in runs], [1, 1, 0, 1, 1])
+        self.assertEqual([run["find_fparam"] for run in runs], [0, 1, 0, 0, 0])
+        np.testing.assert_allclose(runs[1]["fparam"], runs[1]["energy"])
+        np.testing.assert_array_equal(
+            np.concatenate([run["hessian"][:, 0] for run in runs[:-1]]),
+            [5, 5, 4, 3, 2],
+        )
+
+    def test_frame_major_runs_use_the_selected_grid_extent(self) -> None:
+        """Grid size bounds each chunk and distinguishes incompatible frames."""
+        path = _create_lmdb(f"{self._tmpdir.name}/grid", nframes=5, natoms=2)
+        with lmdb.open(path) as env, env.begin(write=True) as txn:
+            for index, points in enumerate((5, 5, 5, 6, 6)):
+                frame = _make_frame(natoms=2, seed=index)
+                frame["grid"] = {
+                    "type": "<f8",
+                    "shape": (points, 3),
+                    "data": np.full((points, 3), float(index)).tobytes(),
+                }
+                txn.put(format(index, "012d").encode(), msgpack.packb(frame))
+        data = LmdbTestData(path, self._type_map, shuffle_test=False)
+        data.add("grid", 3, must=True, special_shape="frame_major")
+        grids = [chunk["grid"] for chunk in data.iter_test(chunk_atoms=10)]
+        self.assertEqual([g.shape for g in grids], [(2, 15), (1, 15), (1, 18), (1, 18)])
+        np.testing.assert_array_equal(
+            np.concatenate([g[:, 0] for g in grids]), range(5)
         )
 
     def test_is_lmdb(self):
@@ -1524,7 +1502,7 @@ class TestLmdbDataReader(unittest.TestCase):
             ]
         )
         with mock.patch.object(
-            lmdb_data_module,
+            scalar_plans,
             "_raw_frame_availability",
             side_effect=AssertionError("derived fields must not probe raw presence"),
         ):
@@ -1553,8 +1531,11 @@ class TestMixedNloc(unittest.TestCase):
     def tearDownClass(cls):
         cls._tmpdir.cleanup()
 
-    def test_nloc_groups_detected(self):
+    def test_nloc_groups_detected(self) -> None:
         reader = LmdbDataReader(self._lmdb_path, self._type_map, batch_size=2)
+        self.assertFalse(reader.mixed_nloc)
+        self.assertEqual(reader.nframes, 10)
+        self.assertEqual(reader.batch_sizes, [2])
         self.assertEqual(set(reader.nloc_groups.keys()), {6, 9, 12})
         self.assertEqual(len(reader.nloc_groups[6]), 4)
         self.assertEqual(len(reader.nloc_groups[9]), 4)
@@ -1727,33 +1708,40 @@ class TestMixedNloc(unittest.TestCase):
         s2 = LmdbBatchSampler(reader, shuffle=True, seed=17)
         self.assertEqual(list(s1), list(s2))
 
-    def test_mix_pads_the_atom_axis_only(self):
-        """Padding widens per-atom fields and leaves frame-level ones alone."""
-        reader = LmdbDataReader(self._lmdb_path, self._type_map, batch_size="mix:36")
-        reader.add_data_requirement(
-            [
-                DataRequirementItem("energy", 1, atomic=False, must=False),
-                DataRequirementItem("force", 3, atomic=True, must=False),
-            ]
-        )
-        # Frames 0 and 8 hold 6 and 12 atoms respectively.
-        batch = reader.decode_batch([0, 8])
-        self.assertEqual(batch["coord"].shape, (2, 12, 3))
-        self.assertEqual(batch["atype"].shape, (2, 12))
-        self.assertEqual(batch["force"].shape, (2, 12, 3))
-        self.assertEqual(batch["box"].shape, (2, 9))
-        self.assertEqual(batch["energy"].shape, (2, 1))
-
-        # The short frame keeps its six atoms; the tail is inert.
-        np.testing.assert_array_equal(batch["atype"][0, 6:], -1)
-        self.assertTrue(np.all(batch["atype"][0, :6] >= 0))
-        np.testing.assert_array_equal(batch["coord"][0, 6:], 0.0)
-        np.testing.assert_array_equal(batch["force"][0, 6:], 0.0)
-        np.testing.assert_array_equal(batch["atype"][1], reader[8]["atype"])
-
-        # Atom counts stay the real per-frame values, not the padded width.
-        self.assertEqual(batch["natoms"][0, 0], 6)
-        self.assertEqual(batch["natoms"][1, 0], 12)
+    def test_batches_preserve_draw_order_and_pad_only_atoms(self) -> None:
+        """Check both decoders against the stored fields and their padded shapes."""
+        for batch_size, indices, nlocs in (
+            (2, [3, 1], [6, 6]),
+            ("mix:36", [4, 0, 8], [9, 6, 12]),
+        ):
+            reader = LmdbDataReader(
+                self._lmdb_path, self._type_map, batch_size=batch_size
+            )
+            self.addCleanup(reader.close)
+            reader.add_data_requirement(
+                [
+                    DataRequirementItem("energy", 1, high_prec=True),
+                    DataRequirementItem("force", 3, atomic=True),
+                ]
+            )
+            frames = [reader[index] for index in indices]
+            per_atom_keys = (
+                resolve_per_atom_keys(frames[0], reader.decode_config)
+                if reader.mixed_nloc
+                else frozenset()
+            )
+            expected = _expected_mixed_nloc_batch(indices, nlocs)
+            for path, batch in (
+                ("decode", reader.decode_batch(indices)),
+                ("collate", collate_lmdb_frames(frames, per_atom_keys)),
+            ):
+                with self.subTest(batch_size=batch_size, path=path):
+                    self.assertEqual(batch.keys(), expected.keys() | {"fid"})
+                    self.assertEqual(batch["fid"], indices)
+                    for key, value in expected.items():
+                        self.assertEqual(batch[key].shape, value.shape, key)
+                        self.assertEqual(batch[key].dtype, value.dtype, key)
+                        np.testing.assert_array_equal(batch[key], value, err_msg=key)
 
     def test_mix_pads_repeated_per_atom_fields(self):
         """A ``repeat != 1`` requirement is stored flat but still padded by atom.
@@ -1789,7 +1777,7 @@ class TestMixedNloc(unittest.TestCase):
         indices = [0, 8]
         layout = reader.batch_layout(indices)
         chunks = [
-            lmdb_data_module.decode_lmdb_batch(
+            decode_lmdb_batch(
                 reader._transaction(),
                 [key],
                 reader.frame_format,
@@ -1798,7 +1786,7 @@ class TestMixedNloc(unittest.TestCase):
             )
             for position, key in enumerate(reader.original_keys(indices))
         ]
-        merged = lmdb_data_module._merge_lmdb_chunks(chunks)
+        merged = _merge_lmdb_chunks(chunks)
         expected = reader.decode_batch(indices)
         self.assertEqual(sorted(merged), sorted(expected))
         for field, value in expected.items():
@@ -1988,7 +1976,7 @@ class TestMixedNloc(unittest.TestCase):
         indices = [0, 8]
         layout = reader.batch_layout(indices)
         chunks = [
-            lmdb_data_module.decode_lmdb_batch(
+            decode_lmdb_batch(
                 reader._transaction(),
                 [key],
                 reader.frame_format,
@@ -1997,7 +1985,7 @@ class TestMixedNloc(unittest.TestCase):
             )
             for position, key in enumerate(reader.original_keys(indices))
         ]
-        merged = lmdb_data_module._merge_lmdb_chunks(chunks)
+        merged = _merge_lmdb_chunks(chunks)
         expected = reader.decode_batch(indices)
         self.assertEqual(sorted(merged), sorted(expected))
         for field, value in expected.items():
@@ -2528,7 +2516,7 @@ class TestAutoProb(unittest.TestCase):
         weights rescaled to sum to 1.0) must be visible to operators
         alongside the ``filter:N`` drop line.
         """
-        with self.assertLogs("deepmd.dpmodel.utils.lmdb_data", level="INFO") as cm:
+        with self.assertLogs("deepmd.data.lmdb.sampling", level="INFO") as cm:
             result = compute_block_targets(
                 "prob_sys_size;0:1:0.8;1:2:0.2",
                 nsystems=2,
@@ -3085,7 +3073,7 @@ class TestDynamicKeysAndRepeat(unittest.TestCase):
 
     def test_reader_repeat_applied(self):
         """DataRequirementItem with repeat=3 expands atom_pref from (natoms,) to (natoms*3,)."""
-        from deepmd.utils.data import (
+        from deepmd.data.fields import (
             DataRequirementItem,
         )
 
@@ -3107,7 +3095,7 @@ class TestDynamicKeysAndRepeat(unittest.TestCase):
 
     def test_reader_repeat_default_fill(self):
         """Missing key with repeat fills correct shape."""
-        from deepmd.utils.data import (
+        from deepmd.data.fields import (
             DataRequirementItem,
         )
 
@@ -3146,7 +3134,7 @@ class TestDynamicKeysAndRepeat(unittest.TestCase):
 
     def test_testdata_add_data_requirement_matches_manual_add(self):
         """DataRequirementItem forwarding matches manual requirement registration."""
-        from deepmd.utils.data import (
+        from deepmd.data.fields import (
             DataRequirementItem,
         )
 
@@ -3222,8 +3210,8 @@ class TestDynamicKeysAndRepeat(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "missing_label"):
             td.get_test()
 
-    def test_testdata_normalizes_atomic_label_prefix(self):
-        """LMDB atomic_* labels use the same in-memory atom_* keys as NPY data."""
+    def test_atomic_labels_share_field_names_and_axes(self) -> None:
+        """Atomic fields, defaults and flags share the same name in both readers."""
         tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(tmpdir.cleanup)
         path = _create_lmdb_with_extra_keys(
@@ -3232,18 +3220,60 @@ class TestDynamicKeysAndRepeat(unittest.TestCase):
             natoms=self._natoms,
             extra_keys={
                 "atomic_dipole": (lambda n: (n, 3), np.float64),
+                "atomic_volume": (lambda n: (1,), np.float64),
+                "atom_ener": (lambda n: (n,), np.float64),
             },
         )
+        with lmdb.open(path) as env, env.begin(write=True) as txn:
+            key = b"000000000001"
+            frame = msgpack.unpackb(txn.get(key), raw=False)
+            frame["find_atomic_dipole"] = 0.0
+            frame["find_atomic_volume"] = 0.0
+            frame["atom_ener"]["shape"] = (self._natoms, 1)
+            txn.put(key, msgpack.packb(frame, use_bin_type=True))
         td = LmdbTestData(path, type_map=self._type_map, shuffle_test=False)
         td.add("atom_dipole", 3, atomic=True, must=True)
-
-        result = td.get_test()
-
+        td.add("atomic_volume", 1, must=True)
+        result = td.get_test_by_indices([0, 0])
         self.assertEqual(result["find_atom_dipole"], 1.0)
-        self.assertEqual(
-            result["atom_dipole"].shape,
-            (2, self._natoms * 3),
+        self.assertEqual(result["atom_dipole"].shape, (2, self._natoms * 3))
+        reader = LmdbDataReader(path, self._type_map)
+        self.addCleanup(reader.close)
+        reader.add_data_requirement(
+            [
+                DataRequirementItem("atomic_dipole", 3, atomic=True),
+                DataRequirementItem("atomic_volume", 1),
+                DataRequirementItem(
+                    "atomic_weight",
+                    1,
+                    atomic=True,
+                    default=1.0,
+                    source_policy="default",
+                ),
+                DataRequirementItem("atom_ener", 1, atomic=True),
+            ],
+            select_fields=True,
         )
+        order = [1, 0, 1]
+        for batch in (
+            reader.decode_batch(order),
+            reader.test_data().get_test_by_indices(order),
+        ):
+            np.testing.assert_array_equal(batch["find_atomic_volume"], [0, 1, 0])
+            np.testing.assert_array_equal(
+                batch["atomic_volume"][1], result["atomic_volume"][0]
+            )
+            np.testing.assert_array_equal(batch["find_atom_dipole"], [0, 1, 0])
+            np.testing.assert_array_equal(batch["atom_dipole"][0], 0.0)
+            np.testing.assert_array_equal(
+                batch["atom_dipole"][1].ravel(), result["atom_dipole"][0]
+            )
+            np.testing.assert_array_equal(batch["atom_weight"], 1.0)
+            self.assertEqual(batch["find_atom_weight"], 1.0)
+            np.testing.assert_array_equal(
+                batch["atom_ener"][0].ravel(),
+                np.frombuffer(frame["atom_ener"]["data"], dtype=np.float64),
+            )
 
 
 class _StalledPool:
@@ -3274,9 +3304,7 @@ class TestDecoderPoolFailure(unittest.TestCase):
         self._reader = LmdbDataReader(self._path, ["O", "H"], batch_size=4)
         self.addCleanup(self._reader.close)
         # Keep the liveness check from pacing the test.
-        patcher = mock.patch.object(
-            lmdb_data_module, "_DECODER_LIVENESS_INTERVAL", 0.01
-        )
+        patcher = mock.patch.object(prefetch, "_DECODER_LIVENESS_INTERVAL", 0.01)
         patcher.start()
         self.addCleanup(patcher.stop)
         self._entries: dict[int, object] = {}
@@ -3289,11 +3317,11 @@ class TestDecoderPoolFailure(unittest.TestCase):
         count.
         """
         entry = self._entries.setdefault(
-            id(pool), lmdb_data_module._LmdbPoolEntry(executor=pool, users=0)
+            id(pool), prefetch._LmdbPoolEntry(executor=pool, users=0)
         )
         entry.users += 1
         patcher = mock.patch.object(
-            lmdb_data_module, "_acquire_lmdb_executor", return_value=entry
+            prefetch, "_acquire_lmdb_executor", return_value=entry
         )
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -3310,7 +3338,7 @@ class TestDecoderPoolFailure(unittest.TestCase):
         for its neighbours.
         """
         registry: dict = {}
-        patcher = mock.patch.object(lmdb_data_module, "_LMDB_POOLS", registry)
+        patcher = mock.patch.object(workers, "_LMDB_POOLS", registry)
         patcher.start()
         self.addCleanup(patcher.stop)
         self.addCleanup(
@@ -3335,7 +3363,7 @@ class TestDecoderPoolFailure(unittest.TestCase):
         pool = _StalledPool()
         iterator = self._iterator(pool)
 
-        with self.assertLogs(lmdb_data_module.log, level="WARNING") as captured:
+        with self.assertLogs(prefetch.log, level="WARNING") as captured:
             first = next(iterator)
         submissions = pool.submissions
         second = next(iterator)
@@ -3355,9 +3383,9 @@ class TestDecoderPoolFailure(unittest.TestCase):
         iterator._pool = entry
         running = Future()
         self.assertTrue(running.set_running_or_notify_cancel())
-        iterator._pending = lmdb_data_module._PendingBatch([0, 1], [running])
+        iterator._pending = prefetch._PendingBatch([0, 1], [running])
 
-        with self.assertLogs(lmdb_data_module.log, level="WARNING"):
+        with self.assertLogs(prefetch.log, level="WARNING"):
             iterator.close()
 
         self.assertFalse(entry.healthy)
@@ -3380,16 +3408,16 @@ class TestDecoderPoolFailure(unittest.TestCase):
         iterator = LmdbBatchIterator(
             self._reader, LmdbBatchSampler(self._reader, seed=7), num_workers=2
         )
-        release = mock.patch.object(lmdb_data_module, "_release_lmdb_executor")
+        release = mock.patch.object(prefetch, "_release_lmdb_executor")
         release.start()
         self.addCleanup(release.stop)
         self.addCleanup(iterator.close)
         state = iterator.state_dict()
-        entry = lmdb_data_module._LmdbPoolEntry(executor=_StalledPool(), users=1)
+        entry = prefetch._LmdbPoolEntry(executor=_StalledPool(), users=1)
         iterator._pool = entry
         running = Future()
         self.assertTrue(running.set_running_or_notify_cancel())
-        iterator._pending = lmdb_data_module._PendingBatch([0, 1], [running])
+        iterator._pending = prefetch._PendingBatch([0, 1], [running])
         iterator.load_state_dict(state)
         self.assertFalse(entry.healthy)
         self.assertIsNone(iterator._pending)
@@ -3414,7 +3442,7 @@ class TestDecoderPoolFailure(unittest.TestCase):
             import os
             import struct
 
-            from deepmd.dpmodel.utils.lmdb_data import (
+            from deepmd.data.lmdb.workers import (
                 _acquire_lmdb_executor,
                 _release_lmdb_executor,
             )
@@ -3584,7 +3612,7 @@ class TestMergeDestination:
         dst = tmp_path / "output"
         dst.write_bytes(b"keep")
         monkeypatch.setattr(
-            "deepmd.dpmodel.utils.lmdb_data._copy_lmdb_source",
+            "deepmd.data.lmdb.merge._copy_lmdb_source",
             lambda *args, **kwargs: pytest.fail("unexpected source copy"),
         )
         with pytest.raises(ValueError, match="non-directory"):
@@ -3788,7 +3816,7 @@ class TestMergeDestination:
                 merge_lmdb([str(lmdb_dir)], dst)
         finally:
             reader.close()
-        assert lmdb_data_module._read_metadata_of(dst)["nframes"] == 2
+        assert storage._read_metadata_of(dst)["nframes"] == 2
 
     def test_replace_existing_dataset(self, tmp_path):
         dst = str(tmp_path / "output")
@@ -3796,4 +3824,4 @@ class TestMergeDestination:
         _create_lmdb(dst, nframes=1)
         _create_lmdb(src, nframes=2)
         merge_lmdb([src], dst)
-        assert lmdb_data_module._read_metadata_of(dst)["nframes"] == 2
+        assert storage._read_metadata_of(dst)["nframes"] == 2

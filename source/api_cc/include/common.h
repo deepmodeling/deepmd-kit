@@ -12,7 +12,6 @@
 #include "AtomMap.h"
 #include "errors.h"
 #include "neighbor_list.h"
-#include "version.h"
 
 namespace deepmd {
 
@@ -351,7 +350,7 @@ void fold_back(std::vector<VT>& out,
  * @brief Build the flat ``(ntypes+1)^2`` pair-type keep table.
  *
  * Inference-path mirror of the Python ``PairExcludeMask`` constructor
- * (``deepmd/dpmodel/utils/exclude_mask.py``).  The table is row-major over
+ * (``deepmd/dpmodel/neighbor/exclusions.py``).  The table is row-major over
  * ``[tj][ti]`` (flat index ``tj * (ntypes+1) + ti``); an entry is ``0`` when
  * the ordered pair ``(ti, tj)`` is excluded and ``1`` otherwise.  Both ``(ti,
  * tj)`` and ``(tj, ti)`` are inserted into the exclude set, so the table is

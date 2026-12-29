@@ -2,9 +2,8 @@
 """Evaluation of a trained model against labelled data.
 
 The machinery behind ``dp test``: a tester walks one system in chunks,
-evaluates each chunk and combines the errors. Lazy data sources such as LMDB
-therefore need not fit in memory; ordinary ``DeepmdData`` systems materialize
-the complete test system before it is sliced into evaluation chunks.
+evaluates each chunk and combines the errors. The reader streams the sampled
+frames in order, splitting chunks at changes in label availability.
 :func:`build_tester` selects the tester of a model class; the command-line
 entry point only discovers the systems and reports the run-level average.
 """

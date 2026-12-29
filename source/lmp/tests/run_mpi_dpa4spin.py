@@ -69,25 +69,16 @@ def _snapshot(lmp: lammps, virial: bool = False) -> dict:
     return snapshot
 
 
-def _cmdargs(kokkos):
+def _cmdargs(kokkos: bool, newton: bool) -> list[str]:
     cmdargs = ["-log", "none", "-screen", "none"]
     if kokkos:
-        cmdargs += [
-            "-k",
-            "on",
-            "g",
-            "1",
-            "-pk",
-            "kokkos",
-            "neigh",
-            "full",
-            "newton",
-            "off",
-            "comm",
-            "host",
-            "gpu/aware",
-            "off",
-        ]
+        cmdargs += ["-k", "on", "g", "1", "-pk", "kokkos"]
+        if newton:
+            # The pair still requests a full list for its own evaluation.
+            cmdargs += ["neigh", "half", "newton", "on", "neigh/thread", "off"]
+        else:
+            cmdargs += ["neigh", "full", "newton", "off"]
+        cmdargs += ["comm", "host", "gpu/aware", "off"]
     return cmdargs
 
 
@@ -201,10 +192,16 @@ def main():
     results = {}
     library = None
     try:
-        for overlay in (False,) if args.cadence else (False, True):
-            with lammps(cmdargs=_cmdargs(args.kokkos), comm=MPI.COMM_WORLD) as lmp:
+        cases = [("pair", False, False)]
+        if not args.cadence:
+            cases.append(("overlay", True, False))
+            if args.kokkos and args.ranks > 1:
+                cases.append(("overlay_newton", True, True))
+        for name, overlay, newton in cases:
+            cmdargs = _cmdargs(args.kokkos, newton)
+            with lammps(cmdargs=cmdargs, comm=MPI.COMM_WORLD) as lmp:
                 library = lmp.lib
-                results["overlay" if overlay else "pair"] = _run(lmp, args, overlay)
+                results[name] = _run(lmp, args, overlay)
         if MPI.COMM_WORLD.rank == 0:
             args.output.write_text(json.dumps(results))
     finally:

@@ -4,7 +4,7 @@ import unittest
 import numpy as np
 import torch
 
-from deepmd.dpmodel.utils import (
+from deepmd.dpmodel.neighbor.env_mat import (
     EnvMat,
 )
 from deepmd.pt.model.descriptor.env_mat import (

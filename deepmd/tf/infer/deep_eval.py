@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import json
 import logging
-from collections.abc import (
-    Callable,
-)
 from functools import (
     cached_property,
 )
@@ -32,7 +29,6 @@ from deepmd.infer.deep_dos import (
 )
 from deepmd.infer.deep_eval import (
     DeepEvalBackend,
-    _standardize_fparam_aparam,
 )
 from deepmd.infer.deep_polar import (
     DeepGlobalPolar,
@@ -677,48 +673,6 @@ class DeepEval(DeepEvalBackend):
         """Get the number (dimension) of atomic parameters of this DP."""
         return self.daparam
 
-    def _eval_func(self, inner_func: Callable, numb_test: int, natoms: int) -> Callable:
-        """Wrapper method with auto batch size.
-
-        Parameters
-        ----------
-        inner_func : Callable
-            the method to be wrapped
-        numb_test : int
-            number of tests
-        natoms : int
-            number of atoms
-
-        Returns
-        -------
-        Callable
-            the wrapper
-        """
-        if self.auto_batch_size is not None:
-
-            def eval_func(*args: Any, **kwargs: Any) -> Any:
-                return self.auto_batch_size.execute_all(
-                    inner_func, numb_test, natoms, *args, **kwargs
-                )
-
-        else:
-            eval_func = inner_func
-        return eval_func
-
-    def _get_natoms_and_nframes(
-        self,
-        coords: np.ndarray,
-        atom_types: list[int] | np.ndarray,
-    ) -> tuple[int, int]:
-        # (natoms,) or (nframes, natoms,)
-        natoms = np.shape(atom_types)[-1]
-        if natoms == 0:
-            assert coords.size == 0
-        else:
-            coords = np.reshape(np.array(coords), [-1, natoms * 3])
-        nframes = coords.shape[0]
-        return natoms, nframes
-
     def eval(
         self,
         coords: np.ndarray,
@@ -769,18 +723,8 @@ class DeepEval(DeepEvalBackend):
             The output of the evaluation. The keys are the names of the output
             variables, and the values are the corresponding output arrays.
         """
-        # reshape coords before getting shape
-        natoms, numb_test = self._get_natoms_and_nframes(
-            coords,
-            atom_types,
-        )
-        fparam, aparam = _standardize_fparam_aparam(
-            fparam,
-            aparam,
-            numb_test,
-            natoms,
-            self.get_dim_fparam(),
-            self.get_dim_aparam(),
+        coords, cells, atom_types, fparam, aparam, numb_test, natoms = (
+            self._batch_inputs(coords, cells, atom_types, fparam, aparam)
         )
         output = self._eval_func(self._eval_inner, numb_test, natoms)(
             coords,
@@ -791,14 +735,7 @@ class DeepEval(DeepEvalBackend):
             atomic=atomic,
             efield=efield,
         )
-        if not isinstance(output, tuple):
-            output = (output,)
-
-        output_dict = {
-            odef.name: oo
-            for oo, odef in zip(output, self.output_def.var_defs.values(), strict=True)
-        }
-        # ugly!!
+        output_dict = self._named_outputs(self._get_request_defs(atomic), output)
         if self.modifier_type is not None and issubclass(self.model_type, DeepPot):
             if atomic:
                 raise RuntimeError("modifier does not support atomic modification")
@@ -826,15 +763,15 @@ class DeepEval(DeepEvalBackend):
             coords,
             atom_types,
         )
-        atom_types = np.array(atom_types, dtype=int).reshape([nframes, natoms])
-        coords = np.reshape(np.array(coords), [nframes, natoms * 3])
+        atom_types = np.asarray(atom_types, dtype=int).reshape([nframes, natoms])
+        coords = np.asarray(coords).reshape(nframes, natoms * 3)
         if cells is None:
             pbc = False
             # make cells to work around the requirement of pbc
             cells = np.tile(np.eye(3), [nframes, 1]).reshape([nframes, 9])  # pylint: disable=no-explicit-dtype
         else:
             pbc = True
-            cells = np.array(cells).reshape([nframes, 9])
+            cells = np.asarray(cells).reshape(nframes, 9)
         # Keep the original boundary semantics separate from the identity box
         # used only to satisfy TensorFlow's non-optional box placeholder.
         neighbor_cell = cells if pbc else None
@@ -943,7 +880,7 @@ class DeepEval(DeepEvalBackend):
         fparam: np.ndarray | None = None,
         aparam: np.ndarray | None = None,
         efield: np.ndarray | None = None,
-        **kwargs: Any,
+        atomic: bool = False,
     ) -> tuple:
         natoms, nframes = self._get_natoms_and_nframes(
             coords,
@@ -969,7 +906,8 @@ class DeepEval(DeepEvalBackend):
         nloc_sel = sel_at.shape[1]
         nall = natoms_vec[1]
 
-        t_out = list(self.output_tensors.values())
+        request_defs = self._get_request_defs(atomic)
+        t_out = [self.output_tensors[d.name] for d in request_defs]
 
         v_out = run_sess(self.sess, t_out, feed_dict=feed_dict_test)
 
@@ -988,7 +926,7 @@ class DeepEval(DeepEvalBackend):
             natoms_real = nloc_sel
         if ghost_map is not None:
             # add the value of ghost atoms to real atoms
-            for ii, odef in enumerate(self.output_def.var_defs.values()):
+            for ii, odef in enumerate(request_defs):
                 # when the shape is nall
                 if odef.category in (
                     OutputVariableCategory.DERV_R,
@@ -1000,7 +938,7 @@ class DeepEval(DeepEvalBackend):
                     for jj in range(v_out[ii].shape[0]):
                         np.add.at(v_out[ii][jj], ghost_map, v_out[ii][jj, nloc:])
 
-        for ii, odef in enumerate(self.output_def.var_defs.values()):
+        for ii, odef in enumerate(request_defs):
             if odef.category in (
                 OutputVariableCategory.DERV_R,
                 OutputVariableCategory.DERV_C,
@@ -1039,27 +977,6 @@ class DeepEval(DeepEvalBackend):
             else:
                 raise RuntimeError("unknown category")
         return tuple(v_out)
-
-    def _get_output_shape(self, odef: Any, nframes: int, natoms: int) -> list[int]:
-        if odef.category == OutputVariableCategory.DERV_C_REDU:
-            # virial
-            return [nframes, *odef.shape[:-1], 9]
-        elif odef.category == OutputVariableCategory.REDU:
-            # energy
-            return [nframes, *odef.shape, 1]
-        elif odef.category == OutputVariableCategory.DERV_C:
-            # atom_virial
-            return [nframes, *odef.shape[:-1], natoms, 9]
-        elif odef.category == OutputVariableCategory.DERV_R:
-            # force
-            return [nframes, *odef.shape[:-1], natoms, 3]
-        elif odef.category == OutputVariableCategory.OUT:
-            # atom_energy, atom_tensor
-            # Something wrong here?
-            # return [nframes, *shape, natoms, 1]
-            return [nframes, natoms, *odef.shape, 1]
-        else:
-            raise RuntimeError("unknown category")
 
     def eval_descriptor(
         self,
@@ -1104,20 +1021,8 @@ class DeepEval(DeepEvalBackend):
         descriptor
             Descriptors.
         """
-        natoms, numb_test = self._get_natoms_and_nframes(
-            coords,
-            atom_types,
-        )
-        # Canonicalize shared parameter shorthands before AutoBatchSize slices
-        # the frame axis; otherwise a shared per-atom array can be mistaken for
-        # a batch of frames.
-        fparam, aparam = _standardize_fparam_aparam(
-            fparam,
-            aparam,
-            numb_test,
-            natoms,
-            self.get_dim_fparam(),
-            self.get_dim_aparam(),
+        coords, cells, atom_types, fparam, aparam, numb_test, natoms = (
+            self._batch_inputs(coords, cells, atom_types, fparam, aparam)
         )
         descriptor = self._eval_func(self._eval_descriptor_inner, numb_test, natoms)(
             coords,

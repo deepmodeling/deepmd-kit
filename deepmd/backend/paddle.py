@@ -19,11 +19,11 @@ if TYPE_CHECKING:
         Namespace,
     )
 
+    from deepmd.dpmodel.neighbor.statistics import (
+        NeighborStat,
+    )
     from deepmd.infer.deep_eval import (
         DeepEvalBackend,
-    )
-    from deepmd.utils.neighbor_stat import (
-        NeighborStat,
     )
 
 
@@ -43,6 +43,8 @@ class PaddleBackend(Backend):
     """The features of the backend."""
     suffixes: ClassVar[list[str]] = [".json", ".pd"]
     """The suffixes of the backend."""
+
+    output_suffixes: ClassVar[tuple[str, ...]] = (".json",)
 
     def is_available(self) -> bool:
         """Check if the backend is available.

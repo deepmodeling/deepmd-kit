@@ -16,9 +16,6 @@ from ....consistent.common import (
     parameterized,
 )
 from ...common.cases.descriptor.descriptor import (
-    DescriptorTest,
-)
-from ...dpmodel.descriptor.test_descriptor import (
     DescriptorParamDPA1,
     DescriptorParamDPA2,
     DescriptorParamDPA3,
@@ -28,6 +25,7 @@ from ...dpmodel.descriptor.test_descriptor import (
     DescriptorParamSeR,
     DescriptorParamSeT,
     DescriptorParamSeTTebd,
+    DescriptorTest,
 )
 from ..backend import (
     PTTestCase,
@@ -47,16 +45,5 @@ from ..backend import (
         (DescriptorParamHybridMixed, DescrptHybrid),
     )  # class_param & class
 )
-class TestDescriptorPT(unittest.TestCase, DescriptorTest, PTTestCase):
-    def setUp(self) -> None:
-        DescriptorTest.setUp(self)
-        (DescriptorParam, Descrpt) = self.param[0]
-        self.module_class = Descrpt
-        self.input_dict = DescriptorParam(
-            self.nt, self.rcut, self.rcut_smth, self.sel, ["O", "H"]
-        )
-        self.module = Descrpt(**self.input_dict)
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        PTTestCase.tearDownClass()
+class TestDescriptorPT(DescriptorTest, PTTestCase, unittest.TestCase):
+    pass

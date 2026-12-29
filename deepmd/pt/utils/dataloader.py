@@ -31,18 +31,38 @@ from torch.utils.data.distributed import (
     DistributedSampler,
 )
 
+from deepmd.data.config import (
+    DataConfig,
+    data_group_configs,
+    resolve_data_groups,
+    resolve_data_sources,
+)
+from deepmd.data.fields import (
+    DataRequirementItem,
+    batch_find_flag,
+    require_scalar_find_flag,
+)
+from deepmd.data.group import (
+    GroupedDataset,
+    GroupedTrainingDataLoader,
+    TrainingDataLoader,
+)
+from deepmd.data.sampling import (
+    data_child_seeds,
+    global_batch_counts,
+    system_probabilities,
+)
+from deepmd.data.system import (
+    print_summary,
+)
 from deepmd.pt.modifier import (
     BaseModifier,
 )
 from deepmd.pt.utils import (
     dp_random,
-    env,
 )
 from deepmd.pt.utils.dataset import (
     DeepmdDataSetForLoader,
-)
-from deepmd.pt.utils.env import (
-    DEVICE,
 )
 from deepmd.pt.utils.lmdb_dataset import (
     LmdbBatchDataLoader,
@@ -52,27 +72,8 @@ from deepmd.pt.utils.utils import (
     mix_entropy,
     to_numpy_array,
 )
-from deepmd.utils.data import (
-    DataRequirementItem,
-)
-from deepmd.utils.data_config import (
-    DataConfig,
-    data_group_configs,
-    resolve_data_groups,
-    resolve_data_sources,
-)
-from deepmd.utils.data_group import (
-    GroupedDataset,
-    GroupedTrainingDataLoader,
-    TrainingDataLoader,
-)
-from deepmd.utils.data_sampling import (
-    data_child_seeds,
-    global_batch_counts,
-    system_probabilities,
-)
-from deepmd.utils.data_system import (
-    print_summary,
+from deepmd.pt_expt.runtime import (
+    env,
 )
 
 log = logging.getLogger(__name__)
@@ -285,8 +286,10 @@ def collate_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
     example = batch[0]
     result = {}
     for key in example.keys():
-        if "find_" in key:
-            result[key] = batch[0][key]
+        if key.startswith("find_"):
+            result[key] = require_scalar_find_flag(
+                key, batch_find_flag([frame[key] for frame in batch])
+            )
         else:
             if batch[0][key] is None:
                 result[key] = None
@@ -432,7 +435,7 @@ def create_dataloader(
         ]
         return GroupedTrainingDataLoader(data, children, seeds[0])
     if isinstance(data, LmdbDataset):
-        from deepmd.dpmodel.utils.lmdb_data import (
+        from deepmd.data.lmdb.sampling import (
             DistributedLmdbBatchSampler,
             LmdbBatchSampler,
         )
@@ -445,7 +448,7 @@ def create_dataloader(
             if world_size > 1
             else LmdbBatchSampler(data._reader, **options)
         )
-        loader = LmdbBatchDataLoader(data, sampler, pin_memory=DEVICE.type != "cpu")
+        loader = LmdbBatchDataLoader(data, sampler, pin_memory=env.DEVICE.type != "cpu")
         return TrainingDataLoader(
             data,
             loader,
@@ -469,7 +472,7 @@ def create_dataloader(
         ),
         drop_last=False,
         collate_fn=lambda batch: batch,
-        pin_memory=DEVICE.type != "cpu",
+        pin_memory=env.DEVICE.type != "cpu",
     )
 
     return TrainingDataLoader(

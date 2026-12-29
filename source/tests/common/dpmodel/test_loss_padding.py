@@ -711,12 +711,13 @@ class TestPerFrameCountSource:
             **kwargs,
         )
 
-    @pytest.mark.parametrize("loss_func", ["mse", "mae"])
+    @pytest.mark.parametrize(
+        "loss_func,use_huber", [("mse", False), ("mae", False), ("mse", True)]
+    )
     @pytest.mark.parametrize("intensive", [False, True])
-    @pytest.mark.parametrize("use_huber", [False, True])
-    def test_mask_and_n_node_agree(self, loss_func, intensive, use_huber):
-        if use_huber and loss_func != "mse":
-            pytest.skip("huber replaces the mse branch only")
+    def test_mask_and_n_node_agree(
+        self, loss_func: str, intensive: bool, use_huber: bool
+    ) -> None:
         rng = np.random.default_rng(3)
         nf, nloc = 2, 3
         n_node = np.array([2, 3], dtype=np.int64)
@@ -852,7 +853,12 @@ class TestDPModelEnergyLossEnerGradAccum:
     Covers: mse (norm_exp=1 and 2), mae, huber; plus non-mixed no-op.
     """
 
-    def _make_loss(self, loss_func="mse", intensive=False, use_huber=False):
+    def _make_loss(
+        self,
+        loss_func: str = "mse",
+        intensive: bool = False,
+        **huber_options: bool | float,
+    ) -> EnergyLoss:
         return EnergyLoss(
             starter_learning_rate=1.0,
             start_pref_e=1.0,
@@ -867,7 +873,7 @@ class TestDPModelEnergyLossEnerGradAccum:
             limit_pref_pf=0.0,
             loss_func=loss_func,
             intensive_ener_virial=intensive,
-            use_huber=use_huber,
+            **huber_options,
         )
 
     def _loss_fn(self, loss_obj, model_pred, label, natoms):
@@ -947,6 +953,29 @@ class TestDPModelEnergyLossEnerGradAccum:
             e_B,
             e_B_hat,
         )
+
+    def test_huber_normalizes_each_frame_for_vector_and_column_energies(self) -> None:
+        """Each ragged frame uses its own atom count for both energy layouts."""
+        loss = self._make_loss(use_huber=True, huber_delta=0.5)
+        counts = np.array([2, 3, 2], dtype=np.int64)
+        energy = np.array([1.0, 2.5, -0.5])
+        target = np.array([1.2, 2.0, -0.4])
+
+        def evaluate(values: np.ndarray, labels: np.ndarray) -> float:
+            return self._loss_fn(
+                loss,
+                {"energy": values, "n_node": counts},
+                {"energy": labels, "find_energy": 1.0},
+                int(counts.sum()),
+            )
+
+        vector = evaluate(energy, target)
+        column = evaluate(energy[:, None], target[:, None])
+        assert np.isfinite(vector) and vector > 0
+        np.testing.assert_allclose(vector, column, rtol=0, atol=1e-14)
+        # All three per-atom residuals lie in the quadratic region.
+        expected = 0.5 * np.mean(((energy - target) / counts) ** 2)
+        np.testing.assert_allclose(vector, expected, rtol=0, atol=1e-14)
 
     def test_no_op_for_non_mixed(self):
         """All-ones mask gives same energy loss as no mask."""
@@ -1250,7 +1279,7 @@ class TestDPModelEnergyLossHessianGradAccum:
 
         torch = pytest.importorskip("torch")
         from deepmd.pt.loss.ener import EnergyStdLoss as PTEnergyStdLoss
-        from deepmd.pt.utils import (
+        from deepmd.pt_expt.runtime import (
             env,
         )
 
@@ -1394,7 +1423,7 @@ class TestDPModelEnergyLossHessianGradAccum:
 
         torch = pytest.importorskip("torch")
         from deepmd.pt.loss.ener import EnergyStdLoss as PTEnergyStdLoss
-        from deepmd.pt.utils import (
+        from deepmd.pt_expt.runtime import (
             env,
         )
 
@@ -1942,7 +1971,6 @@ class TestPropertyLossExtensiveGradAccum:
         import pytest
 
         torch = pytest.importorskip("torch")
-        # importing deepmd.pt sets a cuda:9999999 default-device trap; pin cpu.
         dev = "cpu"
         p = _rnd(2, PROP_TASK_DIM)
         lab = _rnd(2, PROP_TASK_DIM)
@@ -2935,7 +2963,7 @@ class TestDPModelEnerSpinLossForceMagMAEGradAccum:
 # Task 11 review fix: EnergySpinLoss flat-label reshape (data-loader shape)
 # ---------------------------------------------------------------------------
 # The data loader delivers per-atom vector labels FLAT: (nframes, natoms * 3)
-# (see ``deepmd/utils/data.py:892``), not the canonical (nframes, natoms, 3)
+# (see ``deepmd/data/reader.py:892``), not the canonical (nframes, natoms, 3)
 # shape that ``masked_atom_mean`` requires.  ``EnergySpinLoss.call`` bridges
 # this via ``xp.reshape(model_dict["force"], (-1, natoms, 3))`` (and the same
 # for ``force_mag``).  Every test above constructs already-3D labels, so that

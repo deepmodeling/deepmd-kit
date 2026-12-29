@@ -28,9 +28,6 @@ from ...seed import (
 from .test_env_mat import (
     TestCaseSingleFrameWithNlist,
 )
-from .test_mlp import (
-    get_tols,
-)
 
 dtype = env.GLOBAL_PD_FLOAT_PRECISION
 
@@ -167,34 +164,24 @@ class TestDescrptDPA3(unittest.TestCase, TestCaseSingleFrameWithNlist):
         dstd = rng.normal(size=(self.nt, nnei, 4))
         dstd = 0.1 + np.abs(dstd)
 
-        for (
-            ua,
-            rus,
-            ruri,
-            acr,
-            acer,
-            acus,
-            nme,
-            prec,
-            ect,
-            add_chg_spin,
-        ) in itertools.product(
-            [True, False],  # update_angle
-            ["res_residual"],  # update_style
-            ["norm", "const"],  # update_residual_init
-            [0, 1],  # a_compress_rate
-            [1, 2],  # a_compress_e_rate
-            [True, False],  # a_compress_use_split
-            [1, 2],  # n_multi_edge_message
-            ["float64"],  # precision
-            [False],  # use_econf_tebd
-            [True, False],  # add_chg_spin_ebd
+        # Compression affects only the angular update. The edge compression
+        # rate and split mode matter only when compression is enabled.
+        angle_cases = (
+            # update angles, compression rate, edge compression rate, split
+            (False, 0, 1, False),
+            (True, 0, 1, False),
+            (True, 1, 1, False),
+            (True, 1, 1, True),
+            (True, 1, 2, False),
+            (True, 1, 2, True),
+        )
+        prec = "float64"
+        dtype = PRECISION_DICT[prec]
+        rtol, atol = 0.0, 1e-8
+        for angle, init, nme, add_chg_spin in itertools.product(
+            angle_cases, ["norm", "const"], [1, 2], [True, False]
         ):
-            dtype = PRECISION_DICT[prec]
-            rtol, atol = get_tols(prec)
-            if prec == "float64":
-                atol = 1e-8  # marginal GPU test cases...
-
+            update, rate, edge_rate, split = angle
             repflow = RepFlowArgs(
                 n_dim=20,
                 e_dim=10,
@@ -206,26 +193,23 @@ class TestDescrptDPA3(unittest.TestCase, TestCaseSingleFrameWithNlist):
                 a_rcut=self.rcut - 0.1,
                 a_rcut_smth=self.rcut_smth,
                 a_sel=nnei - 1,
-                a_compress_rate=acr,
-                a_compress_e_rate=acer,
-                a_compress_use_split=acus,
+                a_compress_rate=rate,
+                a_compress_e_rate=edge_rate,
+                a_compress_use_split=split,
                 n_multi_edge_message=nme,
                 axis_neuron=4,
-                update_angle=ua,
-                update_style=rus,
-                update_residual_init=ruri,
+                update_angle=update,
+                update_style="res_residual",
+                update_residual_init=init,
                 smooth_edge_update=True,
             )
 
-            # dpa3 new impl
             dd0 = DescrptDPA3(
                 self.nt,
                 repflow=repflow,
-                # kwargs for descriptor
                 exclude_types=[],
                 precision=prec,
-                use_econf_tebd=ect,
-                type_map=["O", "H"] if ect else None,
+                use_econf_tebd=False,
                 add_chg_spin_ebd=add_chg_spin,
                 seed=GLOBAL_SEED,
             ).to(env.DEVICE)
@@ -280,121 +264,25 @@ class TestDescrptDPA3(unittest.TestCase, TestCaseSingleFrameWithNlist):
                 atol=atol,
             )
 
-    def test_jit(
-        self,
-    ) -> None:
-        rng = np.random.default_rng(100)
-        nf, nloc, nnei = self.nlist.shape
-        davg = rng.normal(size=(self.nt, nnei, 4))
-        dstd = rng.normal(size=(self.nt, nnei, 4))
-        dstd = 0.1 + np.abs(dstd)
-
-        for (
-            ua,
-            rus,
-            ruri,
-            acr,
-            acer,
-            acus,
-            nme,
-            prec,
-            ect,
-        ) in itertools.product(
-            [True],  # update_angle
-            ["res_residual"],  # update_style
-            ["const"],  # update_residual_init
-            [0, 1],  # a_compress_rate
-            [2],  # a_compress_e_rate
-            [True],  # a_compress_use_split
-            [1, 2],  # n_multi_edge_message
-            ["float64"],  # precision
-            [False],  # use_econf_tebd
-        ):
-            dtype = PRECISION_DICT[prec]
-            rtol, atol = get_tols(prec)
-
-            repflow = RepFlowArgs(
-                n_dim=20,
-                e_dim=10,
-                a_dim=8,
-                nlayers=3,
-                e_rcut=self.rcut,
-                e_rcut_smth=self.rcut_smth,
-                e_sel=nnei,
-                a_rcut=self.rcut - 0.1,
-                a_rcut_smth=self.rcut_smth,
-                a_sel=nnei - 1,
-                a_compress_rate=acr,
-                a_compress_e_rate=acer,
-                a_compress_use_split=acus,
-                n_multi_edge_message=nme,
-                axis_neuron=4,
-                update_angle=ua,
-                update_style=rus,
-                update_residual_init=ruri,
-                smooth_edge_update=True,
-            )
-
-            # dpa3 new impl
-            dd0 = DescrptDPA3(
-                self.nt,
-                repflow=repflow,
-                # kwargs for descriptor
-                exclude_types=[],
-                precision=prec,
-                use_econf_tebd=ect,
-                type_map=["O", "H"] if ect else None,
-                seed=GLOBAL_SEED,
-            ).to(env.DEVICE)
-
-            dd0.repflows.mean = paddle.to_tensor(davg, dtype=dtype, place=env.DEVICE)
-            dd0.repflows.stddev = paddle.to_tensor(dstd, dtype=dtype, place=env.DEVICE)
-            dd0.forward = paddle.jit.to_static(full_graph=True, backend=None)(
-                dd0.forward
-            )
-            _ = dd0(
-                paddle.to_tensor(self.coord_ext, dtype=dtype, place=env.DEVICE),
-                paddle.to_tensor(self.atype_ext, dtype=paddle.int64, place=env.DEVICE),
-                paddle.to_tensor(self.nlist, dtype=paddle.int64, place=env.DEVICE),
-                paddle.to_tensor(self.mapping, dtype=paddle.int64, place=env.DEVICE),
-            )
+    def test_jit(self) -> None:
+        self._run_compiled(backend=None, prec="float64")
 
     @unittest.skipIf(
         not paddle.device.is_compiled_with_cinn() or not env.CINN,
-        "disable by default for CINN compiler take minites to compile",
+        "CINN requires an enabled Paddle build with compiler support.",
     )
-    def test_cinn_compiler(
-        self,
-    ) -> None:
+    def test_cinn_compiler(self) -> None:
+        self._run_compiled(backend="CINN", prec="float32")
+
+    def _run_compiled(self, backend: str | None, prec: str) -> None:
         rng = np.random.default_rng(100)
         nf, nloc, nnei = self.nlist.shape
         davg = rng.normal(size=(self.nt, nnei, 4))
         dstd = rng.normal(size=(self.nt, nnei, 4))
         dstd = 0.1 + np.abs(dstd)
 
-        for (
-            ua,
-            rus,
-            ruri,
-            acr,
-            acer,
-            acus,
-            nme,
-            prec,
-            ect,
-        ) in itertools.product(
-            [True],  # update_angle
-            ["res_residual"],  # update_style
-            ["const"],  # update_residual_init
-            [0, 1],  # a_compress_rate
-            [2],  # a_compress_e_rate
-            [True],  # a_compress_use_split
-            [1, 2],  # n_multi_edge_message
-            ["float32"],  # precision
-            [False],  # use_econf_tebd
-        ):
-            dtype = PRECISION_DICT[prec]
-
+        dtype = PRECISION_DICT[prec]
+        for rate, nme in itertools.product([0, 1], [1, 2]):
             repflow = RepFlowArgs(
                 n_dim=20,
                 e_dim=10,
@@ -406,32 +294,29 @@ class TestDescrptDPA3(unittest.TestCase, TestCaseSingleFrameWithNlist):
                 a_rcut=self.rcut - 0.1,
                 a_rcut_smth=self.rcut_smth,
                 a_sel=nnei - 1,
-                a_compress_rate=acr,
-                a_compress_e_rate=acer,
-                a_compress_use_split=acus,
+                a_compress_rate=rate,
+                a_compress_e_rate=2,
+                a_compress_use_split=True,
                 n_multi_edge_message=nme,
                 axis_neuron=4,
-                update_angle=ua,
-                update_style=rus,
-                update_residual_init=ruri,
+                update_angle=True,
+                update_style="res_residual",
+                update_residual_init="const",
                 smooth_edge_update=True,
             )
 
-            # dpa3 new impl
             dd0 = DescrptDPA3(
                 self.nt,
                 repflow=repflow,
-                # kwargs for descriptor
                 exclude_types=[],
                 precision=prec,
-                use_econf_tebd=ect,
-                type_map=["O", "H"] if ect else None,
+                use_econf_tebd=False,
                 seed=GLOBAL_SEED,
             ).to(env.DEVICE)
 
             dd0.repflows.mean = paddle.to_tensor(davg, dtype=dtype, place=env.DEVICE)
             dd0.repflows.stddev = paddle.to_tensor(dstd, dtype=dtype, place=env.DEVICE)
-            dd0.forward = paddle.jit.to_static(full_graph=True, backend="CINN")(
+            dd0.forward = paddle.jit.to_static(full_graph=True, backend=backend)(
                 dd0.forward
             )
             _ = dd0(

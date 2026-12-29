@@ -7,10 +7,10 @@ from typing import (
 
 import numpy as np
 
-from deepmd.dpmodel.utils.network import (
+from deepmd.dpmodel.nn.network import (
     EmbeddingNet,
 )
-from deepmd.dpmodel.utils.type_embed import (
+from deepmd.dpmodel.nn.type_embed import (
     get_econf_tebd,
 )
 from deepmd.tf.common import (
@@ -309,7 +309,7 @@ class TypeEmbedNet:
         assert self.type_embedding_net_variables is not None
         embed_input_dim = self.ntypes
         if self.use_econf_tebd:
-            from deepmd.utils.econf_embd import (
+            from deepmd.dpmodel.elements.configuration import (
                 ECONF_DIM,
             )
 

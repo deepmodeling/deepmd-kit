@@ -5,13 +5,13 @@ import unittest
 
 import numpy as np
 
-from deepmd.dpmodel.utils.dist_check import (
+from deepmd.data.distance import (
     compute_min_pair_margin_batch,
     compute_min_pair_margin_single,
     pair_half_thresholds,
     select_frames,
 )
-from deepmd.utils.model_stat import (
+from deepmd.dpmodel.stats.samples import (
     make_stat_input,
 )
 
@@ -257,6 +257,24 @@ class TestComputeMinPairMarginBatch(unittest.TestCase):
         sizes = np.array([5, 12, 2, 9, 12])
         coords, boxes, types = self._frames(len(sizes), 0, seed=5, sizes=sizes)
         self._assert_matches_single(coords, boxes, types, n_node=sizes)
+
+    def test_periodic_threshold_is_independent_of_batch_partition(self) -> None:
+        """A pair at the threshold passes, its immediate predecessor fails."""
+        cutoff = 0.8
+        half = pair_half_thresholds(cutoff, 1)
+        distances = [np.nextafter(cutoff, 0.0), cutoff, np.nextafter(cutoff, 1.0)]
+        for nframes in (4, 8):
+            coord = np.zeros((nframes, 2, 3))
+            coord[:, 1, 0] = np.resize(distances, nframes)
+            margins = compute_min_pair_margin_batch(
+                coord.reshape(-1, 3),
+                np.tile(6.0 * np.eye(3).reshape(9), (nframes, 1)),
+                np.zeros(2 * nframes, dtype=np.int64),
+                half,
+                n_node=np.full(nframes, 2),
+                screened=True,
+            )
+            np.testing.assert_array_equal(margins >= 1.0, coord[:, 1, 0] >= cutoff)
 
     def test_frames_without_a_pair_carry_infinity(self) -> None:
         coords, boxes, types = self._frames(3, 1, seed=7)
@@ -524,7 +542,11 @@ class TestSelectFrames(unittest.TestCase):
             "energy": np.array([[10.0], [11.0], [12.0]]),
             "box": np.arange(27, dtype=np.float64).reshape(3, 9),
         }
-        kept = select_frames(batch, np.array([True, False, True]))
+        kept = select_frames(
+            batch,
+            np.array([True, False, True]),
+            per_atom_strides={"atype": 1, "coord": 1, "aparam": 2},
+        )
         np.testing.assert_array_equal(kept["n_node"], [2, 3])
         np.testing.assert_array_equal(kept["atype"], [0, 0, 2, 2, 2])
         np.testing.assert_array_equal(kept["coord"][:, 0], [0, 0, 2, 2, 2])
@@ -539,7 +561,9 @@ class TestSelectFrames(unittest.TestCase):
             "atype": np.array([0, 1, 2]),
             "energy": np.array([[10.0], [11.0], [12.0]]),
         }
-        kept = select_frames(batch, np.array([False, True, True]))
+        kept = select_frames(
+            batch, np.array([False, True, True]), per_atom_strides={"atype": 1}
+        )
         np.testing.assert_array_equal(kept["atype"], [1, 2])
         np.testing.assert_array_equal(kept["energy"][:, 0], [11.0, 12.0])
         np.testing.assert_array_equal(kept["n_node"], [1, 1])

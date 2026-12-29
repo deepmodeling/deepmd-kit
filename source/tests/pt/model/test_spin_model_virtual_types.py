@@ -4,7 +4,7 @@
 ``deepmd/pt_expt`` subclasses the dpmodel ``SpinModel`` without overriding
 these methods, so a divergence here means the same weights give different
 answers depending on the backend.  ``-1`` reaches this code in ordinary use:
-``deepmd/utils/data.py`` appends it as the virtual-atom padding for mixed-type
+``deepmd/data/reader.py`` appends it as the virtual-atom padding for mixed-type
 systems, and batched extended regions are padded to a uniform ``nall``.
 """
 
@@ -92,7 +92,8 @@ class TestPtSpinModelVirtualTypes(unittest.TestCase):
 
     def test_lower_spin_expansion_preserves_virtual_types(self) -> None:
         model = get_pt_model(MODEL_CONFIG)
-        extended_coord = np.arange(12, dtype=np.float64).reshape(1, 4, 3)
+        # The spin scale table can have higher precision than the coordinates.
+        extended_coord = np.arange(12, dtype=np.float32).reshape(1, 4, 3)
         extended_atype = np.array([[0, -1, 2, -1]], dtype=np.int64)
         extended_spin = np.ones_like(extended_coord)
         nlist = np.array([[[2, -1], [0, -1]]], dtype=np.int64)
@@ -111,6 +112,8 @@ class TestPtSpinModelVirtualTypes(unittest.TestCase):
             mapping=_tensor(np.array([[0, 1, 0, 1]], dtype=np.int64)),
         )
 
+        self.assertEqual(coord_updated.dtype, torch.float32)
+        self.assertEqual(coord_corr.dtype, torch.float32)
         np.testing.assert_array_equal(
             to_numpy_array(atype_updated), [[0, -1, 3, -1, 2, -1, 5, -1]]
         )

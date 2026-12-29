@@ -17,15 +17,18 @@ from torch.utils.data import (
     DataLoader,
 )
 
-from deepmd.pt.utils.auto_batch_size import (
-    AutoBatchSize,
+from deepmd.config.output_bias import (
+    make_preset_out_bias,
+    override_assigned_bias,
 )
-from deepmd.pt.utils.utils import (
-    dict_to_device,
-    to_numpy_array,
-    to_torch_tensor,
+from deepmd.data.stat_file import (
+    load_output_stats,
+    output_stat_mask,
+    resolve_stat_exclusions,
+    retained_type_mask,
+    save_output_stats,
 )
-from deepmd.utils.out_stat import (
+from deepmd.dpmodel.stats.output import (
     ReduScanResult,
     ReduStatAccumulator,
     ReduStatScanner,
@@ -39,25 +42,24 @@ from deepmd.utils.out_stat import (
     sampled_fit_rmse,
     sampled_redu_stats,
 )
+from deepmd.pt.utils.utils import (
+    dict_to_device,
+    to_numpy_array,
+)
+from deepmd.pt_expt.infer.auto_batch_size import (
+    AutoBatchSize,
+)
+from deepmd.pt_expt.runtime.tensor import (
+    to_torch_tensor,
+)
 from deepmd.utils.path import (
     DPPath,
-)
-from deepmd.utils.preset_out_bias import (
-    make_preset_out_bias,
-    override_assigned_bias,
-)
-from deepmd.utils.stat_file import (
-    load_output_stats,
-    output_stat_mask,
-    resolve_stat_exclusions,
-    retained_type_mask,
-    save_output_stats,
 )
 
 log = logging.getLogger(__name__)
 
 # Re-export from dpmodel (backend-agnostic implementations)
-from deepmd.dpmodel.utils.stat import (
+from deepmd.dpmodel.stats.bias import (
     _restore_observed_type_from_file,
     _save_observed_type_to_file,
     collect_observed_types,

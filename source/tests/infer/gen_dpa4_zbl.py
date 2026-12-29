@@ -1,29 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Generate deeppot_dpa4_zbl_graph.pt2: DPA4 with analytical ZBL bridging.
+"""Generate a DPA4 graph archive with analytical ZBL bridging.
 
-``bridging_method: ZBL`` builds a COMPOSITION -- ``LinearEnergyModel`` over
-``[learned DPA4, InnerPotentialAtomicModel]`` with ``weights="sum"`` -- so
-the frozen archive exercises a code path no other C++ fixture covers: the
-graph lower of a linear composition rather than a single learned model.
-Before this fixture, ZBL bridging had NO C++ or LAMMPS coverage at all; its
-only end-to-end test drove the ``.pt2`` through the PYTHON ``DeepPot``, which
-never touches ``DeepPotPTExpt``.
-
-Multi-rank capable: the learned child exchanges its ghost features between
-blocks like any message-passing DPA4, and the analytical child and the
-contact clamp read only the types of the two ends of every edge, so the
-nested ``forward_lower_with_comm.pt2`` is embedded (``has_comm_artifact=true``,
-asserted below).  Several pairs of the fixed system lie below the frozen
-radius of the contact clamp of their pair, whose data edges start at the
-covalent bond lengths, so the frozen archive evaluates the clamp as well.
-
-Generation mirrors ``gen_dpa4_spin.py``: the dpmodel is built in-process from
-the inline config with a fixed weight-init seed, its zero-initialised
-residual projections are jittered away from exact zero with a fixed RNG seed,
-and the result is frozen straight to the graph-kind ``.pt2``.  Without the
-jitter a fresh DPA4 collapses to a type-embedding-only descriptor and every
-force would be identically zero, making the fixture vacuous.
+The learned term exchanges ghost features through the embedded communication
+program. A close Ni-Ni pair activates the repulsion and contact clamp. The
+reference file includes a six-atom periodic cell and isolated cluster for
+C++ and a larger cell for LAMMPS.
 """
 
 import copy
@@ -44,8 +26,7 @@ from dpa4_fixtures import (
     jitter_zero_arrays,
 )
 from gen_common import (
-    ensure_inductor_compiler,
-    load_custom_ops,
+    prepare_runtime,
     write_expected_ref,
 )
 
@@ -98,18 +79,17 @@ _CELL = (np.eye(3, dtype=np.float64) * 6.0).reshape(1, 9)
 
 
 def main():
+    prepare_runtime()
+
     from deepmd.dpmodel.model.model import (
         get_model,
     )
     from deepmd.infer import (
         DeepPot,
     )
-    from deepmd.pt_expt.utils.serialization import (
+    from deepmd.pt_expt.export.serialization import (
         deserialize_to_file as pt_expt_deserialize_to_file,
     )
-
-    ensure_inductor_compiler()
-    load_custom_ops()
 
     base_dir = os.path.dirname(__file__)
     pt2_path = os.path.join(base_dir, "deeppot_dpa4_zbl_graph.pt2")
@@ -152,7 +132,7 @@ def main():
     assert md["lower_input_kind"] == "graph"
     # Multi-rank capable: the nested with-comm artifact is embedded.
     assert md["has_comm_artifact"] is True
-    assert "model/extra/forward_lower_with_comm.pt2" in names
+    assert "model/data/deepmd/forward_lower_with_comm.pt2" in names
 
     # ---- 4. Evaluate (PBC + NoPbc) ----
     dp = DeepPot(pt2_path)
@@ -175,11 +155,16 @@ def main():
             f"bridging is not effective and this fixture would be vacuous."
         )
 
-    # ---- 5. Sidecar reference consumed by the C++ test ----
+    # LAMMPS uses a larger box to keep the nearest periodic image outside
+    # the ghost cutoff. Evaluate that geometry with the same loaded archive.
+    e, f, _, ae, av = dp.eval(
+        _COORDS, (np.eye(3) * 13.0).reshape(1, 9), _ATYPES, atomic=True
+    )
     ref_path = os.path.join(base_dir, "deeppot_dpa4_zbl_graph.expected")
     write_expected_ref(
         ref_path,
         sections={
+            "lammps": {"e": e, "f": f, "ae": ae, "av": av},
             "pbc": {
                 "expected_e": ae1[0, :, 0],
                 "expected_f": f1[0],
