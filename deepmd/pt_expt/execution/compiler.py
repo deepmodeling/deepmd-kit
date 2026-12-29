@@ -206,6 +206,7 @@ def compile_lower(
     extra_options: dict[str, Any] | None = None,
     *,
     direction_arg: int | None = None,
+    joint_gradients: bool = False,
 ) -> torch.nn.Module:
     """Compile a traced lower with differentiable geometry and dynamic strides."""
     # make_fx inserts aten.detach.default for saved tensors used in the
@@ -213,7 +214,9 @@ def compile_lower(
     # second-order gradient flow (d(force)/d(params) for force training).
     # Preserve explicit gradient stops while restoring paths through
     # the saved activations to trainable parameters.
-    strip_saved_tensor_detach(traced_lower, remove_all=True)
+    # A joint trace already includes the complete parameter pullback.
+    if not joint_gradients:
+        strip_saved_tensor_detach(traced_lower, remove_all=True)
     # Fake strides can make make_fx specialize a reshape to an aten.view that
     # is invalid for a runtime transpose. Keep view-compatible cases free and
     # permit a materializing reshape only when the runtime layout requires it.
@@ -221,7 +224,11 @@ def compile_lower(
     use_tensor_shape_methods(traced_lower)
     # Rebuild into a fresh graph to eliminate stale C-level node pointers
     # left by erase_node(), which can cause segfaults during dynamo re-trace.
-    traced_lower = rebuild_graph_module(traced_lower)
+    if joint_gradients:
+        # Keep make_fx's pytree code generator for the nested loss inputs.
+        traced_lower.recompile()
+    else:
+        traced_lower = rebuild_graph_module(traced_lower)
 
     # This is the common boundary immediately before every pt_expt
     # ``torch.compile`` call. Applying the idempotent process-global patches
@@ -253,7 +260,7 @@ def compile_lower(
     return torch.compile(
         lower,
         backend="inductor",
-        fullgraph=direction_arg is not None,
+        fullgraph=joint_gradients or direction_arg is not None,
         dynamic=True,
         options=inductor_options,
     )

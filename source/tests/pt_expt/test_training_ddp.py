@@ -6,9 +6,13 @@ import os
 import shutil
 import socket
 import tempfile
+import time
 import unittest
 from copy import (
     deepcopy,
+)
+from datetime import (
+    timedelta,
 )
 from pathlib import (
     Path,
@@ -363,6 +367,171 @@ def _backward(
         for name, p in trainer._unwrapped.named_parameters()
         if p.grad is not None
     }
+
+
+def _worker_cuda_graph(rank: int, port: int, data_dir: str, compiled: bool) -> None:
+    """Compare replay and eager on identical batches with a rank-local tail."""
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    torch.cuda.set_device(rank)
+    dist.init_process_group(backend="nccl", rank=rank, world_size=2)
+    try:
+        config = _make_config(data_dir, numb_steps=18)
+        config["model"]["descriptor"] = {
+            "type": "dpa4c",
+            "rcut": 4.0,
+            "channels": 8,
+            "lmax": 2,
+            "n_radial": 8,
+            "precision": "float32",
+            "use_amp": False,
+            "seed": 1,
+        }
+        config["model"]["fitting_net"]["precision"] = "float32"
+        config["training"]["training_data"]["batch_size"] = 2
+        config["training"]["disp_avg"] = False
+        config["loss"].update(start_pref_f=1.0, limit_pref_f=1.0)
+        if compiled:
+            config["loss"].update(start_pref_e=0.0, limit_pref_e=0.0)
+        config = normalize(update_deepmd_input(config, warning=False))
+        eager = get_trainer(deepcopy(config))
+        config["training"].update(enable_cuda_graph=True, enable_compile=compiled)
+        trainer = get_trainer(deepcopy(config))
+        try:
+            graph = trainer.graph_policy
+            assert graph is not None, dist.get_backend_config()
+            trainer.model.load_state_dict(eager.model.state_dict())
+            trainer._precompile_outside_collectives()
+            snapshots = []
+            for step in range(18):
+                batch = eager.get_data()
+                if step < 14 or rank == 1:
+                    for fields in batch:
+                        for key, value in fields.items():
+                            if torch.is_tensor(value) and value.ndim:
+                                fields[key] = value[:1]
+                for run in (eager, trainer):
+                    task = run.select_task(run.training_tasks)
+                    with patch.object(run, "get_data", return_value=batch):
+                        result = run.train_step(task, step)
+                        assert result.step_applied
+                metric = result.train_results["rmse"]
+                snapshots.append((metric, metric.clone()))
+                for p, q in zip(
+                    eager.model.parameters(), trainer.model.parameters(), strict=True
+                ):
+                    torch.testing.assert_close(p, q, rtol=1e-4, atol=1e-6)
+                    torch.testing.assert_close(p.grad, q.grad, rtol=2e-3, atol=1e-4)
+            assert graph.hits >= 2
+            for metric, value in snapshots:
+                torch.testing.assert_close(metric, value, atol=0, rtol=0)
+        finally:
+            eager._close_data_systems()
+            trainer._close_data_systems()
+        if not compiled:
+            # DDP must discover the unused output bias on every force-only step.
+            config["loss"].update(start_pref_e=0.0, limit_pref_e=0.0)
+            fallback = get_trainer(config)
+            try:
+                assert fallback.wrapper.find_unused_parameters
+                assert fallback.graph_policy is None
+                task = fallback.select_task(fallback.training_tasks)
+                assert fallback.train_step(task, 0).step_applied
+            finally:
+                fallback._close_data_systems()
+    finally:
+        dist.destroy_process_group()
+
+
+def _worker_joint_recompile(rank: int, port: int) -> None:
+    """One rank specializes twice under an unchanged gradient signature."""
+    from deepmd.pt_expt.train.graph_gradients import (
+        GraphGradients,
+    )
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    if _DDP_BACKEND == "nccl":
+        torch.cuda.set_device(rank)
+    dist.init_process_group(backend=_DDP_BACKEND, rank=rank, world_size=2)
+    try:
+        joint = GraphGradients.__new__(GraphGradients)
+        joint.world_size = 2
+        param = torch.nn.Parameter(torch.ones((), device=DEVICE))
+        joint.params = (param,)
+        joint.compiled = {}
+        joint.checked = set()
+        compiled = []
+        events = []
+        reduce = dist.all_reduce
+
+        def backend(module, inputs):
+            compiled.append(module)
+            return module.forward
+
+        @torch.compile(backend=backend, dynamic=False, fullgraph=True)
+        def trace(values, rate):
+            grad = values["edges"].sum() * rate
+            return grad * param, {}, (grad,)
+
+        def local(values, rate):
+            result = trace(values, rate)
+            events.append(time.monotonic_ns())
+            return result
+
+        def collective(*args, **kwargs):
+            events.append(time.monotonic_ns())
+            return reduce(*args, **kwargs)
+
+        with (
+            patch.object(joint, "_compile", return_value=local),
+            patch.object(dist, "all_reduce", side_effect=collective),
+        ):
+            for n in (16, 16 + 8 * rank):
+                events.clear()
+                joint({"edges": torch.ones(n, device=DEVICE)}, param.detach(), (2,))
+        assert len(compiled) == rank + 1 and len(joint.compiled) == 1
+        assert len(events) == 2  # signature already checked, one flat reduction
+        assert param.grad.item() == 20
+        times = [None, None]
+        dist.all_gather_object(times, events)
+        assert max(t[0] for t in times) <= min(t[1] for t in times), times
+    finally:
+        dist.destroy_process_group()
+
+
+def _worker_gradient_slots(rank: int, port: int) -> None:
+    """Check positions even when the ranks pack the same number of values."""
+    from deepmd.pt_expt.train.graph_gradients import (
+        GraphGradients,
+    )
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    if _DDP_BACKEND == "nccl":
+        torch.cuda.set_device(rank)
+    dist.init_process_group(backend=_DDP_BACKEND, rank=rank, world_size=2)
+    try:
+        joint = GraphGradients.__new__(GraphGradients)
+        joint.world_size = 2
+        value = torch.tensor(2.0 + 4.0 * rank, device=DEVICE)
+        joint.params = (value, value)
+        joint.checked = set()
+        case = unittest.TestCase()
+        mismatch = (value, None) if rank == 0 else (None, value)
+        with case.assertRaisesRegex(RuntimeError, "gradient slots differ"):
+            joint._reduce(mismatch, (0,))
+        with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reduce:
+            for _ in range(2):
+                first, second = joint._reduce((value, None), (1,))
+                case.assertEqual(first.item(), 4.0)
+                case.assertIsNone(second)
+            case.assertEqual(reduce.call_count, 3)
+        first, second = joint._reduce((value, 2 * value), (2,))
+        case.assertEqual(first.item(), 4.0)
+        case.assertEqual(second.item(), 8.0)
+    finally:
+        dist.destroy_process_group()
 
 
 def _worker_gradient_test(
@@ -918,6 +1087,54 @@ class TestDDPGradientAveraging(unittest.TestCase):
         if not os.path.isdir(data_dir):
             raise unittest.SkipTest(f"Example data not found: {data_dir}")
         cls.data_dir = os.path.join(data_dir, "data_0")
+
+    def test_joint_gradient_slots(self) -> None:
+        mp.spawn(
+            launch_worker, args=("_worker_gradient_slots", _find_free_port()), nprocs=2
+        )
+
+    @REQUIRES_SUPPORTED_COMPILE
+    def test_joint_recompile(self) -> None:
+        mp.spawn(
+            launch_worker, args=("_worker_joint_recompile", _find_free_port()), nprocs=2
+        )
+
+    def test_cuda_graph_missing_rank(self) -> None:
+        """A worker lost during local compilation cannot strand its peers."""
+        from deepmd.pt_expt.train.graph_policy import (
+            wait_for_compilation,
+        )
+
+        with (
+            patch.object(
+                dist.distributed_c10d,
+                "_get_default_store",
+                return_value=dist.HashStore(),
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            wait_for_compilation(2, timeout=timedelta(milliseconds=50))
+
+    @unittest.skipUnless(
+        _DDP_BACKEND == "nccl" and torch.version.cuda, "requires NVIDIA CUDA"
+    )
+    def test_cuda_graph_ddp(self) -> None:
+        mp.spawn(
+            launch_worker,
+            args=("_worker_cuda_graph", _find_free_port(), self.data_dir, False),
+            nprocs=2,
+        )
+
+    @unittest.skipUnless(
+        _DDP_BACKEND == "nccl" and torch.version.cuda, "requires NVIDIA CUDA"
+    )
+    @REQUIRES_SUPPORTED_COMPILE
+    def test_cuda_graph_ddp_force_only_compiled(self) -> None:
+        mp.spawn(
+            launch_worker,
+            args=("_worker_cuda_graph", _find_free_port(), self.data_dir, True),
+            nprocs=2,
+        )
 
     def test_ddp_gradient_equals_average(self) -> None:
         first, second = _run_two_ranks("_worker_gradient_test", self.data_dir)

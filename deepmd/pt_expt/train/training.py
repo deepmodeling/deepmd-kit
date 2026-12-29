@@ -224,6 +224,10 @@ from deepmd.pt_expt.train.gradient import (
     compute_grad_norm_,
     separate_gradient_storage,
 )
+from deepmd.pt_expt.train.graph_policy import (
+    prepare_graph_policy,
+    wait_for_compilation,
+)
 from deepmd.pt_expt.train.optimizer.hybrid_muon import (
     HybridMuonOptimizer,
 )
@@ -754,9 +758,11 @@ class Trainer(AbstractTrainer):
 
         # Distribution --------------------------------------------------------
         # The weights are in place, so a sharding strategy may cut them up.
-        if self.is_distributed:
-            self._distribute_wrapper()
-            self._log_sharding_strategy()
+        replay = training_params.get("enable_cuda_graph", False)
+        with prepare_graph_policy(self, replay) as make_policy:
+            if self.is_distributed:
+                self._distribute_wrapper()
+                self._log_sharding_strategy()
 
         # Optimiser -----------------------------------------------------------
         self._step_parameters = list(self.wrapper.parameters())
@@ -845,8 +851,8 @@ class Trainer(AbstractTrainer):
         )
 
         # torch.compile -------------------------------------------------------
+        compile_opts = training_params.get("compile_options", {})
         if self.enable_compile:
-            compile_opts = training_params.get("compile_options", {})
             if compile_opts:
                 log.info("torch.compile options: %s", compile_opts)
             self._unwrapped.executors = compile_tasks(
@@ -857,6 +863,13 @@ class Trainer(AbstractTrainer):
                 shared_links=self._shared_links,
             )
 
+        self.graph_policy = (
+            make_policy(compile_opts)
+            if make_policy is not None and self._element_rows is None
+            else None
+        )
+        if replay and self.rank == 0:
+            log.info("CUDA graph replay enabled: %s", self.graph_policy is not None)
         self._planner: BatchPlanner | None = None
         self.training_tasks = self._make_training_tasks()
         super().__init__(
@@ -1197,6 +1210,21 @@ class Trainer(AbstractTrainer):
                 "shards as DTensors."
             )
 
+    def _find_unused_parameters(self) -> bool:
+        """A partial objective can leave whole heads or energy offsets unused."""
+        return (
+            self.multi_task
+            or (isinstance(self.loss, UniMolLoss) and not self.loss.uses_all_heads)
+            or (
+                isinstance(self.loss, EnergyLoss)
+                and not (self.loss.has_e or self.loss.has_ae)
+            )
+            or (
+                isinstance(self.loss, PropertyLoss)
+                and self.model.get_descriptor().has_additive_energy()
+            )
+        )
+
     def _distribute_wrapper(self) -> None:
         """Place the wrapper under the parallel strategy of this run.
 
@@ -1215,18 +1243,8 @@ class Trainer(AbstractTrainer):
             torch.cuda.set_device(local_rank)
 
         if not self.sharding.shards_parameters:
-            # A partial objective can leave whole heads or energy offsets unused.
             kwargs: dict[str, Any] = {
-                "find_unused_parameters": self.multi_task
-                or (isinstance(self.loss, UniMolLoss) and not self.loss.uses_all_heads)
-                or (
-                    isinstance(self.loss, EnergyLoss)
-                    and not (self.loss.has_e or self.loss.has_ae)
-                )
-                or (
-                    isinstance(self.loss, PropertyLoss)
-                    and self.model.get_descriptor().has_additive_energy()
-                ),
+                "find_unused_parameters": self._find_unused_parameters(),
                 "gradient_as_bucket_view": True,
             }
             if local_rank is not None:
@@ -1810,9 +1828,8 @@ class Trainer(AbstractTrainer):
         by the module and its input shapes, so warming them there is what the
         optimization step reuses. ``torch.autograd.grad`` compiles the same
         backward without accumulating parameter gradients; the reducer hooks
-        attached to ``AccumulateGrad`` therefore remain dormant. A rendezvous
-        store barrier (which has no watchdog) then aligns the ranks before the
-        first real step.
+        attached to ``AccumulateGrad`` therefore remain dormant. The rendezvous
+        store aligns the ranks without starting a gradient collective.
         """
         if not self.enable_compile:
             return
@@ -1825,7 +1842,8 @@ class Trainer(AbstractTrainer):
         tasks = [
             task
             for task in self.training_tasks
-            if self._training_scope(task.key) is not CompileScope.NONE
+            if self.graph_policy is not None
+            or self._training_scope(task.key) is not CompileScope.NONE
         ]
         if not tasks:
             return
@@ -1842,6 +1860,12 @@ class Trainer(AbstractTrainer):
             for task in tasks:
                 input_dict, label_dict = self.get_data(is_train=True, task_key=task.key)
                 with self._training_context(task.key):
+                    if self.graph_policy is not None:
+                        self.graph_policy.precompile(
+                            Batch(input_dict, label_dict),
+                            self.scheduler.get_last_lr()[0],
+                        )
+                        continue
                     loss, _, _ = inner(
                         **input_dict,
                         cur_lr=self.scheduler.get_last_lr()[0],
@@ -1856,13 +1880,8 @@ class Trainer(AbstractTrainer):
             time.time() - start,
             extra={"rank_scope": "all"},
         )
-        store = dist.distributed_c10d._get_default_store()
-        key = f"deepmd/precompile_ready/{self.start_step if step is None else step}"
         world_size = dist.get_world_size()
-        ready = int(store.add(key, 1))
-        while ready < world_size:
-            time.sleep(2)
-            ready = int(store.add(key, 0))
+        wait_for_compilation(world_size)
         log.info("All %d ranks compiled; entering the optimization loop.", world_size)
 
     def run(self) -> None:
@@ -1885,6 +1904,8 @@ class Trainer(AbstractTrainer):
 
     def _close_data_systems(self) -> None:
         """Release asynchronous data pipelines owned by this trainer."""
+        if self.graph_policy is not None:
+            self.graph_policy.close()
         closed: set[int] = set()
         for data_by_task in (
             self.training_data_by_task,
@@ -2069,7 +2090,7 @@ class Trainer(AbstractTrainer):
             self.wrapper.train(was_training)
 
     def train_step(self, task: TrainingTask, step: int) -> TrainStepResult:
-        """Run one pt_expt optimizer step."""
+        """Run one update. Copy metrics kept across CUDA graph replays."""
         task_key = task.key
         self.optimizer.zero_grad(set_to_none=True)
         switching = step == self.training_amp.cutoff_step and step > self.start_step
@@ -2092,6 +2113,7 @@ class Trainer(AbstractTrainer):
             self._element_rows.observe(batch.inputs["atype"])
         if self._planner is not None:
             self._planner.update(batch, geometry)
+        prefetch = None
         if (
             self._prefetch is not None
             and self._planner is not None
@@ -2100,16 +2122,23 @@ class Trainer(AbstractTrainer):
             and self._planner.can_prefetch
             and self._can_prefetch(step)
         ):
-            self._prefetch.submit()
-        with self._training_context(task_key), use_batch_graph(model, geometry):
-            loss, more_loss, _ = self.wrapper(
-                **batch.inputs,
-                cur_lr=cur_lr_sched,
-                label=batch.labels,
-                task_key=task_key,
+            prefetch = self._prefetch.submit
+        scaler = self.training_amp.scaler
+        if self.graph_policy is not None:
+            loss, more_loss = self.graph_policy.step(
+                batch, geometry, cur_lr_sched, prefetch=prefetch
             )
-            scaler = self.training_amp.scaler
-            (loss if scaler is None else scaler.scale(loss)).backward()
+        else:
+            if prefetch is not None:
+                prefetch()
+            with self._training_context(task_key), use_batch_graph(model, geometry):
+                loss, more_loss, _ = self.wrapper(
+                    **batch.inputs,
+                    cur_lr=cur_lr_sched,
+                    label=batch.labels,
+                    task_key=task_key,
+                )
+                (loss if scaler is None else scaler.scale(loss)).backward()
         if self._prefetch is not None:
             self._prefetch.mark_backward()
         if self._planner is not None:
@@ -2135,20 +2164,23 @@ class Trainer(AbstractTrainer):
                 if "l2_" not in key and metric_available(fields, key, batch.labels)
             }
             self._write_train_event(task_key, step + 1, event, cur_lr_sched)
+        results = None
+        if step_applied and (
+            self.metric_accumulator is not None or self._should_display(step + 1)
+        ):
+            results = {
+                key: value for key, value in more_loss.items() if "l2_" not in key
+            }
+            # Accumulation reads the metrics immediately. A display result
+            # must survive the next replay into the same output storage.
+            if self.graph_policy is not None and self.metric_accumulator is None:
+                results = {key: value.clone() for key, value in results.items()}
         return TrainStepResult(
             task_key=task_key,
             step=step,
             step_applied=step_applied,
             labels=batch.labels if self.metric_accumulator is not None else None,
-            train_results=(
-                {key: value for key, value in more_loss.items() if "l2_" not in key}
-                if step_applied
-                and (
-                    self.metric_accumulator is not None
-                    or self._should_display(step + 1)
-                )
-                else None
-            ),
+            train_results=results,
         )
 
     def on_iteration_end(self) -> None:

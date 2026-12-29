@@ -13,6 +13,9 @@ from deepmd.dpmodel.loss.loss import (
 from deepmd.dpmodel.train.metrics import (
     ValidationMetricAccumulator,
 )
+from deepmd.pt_expt.execution.graph import (
+    GraphInputs,
+)
 from deepmd.pt_expt.execution.model import (
     ModelExecutor,
     forward_eager,
@@ -63,6 +66,7 @@ class ModelWrapper(ModelState):
         do_atomic_virial: bool = False,
         charge_spin: torch.Tensor | None = None,
         n_node: torch.Tensor | None = None,
+        graph_inputs: GraphInputs | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor], torch.Tensor | None]:
         model = self.model[task_key]
         objective = self.loss[task_key]
@@ -98,6 +102,13 @@ class ModelWrapper(ModelState):
                     executor=executor,
                     request=request,
                 )
+            elif graph_inputs is not None:
+                prediction = graph_inputs.evaluate(model, {}, request=request)
+                prediction["n_node"] = graph_inputs.n_node
+                valid = atype >= 0
+                if "mask" in prediction:
+                    valid = valid & prediction["mask"].reshape(-1).bool()
+                prediction["mask"] = valid
             elif executor is not None:
                 prediction = executor(**input_dict, request=request)
             else:

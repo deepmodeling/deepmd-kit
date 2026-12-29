@@ -64,6 +64,25 @@ requirements are documented on the corresponding descriptor pages. Training
 can read LMDB datasets, and Python inference can use the optional vesin
 neighbor-list implementation.
 
+For recurring single-task FP32 DPA4C energy batches on NVIDIA CUDA, set
+{ref}`training.enable_cuda_graph <training/enable_cuda_graph>` to `true`.
+The default is `false`. Leave TF32, AMP and ZeRO off. Add
+{ref}`training.enable_compile <training/enable_compile>` to trace energy,
+force loss and parameter gradients together before Inductor compilation.
+The sampler, neighbor builder, clipping, optimizer and checkpoints stay
+outside capture. Other devices and unsupported configurations keep their
+ordinary training path. Profiling disables replay. All model parameters,
+including frozen layers, must be FP32 on CUDA. With DDP, replay without
+compilation also requires an energy or atomic energy objective and no
+contact clamp.
+
+Each rank shares one memory pool and one set of inputs across up to 16
+graphs. NCCL ranks agree on bucket sizes. A full cache runs new shapes
+without padding or capture. Large batches also release cached graphs.
+A new shape, including a single-frame tail, can require compilation.
+Compare total and steady-state times for your workload. Restarting rebuilds
+the cache. Copy training metrics before retaining them across replay steps.
+
 Run `dp --pt-expt freeze` with a suffixless output name to select the
 appropriate format automatically. Models that use a fixed-size neighbor list
 default to `.pte`. Graph models default to an AOTInductor `.pt2` package.
