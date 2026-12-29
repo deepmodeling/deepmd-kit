@@ -179,11 +179,16 @@ class _Partition:
         )
         self.groups = []
         offset = 0
+        n = int(ptr[-1])
         for frames, pbc in groups:
             group = _Group(frames, pbc, ptr, offset, device)
+            # A populated group determines the model output dtypes. An entirely
+            # empty batch still uses the adapter's empty-output contract.
+            if n and len(group.nodes) == 0:
+                continue
             self.groups.append(group)
             offset += len(group.nodes)
-        n = int(ptr[-1])
+        self.skipped_frames = len(self.groups) < len(groups)
         self.inverse = torch.empty(n + 1, device=device, dtype=torch.int32)
         self.inverse[n] = -1
         order = torch.cat([group.nodes for group in self.groups])
@@ -435,7 +440,11 @@ class PTExptAdapter:
                     else (group.nodes, len(batch.types))
                 )
                 if key not in result:
-                    result[key] = value.new_empty((length, *value.shape[1:]))
+                    shape = (length, *value.shape[1:])
+                    if plan.skipped_frames and key in frame_keys:
+                        result[key] = value.new_zeros(shape)
+                    else:
+                        result[key] = value.new_empty(shape)
                 result[key].index_copy_(0, index, value)
         return result
 

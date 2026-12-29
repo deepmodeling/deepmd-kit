@@ -252,6 +252,28 @@ def test_live_models(tmp_path: Path) -> None:
                         )
 
 
+@pytest.mark.parametrize("empty", [0, 1])
+@pytest.mark.parametrize("cluster", [0, 1])
+def test_empty_partition_in_mixed_pbc_batch(empty: int, cluster: int) -> None:
+    config = long_range_config()
+    config["long_range"]["periodic"] = True
+    config["type_map"] = ["O", "H"]
+    with DeePMDModelWrapper(
+        get_model(config), device="cpu", compute_stress=True
+    ) as model:
+        sizes = (0, 2) if empty == 0 else (2, 0)
+        result = model(_batch(model, *sizes, cluster=cluster, dtype=torch.float32))
+        single = _batch(
+            model, 2, cluster=None if cluster == empty else 0, dtype=torch.float32
+        )
+        reference = model(single)
+        for key in ("energy", "stress"):
+            assert result[key].dtype == torch.float32
+            assert torch.count_nonzero(result[key][empty]) == 0
+            torch.testing.assert_close(result[key][1 - empty], reference[key][0])
+        torch.testing.assert_close(result["forces"], reference["forces"])
+
+
 def test_packed_outputs() -> None:
     """Predictions follow the active keys, while embeddings span storage capacity."""
     with DeePMDModelWrapper(
