@@ -254,6 +254,7 @@ def test_frozen_force_loss_second_derivative() -> None:
     for actual, expected in zip(*results, strict=True):
         torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
 
+
 def test_stack_grad_alpha_preserves_fp16_products_before_fp32_accumulation() -> None:
     """FP16 products whose sum overflows FP16 must stay exact in FP32 ``ga``."""
     if not vp.SO2_VALUE_PATH_TRITON_AVAILABLE:
