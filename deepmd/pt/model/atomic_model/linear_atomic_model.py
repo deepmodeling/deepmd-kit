@@ -768,5 +768,6 @@ class DPZBLLinearEnergyAtomicModel(LinearEnergyAtomicModel):
 
         # to handle masked atoms
         coef = torch.where(sigma != 0, coef, torch.zeros_like(coef))
-        self.zbl_weight = coef  # nframes, nloc
+        # Expose the weights for inspection without retaining the forward graph.
+        self.zbl_weight = coef.detach()
         return [1 - coef.unsqueeze(-1), coef.unsqueeze(-1)]  # to match the model order.
