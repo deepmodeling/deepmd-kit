@@ -83,12 +83,13 @@ def prepare_cuda_freeze(model: torch.nn.Module, *, graph: bool) -> CUDAFreezePro
 def compile_lower_package(
     program: torch.export.ExportedProgram, path: str, options: dict[str, Any]
 ) -> None:
-    """Compile a lower, retrying failed epilogue code generation without fusion."""
+    """Compile a lower, retrying a known code generation failure once."""
     from torch._inductor import (
         aoti_compile_and_package,
     )
 
     from deepmd.pt_expt.execution.compat import (
+        _torch_release,
         aoti_runtime_diagnostics,
     )
 
@@ -98,8 +99,6 @@ def compile_lower_package(
                 program, package_path=path, inductor_configs=options
             )
         except RuntimeError as error:
-            if not options.get("epilogue_fusion"):
-                raise
             from torch._inductor import (
                 exc,
             )
@@ -108,17 +107,30 @@ def compile_lower_package(
             # Packaging errors, missing compilers and allocation failures propagate.
             wrapped = isinstance(error, getattr(exc, "InductorError", ()))
             cause = error.inner_exception if wrapped else error
-            if not isinstance(
+            if options.get("epilogue_fusion") and isinstance(
                 cause, (AssertionError, exc.CppCompileError, exc.CppWrapperCodegenError)
             ):
+                option = "epilogue_fusion"
+            elif wrapped and _torch_release() == (2, 10):
+                from torch._inductor import (
+                    config,
+                )
+                from torch._inductor.codegen.simd import (
+                    CantSplit,
+                )
+
+                # After fusion, merging the frame and atom loops can invalidate
+                # the split chosen for a reduction over a dynamic atom count.
+                option = "loop_ordering_after_fusion"
+                if not isinstance(cause, CantSplit) or not options.get(
+                    option, config.loop_ordering_after_fusion
+                ):
+                    raise
+            else:
                 raise
-            log.warning(
-                "Retrying AOTI compilation without GEMM epilogue fusion: %s", error
-            )
+            log.warning("Retrying AOTI compilation with %s=False: %s", option, error)
             aoti_compile_and_package(
-                program,
-                package_path=path,
-                inductor_configs={**options, "epilogue_fusion": False},
+                program, package_path=path, inductor_configs={**options, option: False}
             )
 
 
