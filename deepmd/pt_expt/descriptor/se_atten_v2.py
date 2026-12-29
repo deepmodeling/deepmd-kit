@@ -6,6 +6,8 @@ from typing import (
     Any,
 )
 
+import torch
+
 from deepmd.dpmodel.descriptor.make_base_descriptor import (
     GraphFeatures,
 )
@@ -28,6 +30,13 @@ class DescrptSeAttenV2(DescrptSeAttenV2DP):
 
     _update_sel_cls = UpdateSel
     supports_fused_energy_only = True
+
+    def graph_output_dtype(self, xp: Any, edge_dtype: torch.dtype) -> torch.dtype:
+        from deepmd.pt_expt.descriptor.dpa1 import (
+            DescrptDPA1,
+        )
+
+        return DescrptDPA1.graph_output_dtype(self, xp, edge_dtype)
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)

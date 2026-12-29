@@ -350,6 +350,10 @@ class DescrptDPA1(GraphLowerState, DescrptDPA1DP):
     _update_sel_cls = UpdateSel
     supports_fused_energy_only = True
 
+    def graph_output_dtype(self, xp: Any, edge_dtype: torch.dtype) -> torch.dtype:
+        """The graph path returns features in the statistics precision."""
+        return self.se_atten.mean.dtype
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._promote_degree_gain()
@@ -607,7 +611,7 @@ class DescrptDPA1(GraphLowerState, DescrptDPA1DP):
             return self._call_graph_cuda(graph, atype, type_embedding)
         # Every remaining path evaluates the environment matrix in the model
         # (statistics) precision, so align the fp64 leaf once.
-        prec = self.se_atten.mean.dtype
+        prec = self.graph_output_dtype(torch, graph.edge_vec.dtype)
         if graph.edge_vec.dtype != prec:
             graph = dataclasses.replace(graph, edge_vec=graph.edge_vec.to(prec))
         # Triton edge convolution: serves the uncompressed concat / strip lower;

@@ -1541,9 +1541,11 @@ class DPAtomicModel(BaseAtomicModel):
         )
         return graph, atype, charge_spin, spin, condition, reference_index
 
-    def get_embedding_dim(self) -> int:
-        """Return the descriptor width of the node embeddings."""
-        return self.descriptor.get_dim_out()
+    def get_embedding_spec(self, xp: Any, edge_dtype: Any) -> tuple[int, Any]:
+        """Return the width and output dtype of the graph's node descriptors."""
+        return self.descriptor.get_dim_out(), self.descriptor.graph_output_dtype(
+            xp, edge_dtype
+        )
 
     def forward_embedding_graph(
         self,

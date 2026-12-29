@@ -208,6 +208,8 @@ class _Partition:
 class PTExptAdapter:
     """Reuse one inference runner and workspace across packed MD steps."""
 
+    _embedding_edge_dtype = torch.float64
+
     @classmethod
     def supports(cls, model: torch.nn.Module) -> bool:
         return isinstance(model, BaseModel)
@@ -510,9 +512,15 @@ class PTExptAdapter:
         )
 
     @property
-    def embedding_dim(self) -> int:
+    def _embedding_spec(self) -> tuple[int, torch.dtype]:
         self._model._require_dpmodel("compute_embeddings")
-        return self._model._dpmodel.atomic_model.get_embedding_dim()
+        return self._model._dpmodel.atomic_model.get_embedding_spec(
+            torch, self._embedding_edge_dtype
+        )
+
+    @property
+    def embedding_dim(self) -> int:
+        return self._embedding_spec[0]
 
     @torch.inference_mode(False)
     @torch.no_grad()
@@ -526,10 +534,14 @@ class PTExptAdapter:
         model = self._model
         charge_spin = model._prepare_embedding(batch.frames, batch.charge_spin)
         if not len(batch.types):
-            return {"descriptor": batch.positions.new_empty((0, self.embedding_dim))}
+            width, dtype = self._embedding_spec
+            return {"descriptor": batch.positions.new_empty((0, width), dtype=dtype)}
         source = MatrixGraph(batch, self.cutoff, self._keep)
         graph = source.compact(
-            True, canonical=False, dtype=torch.float64, capacity=source.capacity
+            True,
+            canonical=False,
+            dtype=self._embedding_edge_dtype,
+            capacity=source.capacity,
         )
         state = model._make_charge_spin_input(batch.frames, charge_spin)
         ret = model._dpmodel.atomic_model.forward_common_embedding_graph(

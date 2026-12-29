@@ -1639,6 +1639,10 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
             site_energy = xp.reshape(site_energy, (nf, nloc, 1))
         return descriptor, None, None, None, None, site_energy
 
+    def graph_output_dtype(self, xp: Any, edge_dtype: Any) -> Any:
+        """The invariant readout uses the global floating-point precision."""
+        return get_xp_precision(xp, "global")
+
     def get_l1_channels(self) -> int:
         """Number of Cartesian vector channels on each output node."""
         return self.channels if self.node_readout_lmax >= 1 else 0
@@ -2015,7 +2019,11 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
                 route = self._expert_route(atype_flat, condition, n_out_nodes)
             readout_routes = self._unit_routes(route, first=self._n_block_units())
         x_scalar = self._apply_readout(x, n_out_nodes, readout_routes)
-        return xp.astype(x_scalar, get_xp_precision(xp, "global")), x, None
+        return (
+            xp.astype(x_scalar, self.graph_output_dtype(xp, graph.edge_vec.dtype)),
+            x,
+            None,
+        )
 
     def _use_fused_edge_geometry(self, edge_vec: Array) -> bool:
         """Whether the execution target supports fused radial and Wigner operators."""

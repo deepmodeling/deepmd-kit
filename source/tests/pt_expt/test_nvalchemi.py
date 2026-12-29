@@ -279,7 +279,7 @@ def test_packed_outputs() -> None:
     with DeePMDModelWrapper(
         get_model(copy.deepcopy(DPA1_CONFIG)), device="cpu", compute_stress=True
     ) as model:
-        batch = _batch(model, 3, 5, cluster=1)
+        batch = _batch(model, 3, 5, cluster=1, dtype=torch.float32)
         expected = model(batch)
         for key in ("forces", "stress"):
             with model.narrowed_outputs({key}):
@@ -303,16 +303,21 @@ def test_packed_outputs() -> None:
             template=batch,
             device=model.device,
         )
+        model.compute_embeddings(buffer)
+        model.compute_embeddings(batch)
         buffer.put(batch, torch.tensor([True, True]))
+        # Recomputing must replace the transported values, not just retain them.
+        buffer.node_embeddings.fill_(torch.nan)
+        buffer.graph_embeddings.fill_(torch.nan)
         with torch.inference_mode():
             model.compute_embeddings(buffer)
         model.compute_embeddings(buffer)
-        model.compute_embeddings(batch)
         for name, size, capacity in (
             ("node_embeddings", 8, 16),
             ("graph_embeddings", 2, 4),
         ):
             assert batch[name].shape == (size, *shapes[name])
+            assert empty[name].dtype == batch[name].dtype == torch.float64
             assert buffer[name].shape == (capacity, *shapes[name])
             torch.testing.assert_close(buffer[name][:size], batch[name])
         torch.testing.assert_close(

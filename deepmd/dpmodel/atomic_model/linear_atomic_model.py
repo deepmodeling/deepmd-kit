@@ -651,9 +651,9 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             "no embedding."
         )
 
-    def get_embedding_dim(self) -> int:
-        """Return the descriptor width of the node embeddings."""
-        return self._embedding_child().get_embedding_dim()
+    def get_embedding_spec(self, xp: Any, edge_dtype: Any) -> tuple[int, Any]:
+        """Use the same learned child for the buffer and its contents."""
+        return self._embedding_child().get_embedding_spec(xp, edge_dtype)
 
     def forward_embedding_graph(
         self,

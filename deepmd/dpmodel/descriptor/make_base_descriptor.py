@@ -445,6 +445,10 @@ def make_base_descriptor(
             """
             return True
 
+        def graph_output_dtype(self, xp: Any, edge_dtype: Any) -> Any:
+            """Return the invariant feature dtype for the given edge-vector dtype."""
+            return edge_dtype
+
         def graph_edge_dtype(self) -> str:
             """Edge-geometry dtype the graph deployment artifact accepts.
 

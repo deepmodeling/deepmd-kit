@@ -530,7 +530,8 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
                 data[name] = value
                 continue
             target = getattr(data, name, None)
-            if target is None or target.shape[1:] != value.shape[1:]:
-                data[name] = value.new_empty((capacity, *value.shape[1:]))
+            shape = (capacity, *value.shape[1:])
+            if target is None or target.shape != shape or target.dtype != value.dtype:
+                data[name] = value.new_empty(shape)
             data[name][: len(value)].copy_(value)
         return data
