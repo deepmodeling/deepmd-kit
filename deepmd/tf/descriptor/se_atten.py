@@ -761,10 +761,9 @@ class DescrptSeAtten(DescrptSeA):
                 inputs_i = tf.where(
                     tf.cast(mask, tf.bool),
                     inputs_i,
-                    # (nframes * nloc, 1) -> (nframes * nloc, ndescrpt)
-                    tf.tile(
-                        tf.reshape(self.avg_looked_up, [-1, 1]), [1, self.ndescrpt]
-                    ),
+                    # An excluded neighbor has the same normalized environment
+                    # as an empty slot, including its angular components.
+                    tf.nn.embedding_lookup(-self.t_avg / self.t_std, self.atype_nloc),
                 )
                 #  (nframes, nloc, nnei)
                 self.recovered_switch *= tf.reshape(
