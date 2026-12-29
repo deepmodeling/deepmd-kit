@@ -42,6 +42,9 @@ from deepmd.pt_expt.runtime import (
     env,
 )
 
+from ..compile_utils import (
+    REQUIRES_SUPPORTED_COMPILE,
+)
 from ..export_helpers import (
     graph_example,
     trace_model,
@@ -529,6 +532,7 @@ def test_multiblock_compiled_lower_keeps_node_and_edge_axes_dynamic(
 
 
 @pytest.mark.parametrize("task_state", ["vacuum_reference", "contact_edges"])
+@REQUIRES_SUPPORTED_COMPILE
 def test_shared_weights_preserve_task_local_compiled_outputs(task_state: str) -> None:
     """Sharing weights preserves each task's own energy, force and virial."""
     from deepmd.pt_expt.execution.model import (
