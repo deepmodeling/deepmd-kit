@@ -1714,8 +1714,8 @@ void finish_energy_force(cudaStream_t stream,
                             source_virial->edge_vec, source_virial->row_ptr,
                             source_virial->order, atom_virial_output);
     if (long_range && long_range->atom_virial.defined()) {
-      atom_virial_output.narrow(0, 0, extra.count)
-          .add_(long_range->atom_virial.reshape({extra.count, 3, 3}));
+      auto virial_slice = atom_virial_output.narrow(0, 0, extra.count);
+      virial_slice.add_(long_range->atom_virial.reshape(virial_slice.sizes()));
     }
   }
 }
