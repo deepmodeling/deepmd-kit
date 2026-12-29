@@ -18,3 +18,7 @@ typedef unsigned long long uint_64;
 #if TENSORFLOW_USE_ROCM
 #include "gpu_rocm.h"
 #endif
+
+#if defined(DP_USE_MUSA) && defined(__MUSACC__)
+#include "gpu_musa.h"
+#endif

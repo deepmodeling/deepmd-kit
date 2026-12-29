@@ -8,6 +8,7 @@ option(ENABLE_NATIVE_OPTIMIZATION "Optimize host code for the build machine"
        OFF)
 option(USE_CUDA_TOOLKIT "Build CUDA kernels" OFF)
 option(USE_ROCM_TOOLKIT "Build HIP kernels" OFF)
+option(USE_MUSA_TOOLKIT "Build the MUSA kernel library for mp_31" OFF)
 option(ENABLE_PYTORCH "Enable PyTorch" OFF)
 option(DEEPMD_BYPASS_TORCH_CUDA_CHECK
        "Allow host-only PyTorch builds without nvcc" ON)
@@ -30,7 +31,18 @@ if(NOT DEFINED DEEPMD_INSTALL_SDK)
     set(DEEPMD_INSTALL_SDK ON)
   endif()
 endif()
-if(NOT (BUILD_CPP_IF OR BUILD_PY_IF))
+if(USE_MUSA_TOOLKIT)
+  if(USE_CUDA_TOOLKIT
+     OR USE_ROCM_TOOLKIT
+     OR DEEPMD_C_ROOT)
+    message(
+      FATAL_ERROR
+        "Build MUSA separately from CUDA, ROCm or imported C libraries.")
+  endif()
+  if(NOT (BUILD_CPP_IF OR BUILD_PY_IF))
+    return()
+  endif()
+elseif(NOT (BUILD_CPP_IF OR BUILD_PY_IF))
   message(FATAL_ERROR "Select BUILD_CPP_IF or BUILD_PY_IF.")
 endif()
 if((DEEPMD_INSTALL_SDK
