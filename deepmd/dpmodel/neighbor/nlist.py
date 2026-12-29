@@ -121,7 +121,7 @@ def apply_pair_exclusion_nlist(
     and the exported artifacts) consume a pre-excluded nlist and never
     re-apply it.
     """
-    if pair_excl is None or len(pair_excl.exclude_types) == 0:
+    if pair_excl is None or len(pair_excl.get_exclude_types()) == 0:
         return nlist
     xp = array_api_compat.array_namespace(nlist, atype_ext)
     pair_mask = pair_excl.build_type_exclude_mask(nlist, atype_ext)
