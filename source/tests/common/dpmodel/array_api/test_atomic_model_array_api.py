@@ -8,6 +8,9 @@ from pathlib import (
 import array_api_strict as xp
 import numpy as np
 
+from deepmd.dpmodel.array_api import (
+    xp_take_along_axis,
+)
 from deepmd.dpmodel.atomic_model.dp_atomic_model import (
     DPAtomicModel,
 )
@@ -368,3 +371,86 @@ class TestAtomicModelArrayAPI(unittest.TestCase, ArrayAPITest):
             np.testing.assert_allclose(
                 np.asarray(got_xp_i8), ref_i64, rtol=1e-12, atol=1e-12
             )
+
+    def test_pre_2024_12_take_along_axis_narrow_nlist_no_overflow(self) -> None:
+        # In the pre-2024.12 xp_take_along_axis fallback, flattening 50 atoms
+        # across 3 coordinate components gives offsets 0, 50, 100. With an int8
+        # neighbor index of 40, 100 + 40 = 140 wraps to -116 (pointing into
+        # atom 34's x-coordinate) unless indices are widened before computing
+        # offsets.
+        coords_np = np.zeros((1, 50, 3), dtype=np.float64)
+        coords_np[0, 40] = [1.0, 0.0, 0.0]  # true neighbor at distance 1.0
+        coords_np[0, 34] = [2.0, 0.0, 0.0]  # wrapped slot -> (1, 0, 2), dist sqrt(5)
+        atype_np = np.zeros((1, 50), dtype=np.int64)
+        nlist_i64 = np.full((1, 1, 2), -1, dtype=np.int64)
+        nlist_i64[0, 0, 0] = 40
+        nlist_i8 = nlist_i64.astype(np.int8)
+
+        with tempfile.TemporaryDirectory() as td:
+            tab_path = Path(td) / "tab_narrow_nlist.txt"
+            _write_pairtab(tab_path)
+            pt_am = PairTabAtomicModel(
+                str(tab_path), rcut=4.0, sel=2, type_map=["O", "H"]
+            )
+            ref_i64 = pt_am.forward_atomic(coords_np, atype_np, nlist_i64)["energy"]
+
+            # Sanity-check that true distance 1.0 and wrapped distance sqrt(5)
+            # yield distinct, nonzero energies so a regression is caught.
+            e_true = 0.5 * 2.0 * np.exp(-1.5 * 1.0)
+            e_wrapped = 0.5 * 2.0 * np.exp(-1.5 * np.sqrt(5.0))
+            assert abs(e_true - e_wrapped) > 0.1
+            np.testing.assert_allclose(ref_i64[0, 0, 0], e_true, rtol=1e-4, atol=1e-4)
+
+            prev_api_version = xp.__array_api_version__
+            xp.set_array_api_strict_flags(api_version="2023.12")
+            try:
+                self.assertEqual(xp.__array_api_version__, "2023.12")
+
+                coords_xp = xp.asarray(coords_np)
+                atype_xp = xp.asarray(atype_np)
+                nlist_xp_i64 = xp.asarray(nlist_i64)
+                nlist_xp_i8 = xp.asarray(nlist_i8)
+
+                # Direct xp_take_along_axis check on the pre-2024.12 fallback.
+                idx_i8 = xp.full((1, 1, 3), 40, dtype=xp.int8)
+                gathered_i8 = xp_take_along_axis(coords_xp, idx_i8, axis=1)
+                np.testing.assert_allclose(
+                    np.asarray(gathered_i8),
+                    np.array([[[1.0, 0.0, 0.0]]]),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+
+                # PairTabAtomicModel.forward_atomic with int8 vs int64 nlist.
+                got_i64 = pt_am.forward_atomic(coords_xp, atype_xp, nlist_xp_i64)[
+                    "energy"
+                ]
+                got_i8 = pt_am.forward_atomic(coords_xp, atype_xp, nlist_xp_i8)[
+                    "energy"
+                ]
+                self.assert_namespace_equal(got_i8, coords_xp)
+                self.assert_dtype_equal(got_i8, coords_xp)
+                np.testing.assert_allclose(
+                    np.asarray(got_i64), ref_i64, rtol=1e-12, atol=1e-12
+                )
+                np.testing.assert_allclose(
+                    np.asarray(got_i8), ref_i64, rtol=1e-12, atol=1e-12
+                )
+
+                # Also check batched PairExcludeMask gather with narrow nlist
+                # (3 frames x 50 atoms: frame 2 offset 100 + 40 = 140).
+                pm = PairExcludeMask(ntypes=2, exclude_types=[(0, 1)])
+                batched_atype = np.zeros((3, 50), dtype=np.int64)
+                batched_atype[2, 40] = 1  # excluded (0, 1) pair on frame 2
+                batched_atype[0, 34] = 0  # wrapped target would stay unmasked
+                batched_nlist_i64 = np.full((3, 1, 2), -1, dtype=np.int64)
+                batched_nlist_i64[:, 0, 0] = 40
+                ref_mask = pm.build_type_exclude_mask(batched_nlist_i64, batched_atype)
+                got_mask_i8 = pm.build_type_exclude_mask(
+                    xp.asarray(batched_nlist_i64.astype(np.int8)),
+                    xp.asarray(batched_atype),
+                )
+                np.testing.assert_array_equal(np.asarray(got_mask_i8), ref_mask)
+                self.assertEqual(int(np.asarray(got_mask_i8)[2, 0, 0]), 0)
+            finally:
+                xp.set_array_api_strict_flags(api_version=prev_api_version)

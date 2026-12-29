@@ -116,6 +116,12 @@ def xp_take_along_axis(arr: Array, indices: Array, axis: int) -> Array:
     else:
         indices = xp.reshape(indices, (0, 0))
 
+    # Widen narrow integer index dtypes (e.g. int8/int16/uint8) before
+    # computing flattened offsets so ``offset`` and ``offset + indices``
+    # cannot overflow when the flattened array size exceeds the index dtype
+    # range.
+    if indices.dtype != xp.int64:
+        indices = xp.astype(indices, xp.int64)
     dev = array_api_compat.device(indices)
     offset = (xp.arange(indices.shape[0], dtype=indices.dtype, device=dev) * m)[
         :, xp.newaxis
