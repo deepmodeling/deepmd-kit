@@ -28,6 +28,9 @@ from deepmd.dpmodel.serialization import (
     record_to_array,
     traverse_model_dict,
 )
+from deepmd.pt_expt.export.aoti import (
+    symbolic_shapes,
+)
 from deepmd.pt_expt.neighbor.canonical_graph import (
     CANONICAL_LOWER_KIND,
 )
@@ -67,12 +70,17 @@ def write_pt2_entries(
             archive.write(program, PT2_BINARY_PREFIX + name)
 
 
+@symbolic_shapes()
 def place_program(
     exported: torch.export.ExportedProgram,
     device: torch.device,
     host_names: set[str] | frozenset[str],
 ) -> torch.export.ExportedProgram:
-    """Preserve host control tensors in both example inputs and FakeTensor metadata."""
+    """Move device inputs without specializing dynamic sizes or moving host controls.
+
+    Moving FakeTensors checks whether their layouts are dense. As during
+    tracing, these checks must not exclude singleton frames or empty halos.
+    """
     from torch.export.passes import (
         move_to_device_pass,
     )
