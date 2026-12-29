@@ -29,6 +29,7 @@ from deepmd.pt_expt.descriptor.dpa4c import (
     DescrptDPA4C,
 )
 from deepmd.pt_expt.kernels.dpa4c.graph_compress import (
+    _LOW_RANK_SLOPE_LENGTH,
     _portable_inputs,
     _radial_knots,
     _reference_backward,
@@ -1176,7 +1177,12 @@ def test_envelope_weighted_low_rank_table_adopts_physical_subspace() -> None:
     first = descriptor_profile(64, descriptor.lmax).degree_channels[1]
     values, deriv1, deriv2 = (t.clone() for t in _radial_knots(descriptor, stride))
 
-    r_knots = torch.arange(values.shape[0], dtype=torch.float64)[:, None] * stride
+    r_knots = (
+        torch.arange(values.shape[0], dtype=torch.float64, device=values.device)[
+            :, None
+        ]
+        * stride
+    )
     core_window = torch.exp(-((r_knots / 0.25) ** 4))
     generator = torch.Generator().manual_seed(19)
     noise_dirs = torch.randn(
@@ -1259,7 +1265,12 @@ def test_low_rank_table_off_grid_min_nbor_dist_covers_left_bracketing_knot() -> 
 
     # Inject core noise strictly before the left bracketing knot (r < 0.75):
     # off-grid min_nbor_dist=0.755 must adopt and reproduce knot 75 accurately.
-    r_knots = torch.arange(values.shape[0], dtype=torch.float64)[:, None] * stride
+    r_knots = (
+        torch.arange(values.shape[0], dtype=torch.float64, device=values.device)[
+            :, None
+        ]
+        * stride
+    )
     core_mask = r_knots[:, 0] < left_idx * stride
     generator = torch.Generator().manual_seed(23)
     noise = torch.randn(
@@ -1454,7 +1465,10 @@ def test_envelope_weighted_rejects_all_zero_and_small_amplitude_channel_errors()
     # taking large values/slopes in the excluded core (r < 0.75) must not
     # overflow to Inf/NaN in basis_table or spuriously fail adoption.
     dead_val, dead_d1, dead_d2 = (t.clone() for t in _radial_knots(descriptor, stride))
-    r_knots = torch.arange(dead_val.shape[0], dtype=torch.float64) * stride
+    r_knots = (
+        torch.arange(dead_val.shape[0], dtype=torch.float64, device=dead_val.device)
+        * stride
+    )
     core_mask = r_knots < 0.75
     dead_val[:, 63] = 0.0
     dead_d1[:, 63] = 0.0
@@ -1473,6 +1487,72 @@ def test_envelope_weighted_rejects_all_zero_and_small_amplitude_channel_errors()
     assert d_tbl.shape[0] == dead_val.shape[0] - 1
     assert bool(torch.isfinite(d_tbl).all())
     assert bool(torch.isfinite(d_mat).all())
+
+
+def test_low_rank_zero_value_nonzero_slope_channel_scale_symmetry() -> None:
+    """Channels with zero knot values and nonzero slopes use value_scale in Step 2."""
+    descriptor = _build_descriptor(64)
+    _restrict_scalar_rank(descriptor, rank=8)
+    stride = 0.01
+    first = descriptor_profile(64, descriptor.lmax).degree_channels[1]
+    n_scalar = 64 - first
+
+    # 1. Rank-9 channels where channel 63 has raw_value_scale == 0 and
+    # raw_slope_scale > 0 must be accepted without spurious ~1e-16 SVD roundoff
+    # rejection under both unweighted and envelope-weighted checks.
+    zv_val, zv_d1, zv_d2 = (t.clone() for t in _radial_knots(descriptor, stride))
+    r_grid = (
+        torch.arange(zv_val.shape[0], dtype=torch.float64, device=zv_val.device)
+        * stride
+    )
+    zv_val[:, 63] = 0.0
+    zv_d1[:, 63] = torch.sin(r_grid)
+    zv_d2[:, 63] = torch.cos(r_grid)
+    for env_weighted, min_nbor, tol in ((False, 0.0, 1e-8), (True, 0.5, 1e-3)):
+        tbl, mat = build_low_rank_table(
+            descriptor,
+            stride=stride,
+            knots=(zv_val, zv_d1, zv_d2),
+            min_nbor_dist=min_nbor,
+            tolerance=tol,
+            envelope_weighted=env_weighted,
+        )
+        assert mat.shape == (32, n_scalar)
+        assert tbl.shape[0] == zv_val.shape[0] - 1
+
+    # 2. When a rank-33 value spike leaks onto a zero-value / nonzero-slope
+    # channel above tolerance * (raw_slope_scale * _LOW_RANK_SLOPE_LENGTH) while
+    # all slope errors and other channels' value errors stay within tolerance,
+    # Step 2 must reject at tolerance=0.08 and accept when relaxed to 0.25.
+    leak_val = torch.zeros_like(zv_val)
+    leak_d1 = torch.zeros_like(zv_d1)
+    leak_d2 = torch.zeros_like(zv_d2)
+    for c in range(31):
+        lo = 140 + 5 * c
+        leak_val[lo : lo + 5, first + c] = 1.0
+    leak_val[5, first + 31] = _LOW_RANK_SLOPE_LENGTH
+    leak_d1[20:120, first + 31] = 5.0
+    leak_d1[20:120, 63] = 1.0
+
+    rej_tbl, rej_mat = build_low_rank_table(
+        descriptor,
+        stride=stride,
+        knots=(leak_val, leak_d1, leak_d2),
+        tolerance=0.08,
+        envelope_weighted=False,
+    )
+    assert rej_tbl.numel() == 0
+    assert rej_mat.numel() == 0
+
+    acc_tbl, acc_mat = build_low_rank_table(
+        descriptor,
+        stride=stride,
+        knots=(leak_val, leak_d1, leak_d2),
+        tolerance=0.25,
+        envelope_weighted=False,
+    )
+    assert acc_mat.shape == (32, n_scalar)
+    assert acc_tbl.shape[0] == leak_val.shape[0] - 1
 
 
 def test_low_rank_table_validates_domain_and_tolerance_arguments() -> None:

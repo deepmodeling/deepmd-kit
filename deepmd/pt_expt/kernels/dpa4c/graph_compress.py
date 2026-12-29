@@ -901,7 +901,7 @@ def build_low_rank_table(
     split = profile.degree_channels[1]
     scalar = slice(split, profile.channels)
 
-    knot_idx = torch.arange(values.shape[0], device=values.device)
+    knot_idx = torch.arange(values.shape[0], dtype=torch.int64, device=values.device)
     r_knots = knot_idx.to(torch.float64)[:, None] * float(stride)
     rcut_f = float(descriptor.rcut)
     if float(min_nbor_dist) >= float(r_knots[-1, 0]) or (
@@ -992,8 +992,9 @@ def build_low_rank_table(
     else:
         value_error = val_diff.abs().amax(0)
         slope_error = fst_diff.abs().amax(0)
+    value_check_scale = torch.where(dead_channel, 0.0, value_scale)
     if not bool(
-        (value_error <= float(tolerance) * raw_value_scale).all()
+        (value_error <= float(tolerance) * value_check_scale).all()
         and (slope_error <= float(tolerance) * slope_scale).all()
     ):
         return empty()
