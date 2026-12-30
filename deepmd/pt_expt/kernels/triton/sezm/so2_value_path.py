@@ -2118,7 +2118,10 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
             gz_row = gz_ptr + fid * n_edge * ROW + offs_m * ROW
         gu_row = gu_ptr + fid * n_edge * ROW + offs_m * ROW
         if FOLD_ALPHA:
-            alpha = tl.load(alpha_ptr + offs_m * n_focus + fid, mask=m_mask, other=0.0)
+            # Match the reference scaling so both tl.dot operands keep the same dtype.
+            alpha = tl.load(
+                alpha_ptr + offs_m * n_focus + fid, mask=m_mask, other=0.0
+            ).to(gz_ptr.dtype.element_ty)
 
         if pid_n < NT0:
             offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -2216,8 +2219,12 @@ if SO2_VALUE_PATH_TRITON_AVAILABLE:
         o_row = out_ptr + (offs_m * n_focus + fid) * ROW
         ga = tl.zeros((BLOCK_M,), dtype=tl.float32)
         for r in tl.static_range(3 * L + 1):
-            g_r = tl.load(g_row[:, None] + (r * CF + nc)[None, :], mask=cm, other=0.0)
-            o_r = tl.load(o_row[:, None] + (r * CF + nc)[None, :], mask=cm, other=0.0)
+            g_r = tl.load(
+                g_row[:, None] + (r * CF + nc)[None, :], mask=cm, other=0.0
+            ).to(tl.float32)
+            o_r = tl.load(
+                o_row[:, None] + (r * CF + nc)[None, :], mask=cm, other=0.0
+            ).to(tl.float32)
             ga += tl.sum(g_r * o_r, axis=1)
         alpha = tl.load(alpha_ptr + offs_m * n_focus + fid, mask=m_mask, other=1.0)
         tl.store(
@@ -3551,9 +3558,7 @@ def _mixing_stack_bwd_impl(
             torch.empty(
                 (n_focus, n_edge, row), device=grad_out.device, dtype=grad_out.dtype
             ),
-            torch.empty(
-                (n_edge, n_focus), device=grad_out.device, dtype=grad_out.dtype
-            ),
+            alpha.new_empty((n_edge, n_focus)),
         )
     grad_u0, grad_alpha, _, _ = _stack_backward_traversal(
         grad_out,
@@ -3638,7 +3643,7 @@ def _mixing_stack_train_bwd_impl(
         m1 = w1t_all.shape[-1]
         return (
             torch.empty((n_focus, n_edge, row), device=device, dtype=dtype),
-            torch.empty((n_edge, n_focus), device=device, dtype=dtype),
+            alpha.new_empty((n_edge, n_focus)),
             torch.zeros((n_gated + 1, n_focus, m0, m0), device=device, dtype=dtype),
             torch.zeros((n_gated + 1, n_focus, m1, m1), device=device, dtype=dtype),
             torch.zeros(
@@ -3781,7 +3786,7 @@ def _(
     n_focus, n_edge, row = z_all.shape[1:]
     return (
         z_all.new_empty((n_focus, n_edge, row)),
-        z_all.new_empty((n_edge, n_focus)),
+        alpha.new_empty((n_edge, n_focus)),
     )
 
 
@@ -3808,7 +3813,7 @@ def _(
     m1 = w1t_all.shape[-1]
     return (
         z_all.new_empty((n_focus, n_edge, row)),
-        z_all.new_empty((n_edge, n_focus)),
+        alpha.new_empty((n_edge, n_focus)),
         z_all.new_empty((n_gated + 1, n_focus, m0, m0)),
         z_all.new_empty((n_gated + 1, n_focus, m1, m1)),
         z_all.new_empty((n_gated, n_focus, focus_dim, lmax * focus_dim)),

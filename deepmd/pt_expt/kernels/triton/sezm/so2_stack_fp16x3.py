@@ -818,7 +818,7 @@ def _(
     _, n_focus, n_edge, row = z_all.shape
     return (
         z_all.new_empty((n_focus, n_edge, row)),
-        z_all.new_empty((n_edge, n_focus)),
+        alpha.new_empty((n_edge, n_focus)),
     )
 
 
