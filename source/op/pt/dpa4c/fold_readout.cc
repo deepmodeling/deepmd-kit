@@ -87,7 +87,11 @@ torch::Tensor fold_readout(const torch::Tensor& matrices,
       gain.data_ptr<double>()[k] = std::ldexp(1., e);
     }
   }
+  const auto nonzero = weight.to(torch::kFloat32).ne(0);
   weight.div_(gain.unsqueeze(1));
+  if ((nonzero & weight.to(torch::kFloat32).eq(0)).any().item<bool>()) {
+    return torch::empty({0}, first.options());
+  }
   std::vector<torch::Tensor> parts{weight.flatten(), table.flatten(), gain,
                                    tensor.flatten()};
   if (c1 != c2 || !vector.equal(torch::eye(c1, fp64))) {

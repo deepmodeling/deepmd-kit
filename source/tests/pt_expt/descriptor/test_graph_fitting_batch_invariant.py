@@ -422,6 +422,38 @@ class TestGraphFittingBatchInvariant(unittest.TestCase):
                     self.assertTrue(torch.equal(actual, energy))
                     self.assertTrue(torch.equal(rebuilt, dx))
 
+    def test_split_descriptor_underflow(self) -> None:
+        """Both panel and slab paths must retry a vanished input in FP32."""
+        if torch.cuda.get_device_capability(self.device)[0] < 7:
+            self.skipTest("split products require CUDA SM70+")
+        op = torch.ops.deepmd
+        for width in (16, 384):
+            x = self.x.new_zeros(3, width)
+            x[0, 0], x[1, 0] = 2.0**-60, -(2.0**-60)
+            weight = torch.eye(width, dtype=x.dtype, device=x.device)
+            head = x.new_zeros(width)
+            head[0] = 2.0**60
+            bias = self.atomic_bias.new_zeros(6)
+            args = (
+                self.types[:3],
+                [weight],
+                [x.new_zeros(width)],
+                [0],
+                head,
+                x.new_empty(0),
+                bias,
+                1,
+            )
+            expected, gradient = self._reference(x, args)
+            for products in (3, 6):
+                packed = op.graph_fitting_prepare([weight], products)
+                dx = x.clone()
+                energy = op.graph_fitting_energy_gradient(
+                    dx, *args, bias.new_ones(3, 1), 0, products, packed
+                )
+                torch.testing.assert_close(energy.flatten(), expected)
+                torch.testing.assert_close(dx.double(), gradient)
+
     def test_split_exception_replay(self) -> None:
         """An FP16 overflow in one row must not affect subsequent replays."""
         if torch.cuda.get_device_capability(self.device)[0] < 7:

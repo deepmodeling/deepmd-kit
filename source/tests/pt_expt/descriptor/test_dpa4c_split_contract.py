@@ -52,10 +52,13 @@ from .test_dpa4c_cuda import (
 
 
 @pytest.mark.skipif(not op_available(), reason="compiled fitting operators required")
-def test_split_projection_dynamic_range() -> None:
-    """Power-of-two balancing preserves a large, representable coefficient."""
+@pytest.mark.parametrize("exponent", [20, 100])
+def test_split_projection_dynamic_range(exponent: int) -> None:
+    """Decline a fold only when balancing erases a coefficient."""
     weight = torch.zeros(70, 16)
     weight[0, 0] = 2.0**100
+    weight[1, 0] = 2.0**exponent
+    weight[1, 1] = 2.0**-exponent
     packed = torch.ops.deepmd.dpa4c_fold_readout(
         torch.eye(4).repeat(8, 1, 1),
         torch.zeros(70),
@@ -64,8 +67,12 @@ def test_split_projection_dynamic_range() -> None:
         weight,
         torch.empty(0),
     )
+    if exponent == 100:
+        assert packed.numel() == 0
+        return
     # First-layer rows, two species biases, then the per-row gains.
-    assert packed[0] * packed[(62 + 2) * 16] == weight[0, 0]
+    gains = packed[(62 + 2) * 16 :][:2]
+    assert torch.equal(packed[:32].view(2, 16) * gains[:, None], weight[:2])
 
 
 @pytest.mark.skipif(not op_available(), reason="compiled fitting operators required")

@@ -12,9 +12,13 @@ constexpr int kPanel = 256;  // One resident warp per 16 hidden columns.
 // Losing the leading plane also loses terms in the truncated product.
 constexpr float kHalfZeroBoundary = 0x1p-25f;
 
-__device__ __forceinline__ bool fits_leading_plane(float x) {
+template <bool Six>
+__device__ __forceinline__ bool fits_operand(float x, bool descriptor) {
+  // Only the first input may use a secondary plane as its leading term.
+  constexpr float last = kHalfZeroBoundary * (Six ? 0x1p-22f : 0x1p-11f);
   const float a = fabsf(x);
-  return a == 0.f || (a > kHalfZeroBoundary && a <= 65504.f);
+  return a == 0.f ||
+         (a > (descriptor ? last : kHalfZeroBoundary) && a <= 65504.f);
 }
 
 // Operand planes in X(t) = X0 + t X1 + t^2 X2, where t = 2^-11.

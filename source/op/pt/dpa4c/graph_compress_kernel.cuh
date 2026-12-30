@@ -1712,18 +1712,26 @@ __global__ __launch_bounds__(kWarpSize) void forward_readout_kernel(
     }
   }
 
-  for (int pair = thread; pair < P::Gram1; pair += P::Threads) {
+  const auto store_gram = [&](const float* values, int pair, int col,
+                              auto width, bool tensor) {
+    constexpr int n = decltype(width)::value;
     int row, column;
-    decode_upper_pair(pair, P::C1, row, column);
-    store_invariant<P>(args, node, P::OutputGram1 + pair,
-                       gram_entry<P::C1>(aligned, row, column, false));
+    decode_upper_pair(pair, n, row, column);
+    if (args.readout_gain) {
+      args.descriptor[node * P::OutputType + col] = folded_gram<n>(
+          values, row, column, tensor, __ldg(args.readout_gain + col));
+    } else {
+      store_invariant<P>(args, node, col,
+                         gram_entry<n>(values, row, column, tensor));
+    }
+  };
+  for (int pair = thread; pair < P::Gram1; pair += P::Threads) {
+    store_gram(aligned, pair, P::OutputGram1 + pair,
+               std::integral_constant<int, P::C1>{}, false);
   }
   for (int pair = thread; pair < P::Gram2; pair += P::Threads) {
-    int row, column;
-    decode_upper_pair(pair, P::C2, row, column);
-    store_invariant<P>(
-        args, node, P::OutputGram2 + pair,
-        gram_entry<P::C2>(aligned + 3 * P::C1, row, column, true));
+    store_gram(aligned + 3 * P::C1, pair, P::OutputGram2 + pair,
+               std::integral_constant<int, P::C2>{}, true);
   }
   if constexpr (Lmax >= 3) {
     if (thread < Lmax - 2) {

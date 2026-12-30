@@ -25,6 +25,22 @@ __device__ __forceinline__ float gram_entry(const float* row,
   return (i == j ? 1.f : kSqrtTwo) * value;
 }
 
+// Folding removes the alignment before the Gram product. Large raw moments
+// can overflow a float even when the scaled descriptor is representable.
+template <int Width>
+__device__ __forceinline__ float folded_gram(
+    const float* row, int i, int j, bool tensor, float gain) {
+  const float raw = gram_entry<Width>(row, i, j, tensor);
+  if (isfinite(raw)) {
+    return raw * gain;
+  }
+  double value = 0.;
+  for (int d = 0; d < (tensor ? 5 : 3); ++d) {
+    value += static_cast<double>(row[Width * d + i]) * row[Width * d + j];
+  }
+  return static_cast<float>(value * (i == j ? 1.f : kSqrtTwo) * gain);
+}
+
 // Pull back the four symmetric cubic traces in checkpoint order.
 template <class P, class Gradient>
 __device__ __forceinline__ void bis222_pullback(int lane,

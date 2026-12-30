@@ -108,9 +108,7 @@ __device__ __forceinline__ void split(float x,
                                       __half* dst,
                                       int size,
                                       bool descriptor = false) {
-  // The scaled descriptor can be smaller than the leading plane. Keep
-  // its residual on the next plane in the same multiply.
-  const bool fits = descriptor ? fabsf(x) <= 65504.f : fits_leading_plane(x);
+  const bool fits = fits_operand<Six>(x, descriptor);
   __half hi = __float2half_rn(fits ? x : __int_as_float(0x7fc00000));
   float rem = (x - __half2float(hi)) * 0x1p11f;
   __half lo = __float2half_rn(rem);
@@ -210,10 +208,9 @@ __global__ void __launch_bounds__(2 * kPanel, 1) forward_vjp(Network p) {
         auto* out = ah + operand_row(r) * stride + column(n);
         auto publish = [&](const Tile& source, __half* dst) {
           const float x = source[n][q] * gain, y = source[n][q + 1] * gain;
-          const bool valid =
-              !transpose && !layer
-                  ? fabsf(x) <= 65504.f && fabsf(y) <= 65504.f
-                  : fits_leading_plane(x) && fits_leading_plane(y);
+          const bool descriptor = !transpose && !layer;
+          const bool valid = fits_operand<six>(x, descriptor) &&
+                             fits_operand<six>(y, descriptor);
           if (!valid) failed |= 1u << (r + transpose * kRows);
           split_pair<six>(x, y, dst, kRows * stride);
         };

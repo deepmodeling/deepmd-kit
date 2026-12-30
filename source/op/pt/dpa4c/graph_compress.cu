@@ -2789,8 +2789,9 @@ dpa4c_canonical_compress_energy_force(
   TerminalReadout readout;
   if (folded.defined()) {
     TORCH_CHECK(
-        products && !has_spin && folded.dim() == 1 &&
-            folded.device() == edge_vec.device() &&
+        products && !has_spin && !resnets.empty() &&
+            !(resnets.front() && ws.front().size(0) == width) &&
+            folded.dim() == 1 && folded.device() == edge_vec.device() &&
             folded.scalar_type() == torch::kFloat32 && folded.is_contiguous() &&
             (folded.numel() == layout.size() ||
              (layout.c1 == layout.c2 && folded.numel() == layout.vector())),
