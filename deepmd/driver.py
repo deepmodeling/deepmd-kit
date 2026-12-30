@@ -45,12 +45,17 @@ class DPDriver(dpdata.driver.Driver):
         Parameters
         ----------
         data : dict
-            data with coordinates and atom types
+            System data with coordinates and atom types. Optional ``fparam``,
+            ``aparam`` and ``charge_spin`` arrays are read from the dictionary
+            when present. Spin models require ``spins`` with shape
+            (nframes, natoms, 3).
 
         Returns
         -------
         dict
-            labeled data with energies and forces
+            Labeled data with energies, forces and virials. Spin models
+            also return magnetic forces in ``force_mags``; non-spin models
+            drop any pre-existing ``force_mags`` from the returned copy.
         """
         nframes = data["coords"].shape[0]
         natoms = data["coords"].shape[1]
@@ -67,9 +72,27 @@ class DPDriver(dpdata.driver.Driver):
             cell = data["cells"].reshape((nframes, 9))
         else:
             cell = None
-        e, f, v = self.dp.eval(coords=coord, cells=cell, atom_types=atype)[:3]
+        inputs = {
+            key: data[key] for key in ("fparam", "aparam") if data.get(key) is not None
+        }
+        if data.get("charge_spin") is not None and self.dp.has_chg_spin_ebd():
+            inputs["charge_spin"] = data["charge_spin"]
+        if self.dp.has_spin:
+            if data.get("spins") is None:
+                raise ValueError(
+                    "A spin model requires per-atom spins in the dpdata system."
+                )
+            inputs["spin"] = data["spins"]
+        outputs = self.dp.eval(coords=coord, cells=cell, atom_types=atype, **inputs)
+        e, f, v = outputs[:3]
         data = data.copy()
         data["energies"] = e.reshape((nframes,))
         data["forces"] = f.reshape((nframes, natoms, 3))
         data["virials"] = v.reshape((nframes, 3, 3))
+        if self.dp.has_spin:
+            data["force_mags"] = outputs[3].reshape((nframes, natoms, 3))
+        else:
+            # Drop stale magnetic forces copied from an earlier spin-labeled
+            # system so non-spin predictions never carry labels from another model.
+            data.pop("force_mags", None)
         return data
