@@ -14,10 +14,10 @@ checkout. Choose the build for the program that will open the model.
 ## Install the Python interface
 
 Use a [supported Python and PyTorch combination](easy-install.md).
-The PyTorch extensions and LibTorch runtime require C++17 with PyTorch
-2.13.x and C++20 with 2.14.x. For CUDA builds, check that `nvcc` also
-supports the required standard. This example starts in a fresh Python
-3.13 environment.
+The PyTorch extensions and LibTorch runtime require C++20 with MSVC or
+PyTorch 2.14.x. Other compilers can use C++17 with PyTorch 2.13.x.
+For CUDA builds, check that `nvcc` also supports the required standard.
+This example starts in a fresh Python 3.13 environment.
 
 ```bash
 python3.13 -m venv .venv

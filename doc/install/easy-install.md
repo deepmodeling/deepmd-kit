@@ -23,6 +23,8 @@ the exact patch version used to compile the wheel. To use PyTorch 2.14.x
 or another Python version, check that your platform has the required
 dependencies and [build against your PyTorch installation](install-from-source.md#install-the-python-interface).
 
+On Linux ARM64, use glibc 2.34 or later to install the required Warp wheel.
+
 The Linux x86-64 wheel targets CUDA 13 for the core library. Its PyTorch
 extension is built with CPU PyTorch. Installing CUDA PyTorch enables GPU
 tensor operations. To use the fused NVIDIA kernels, including DPA4C

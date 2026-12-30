@@ -50,7 +50,8 @@ example `'deepmd-kit[lmp]>=4,<5'`. Use `ipi` for the i-PI server, `mpi` for
 mpi4py, `dpa-adapt` for DPA-ADAPT dependencies or `nvalchemi` for the full
 NVALCHEMI Toolkit. DeePMD-kit requests the operators by default and
 the full toolkit with this extra on Linux and Apple Silicon running
-Python 3.13 or 3.14. On later Python versions pip skips both packages.
+Python 3.13 or 3.14. On Linux ARM64 these operators require a Warp wheel
+for glibc 2.34 or later. On later Python versions pip skips both packages.
 When the preview shows the intended packages, repeat the install command
 without `--dry-run`.
 
@@ -109,7 +110,8 @@ to the index. Keep credentials out of logs.
 
 When there is no compatible wheel, unpack the source distribution for the
 requested version. For PyTorch extensions and the native model runtime,
-use a compiler supporting C++17 for PyTorch 2.13 or C++20 for PyTorch 2.14.
+use C++20 with MSVC or PyTorch 2.14. Other compilers can use C++17
+with PyTorch 2.13.
 For CUDA builds, `nvcc` must support the same standard. From the source
 root, point the build at the installed PyTorch. This example builds CPU
 operators.

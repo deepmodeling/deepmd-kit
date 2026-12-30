@@ -123,11 +123,12 @@ foreach(
 endforeach()
 unset(_cache_before_torch)
 
-# ATen headers require the same minimum standard in host and device code.
-if(Torch_VERSION VERSION_LESS "2.14")
-  set(_torch_standard 17)
-else()
+# MSVC requires C++20 for the designated initializers and bit-field defaults in
+# the PyTorch 2.13 headers. ATen 2.14 requires C++20 on every platform.
+if(MSVC OR Torch_VERSION VERSION_GREATER_EQUAL "2.14")
   set(_torch_standard 20)
+else()
+  set(_torch_standard 17)
 endif()
 target_compile_features(torch INTERFACE cxx_std_${_torch_standard})
 
