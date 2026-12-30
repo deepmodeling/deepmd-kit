@@ -9,6 +9,7 @@ from __future__ import (
     annotations,
 )
 
+import subprocess
 import sys
 
 
@@ -54,34 +55,14 @@ class TestDpaAdaptHelpNoTorch:
     """``dpa-adapt --help`` must NOT trigger a torch import."""
 
     def test_help_does_not_load_torch(self):
-        from unittest.mock import (
-            MagicMock,
+        script = (
+            "import sys\n"
+            f"sys.path[:] = {sys.path!r}\n"
+            "from dpa_adapt.cli import get_parser\n"
+            "get_parser().format_help()\n"
+            "assert 'torch' not in sys.modules\n"
         )
-
-        from dpa_adapt.cli import (
-            get_parser,
-        )
-
-        # Other tests may inject a mock torch into sys.modules; that's fine
-        # as long as OUR parser path doesn't cause a *new* import.
-        torch_already = "torch" in sys.modules
-        if torch_already:
-            existing = sys.modules["torch"]
-            if not isinstance(existing, MagicMock):
-                import pytest
-
-                pytest.skip("torch already loaded by another test")
-
-        parser = get_parser()
-
-        # Format the help text — this is the code path that argparse runs
-        # when --help is requested.
-        parser.format_help()
-
-        if not torch_already:
-            assert "torch" not in sys.modules, (
-                "torch was loaded during dpa-adapt --help path!"
-            )
+        subprocess.run([sys.executable, "-I", "-S", "-c", script], check=True)
 
     def test_main_without_subcommand_prints_help(self, capsys):
         from dpa_adapt.cli import (
@@ -178,6 +159,8 @@ class TestDpaFitArgumentNormalization:
         args = get_parser().parse_args(
             [
                 "fit",
+                "--pretrained",
+                "model.pt",
                 "--train-data",
                 "train",
                 "--strategy",
@@ -197,6 +180,8 @@ class TestDpaFitArgumentNormalization:
         args = get_parser().parse_args(
             [
                 "fit",
+                "--pretrained",
+                "model.pt",
                 "--train-data",
                 "train",
                 "--batch-size",

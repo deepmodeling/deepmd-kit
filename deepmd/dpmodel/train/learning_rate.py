@@ -702,9 +702,8 @@ def make_learning_rate_schedule(
 ) -> BaseLR:
     """Build a registered learning-rate schedule for a training run.
 
-    The input schema selects schedules through ``learning_rate.type``.  Keep
-    backend trainers on the shared :class:`BaseLR` registry so every backend
-    accepts the same registered variants without mutating its input config.
+    The ``learning_rate.type`` field selects an entry from the :class:`BaseLR`
+    registry. Schedule construction leaves the input configuration unchanged.
 
     Parameters
     ----------

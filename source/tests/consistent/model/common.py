@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import tempfile
-import unittest
 from copy import (
     deepcopy,
 )
@@ -15,9 +14,6 @@ from typing import (
 import h5py
 import numpy as np
 
-from deepmd.common import (
-    make_default_mesh,
-)
 from deepmd.dpmodel.common import (
     to_numpy_array,
 )
@@ -35,167 +31,48 @@ from deepmd.utils.path import (
     DPPath,
 )
 
-from ...utils import (
-    CI,
-    TEST_DEVICE,
-)
 from ..common import (
-    INSTALLED_JAX,
-    INSTALLED_PD,
-    INSTALLED_PT,
     INSTALLED_PT_EXPT,
-    INSTALLED_TF,
-    INSTALLED_TF2,
+    CommonTest,
 )
 
-if INSTALLED_PT:
-    from deepmd.pt.utils.utils import to_numpy_array as torch_to_numpy
-    from deepmd.pt_expt.runtime.tensor import to_torch_tensor as numpy_to_torch
-if INSTALLED_TF:
-    from deepmd.tf.env import (
-        GLOBAL_TF_FLOAT_PRECISION,
-        tf,
-    )
-if INSTALLED_TF2:
-    import tensorflow as tf
-if INSTALLED_JAX:
-    from deepmd.jax.common import to_jax_array as numpy_to_jax
-    from deepmd.jax.env import (
-        jnp,
-    )
 if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.common import to_torch_array as pt_expt_numpy_to_torch
-if INSTALLED_PD:
-    from deepmd.pd.utils.utils import to_numpy_array as paddle_to_numpy
-    from deepmd.pd.utils.utils import to_paddle_tensor as numpy_to_paddle
+    from deepmd.pt_expt.common import (
+        to_torch_array,
+    )
 
 
-class ModelTest:
-    """Useful utilities for model tests."""
+class ModelTest(CommonTest):
+    """Compare portable predictions and the full restored Torch output dictionary."""
 
-    @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
-    def test_dp_consistent_with_ref(self) -> None:
-        """Model tests can use a differentiable backend as their reference."""
-        if self.skip_dp:
-            self.skipTest("Unsupported backend")
-        self._check_reference(self.RefBackend.DP, self.dp_class, self.eval_dp)
+    output_keys = ("energy", "atom_energy")
 
-    def build_tf_model(
-        self, obj, natoms, coords, atype, box, suffix, ret_key: str = "energy"
-    ):
-        t_coord = tf.placeholder(
-            GLOBAL_TF_FLOAT_PRECISION, [None, None, None], name="i_coord"
-        )
-        t_type = tf.placeholder(tf.int32, [None, None], name="i_type")
-        t_natoms = tf.placeholder(tf.int32, natoms.shape, name="i_natoms")
-        t_box = tf.placeholder(GLOBAL_TF_FLOAT_PRECISION, [None, 9], name="i_box")
-        t_mesh = tf.placeholder(tf.int32, [None], name="i_mesh")
-        ret = obj.build(
-            t_coord,
-            t_type,
-            t_natoms,
-            t_box,
-            t_mesh,
-            {},
-            suffix=suffix,
-        )
-        if ret_key == "energy":
-            ret_list = [
-                ret["energy"],
-                ret["atom_ener"],
-                ret["force"],
-                ret["virial"],
-                ret["atom_virial"],
-            ]
-        elif ret_key == "dos":
-            ret_list = [
-                ret["dos"],
-                ret["atom_dos"],
-            ]
-        elif ret_key == "dipole":
-            ret_list = [
-                ret["global_dipole"],
-                ret["dipole"],
-            ]
-        elif ret_key == "polar":
-            ret_list = [
-                ret["global_polar"],
-                ret["polar"],
-            ]
-        else:
-            raise NotImplementedError
-        return ret_list, {
-            t_coord: coords,
-            t_type: atype,
-            t_natoms: natoms,
-            t_box: box,
-            t_mesh: make_default_mesh(True, False),
-        }
+    def setUp(self) -> None:
+        self.coords, self.atype, self.box = _water_inputs()
 
-    def eval_dp_model(self, dp_obj: Any, natoms, coords, atype, box) -> Any:
-        return dp_obj(coords, atype, box=box)
+    def pass_data_to_cls(self, cls: type, data: dict) -> Any:
+        model = get_model_dp(data)
+        if cls is self.dp_class:
+            return model
+        return cls.deserialize(model.serialize())
 
-    def eval_pt_model(self, pt_obj: Any, natoms, coords, atype, box) -> Any:
+    def eval_dp(self, model: Any) -> dict:
+        return model(self.coords, self.atype, box=self.box)
+
+    def eval_pt_expt(self, model: Any) -> dict:
+        coord = to_torch_array(self.coords).requires_grad_(True)
         return {
-            kk: torch_to_numpy(vv)
-            for kk, vv in pt_obj(
-                numpy_to_torch(coords),
-                numpy_to_torch(atype),
-                box=numpy_to_torch(box),
+            key: to_numpy_array(value)
+            for key, value in model(
+                coord,
+                to_torch_array(self.atype),
+                box=to_torch_array(self.box),
                 do_atomic_virial=True,
             ).items()
         }
 
-    def eval_pt_expt_model(self, pt_expt_obj: Any, natoms, coords, atype, box) -> Any:
-        coord_tensor = pt_expt_numpy_to_torch(coords)
-        coord_tensor.requires_grad_(True)
-        return {
-            kk: vv.detach().cpu().numpy()
-            for kk, vv in pt_expt_obj(
-                coord_tensor,
-                pt_expt_numpy_to_torch(atype),
-                box=pt_expt_numpy_to_torch(box),
-                do_atomic_virial=True,
-            ).items()
-        }
-
-    def eval_tf2_model(self, tf2_obj: Any, natoms, coords, atype, box) -> Any:
-        del natoms
-        return {
-            kk: vv.numpy() if isinstance(vv, tf.Tensor) else to_numpy_array(vv)
-            for kk, vv in tf2_obj(
-                coords,
-                atype,
-                box=box,
-                do_atomic_virial=True,
-            ).items()
-        }
-
-    def eval_jax_model(self, jax_obj: Any, natoms, coords, atype, box) -> Any:
-        def assert_jax_array(arr):
-            assert isinstance(arr, jnp.ndarray) or arr is None
-            return arr
-
-        return {
-            kk: to_numpy_array(assert_jax_array(vv))
-            for kk, vv in jax_obj(
-                numpy_to_jax(coords),
-                numpy_to_jax(atype),
-                box=numpy_to_jax(box),
-                do_atomic_virial=True,
-            ).items()
-        }
-
-    def eval_pd_model(self, pd_obj: Any, natoms, coords, atype, box) -> Any:
-        return {
-            kk: paddle_to_numpy(vv)
-            for kk, vv in pd_obj(
-                numpy_to_paddle(coords),
-                numpy_to_paddle(atype),
-                box=numpy_to_paddle(box),
-                do_atomic_virial=True,
-            ).items()
-        }
+    def extract_ret(self, ret: dict) -> dict:
+        return {key: ret[key] for key in self.output_keys}
 
 
 def compare_variables_recursive(
@@ -234,16 +111,14 @@ class ModelAPITest:
 
     def test_output_definitions(self) -> None:
         dp = self.dp_model
-        pt = self.pt_model
-        exported = self.pt_expt_model
+        pt = self.pt_expt_model
         translated = dp.translated_output_def()
-        for model in (pt, exported):
-            other = model.translated_output_def()
-            self.assertEqual(translated.keys(), other.keys())
-            for key, output in translated.items():
-                self.assertEqual(output.shape, other[key].shape)
-            self.assertEqual(dp.get_model_def_script(), model.get_model_def_script())
-            self.assertEqual(dp.get_min_nbor_dist(), model.get_min_nbor_dist())
+        other = pt.translated_output_def()
+        self.assertEqual(translated.keys(), other.keys())
+        for key, output in translated.items():
+            self.assertEqual(output.shape, other[key].shape)
+        self.assertEqual(dp.get_model_def_script(), pt.get_model_def_script())
+        self.assertEqual(dp.get_min_nbor_dist(), pt.get_min_nbor_dist())
 
         dp_def = dp.model_output_def().get_data()
         pt_def = pt.model_output_def().get_data()
@@ -285,13 +160,43 @@ def _no_sampling() -> list[dict]:
 
 
 def _torch_sample(sample: dict) -> dict:
-    return {key: numpy_to_torch(value) for key, value in sample.items()}
+    return {key: to_torch_array(value) for key, value in sample.items()}
 
 
 class OutputStatTest(ModelAPITest):
     """Check absolute and residual fitting and the bias-based observed type list."""
 
     output_size = 1
+    output_keys = ("energy", "atom_energy")
+
+    def test_set_case_embd(self) -> None:
+        """Both runtimes must respond to changes of the fitting case index."""
+        data = deepcopy(self.config)
+        data["fitting_net"].update(
+            dim_case_embd=3, numb_fparam=0, numb_aparam=0, default_fparam=None
+        )
+        model = get_model_dp(data)
+        runtime = type(self.pt_expt_model).deserialize(model.serialize())
+        outputs = []
+        for index in (0, 1):
+            model.set_case_embd(index)
+            runtime.set_case_embd(index)
+            reference = model(self.coords, self.atype, box=self.box)
+            result = runtime(
+                to_torch_array(self.coords).requires_grad_(True),
+                to_torch_array(self.atype),
+                box=to_torch_array(self.box),
+            )
+            for key in self.output_keys:
+                np.testing.assert_allclose(
+                    reference[key],
+                    to_numpy_array(result[key]),
+                    rtol=1e-10,
+                    atol=1e-10,
+                    err_msg=f"Case {index} differs in {key}",
+                )
+            outputs.append(reference[self.output_keys[0]])
+        self.assertFalse(np.allclose(*outputs))
 
     def _output_sample(self, atype: np.ndarray) -> dict:
         nframes, nloc = atype.shape
@@ -323,11 +228,9 @@ class OutputStatTest(ModelAPITest):
                 GLOBAL_NP_FLOAT_PRECISION
             )
 
-        pt_sample = _torch_sample(sample)
         for mode in ("set-by-statistic", "change-by-statistic"):
             before = to_numpy_array(self.dp_model.get_out_bias()).copy()
             self.dp_model.change_out_bias([sample], bias_adjust_mode=mode)
-            self.pt_model.change_out_bias([pt_sample], bias_adjust_mode=mode)
             self.pt_expt_model.change_out_bias([sample], bias_adjust_mode=mode)
 
             bias = to_numpy_array(self.dp_model.get_out_bias())
@@ -341,10 +244,12 @@ class OutputStatTest(ModelAPITest):
                     GLOBAL_NP_FLOAT_PRECISION
                 )
                 np.testing.assert_allclose(bias[0], expected, rtol=1e-10, atol=1e-10)
-            for model in (self.pt_model, self.pt_expt_model):
-                np.testing.assert_allclose(
-                    bias, to_numpy_array(model.get_out_bias()), rtol=1e-10, atol=1e-10
-                )
+            np.testing.assert_allclose(
+                bias,
+                to_numpy_array(self.pt_expt_model.get_out_bias()),
+                rtol=1e-10,
+                atol=1e-10,
+            )
 
     def test_compute_or_load_out_stat(self) -> None:
         """An oxygen-only sample fixes the O bias and leaves all other rows zero."""
@@ -358,13 +263,14 @@ class OutputStatTest(ModelAPITest):
         with tempfile.TemporaryDirectory() as tmpdir:
             filename = Path(tmpdir) / "stats.h5"
             root = _stat_file(filename)
-            for name, model, data in (
-                ("dp", self.dp_model, sample),
-                ("pt", self.pt_model, _torch_sample(sample)),
-                ("pt_expt", self.pt_expt_model, sample),
+            for name, model in (
+                ("dp", self.dp_model),
+                ("pt_expt", self.pt_expt_model),
             ):
                 path = root / name
-                model.atomic_model.compute_or_load_out_stat([data], stat_file_path=path)
+                model.atomic_model.compute_or_load_out_stat(
+                    [sample], stat_file_path=path
+                )
                 np.testing.assert_allclose(
                     to_numpy_array(model.get_out_bias()),
                     expected,
@@ -384,18 +290,16 @@ class OutputStatTest(ModelAPITest):
                 )
 
             with h5py.File(filename, "r") as saved:
-                self.assertEqual(set(saved["dp"]), set(saved["pt"]))
                 self.assertEqual(set(saved["dp"]), set(saved["pt_expt"]))
                 for key, dataset in saved["dp"].items():
                     expected_data = dataset[...]
-                    for name in ("pt", "pt_expt"):
-                        np.testing.assert_allclose(
-                            saved[name][key][...],
-                            expected_data,
-                            rtol=1e-10,
-                            atol=1e-10,
-                            err_msg=f"{name} saved statistics differ for {key}",
-                        )
+                    np.testing.assert_allclose(
+                        saved["pt_expt"][key][...],
+                        expected_data,
+                        rtol=1e-10,
+                        atol=1e-10,
+                        err_msg=f"Saved statistics differ for {key}",
+                    )
 
 
 class StandardModelAPITest(OutputStatTest):
@@ -407,7 +311,6 @@ class StandardModelAPITest(OutputStatTest):
         "axis_neuron": 8,
     }
     fitting: ClassVar[dict]
-    pt_class: type
     pt_expt_class: type
 
     def setUp(self) -> None:
@@ -437,9 +340,9 @@ class StandardModelAPITest(OutputStatTest):
             },
             trim_pattern="_*",
         )
+        self.config = deepcopy(data)
         self.dp_model = get_model_dp(data)
         serialized = self.dp_model.serialize()
-        self.pt_model = self.pt_class.deserialize(serialized)
         self.pt_expt_model = self.pt_expt_class.deserialize(serialized)
 
         self.coords, self.atype, self.box = _water_inputs()
@@ -452,8 +355,6 @@ class StandardModelAPITest(OutputStatTest):
 
         from deepmd.dpmodel.model.base_model import BaseModel as BaseModelDP
         from deepmd.dpmodel.neighbor.update_sel import UpdateSel as UpdateSelDP
-        from deepmd.pt.model.model import BaseModel as BaseModelPT
-        from deepmd.pt.utils.update_sel import UpdateSel as UpdateSelPT
         from deepmd.pt_expt.model import BaseModel as BaseModelPTExpt
         from deepmd.pt_expt.neighbor.selection import UpdateSel as UpdateSelPTExpt
 
@@ -472,7 +373,6 @@ class StandardModelAPITest(OutputStatTest):
         expected["descriptor"]["sel"] = [12, 24]
         for model, selector in (
             (BaseModelDP, UpdateSelDP),
-            (BaseModelPT, UpdateSelPT),
             (BaseModelPTExpt, UpdateSelPTExpt),
         ):
             with (
@@ -485,7 +385,7 @@ class StandardModelAPITest(OutputStatTest):
                 self.assertEqual(minimum, 0.5)
 
     def test_model_metadata(self) -> None:
-        for model in (self.dp_model, self.pt_model):
+        for model in (self.dp_model, self.pt_expt_model):
             self.assertIsNotNone(model.get_descriptor())
             self.assertIsNotNone(model.get_fitting_net())
             self.assertAlmostEqual(model.get_rcut(), 6.0)
@@ -502,24 +402,24 @@ class StandardModelAPITest(OutputStatTest):
             self.assertEqual(model.get_sel_type(), [0, 1])
             self.assertFalse(model.is_aparam_nall())
             self.assertTrue(model.has_default_fparam())
-        self.assertEqual(self.dp_model.get_rcut(), self.pt_model.get_rcut())
+        self.assertEqual(self.dp_model.get_rcut(), self.pt_expt_model.get_rcut())
         dp_val = self.dp_model.get_default_fparam()
-        pt_val = torch_to_numpy(self.pt_model.get_default_fparam())
+        pt_val = to_numpy_array(self.pt_expt_model.get_default_fparam())
         np.testing.assert_allclose(dp_val, pt_val, rtol=1e-10, atol=1e-10)
         np.testing.assert_allclose(dp_val, [0.5, -0.3], rtol=1e-10, atol=1e-10)
 
     def test_output_bias(self) -> None:
         dp_bias = to_numpy_array(self.dp_model.get_out_bias())
-        pt_bias = torch_to_numpy(self.pt_model.get_out_bias())
+        pt_bias = to_numpy_array(self.pt_expt_model.get_out_bias())
         np.testing.assert_allclose(dp_bias, pt_bias, rtol=1e-10, atol=1e-10)
         self.assertEqual(dp_bias.shape[1], 2)
         self.assertGreater(dp_bias.shape[0], 0)
         new_bias = dp_bias + 1.0
         self.dp_model.set_out_bias(new_bias)
-        self.pt_model.set_out_bias(numpy_to_torch(new_bias))
+        self.pt_expt_model.set_out_bias(to_torch_array(new_bias))
         for value in (
             to_numpy_array(self.dp_model.get_out_bias()),
-            torch_to_numpy(self.pt_model.get_out_bias()),
+            to_numpy_array(self.pt_expt_model.get_out_bias()),
         ):
             np.testing.assert_allclose(value, new_bias, rtol=1e-10, atol=1e-10)
 
@@ -580,11 +480,9 @@ class StandardModelAPITest(OutputStatTest):
         ]
         source = original.serialize()
         extra = donor.serialize()
-        pt = self.pt_class
         expt = self.pt_expt_class
         for model, reference in (
             (original, donor),
-            (pt.deserialize(source), pt.deserialize(extra)),
             (expt.deserialize(source), expt.deserialize(extra)),
         ):
             model.change_type_map(["H", "O"])
@@ -605,7 +503,7 @@ class StandardModelAPITest(OutputStatTest):
 
     def test_forward_common_atomic(self) -> None:
         dp_def = self.dp_model.atomic_output_def()
-        pt_def = self.pt_model.atomic_output_def()
+        pt_def = self.pt_expt_model.atomic_output_def()
         self.assertEqual(dp_def.keys(), pt_def.keys())
         for key in dp_def.keys():
             self.assertEqual(dp_def[key].shape, pt_def[key].shape)
@@ -614,11 +512,11 @@ class StandardModelAPITest(OutputStatTest):
             self.coords, self.atype, 6.0, [20, 20], box=self.box
         )
         dp_nlist = self.dp_model.format_nlist(coord, atype, nlist)
-        pt_coord = numpy_to_torch(coord)
-        pt_atype = numpy_to_torch(atype)
-        pt_list = numpy_to_torch(nlist)
-        pt_nlist = self.pt_model.format_nlist(pt_coord, pt_atype, pt_list)
-        np.testing.assert_equal(dp_nlist, torch_to_numpy(pt_nlist))
+        pt_coord = to_torch_array(coord)
+        pt_atype = to_torch_array(atype)
+        pt_list = to_torch_array(nlist)
+        pt_nlist = self.pt_expt_model.format_nlist(pt_coord, pt_atype, pt_list)
+        np.testing.assert_equal(dp_nlist, to_numpy_array(pt_nlist))
 
         rng = np.random.default_rng(42)
         aparam = rng.normal(size=(1, self.atype.shape[1], 3)).astype(
@@ -627,12 +525,12 @@ class StandardModelAPITest(OutputStatTest):
         dp_ret = self.dp_model.atomic_model.forward_common_atomic(
             coord, atype, nlist, mapping=mapping, aparam=aparam
         )
-        pt_ret = self.pt_model.atomic_model.forward_common_atomic(
+        pt_ret = self.pt_expt_model.atomic_model.forward_common_atomic(
             pt_coord,
             pt_atype,
             pt_list,
-            mapping=numpy_to_torch(mapping),
-            aparam=numpy_to_torch(aparam),
+            mapping=to_torch_array(mapping),
+            aparam=to_torch_array(aparam),
         )
         # Compare the common keys
         common_keys = set(dp_ret.keys()) & set(pt_ret.keys())
@@ -641,7 +539,7 @@ class StandardModelAPITest(OutputStatTest):
             if dp_ret[key] is not None and pt_ret[key] is not None:
                 np.testing.assert_allclose(
                     dp_ret[key],
-                    torch_to_numpy(pt_ret[key]),
+                    to_numpy_array(pt_ret[key]),
                     rtol=1e-10,
                     atol=1e-10,
                     err_msg=f"Mismatch in forward_common_atomic key '{key}'",
@@ -661,39 +559,32 @@ class ModelStatTest:
 
     output_keys = ("energy", "atom_energy")
 
-    def _build_models(self, data: dict, pt_class: type, expt_class: type) -> None:
+    def _build_models(self, data: dict, expt_class: type) -> None:
         self.dp_model = get_model_dp(data)
         initial = self.dp_model.serialize()
-        self.pt_model = pt_class.deserialize(initial)
         self.pt_expt_model = expt_class.deserialize(initial)
         # Serialized arrays may share the storage modified by statistics.
         self._initial = deepcopy(initial)
 
     def _check_forward(self) -> None:
         reference = self._eval_dp()
-        for name, result in (
-            ("pt", self._eval_pt()),
-            ("pt_expt", self._eval_pt_expt()),
-        ):
-            for key in self.output_keys:
-                np.testing.assert_allclose(
-                    reference[key],
-                    result[key],
-                    rtol=1e-10,
-                    atol=1e-10,
-                    err_msg=f"{name} forward mismatch in {key}",
-                )
+        result = self._eval_pt_expt()
+        for key in self.output_keys:
+            np.testing.assert_allclose(
+                reference[key],
+                result[key],
+                rtol=1e-10,
+                atol=1e-10,
+                err_msg=f"Forward mismatch in {key}",
+            )
 
-    def _check_statistics(
-        self, sample: dict, pt_sample: dict, expt_sample: dict
-    ) -> dict:
+    def _check_statistics(self, sample: dict, expt_sample: dict) -> dict:
         self._check_forward()
         computed, loaded = {}, {}
         with tempfile.TemporaryDirectory() as tmpdir:
             root = _stat_file(Path(tmpdir) / "stats.h5")
             for name, model, data in (
                 ("dp", self.dp_model, sample),
-                ("pt", self.pt_model, pt_sample),
                 ("pt_expt", self.pt_expt_model, expt_sample),
             ):
                 path = root / name
@@ -707,7 +598,6 @@ class ModelStatTest:
                 compare_variables_recursive(computed[name], loaded[name])
 
         for states in (computed, loaded):
-            compare_variables_recursive(states["dp"], states["pt"])
             compare_variables_recursive(states["dp"], states["pt_expt"])
         self._check_forward()
         return computed["dp"]
@@ -757,7 +647,7 @@ class StandardModelStatTest(ModelStatTest):
             },
             trim_pattern="_*",
         )
-        self._build_models(data, self.pt_class, self.pt_expt_class)
+        self._build_models(data, self.pt_expt_class)
         self.coords, self.atype, self.box = _water_inputs()
 
     def test_compute_stat(self) -> None:
@@ -786,9 +676,8 @@ class StandardModelStatTest(ModelStatTest):
                 GLOBAL_NP_FLOAT_PRECISION
             )
             sample["find_fparam"] = np.float32(1.0)
-        pt_sample = _torch_sample(sample)
         if not self.fparam_in_data:
-            # PT omits missing fparam, while dpmodel retains zero-padded rows.
+            # Missing frame parameters are represented by zero-padded rows.
             sample["fparam"] = np.zeros((nframes, 2), dtype=GLOBAL_NP_FLOAT_PRECISION)
             sample["find_fparam"] = np.float32(0.0)
 
@@ -801,7 +690,7 @@ class StandardModelStatTest(ModelStatTest):
             GLOBAL_NP_FLOAT_PRECISION
         )
         expected_aparam = sample["aparam"].mean(axis=(0, 1))
-        state = self._check_statistics(sample, pt_sample, sample)
+        state = self._check_statistics(sample, sample)
         fit = state["fitting"]["@variables"]
         np.testing.assert_allclose(
             fit["fparam_avg"], expected_fparam, rtol=1e-10, atol=1e-10
@@ -815,28 +704,16 @@ class StandardModelStatTest(ModelStatTest):
             self.coords, self.atype, box=self.box, aparam=self.eval_aparam
         )
 
-    def _eval_pt(self) -> dict:
-        return {
-            kk: torch_to_numpy(vv)
-            for kk, vv in self.pt_model(
-                numpy_to_torch(self.coords),
-                numpy_to_torch(self.atype),
-                box=numpy_to_torch(self.box),
-                aparam=numpy_to_torch(self.eval_aparam),
-                do_atomic_virial=True,
-            ).items()
-        }
-
     def _eval_pt_expt(self) -> dict:
-        coord_t = pt_expt_numpy_to_torch(self.coords)
+        coord_t = to_torch_array(self.coords)
         coord_t.requires_grad_(True)
         return {
             k: v.detach().cpu().numpy()
             for k, v in self.pt_expt_model(
                 coord_t,
-                pt_expt_numpy_to_torch(self.atype),
-                box=pt_expt_numpy_to_torch(self.box),
-                aparam=pt_expt_numpy_to_torch(self.eval_aparam),
+                to_torch_array(self.atype),
+                box=to_torch_array(self.box),
+                aparam=to_torch_array(self.eval_aparam),
                 do_atomic_virial=True,
             ).items()
         }

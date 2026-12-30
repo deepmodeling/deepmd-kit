@@ -699,226 +699,6 @@ inline void _DP_DeepSpinModelDeviComputeNList<float>(DP_DeepSpinModelDevi* dp,
   }
 }
 
-template <typename FPTYPE>
-inline void _DP_DeepTensorComputeTensor(DP_DeepTensor* dt,
-                                        const int natom,
-                                        const FPTYPE* coord,
-                                        const int* atype,
-                                        const FPTYPE* cell,
-                                        FPTYPE** tensor,
-                                        int* size);
-
-template <>
-inline void _DP_DeepTensorComputeTensor<double>(DP_DeepTensor* dt,
-                                                const int natom,
-                                                const double* coord,
-                                                const int* atype,
-                                                const double* cell,
-                                                double** tensor,
-                                                int* size) {
-  DP_DeepTensorComputeTensor(dt, natom, coord, atype, cell, tensor, size);
-}
-
-template <>
-inline void _DP_DeepTensorComputeTensor<float>(DP_DeepTensor* dt,
-                                               const int natom,
-                                               const float* coord,
-                                               const int* atype,
-                                               const float* cell,
-                                               float** tensor,
-                                               int* size) {
-  DP_DeepTensorComputeTensorf(dt, natom, coord, atype, cell, tensor, size);
-}
-
-template <typename FPTYPE>
-inline void _DP_DeepTensorComputeTensorNList(DP_DeepTensor* dt,
-                                             const int natom,
-                                             const FPTYPE* coord,
-                                             const int* atype,
-                                             const FPTYPE* cell,
-                                             const int nghost,
-                                             const DP_Nlist* nlist,
-                                             FPTYPE** tensor,
-                                             int* size);
-
-template <>
-inline void _DP_DeepTensorComputeTensorNList<double>(DP_DeepTensor* dt,
-                                                     const int natom,
-                                                     const double* coord,
-                                                     const int* atype,
-                                                     const double* cell,
-                                                     const int nghost,
-                                                     const DP_Nlist* nlist,
-                                                     double** tensor,
-                                                     int* size) {
-  DP_DeepTensorComputeTensorNList(dt, natom, coord, atype, cell, nghost, nlist,
-                                  tensor, size);
-}
-
-template <>
-inline void _DP_DeepTensorComputeTensorNList<float>(DP_DeepTensor* dt,
-                                                    const int natom,
-                                                    const float* coord,
-                                                    const int* atype,
-                                                    const float* cell,
-                                                    const int nghost,
-                                                    const DP_Nlist* nlist,
-                                                    float** tensor,
-                                                    int* size) {
-  DP_DeepTensorComputeTensorNListf(dt, natom, coord, atype, cell, nghost, nlist,
-                                   tensor, size);
-}
-
-template <typename FPTYPE>
-inline void _DP_DeepTensorCompute(DP_DeepTensor* dt,
-                                  const int natom,
-                                  const FPTYPE* coord,
-                                  const int* atype,
-                                  const FPTYPE* cell,
-                                  FPTYPE* global_tensor,
-                                  FPTYPE* force,
-                                  FPTYPE* virial,
-                                  FPTYPE** atomic_energy,
-                                  FPTYPE* atomic_virial,
-                                  int* size_at);
-
-template <>
-inline void _DP_DeepTensorCompute<double>(DP_DeepTensor* dt,
-                                          const int natom,
-                                          const double* coord,
-                                          const int* atype,
-                                          const double* cell,
-                                          double* global_tensor,
-                                          double* force,
-                                          double* virial,
-                                          double** atomic_tensor,
-                                          double* atomic_virial,
-                                          int* size_at) {
-  DP_DeepTensorCompute(dt, natom, coord, atype, cell, global_tensor, force,
-                       virial, atomic_tensor, atomic_virial, size_at);
-}
-
-template <>
-inline void _DP_DeepTensorCompute<float>(DP_DeepTensor* dt,
-                                         const int natom,
-                                         const float* coord,
-                                         const int* atype,
-                                         const float* cell,
-                                         float* global_tensor,
-                                         float* force,
-                                         float* virial,
-                                         float** atomic_tensor,
-                                         float* atomic_virial,
-                                         int* size_at) {
-  DP_DeepTensorComputef(dt, natom, coord, atype, cell, global_tensor, force,
-                        virial, atomic_tensor, atomic_virial, size_at);
-}
-
-template <typename FPTYPE>
-inline void _DP_DeepTensorComputeNList(DP_DeepTensor* dt,
-                                       const int natom,
-                                       const FPTYPE* coord,
-                                       const int* atype,
-                                       const FPTYPE* cell,
-                                       const int nghost,
-                                       const DP_Nlist* nlist,
-                                       FPTYPE* global_tensor,
-                                       FPTYPE* force,
-                                       FPTYPE* virial,
-                                       FPTYPE** atomic_energy,
-                                       FPTYPE* atomic_virial,
-                                       int* size_at);
-
-template <>
-inline void _DP_DeepTensorComputeNList<double>(DP_DeepTensor* dt,
-                                               const int natom,
-                                               const double* coord,
-                                               const int* atype,
-                                               const double* cell,
-                                               const int nghost,
-                                               const DP_Nlist* nlist,
-                                               double* global_tensor,
-                                               double* force,
-                                               double* virial,
-                                               double** atomic_tensor,
-                                               double* atomic_virial,
-                                               int* size_at) {
-  DP_DeepTensorComputeNList(dt, natom, coord, atype, cell, nghost, nlist,
-                            global_tensor, force, virial, atomic_tensor,
-                            atomic_virial, size_at);
-}
-
-template <>
-inline void _DP_DeepTensorComputeNList<float>(DP_DeepTensor* dt,
-                                              const int natom,
-                                              const float* coord,
-                                              const int* atype,
-                                              const float* cell,
-                                              const int nghost,
-                                              const DP_Nlist* nlist,
-                                              float* global_tensor,
-                                              float* force,
-                                              float* virial,
-                                              float** atomic_tensor,
-                                              float* atomic_virial,
-                                              int* size_at) {
-  DP_DeepTensorComputeNListf(dt, natom, coord, atype, cell, nghost, nlist,
-                             global_tensor, force, virial, atomic_tensor,
-                             atomic_virial, size_at);
-}
-
-template <typename FPTYPE>
-inline void _DP_DipoleChargeModifierComputeNList(DP_DipoleChargeModifier* dcm,
-                                                 const int natom,
-                                                 const FPTYPE* coord,
-                                                 const int* atype,
-                                                 const FPTYPE* cell,
-                                                 const int* pairs,
-                                                 const int npairs,
-                                                 const FPTYPE* delef_,
-                                                 const int nghost,
-                                                 const DP_Nlist* nlist,
-                                                 FPTYPE* dfcorr_,
-                                                 FPTYPE* dvcorr_);
-
-template <>
-inline void _DP_DipoleChargeModifierComputeNList<double>(
-    DP_DipoleChargeModifier* dcm,
-    const int natom,
-    const double* coord,
-    const int* atype,
-    const double* cell,
-    const int* pairs,
-    const int npairs,
-    const double* delef_,
-    const int nghost,
-    const DP_Nlist* nlist,
-    double* dfcorr_,
-    double* dvcorr_) {
-  DP_DipoleChargeModifierComputeNList(dcm, natom, coord, atype, cell, pairs,
-                                      npairs, delef_, nghost, nlist, dfcorr_,
-                                      dvcorr_);
-}
-
-template <>
-inline void _DP_DipoleChargeModifierComputeNList<float>(
-    DP_DipoleChargeModifier* dcm,
-    const int natom,
-    const float* coord,
-    const int* atype,
-    const float* cell,
-    const int* pairs,
-    const int npairs,
-    const float* delef_,
-    const int nghost,
-    const DP_Nlist* nlist,
-    float* dfcorr_,
-    float* dvcorr_) {
-  DP_DipoleChargeModifierComputeNListf(dcm, natom, coord, atype, cell, pairs,
-                                       npairs, delef_, nghost, nlist, dfcorr_,
-                                       dvcorr_);
-}
-
 inline double* _DP_Get_Energy_Pointer(std::vector<double>& vec,
                                       const int nframes) {
   vec.resize(nframes);
@@ -1147,14 +927,6 @@ struct InputNlist {
 };
 
 /**
- * @brief Convert pbtxt to pb.
- * @param[in] fn_pb_txt Filename of the pb txt file.
- * @param[in] fn_pb Filename of the pb file.
- **/
-void inline convert_pbtxt_to_pb(std::string fn_pb_txt, std::string fn_pb) {
-  DP_ConvertPbtxtToPb(fn_pb_txt.c_str(), fn_pb.c_str());
-};
-/**
  * @brief Convert int vector to InputNlist.
  * @param[out] to_nlist Neighbor list with storage for each central atom.
  * @param[in] from_nlist Neighbor indices grouped by central atom.
@@ -1331,9 +1103,9 @@ class DeepPot : public DeepBaseModel {
   ~DeepPot() { DP_DeleteDeepPot(dp); };
   /**
    * @brief DP constructor with initialization.
-   * @param[in] model The name of the frozen model file.
+   * @param[in] model Path to the frozen .pt2 model.
    * @param[in] gpu_rank The GPU rank.
-   * @param[in] file_content The content of the frozen model file.
+   * @param[in] file_content Must be empty. The runtime reads the .pt2 file.
    **/
   DeepPot(const std::string& model,
           const int& gpu_rank = 0,
@@ -1351,9 +1123,9 @@ class DeepPot : public DeepBaseModel {
   };
   /**
    * @brief Initialize the DP.
-   * @param[in] model The name of the frozen model file.
+   * @param[in] model Path to the frozen .pt2 model.
    * @param[in] gpu_rank The GPU rank.
-   * @param[in] file_content The content of the frozen model file.
+   * @param[in] file_content Must be empty. The runtime reads the .pt2 file.
    **/
   void init(const std::string& model,
             const int& gpu_rank = 0,
@@ -1983,9 +1755,9 @@ class DeepSpin : public DeepBaseModel {
   ~DeepSpin() { DP_DeleteDeepSpin(dp); };
   /**
    * @brief DP constructor with initialization.
-   * @param[in] model The name of the frozen model file.
+   * @param[in] model Path to the frozen .pt2 model.
    * @param[in] gpu_rank The GPU rank.
-   * @param[in] file_content The content of the frozen model file.
+   * @param[in] file_content Must be empty. The runtime reads the .pt2 file.
    **/
   DeepSpin(const std::string& model,
            const int& gpu_rank = 0,
@@ -2003,9 +1775,9 @@ class DeepSpin : public DeepBaseModel {
   };
   /**
    * @brief Initialize the DP.
-   * @param[in] model The name of the frozen model file.
+   * @param[in] model Path to the frozen .pt2 model.
    * @param[in] gpu_rank The GPU rank.
-   * @param[in] file_content The content of the frozen model file.
+   * @param[in] file_content Must be empty. The runtime reads the .pt2 file.
    **/
   void init(const std::string& model,
             const int& gpu_rank = 0,
@@ -2710,7 +2482,7 @@ class DeepPotModelDevi : public DeepBaseModelDevi {
   ~DeepPotModelDevi() { DP_DeleteDeepPotModelDevi(dp); };
   /**
    * @brief DP model deviation constructor with initialization.
-   * @param[in] models The names of the frozen model file.
+   * @param[in] models Paths to the frozen .pt2 models.
    **/
   DeepPotModelDevi(const std::vector<std::string>& models)
       : dp(nullptr), dchgspin(0) {
@@ -2726,9 +2498,9 @@ class DeepPotModelDevi : public DeepBaseModelDevi {
   };
   /**
    * @brief Initialize the DP model deviation.
-   * @param[in] model The name of the frozen model file.
+   * @param[in] models Paths to the frozen .pt2 models.
    * @param[in] gpu_rank The GPU rank.
-   * @param[in] file_content The content of the frozen model file.
+   * @param[in] file_content Each entry must be empty.
    **/
   void init(const std::vector<std::string>& models,
             const int& gpu_rank = 0,
@@ -3208,7 +2980,7 @@ class DeepSpinModelDevi : public DeepBaseModelDevi {
   ~DeepSpinModelDevi() { DP_DeleteDeepSpinModelDevi(dp); };
   /**
    * @brief DP model deviation constructor with initialization.
-   * @param[in] models The names of the frozen model file.
+   * @param[in] models Paths to the frozen .pt2 models.
    **/
   DeepSpinModelDevi(const std::vector<std::string>& models)
       : dp(nullptr), dchgspin(0) {
@@ -3224,9 +2996,9 @@ class DeepSpinModelDevi : public DeepBaseModelDevi {
   };
   /**
    * @brief Initialize the DP model deviation.
-   * @param[in] model The name of the frozen model file.
+   * @param[in] models Paths to the frozen .pt2 models.
    * @param[in] gpu_rank The GPU rank.
-   * @param[in] file_content The content of the frozen model file.
+   * @param[in] file_content Each entry must be empty.
    **/
   void init(const std::vector<std::string>& models,
             const int& gpu_rank = 0,
@@ -3741,501 +3513,6 @@ class DeepSpinModelDevi : public DeepBaseModelDevi {
  private:
   DP_DeepSpinModelDevi* dp;
   int dchgspin;
-};
-
-/**
- * @brief Deep Tensor for a single frame.
- **/
-class DeepTensor {
- public:
-  /**
-   * @brief Deep Tensor constructor without initialization.
-   **/
-  DeepTensor() : dt(nullptr) {};
-  ~DeepTensor() { DP_DeleteDeepTensor(dt); };
-  /**
-   * @brief DeepTensor constructor with initialization.
-   * @param[in] model The name of the frozen model file.
-   **/
-  DeepTensor(const std::string& model,
-             const int& gpu_rank = 0,
-             const std::string& name_scope = "")
-      : dt(nullptr) {
-    try {
-      init(model, gpu_rank, name_scope);
-    } catch (...) {
-      // Clean up and rethrow, as the destructor will not be called
-      if (dt) {
-        DP_DeleteDeepTensor(dt);
-      }
-      throw;
-    }
-  };
-  /**
-   * @brief Initialize the DeepTensor.
-   * @param[in] model The name of the frozen model file.
-   **/
-  void init(const std::string& model,
-            const int& gpu_rank = 0,
-            const std::string& name_scope = "") {
-    if (dt) {
-      std::cerr << "WARNING: deepmd-kit should not be initialized twice, do "
-                   "nothing at the second call of initializer"
-                << std::endl;
-      return;
-    }
-    dt = DP_NewDeepTensorWithParam(model.c_str(), gpu_rank, name_scope.c_str());
-    DP_CHECK_OK(DP_DeepTensorCheckOK, dt);
-    odim = output_dim();
-    nsel_types = DP_DeepTensorGetNumbSelTypes(dt);
-  };
-
-  /**
-   * @brief Evaluate the tensor, force and virial by using this Deep Tensor.
-   * @param[out] tensor The atomic tensor.
-   * @param[in] coord The coordinates of atoms. The array should be of size
-   *nframes x natoms x 3.
-   * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9 (PBC) or empty (no PBC).
-   **/
-  template <typename VALUETYPE>
-  void compute(std::vector<VALUETYPE>& tensor,
-               const std::vector<VALUETYPE>& coord,
-               const std::vector<int>& atype,
-               const std::vector<VALUETYPE>& box) {
-    const size_t natoms =
-        detail::single_frame_atoms(coord.size(), atype.size(), box.size());
-    const VALUETYPE* coord_ = coord.data();
-    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
-    const int* atype_ = atype.data();
-
-    VALUETYPE* tensor_;
-    VALUETYPE** p_tensor = &tensor_;
-    int size;
-    int* p_size = &size;
-
-    _DP_DeepTensorComputeTensor<VALUETYPE>(dt, natoms, coord_, atype_, box_,
-                                           p_tensor, p_size);
-    DP_CHECK_OK(DP_DeepTensorCheckOK, dt);
-
-    tensor.resize(size);
-    std::copy(tensor_, tensor_ + size, tensor.begin());
-    delete[] tensor_;
-  };
-
-  /**
-   * @brief Evaluate the tensor, force and virial by using this Deep Tensor with
-   *the neighbor list.
-   * @param[out] tensor The tensor.
-   * @param[in] coord The coordinates of atoms. The array should be of size
-   *nframes x natoms x 3.
-   * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9 (PBC) or empty (no PBC).
-   * @param[in] nghost The number of ghost atoms.
-   * @param[in] nlist The neighbor list.
-   **/
-  template <typename VALUETYPE>
-  void compute(std::vector<VALUETYPE>& tensor,
-               const std::vector<VALUETYPE>& coord,
-               const std::vector<int>& atype,
-               const std::vector<VALUETYPE>& box,
-               const int nghost,
-               const InputNlist& lmp_list) {
-    const size_t natoms = detail::single_frame_atoms(coord.size(), atype.size(),
-                                                     box.size(), nghost);
-    const VALUETYPE* coord_ = coord.data();
-    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
-    const int* atype_ = atype.data();
-
-    VALUETYPE* tensor_;
-    VALUETYPE** p_tensor = &tensor_;
-    int size;
-    int* p_size = &size;
-
-    _DP_DeepTensorComputeTensorNList<VALUETYPE>(dt, natoms, coord_, atype_,
-                                                box_, nghost, lmp_list.nl,
-                                                p_tensor, p_size);
-    DP_CHECK_OK(DP_DeepTensorCheckOK, dt);
-
-    tensor.resize(size);
-    std::copy(tensor_, tensor_ + size, tensor.begin());
-    delete[] tensor_;
-  };
-
-  /**
-   * @brief Evaluate the global tensor, force and virial by using this Deep
-   *Tensor.
-   * @param[out] global_tensor The global tensor.
-   * @param[out] force The force on each atom.
-   * @param[out] virial The virial.
-   * @param[in] coord The coordinates of atoms. The array should be of size
-   *nframes x natoms x 3.
-   * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9 (PBC) or empty (no PBC).
-   **/
-  template <typename VALUETYPE>
-  void compute(std::vector<VALUETYPE>& global_tensor,
-               std::vector<VALUETYPE>& force,
-               std::vector<VALUETYPE>& virial,
-               const std::vector<VALUETYPE>& coord,
-               const std::vector<int>& atype,
-               const std::vector<VALUETYPE>& box) {
-    const size_t natoms =
-        detail::single_frame_atoms(coord.size(), atype.size(), box.size());
-    const VALUETYPE* coord_ = coord.data();
-    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
-    const int* atype_ = atype.data();
-    global_tensor.resize(odim);
-    force.resize(static_cast<size_t>(odim) * natoms * 3);
-    virial.resize(static_cast<size_t>(odim) * 9);
-    VALUETYPE* global_tensor_ = global_tensor.data();
-    VALUETYPE* force_ = force.data();
-    VALUETYPE* virial_ = virial.data();
-
-    _DP_DeepTensorCompute<VALUETYPE>(dt, natoms, coord_, atype_, box_,
-                                     global_tensor_, force_, virial_, nullptr,
-                                     nullptr, nullptr);
-    DP_CHECK_OK(DP_DeepTensorCheckOK, dt);
-  };
-  /**
-   * @brief Evaluate the global tensor, force, virial, atomic tensor, and atomic
-   *virial by using this Deep Tensor.
-   * @param[out] global_tensor The global tensor.
-   * @param[out] force The force on each atom.
-   * @param[out] virial The virial.
-   * @param[out] atom_tensor The atomic tensor.
-   * @param[out] atom_virial The atomic virial.
-   * @param[in] coord The coordinates of atoms. The array should be of size
-   *nframes x natoms x 3.
-   * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9 (PBC) or empty (no PBC).
-   **/
-  template <typename VALUETYPE>
-  void compute(std::vector<VALUETYPE>& global_tensor,
-               std::vector<VALUETYPE>& force,
-               std::vector<VALUETYPE>& virial,
-               std::vector<VALUETYPE>& atom_tensor,
-               std::vector<VALUETYPE>& atom_virial,
-               const std::vector<VALUETYPE>& coord,
-               const std::vector<int>& atype,
-               const std::vector<VALUETYPE>& box) {
-    const size_t natoms =
-        detail::single_frame_atoms(coord.size(), atype.size(), box.size());
-    const VALUETYPE* coord_ = coord.data();
-    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
-    const int* atype_ = atype.data();
-
-    global_tensor.resize(odim);
-    force.resize(static_cast<size_t>(odim) * natoms * 3);
-    virial.resize(static_cast<size_t>(odim) * 9);
-    atom_virial.resize(static_cast<size_t>(odim) * natoms * 9);
-    VALUETYPE* global_tensor_ = global_tensor.data();
-    VALUETYPE* force_ = force.data();
-    VALUETYPE* virial_ = virial.data();
-    VALUETYPE* atomic_virial_ = atom_virial.data();
-
-    VALUETYPE* atomic_tensor_;
-    VALUETYPE** p_atomic_tensor = &atomic_tensor_;
-    int size_at;
-    int* p_size_at = &size_at;
-
-    _DP_DeepTensorCompute<VALUETYPE>(
-        dt, natoms, coord_, atype_, box_, global_tensor_, force_, virial_,
-        p_atomic_tensor, atomic_virial_, p_size_at);
-    DP_CHECK_OK(DP_DeepTensorCheckOK, dt);
-
-    atom_tensor.resize(size_at);
-    std::copy(atomic_tensor_, atomic_tensor_ + size_at, atom_tensor.begin());
-    delete[] atomic_tensor_;
-  };
-
-  /**
-   * @brief Evaluate the global tensor, force and virial by using this Deep
-   *Tensor with the neighbor list.
-   * @param[out] global_tensor The global tensor.
-   * @param[out] force The force on each atom.
-   * @param[out] virial The virial.
-   * @param[in] coord The coordinates of atoms. The array should be of size
-   *nframes x natoms x 3.
-   * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9 (PBC) or empty (no PBC).
-   * @param[in] nghost The number of ghost atoms.
-   * @param[in] nlist The neighbor list.
-   **/
-  template <typename VALUETYPE>
-  void compute(std::vector<VALUETYPE>& global_tensor,
-               std::vector<VALUETYPE>& force,
-               std::vector<VALUETYPE>& virial,
-               const std::vector<VALUETYPE>& coord,
-               const std::vector<int>& atype,
-               const std::vector<VALUETYPE>& box,
-               const int nghost,
-               const InputNlist& lmp_list) {
-    const size_t natoms = detail::single_frame_atoms(coord.size(), atype.size(),
-                                                     box.size(), nghost);
-    const VALUETYPE* coord_ = coord.data();
-    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
-    const int* atype_ = atype.data();
-    global_tensor.resize(odim);
-    force.resize(static_cast<size_t>(odim) * natoms * 3);
-    virial.resize(static_cast<size_t>(odim) * 9);
-    VALUETYPE* global_tensor_ = global_tensor.data();
-    VALUETYPE* force_ = force.data();
-    VALUETYPE* virial_ = virial.data();
-
-    _DP_DeepTensorComputeNList<VALUETYPE>(
-        dt, natoms, coord_, atype_, box_, nghost, lmp_list.nl, global_tensor_,
-        force_, virial_, nullptr, nullptr, nullptr);
-    DP_CHECK_OK(DP_DeepTensorCheckOK, dt);
-  };
-  /**
-   * @brief Evaluate the global tensor, force, virial, atomic tensor, and atomic
-   *virial by using this Deep Tensor with the neighbor list.
-   * @param[out] global_tensor The global tensor.
-   * @param[out] force The force on each atom.
-   * @param[out] virial The virial.
-   * @param[out] atom_tensor The atomic tensor.
-   * @param[out] atom_virial The atomic virial.
-   * @param[in] coord The coordinates of atoms. The array should be of size
-   *nframes x natoms x 3.
-   * @param[in] atype The atom types. The list should contain natoms ints.
-   * @param[in] box The cell of the region. The array should be of size nframes
-   *x 9 (PBC) or empty (no PBC).
-   * @param[in] nghost The number of ghost atoms.
-   * @param[in] nlist The neighbor list.
-   **/
-  template <typename VALUETYPE>
-  void compute(std::vector<VALUETYPE>& global_tensor,
-               std::vector<VALUETYPE>& force,
-               std::vector<VALUETYPE>& virial,
-               std::vector<VALUETYPE>& atom_tensor,
-               std::vector<VALUETYPE>& atom_virial,
-               const std::vector<VALUETYPE>& coord,
-               const std::vector<int>& atype,
-               const std::vector<VALUETYPE>& box,
-               const int nghost,
-               const InputNlist& lmp_list) {
-    const size_t natoms = detail::single_frame_atoms(coord.size(), atype.size(),
-                                                     box.size(), nghost);
-    const VALUETYPE* coord_ = coord.data();
-    const VALUETYPE* box_ = box.empty() ? nullptr : box.data();
-    const int* atype_ = atype.data();
-
-    global_tensor.resize(odim);
-    force.resize(static_cast<size_t>(odim) * natoms * 3);
-    virial.resize(static_cast<size_t>(odim) * 9);
-    atom_virial.resize(static_cast<size_t>(odim) * natoms * 9);
-    VALUETYPE* global_tensor_ = global_tensor.data();
-    VALUETYPE* force_ = force.data();
-    VALUETYPE* virial_ = virial.data();
-    VALUETYPE* atomic_virial_ = atom_virial.data();
-
-    VALUETYPE* atomic_tensor_;
-    VALUETYPE** p_atomic_tensor = &atomic_tensor_;
-    int size_at;
-    int* p_size_at = &size_at;
-
-    _DP_DeepTensorComputeNList<VALUETYPE>(
-        dt, natoms, coord_, atype_, box_, nghost, lmp_list.nl, global_tensor_,
-        force_, virial_, p_atomic_tensor, atomic_virial_, p_size_at);
-    DP_CHECK_OK(DP_DeepTensorCheckOK, dt);
-
-    atom_tensor.resize(size_at);
-    std::copy(atomic_tensor_, atomic_tensor_ + size_at, atom_tensor.begin());
-    delete[] atomic_tensor_;
-  };
-  /**
-   * @brief Get the cutoff radius.
-   * @return The cutoff radius.
-   **/
-  double cutoff() const {
-    assert(dt);
-    return DP_DeepTensorGetCutoff(dt);
-  };
-  /**
-   * @brief Get the number of types.
-   * @return The number of types.
-   **/
-  int numb_types() const {
-    assert(dt);
-    return DP_DeepTensorGetNumbTypes(dt);
-  };
-  /**
-   * @brief Get the output dimension.
-   * @return The output dimension.
-   **/
-  int output_dim() const {
-    assert(dt);
-    return DP_DeepTensorGetOutputDim(dt);
-  }
-
-  std::vector<int> sel_types() const {
-    int* sel_types_arr = DP_DeepTensorGetSelTypes(dt);
-    std::vector<int> sel_types_vec =
-        std::vector<int>(sel_types_arr, sel_types_arr + nsel_types);
-    return sel_types_vec;
-  }
-  /**
-   * @brief Print the summary of DeePMD-kit, including the version and the build
-   * information.
-   * @param[in] pre The prefix to each line.
-   */
-  void print_summary(const std::string& pre) const {
-    DP_PrintSummary(pre.c_str());
-  }
-  /**
-   * @brief Get the type map (element name of the atom types) of this model.
-   * @param[out] type_map The type map of this model.
-   **/
-  void get_type_map(std::string& type_map) {
-    const char* type_map_c = DP_DeepTensorGetTypeMap(dt);
-    type_map.assign(type_map_c);
-    DP_DeleteChar(type_map_c);
-  };
-
- private:
-  DP_DeepTensor* dt;
-  int odim;
-  int nsel_types;
-};
-
-class DipoleChargeModifier {
- public:
-  /**
-   * @brief DipoleChargeModifier constructor without initialization.
-   **/
-  DipoleChargeModifier() : dcm(nullptr) {};
-  ~DipoleChargeModifier() { DP_DeleteDipoleChargeModifier(dcm); };
-  /**
-   * @brief DipoleChargeModifier constructor with initialization.
-   * @param[in] model The name of the frozen model file.
-   * @param[in] gpu_rank The rank of the GPU to be used.
-   * @param[in] name_scope The name scope of the model.
-   **/
-  DipoleChargeModifier(const std::string& model,
-                       const int& gpu_rank = 0,
-                       const std::string& name_scope = "")
-      : dcm(nullptr) {
-    try {
-      init(model, gpu_rank, name_scope);
-    } catch (...) {
-      // Clean up and rethrow, as the destructor will not be called
-      if (dcm) {
-        DP_DeleteDipoleChargeModifier(dcm);
-      }
-      throw;
-    }
-  };
-  /**
-   * @brief Initialize the DipoleChargeModifier.
-   * @param[in] model The name of the frozen model file.
-   * @param[in] gpu_rank The rank of the GPU to be used.
-   * @param[in] name_scope The name scope of the model.
-   **/
-  void init(const std::string& model,
-            const int& gpu_rank = 0,
-            const std::string& name_scope = "") {
-    if (dcm) {
-      std::cerr << "WARNING: deepmd-kit should not be initialized twice, do "
-                   "nothing at the second call of initializer"
-                << std::endl;
-      return;
-    }
-    dcm = DP_NewDipoleChargeModifierWithParam(model.c_str(), gpu_rank,
-                                              name_scope.c_str());
-    DP_CHECK_OK(DP_DipoleChargeModifierCheckOK, dcm);
-    nsel_types = DP_DipoleChargeModifierGetNumbSelTypes(dcm);
-  };
-  /**
-   * @brief Evaluate the force and virial correction by using this dipole charge
-   *modifier.
-   * @param[out] dfcorr_ The force correction on each atom.
-   * @param[out] dvcorr_ The virial correction.
-   * @param[in] dcoord_ The coordinates of atoms. The array should be of size
-   *nall x 3.
-   * @param[in] datype_ The atom types. The list should contain nall ints.
-   * @param[in] dbox The cell of the region. The array should be of size 9.
-   * @param[in] pairs The pairs of atoms. The list should contain npairs pairs
-   *of ints.
-   * @param[in] delef_ The electric field on each local atom, with size
-   * (nall - nghost) x 3.
-   * @param[in] nghost The number of ghost atoms.
-   * @param[in] lmp_list The neighbor list.
-   **/
-  template <typename VALUETYPE>
-  void compute(std::vector<VALUETYPE>& dfcorr_,
-               std::vector<VALUETYPE>& dvcorr_,
-               const std::vector<VALUETYPE>& dcoord_,
-               const std::vector<int>& datype_,
-               const std::vector<VALUETYPE>& dbox,
-               const std::vector<std::pair<int, int>>& pairs,
-               const std::vector<VALUETYPE>& delef_,
-               const int nghost,
-               const InputNlist& lmp_list) {
-    const size_t natoms = detail::single_frame_atoms(
-        dcoord_.size(), datype_.size(), dbox.size(), nghost);
-    if (delef_.size() != (natoms - nghost) * 3) {
-      throw deepmd_exception(
-          "The electric field must contain three values per local atom.");
-    }
-    const VALUETYPE* dcoord = dcoord_.data();
-    const VALUETYPE* dbox_ = dbox.empty() ? nullptr : dbox.data();
-    const int* datype = datype_.data();
-    const int npairs = detail::checked_count(pairs.size(), "Pair count");
-    const int* dpairs = reinterpret_cast<const int*>(pairs.data());
-    const VALUETYPE* delef = delef_.data();
-
-    dfcorr_.resize(natoms * 3);
-    dvcorr_.resize(9);
-    VALUETYPE* dfcorr = dfcorr_.data();
-    VALUETYPE* dvcorr = dvcorr_.data();
-
-    _DP_DipoleChargeModifierComputeNList<VALUETYPE>(
-        dcm, natoms, dcoord, datype, dbox_, dpairs, npairs, delef, nghost,
-        lmp_list.nl, dfcorr, dvcorr);
-    DP_CHECK_OK(DP_DipoleChargeModifierCheckOK, dcm);
-  };
-  /**
-   * @brief Get the cutoff radius.
-   * @return The cutoff radius.
-   **/
-  double cutoff() const {
-    assert(dcm);
-    return DP_DipoleChargeModifierGetCutoff(dcm);
-  };
-  /**
-   * @brief Get the number of types.
-   * @return The number of types.
-   **/
-  int numb_types() const {
-    assert(dcm);
-    return DP_DipoleChargeModifierGetNumbTypes(dcm);
-  };
-
-  std::vector<int> sel_types() const {
-    int* sel_types_arr = DP_DipoleChargeModifierGetSelTypes(dcm);
-    std::vector<int> sel_types_vec =
-        std::vector<int>(sel_types_arr, sel_types_arr + nsel_types);
-    return sel_types_vec;
-  }
-
-  /**
-   * @brief Print the summary of DeePMD-kit, including the version and the build
-   * information.
-   * @param[in] pre The prefix to each line.
-   */
-  void print_summary(const std::string& pre) const {
-    DP_PrintSummary(pre.c_str());
-  }
-
- private:
-  DP_DipoleChargeModifier* dcm;
-  int nsel_types;
 };
 
 /**

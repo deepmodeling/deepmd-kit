@@ -19,7 +19,6 @@ from expected_ref import (
 from lammps import lammps as Lammps
 from lammps_test_utils import (
     atomic_lammps_commands,
-    require_backend,
 )
 from write_lmp_data import (
     write_lmp_data,
@@ -49,7 +48,6 @@ aparam_val = 0.25852028
 
 @pytest.fixture(scope="module")
 def reference() -> dict[str, np.ndarray]:
-    require_backend("ENABLE_PYTORCH", "PyTorch")
     if not all(model.is_file() for model in models):
         pytest.skip("The model deviation archives were not generated")
     return read_expected_ref(infer / "model_devi.expected")["lammps"]

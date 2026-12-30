@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "DeepSpinPTExpt.h"
 
-#if defined(BUILD_PYTORCH) && BUILD_PT_EXPT_SPIN
 #include <iostream>
 #include <map>
 #include <tuple>
@@ -15,34 +14,7 @@ using deepmd::ptexpt::translate_error;
 
 using namespace deepmd;
 
-DeepSpinPTExpt::DeepSpinPTExpt() : inited(false) {}
-
-DeepSpinPTExpt::DeepSpinPTExpt(const std::string& model,
-                               const int& gpu_rank,
-                               const std::string& file_content)
-    : inited(false) {
-  translate_error([&] { init(model, gpu_rank, file_content); });
-}
-
-void DeepSpinPTExpt::init(const std::string& model,
-                          const int& gpu_rank,
-                          const std::string& file_content) {
-  if (inited) {
-    std::cerr << "WARNING: deepmd-kit should not be initialized twice, do "
-                 "nothing at the second call of initializer"
-              << std::endl;
-    return;
-  }
-
-  ptexpt::ModelPackage package(model, gpu_rank, file_content);
-  load_package(package);
-}
-
-void DeepSpinPTExpt::load_package(ptexpt::ModelPackage& package) {
-  if (package.program.spin_scheme != ptexpt::SpinScheme::Virtual) {
-    throw deepmd_exception(
-        "DeepSpinPTExpt requires a model with spin_scheme 'deepspin'.");
-  }
+DeepSpinPTExpt::DeepSpinPTExpt(ptexpt::ModelPackage& package) {
   if (package.program.kind != "nlist") {
     throw deepmd_exception(
         "DeepSpinPTExpt requires a physical neighbor list program.");
@@ -55,13 +27,11 @@ void DeepSpinPTExpt::load_package(ptexpt::ModelPackage& package) {
 
   package.load_comm(*this);
   package.load_condition(*this, dchgspin);
-  inited = true;
 }
 
-DeepSpinPTExpt::~DeepSpinPTExpt() {}
+DeepSpinPTExpt::~DeepSpinPTExpt() = default;
 
 void DeepSpinPTExpt::set_charge_spin(const std::vector<double>& charge_spin) {
-  assert(inited);
   ptexpt::ModelPackage::validate_condition(charge_spin, dchgspin,
                                            chg_spin_table_ranges_);
   default_chg_spin_ = charge_spin;
@@ -285,87 +255,6 @@ void DeepSpinPTExpt::get_type_map(std::string& type_map_str) {
   }
 }
 
-// forward to template method
-void DeepSpinPTExpt::computew(std::vector<double>& ener,
-                              std::vector<double>& force,
-                              std::vector<double>& force_mag,
-                              std::vector<double>& virial,
-                              std::vector<double>& atom_energy,
-                              std::vector<double>& atom_virial,
-                              const std::vector<double>& coord,
-                              const std::vector<double>& spin,
-                              const std::vector<int>& atype,
-                              const std::vector<double>& box,
-                              const std::vector<double>& fparam,
-                              const std::vector<double>& aparam,
-                              const bool atomic) {
-  translate_error([&] {
-    compute(ener, force, force_mag, virial, atom_energy, atom_virial, coord,
-            spin, atype, box, fparam, aparam, {}, atomic);
-  });
-}
-void DeepSpinPTExpt::computew(std::vector<double>& ener,
-                              std::vector<float>& force,
-                              std::vector<float>& force_mag,
-                              std::vector<float>& virial,
-                              std::vector<float>& atom_energy,
-                              std::vector<float>& atom_virial,
-                              const std::vector<float>& coord,
-                              const std::vector<float>& spin,
-                              const std::vector<int>& atype,
-                              const std::vector<float>& box,
-                              const std::vector<float>& fparam,
-                              const std::vector<float>& aparam,
-                              const bool atomic) {
-  translate_error([&] {
-    compute(ener, force, force_mag, virial, atom_energy, atom_virial, coord,
-            spin, atype, box, fparam, aparam, {}, atomic);
-  });
-}
-void DeepSpinPTExpt::computew(std::vector<double>& ener,
-                              std::vector<double>& force,
-                              std::vector<double>& force_mag,
-                              std::vector<double>& virial,
-                              std::vector<double>& atom_energy,
-                              std::vector<double>& atom_virial,
-                              const std::vector<double>& coord,
-                              const std::vector<double>& spin,
-                              const std::vector<int>& atype,
-                              const std::vector<double>& box,
-                              const int nghost,
-                              const InputNlist& inlist,
-                              const int& ago,
-                              const std::vector<double>& fparam,
-                              const std::vector<double>& aparam,
-                              const bool atomic) {
-  translate_error([&] {
-    compute(ener, force, force_mag, virial, atom_energy, atom_virial, coord,
-            spin, atype, box, nghost, inlist, ago, fparam, aparam, {}, atomic);
-  });
-}
-void DeepSpinPTExpt::computew(std::vector<double>& ener,
-                              std::vector<float>& force,
-                              std::vector<float>& force_mag,
-                              std::vector<float>& virial,
-                              std::vector<float>& atom_energy,
-                              std::vector<float>& atom_virial,
-                              const std::vector<float>& coord,
-                              const std::vector<float>& spin,
-                              const std::vector<int>& atype,
-                              const std::vector<float>& box,
-                              const int nghost,
-                              const InputNlist& inlist,
-                              const int& ago,
-                              const std::vector<float>& fparam,
-                              const std::vector<float>& aparam,
-                              const bool atomic) {
-  translate_error([&] {
-    compute(ener, force, force_mag, virial, atom_energy, atom_virial, coord,
-            spin, atype, box, nghost, inlist, ago, fparam, aparam, {}, atomic);
-  });
-}
-
-// forward to template method (runtime charge_spin)
 void DeepSpinPTExpt::computew(std::vector<double>& ener,
                               std::vector<double>& force,
                               std::vector<double>& force_mag,
@@ -409,7 +298,6 @@ void DeepSpinPTExpt::computew(std::vector<double>& ener,
   });
 }
 
-// forward to template method (runtime charge_spin)
 void DeepSpinPTExpt::computew(std::vector<double>& ener,
                               std::vector<float>& force,
                               std::vector<float>& force_mag,
@@ -452,5 +340,3 @@ void DeepSpinPTExpt::computew(std::vector<double>& ener,
             atomic);
   });
 }
-
-#endif

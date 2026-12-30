@@ -9,9 +9,6 @@ from deepmd.main import (
     get_ll,
     parse_args,
 )
-from deepmd.pretrained.registry import (
-    available_model_names,
-)
 
 
 def test_command_selection() -> None:
@@ -21,7 +18,7 @@ def test_command_selection() -> None:
 
 
 def test_training_initialization() -> None:
-    for option in ("--init-model", "--restart", "--init-frz-model", "--finetune"):
+    for option in ("--init-model", "--restart", "--finetune"):
         args = parse_args(["train", "input.json", option, "checkpoint"])
         assert args.INPUT == "input.json"
         assert getattr(args, option[2:].replace("-", "_")) == "checkpoint"
@@ -32,12 +29,11 @@ def test_training_initialization() -> None:
 
 
 def test_freeze_lower_kind() -> None:
-    assert parse_args(["--pt-expt", "freeze"]).lower_kind == "auto"
+    assert parse_args(["freeze"]).lower_kind == "auto"
+    assert parse_args(["freeze", "--atomic-virial"]).atomic_virial
     for kind in ("auto", "graph", "nlist"):
         args = ["freeze", "--lower-kind", kind]
-        assert parse_args(["--pt-expt", *args]).lower_kind == kind
-        with pytest.raises(SystemExit):
-            parse_args(["--pt", *args])
+        assert parse_args(args).lower_kind == kind
 
 
 def test_log_levels() -> None:
@@ -65,8 +61,8 @@ def test_evaluation_data_selection() -> None:
 
 
 def test_model_deviation_inputs() -> None:
-    args = parse_args(["model-devi", "-m", "a.pb", "b.pb", "--frequency", "3"])
-    assert args.models == ["a.pb", "b.pb"]
+    args = parse_args(["model-devi", "-m", "a.pt2", "b.pt2", "--frequency", "3"])
+    assert args.models == ["a.pt2", "b.pt2"]
     assert args.frequency == 3
 
 
@@ -83,7 +79,6 @@ def test_task_aliases() -> None:
         "test": ([], "head"),
         "eval-desc": ([], "head"),
         "embed": ([], "head"),
-        "compress": ([], "head"),
         "change-bias": (["model"], "model_branch"),
         "moe-merge": (["model"], "head"),
     }
@@ -91,15 +86,3 @@ def test_task_aliases() -> None:
         for option in ("--task", "--head", "--model-branch"):
             args = parse_args([command, *argv, option, "water"])
             assert getattr(args, attribute) == "water", (command, option)
-
-
-def test_pretrained_download() -> None:
-    model = available_model_names()[0]
-    command = ["pretrained", "download"]
-    args = parse_args([*command, model])
-    assert args.pretrained_command == "download"
-    assert args.MODEL == model
-    assert args.cache_dir is None
-    assert parse_args([*command, model, "--cache-dir", "models"]).cache_dir == "models"
-    with pytest.raises(SystemExit):
-        parse_args([*command, "unknown-model"])

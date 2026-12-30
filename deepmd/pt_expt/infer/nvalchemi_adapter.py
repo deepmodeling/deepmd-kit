@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""PT-expt execution of packed nvalchemi graphs."""
+"""Evaluate packed nvalchemi graphs with PyTorch."""
 
 from __future__ import (
     annotations,
@@ -215,10 +215,6 @@ class PTExptAdapter:
 
     _embedding_edge_dtype = torch.float64
 
-    @classmethod
-    def supports(cls, model: torch.nn.Module) -> bool:
-        return isinstance(model, BaseModel)
-
     @torch.inference_mode(False)
     def __init__(
         self,
@@ -228,6 +224,11 @@ class PTExptAdapter:
         head: str | int | None,
         freeze: bool,
     ) -> None:
+        if not isinstance(model, (str, BaseModel)):
+            raise TypeError(
+                "Expected a model filename or a DeePMD model, "
+                f"got {type(model).__name__}."
+            )
         self._archive: TemporaryDirectory[str] | None = None
         self._freezer: GraphFreezer | None = None
         self._evaluator: DeepEval | None = None
@@ -338,8 +339,8 @@ class PTExptAdapter:
                     f"The frozen package targets {self.device}, requested {device}. "
                     "Freeze the model on the target device."
                 )
-            # Compression can specialize the portable weights for one
-            # backend. Re-export from the original selected head in private.
+            # Compression can specialize the weights for one device type.
+            # Re-export from the selected head for the target device.
             self._open(self._freezer.record, device, freeze=True)
         else:
             self._bind(_load(current.model_path, device=device))

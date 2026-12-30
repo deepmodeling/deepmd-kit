@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Backend-independent training abstractions."""
+"""Training tasks, scheduling, metrics and checkpoint management."""
 
 from deepmd.data.progress import (
     DATA_PROGRESS_CHECKPOINT_KEY,

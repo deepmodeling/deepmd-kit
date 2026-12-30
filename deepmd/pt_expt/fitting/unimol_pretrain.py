@@ -15,4 +15,4 @@ from .base_fitting import (
 @BaseFitting.register("unimol_pretrain")
 @torch_module
 class UniMolPretrainFitting(UniMolPretrainFittingDP):
-    """The Uni-Mol pretraining heads on the PyTorch-Exportable backend."""
+    """PyTorch pretraining heads for Uni-Mol."""

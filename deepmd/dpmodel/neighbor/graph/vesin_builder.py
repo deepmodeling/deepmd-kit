@@ -96,8 +96,7 @@ def build_neighbor_graph_vesin(
     )
     if pair_excl is None:
         return graph
-    # The JAX capacity bounds the surviving edges, so host-side exclusion
-    # precedes padding to the fixed target.
+    # Capacity bounds the surviving edges, so exclusions precede padding.
     graph = apply_pair_exclusion(graph, atype.reshape(-1), pair_excl, compact=True)
     if layout is None:
         layout = GraphLayout()

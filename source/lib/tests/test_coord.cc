@@ -59,7 +59,7 @@ TEST_F(TestNormCoord, cpu_case2) {
   }
 }
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 TEST_F(TestNormCoord, gpu_case0) {
   deepmd::Region<double> region;
   init_region_cpu(region, &boxt[0]);
@@ -126,7 +126,7 @@ TEST_F(TestNormCoord, gpu_case2) {
   }
 }
 
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#endif  // DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 
 typedef std::pair<std::vector<double>, std::vector<int>> atom;
 
@@ -270,7 +270,7 @@ TEST_F(TestCopyCoord, cpu_lessmem) {
   // 	    << nall << std::endl;
 }
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 TEST_F(TestCopyCoord, gpu) {
   int mem_size = 1000;
   std::vector<double> out_c(mem_size * 3);
@@ -395,7 +395,7 @@ TEST_F(TestCopyCoord, gpu_lessmem) {
   // 	    << nloc << " "
   // 	    << nall << std::endl;
 }
-#endif  // GOOGLE_CUDA
+#endif  // DEEPMD_USE_CUDA
 
 class TestCopyCoordMoreCell : public ::testing::Test {
  protected:
@@ -504,7 +504,7 @@ TEST_F(TestCopyCoordMoreCell, cpu_lessmem) {
   // 	    << nall << std::endl;
 }
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 TEST_F(TestCopyCoordMoreCell, gpu) {
   int mem_size = 1000;
   std::vector<double> out_c(mem_size * 3);
@@ -629,4 +629,4 @@ TEST_F(TestCopyCoordMoreCell, gpu_lessmem) {
   // 	    << nloc << " "
   // 	    << nall << std::endl;
 }
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#endif  // DEEPMD_USE_CUDA || DEEPMD_USE_ROCM

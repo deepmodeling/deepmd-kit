@@ -211,8 +211,7 @@ def edge_env_mat(
     em, sw = raw_edge_env_mat(edge_vec, length, rcut, rcut_smth, protection)
 
     # ── per-type normalization (indexed by center-atom type) ───────────────
-    # davg/dstd must be asarray'd to ensure device placement when called with
-    # numpy stats on a torch/jax edge_vec.
+    # Place NumPy statistics on the displacement tensor's device.
     avg = xp.take(xp.asarray(davg, device=dev), center_type, axis=0)  # (E, 4)
     std = xp.take(xp.asarray(dstd, device=dev), center_type, axis=0)  # (E, 4)
 

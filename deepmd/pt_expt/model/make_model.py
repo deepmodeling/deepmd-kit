@@ -337,7 +337,7 @@ class TorchModel(Model):
     def min_nbor_dist(self) -> float | None:
         """Minimum neighbor distance, stored as a buffer (survives serialization).
 
-        Uses ``-1.0`` as sentinel for "not set", matching the pt backend.
+        A value of ``-1.0`` represents an unset distance in a checkpoint.
         """
         buf = self.__dict__.get("_buffers", {}).get("_min_nbor_dist")
         if buf is None or buf.item() == -1.0:

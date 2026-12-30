@@ -1,14 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Backend-independent resolution of the training-step schedule.
+"""Resolution of the training-step schedule.
 
 A run length is expressed either directly in optimizer steps
 (``training.numb_steps``) or as a number of passes over the training data
 (``training.numb_epoch`` for single-task runs, ``training.num_epoch_dict``
-for multi-task runs).  Converting epochs into steps requires exactly one
-backend-specific quantity, the epoch length of a task, which callers supply
-through the ``epoch_length`` callback.  Validation of the mutually exclusive
-options, the multi-task step split and the resulting task sampling weights
-are shared by every backend.
+for multi-task runs). The ``epoch_length`` callback supplies each task's
+epoch length for conversion to steps and calculation of sampling weights.
 """
 
 from __future__ import (
@@ -94,11 +91,9 @@ def resolve_step_schedule(
         NumPy/HDF5 system counts or retained LMDB frame counts.
     epoch_length : Callable[[str], int]
         Maps a task key to the number of steps *this rank* performs during one
-        epoch of that task.  Backends whose data pipeline is sharded across
-        ranks report their per-rank batch count directly; backends that
-        replicate the dataset on every rank divide the dataset-wide batch count
-        by the world size, so that an epoch always denotes one pass over the
-        whole dataset.
+        epoch of that task. Sharded data sources report their local batch
+        count. Replicated sources divide the dataset-wide batch count by the
+        world size so that an epoch denotes one pass over the whole dataset.
     broadcast : Callable[[list[int]], Sequence[int]], optional
         Replaces the epoch lengths by rank 0's values.  Epoch lengths follow
         from floating-point sampling weights and may otherwise differ by one

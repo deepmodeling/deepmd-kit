@@ -1,40 +1,22 @@
-# DeePMD-kit devcontainer environment
+# DeePMD-kit development container
 
-This [devcontainer](https://vscode.js.cn/docs/devcontainers/devcontainer-cli) environment setups Python and C++ environment to develop DeePMD-kit.
-One can setup locally or use [GitHub Codespaces](https://docs.github.com/en/codespaces) by clicking the Code button on the DeePMD-kit repository page.
-The whole setup process requires about 10 minutes, so one needs to be patient.
+Open the repository in a [development container](https://code.visualstudio.com/docs/devcontainers/containers) or [GitHub Codespaces](https://docs.github.com/en/codespaces).
 
-## Python environment
+The container installs DeePMD-kit in editable mode in `.venv` with CPU PyTorch, LAMMPS, MPICH, CMake, prek, and the test and documentation dependencies.
+The native SDK in `dp` uses the same PyTorch installation.
 
-The following packages are installed into the Python environment `.venv`:
+## Run LAMMPS
 
-- DeePMD-kit (in edit mode)
-- Backends including TensorFlow, PyTorch, JAX
-- LAMMPS
-- MPICH
-- CMake
-- prek (including hooks)
-- Test packages including pytest
-- Doc packages including sphinx
+The launchers load the LAMMPS plugin from the SDK.
 
-## C++ interface
+| Task             | Command                    | Debug with GDB                 |
+| ---------------- | -------------------------- | ------------------------------ |
+| Run a simulation | `.devcontainer/lmp`        | `.devcontainer/gdb_lmp`        |
+| Run tests        | `.devcontainer/pytest_lmp` | `.devcontainer/gdb_pytest_lmp` |
 
-The C++ interface with TensorFlow and PyTorch support is installed into `dp` directory.
-
-When calling and debuging LAMMPS with DeePMD-kit, use the following scripts instead of the regular `lmp`:
-
-- `.devcontainer/lmp`
-- `.devcontainer/gdb_lmp`
-
-Use the following scripts for `pytest` with LAMMPS:
-
-- `.devcontainer/pytest_lmp`
-- `.devcontainer/gdb_pytest_lmp`
+Append the usual LAMMPS or pytest arguments to the command.
 
 ## Rebuild
 
-Usually the Python package does not need to reinstall.
-But when one wants to recompile the C++ code, the following scripts can be executed.
-
-- `.devcontainer/build_cxx.sh`
-- `.devcontainer/build_py.sh`
+Run `.devcontainer/build_py.sh` to refresh the Python environment.
+Run `.devcontainer/build_cxx.sh` to rebuild the native SDK after changing its source or PyTorch version.

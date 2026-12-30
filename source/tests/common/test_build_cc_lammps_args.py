@@ -30,7 +30,15 @@ def test_source_build_selection(tmp_path: Path) -> None:
     )
     build = source / "build"
     subprocess.run(
-        ["cmake", "-S", source, "-B", build, "-DDEEPMD_C_ROOT=/opt/prebuilt"],
+        [
+            "cmake",
+            "-S",
+            source,
+            "-B",
+            build,
+            "-DDEEPMD_C_ROOT=/opt/prebuilt",
+            "-DENABLE_PYTORCH=OFF",
+        ],
         check=True,
         capture_output=True,
     )
@@ -54,6 +62,7 @@ def test_source_build_selection(tmp_path: Path) -> None:
             if line and not line.startswith(("#", "//"))
         }
         assert not cache.get("DEEPMD_C_ROOT")
+        assert cache["ENABLE_PYTORCH"] in {"TRUE", "ON", "1"}
         for device in ("cuda", "rocm"):
             flag = cache.get(f"USE_{device.upper()}_TOOLKIT")
             assert (flag in {"TRUE", "ON", "1"}) == (variant == device)

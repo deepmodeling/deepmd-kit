@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Backend-independent training driver abstractions.
+"""Training driver and task scheduling.
 
-The classes in this module intentionally know nothing about TensorFlow,
-PyTorch, JAX, or Paddle tensor semantics.  Backend trainers provide the
-numerical hooks; this layer owns task/rank normalization, display scheduling,
-learning-curve output, and checkpoint cadence.
+The driver coordinates tasks and ranks, display intervals, learning-curve
+output and checkpoint cadence. The trainer implements the numerical steps.
 """
 
 from __future__ import (
@@ -175,7 +173,7 @@ class RankContext:
 
 @dataclass(frozen=True)
 class TrainerConfig:
-    """Common trainer configuration shared by backend implementations."""
+    """Configuration of the training loop."""
 
     num_steps: int
     start_step: int = 0
@@ -610,11 +608,10 @@ class LearningCurveWriter:
 
 
 class AbstractTrainer(ABC):
-    """Backend-independent trainer driver.
+    """Coordinate optimizer steps, validation and checkpoint persistence.
 
-    Backend trainers supply the task losses, one optimizer step, validation,
-    learning rate lookup, and checkpoint persistence. Display observes training
-    through the step result and evaluates validation on the resulting model.
+    Display reports training metrics from the step result and evaluates
+    validation on the resulting model.
     """
 
     losses: Mapping[str, Loss]
@@ -733,7 +730,7 @@ class AbstractTrainer(ABC):
                 self.on_train_end(tasks)
 
     def _run_on_chief(self, action: Callable[[], None], *, operation: str) -> None:
-        """Run the action on rank zero. Distributed backends propagate failures."""
+        """Run the action on rank zero. Distributed trainers propagate failures."""
         if self.rank_context.is_chief:
             action()
 
@@ -839,10 +836,9 @@ class AbstractTrainer(ABC):
     def checkpoint_is_collective(self) -> bool:
         """Whether every rank must enter :meth:`save_checkpoint`.
 
-        A backend that shards training state assembles a checkpoint from all
-        the shards, which is a collective operation: confining the call to the
-        chief would leave the other ranks waiting at the next barrier. Such a
-        backend gates the write itself.
+        Assembling sharded training state requires every rank to participate.
+        Calling the writer on the chief alone would leave the other ranks
+        waiting at the next barrier.
         """
         return False
 
@@ -853,12 +849,12 @@ class AbstractTrainer(ABC):
         display_step: int,
         learning_rate: float,
     ) -> None:
-        """Run optional backend-specific full validation for one step."""
+        """Run optional full validation for one step."""
         return None
 
     @abstractmethod
     def train_step(self, task: TrainingTask, step: int) -> TrainStepResult:
-        """Run one backend-specific optimizer step."""
+        """Run one optimizer step."""
 
     def evaluate_validation(
         self,
@@ -877,9 +873,8 @@ class AbstractTrainer(ABC):
     def save_checkpoint(self, step: int) -> None:
         """Persist a checkpoint for a one-based step.
 
-        Called on the chief alone, unless :attr:`checkpoint_is_collective`
-        says otherwise; a backend that opts into being called on every rank is
-        responsible for letting only one of them write to the checkpoint path.
+        Only the chief enters this method unless :attr:`checkpoint_is_collective`
+        is true. Collective saves must restrict the file write to a single rank.
         """
 
     def _open_learning_curve(self) -> TextIO | None:

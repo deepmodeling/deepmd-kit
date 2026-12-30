@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """
-HybridMuon optimizer for DeePMD-kit PyTorch backend.
+HybridMuon optimizer for PyTorch models.
 
 HybridMuon is a hybrid optimizer that automatically combines Muon and Adam.
 Routing is controlled by parameter dimensionality, parameter names, and
@@ -454,9 +454,7 @@ class HybridMuonOptimizer(Optimizer):
         Enable Magma-lite damping on Muon updates with default True.
         This computes momentum-gradient cosine alignment per Muon block,
         applies EMA smoothing, and rescales Muon updates in [0.1, 1.0].
-        Adam/AdamW paths are unchanged. Empirically beneficial for
-        MLIP / SeZM training under heavy-tailed gradient noise from
-        conservative-force (second-order) autograd.
+        Damping leaves Adam and AdamW updates unchanged.
     use_cuda_graph : bool
         Capture and replay the matrix iteration on CUDA after warmup.
 

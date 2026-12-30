@@ -1,11 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Evaluate a charge-density model on validation/test datasets.
-
-Usage
------
-python dptest_density_script.py model.pt /path/to/data --ratio 0.1 --output result.txt
-"""
+"""Reference evaluation workflow for a grid-density predictor."""
 
 import argparse
 import glob
@@ -28,7 +23,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Evaluate a charge-density model on deepmd/npy datasets."
     )
-    parser.add_argument("model", type=str, help="Path to the model file (.pt or .pth).")
+    parser.add_argument("model", type=str, help="Path to the charge-density model.")
     parser.add_argument(
         "data_dir", type=str, help="Root directory of deepmd/npy datasets."
     )
@@ -79,7 +74,6 @@ def evaluate(
     """Run inference and return (predictions, labels)."""
     if not 0.0 < ratio <= 1.0:
         raise ValueError(f"ratio must be in (0, 1], got {ratio}")
-    # DeepEval dispatches density models to DeepDensity automatically.
     dm = DeepEval(model_path)
     type_map = dm.get_type_map()
 

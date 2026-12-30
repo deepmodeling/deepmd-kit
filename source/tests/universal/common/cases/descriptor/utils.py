@@ -6,13 +6,6 @@ from copy import (
 
 import numpy as np
 
-from deepmd.config.type_map import (
-    get_index_between_two_maps,
-)
-from deepmd.dpmodel.neighbor.exclusions import (
-    PairExcludeMask,
-)
-
 from .....seed import (
     GLOBAL_SEED,
 )
@@ -29,15 +22,7 @@ class DescriptorTestCase(TestCaseSingleFrameWithNlist):
         TestCaseSingleFrameWithNlist.setUp(self)
 
     def test_capability_contract(self) -> None:
-        """Pin the ``BaseDescriptor`` capability-method contract.
-
-        Every capability query is declared on ``make_base_descriptor`` with a
-        concrete default (never probed via ``getattr(..., <fallback>)`` duck
-        typing), so ALL descriptors must answer direct method calls.
-        Eligibility values differ per descriptor/backend, so the assertions
-        are invariant-based; descriptor-specific ``True`` branches are pinned
-        in the implementing descriptors' own test files.
-        """
+        """Check the descriptor contract and explicit graph opt-out."""
         assert isinstance(self.module.uses_graph_lower(), bool)
         assert isinstance(self.module.uses_compact_edge_pairs(), bool)
         assert isinstance(self.module.supports_native_spin(), bool)
@@ -52,85 +37,36 @@ class DescriptorTestCase(TestCaseSingleFrameWithNlist):
         # chg-spin family: concrete base defaults, never probed (issue #5897).
         assert isinstance(self.module.get_dim_chg_spin(), int)
         dcs = self.module.get_default_chg_spin()
-        # Backend-agnostic: dpmodel returns a list, frozen pt returns a
-        # torch.Tensor -- pin the shape contract, not the container type.
         assert dcs is None or len(dcs) == self.module.get_dim_chg_spin()
-        # has_default_chg_spin was merged into get_default_chg_spin: the
-        # predicate is ``get_default_chg_spin() is not None``. The absence
-        # of ``has_default_chg_spin`` on the dpmodel side is pinned in
-        # source/tests/universal/dpmodel/descriptor/test_descriptor.py --
-        # pt is frozen and still declares the (now-redundant) method.
-        # Geometric-compression state query: base default False, the
-        # dpa1/dpa2 families override from their ``geo_compress`` attribute.
         assert isinstance(self.module.get_geo_compress(), bool)
 
     def test_forward_consistency(self) -> None:
-        ret = []
-        for module in self.modules_to_test:
-            module = self.forward_wrapper(module)
-            ret.append(
-                module(
-                    self.coord_ext,
-                    self.atype_ext,
-                    self.nlist,
-                    mapping=self.mapping,
-                )
-            )
-        for kk, vv in enumerate(ret[0]):
-            subret = []
-            for rr in ret:
-                if rr is not None:
-                    subret.append(rr[kk])
-            if len(subret):
-                for ii, rr in enumerate(subret[1:]):
-                    if subret[0] is None:
-                        assert rr is None
-                    else:
-                        np.testing.assert_allclose(
-                            subret[0],
-                            rr,
-                            err_msg=f"compare {kk} output between 0 and {ii}",
-                        )
+        self.assert_round_trip(
+            self.coord_ext, self.atype_ext, self.nlist, mapping=self.mapping
+        )
 
-    def test_exclude_types(
-        self,
-    ) -> None:
-        coord_ext_device = self.coord_ext
-        atype_ext_device = self.atype_ext
-        nlist_device = self.nlist
-        mapping_device = self.mapping
-        dd = self.forward_wrapper(self.module)
-        # only equal when set_davg_zero is True
-        serialize_dict = self.module.serialize()
-
-        for em in [[[0, 1]], [[1, 1]]]:
-            ex_pair = PairExcludeMask(self.nt, em)
-            pair_mask = ex_pair.build_type_exclude_mask(nlist_device, atype_ext_device)
-            # exclude neighbors in the nlist
-            nlist_exclude = np.where(pair_mask == 1, nlist_device, -1)
-            rd_ex, _, _, _, sw_ex = dd(
-                coord_ext_device,
-                atype_ext_device,
-                nlist_exclude,
-                mapping=mapping_device,
+    def test_exclude_types(self) -> None:
+        """Deleting both directions of a pair matches its configured exclusion."""
+        predict = self.forward_wrapper(self.module)
+        record = self.module.serialize()
+        centers = self.atype_ext[:, : self.nloc, None]
+        neighbors = self.atype_ext[np.arange(self.nf)[:, None, None], self.nlist]
+        for left, right in ((0, 1), (1, 1)):
+            excluded = ((centers == left) & (neighbors == right)) | (
+                (centers == right) & (neighbors == left)
             )
-
-            # normal nlist but use exclude_types params
-            serialize_dict_em = deepcopy(serialize_dict)
-            if "list" not in serialize_dict_em:
-                serialize_dict_em.update({"exclude_types": em})
-            else:
-                # for hybrid
-                for sd in serialize_dict_em["list"]:
-                    sd.update({"exclude_types": em})
-            dd0 = self.forward_wrapper(self.module.deserialize(serialize_dict_em))
-            rd0, _, _, _, sw0 = dd0(
-                coord_ext_device,
-                atype_ext_device,
-                nlist_device,
-                mapping=mapping_device,
-            )
-            np.testing.assert_allclose(rd0, rd_ex)
+            expected = predict(
+                self.coord_ext,
+                self.atype_ext,
+                np.where(excluded, -1, self.nlist),
+                mapping=self.mapping,
+            )[0]
+            filtered = update_input_exclude_types(record, [[left, right]])
+            configured = self.forward_wrapper(self.module.deserialize(filtered))
+            actual = configured(
+                self.coord_ext, self.atype_ext, self.nlist, mapping=self.mapping
+            )[0]
+            np.testing.assert_allclose(actual, expected)
 
     def test_change_type_map(self) -> None:
         if (
@@ -270,7 +206,12 @@ class DescriptorTestCase(TestCaseSingleFrameWithNlist):
 
             # check the stat
             mean_result, std_result = small_tm_module.get_stat_mean_and_stddev()
-            type_index_map = get_index_between_two_maps(small_tm, large_tm)[0]
+            # Retain each known element's rows. Read newly introduced rows
+            # from the same element in the larger reference model.
+            type_index_map = [
+                small_tm.index(name) if name in small_tm else len(small_tm) + index
+                for index, name in enumerate(large_tm)
+            ]
 
             if "list" not in self.input_dict:
                 self.check_expect_stat(

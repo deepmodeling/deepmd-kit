@@ -1,17 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
-#ifdef BUILD_PYTORCH
-// The AOTInductor package loader header is absent on some platforms (e.g.
-// macOS x86_64); the native-spin compact backend is compiled out there.
-#if __has_include(<torch/csrc/inductor/aoti_package/model_package_loader.h>)
-#define BUILD_PT_EXPT_NATIVE_SPIN 1
-#else
-#define BUILD_PT_EXPT_NATIVE_SPIN 0
-#endif
-
-#if BUILD_PT_EXPT_NATIVE_SPIN
-
 #include <torch/torch.h>
 
 #include <mutex>
@@ -80,43 +69,16 @@ namespace deepmd {
  * ghost nodes before each block through the halo exchange that either ABI
  * takes as an input.
  **/
-class NativeSpinPTExpt : public DeepSpinBackend, public ModelCitations {
+class NativeSpinPTExpt : public DeepSpinBackend {
  public:
-  NativeSpinPTExpt();
+  explicit NativeSpinPTExpt(ptexpt::ModelPackage& package);
   ~NativeSpinPTExpt() override;
-  NativeSpinPTExpt(const std::string& model,
-                   const int& gpu_rank = 0,
-                   const std::string& file_content = "");
-  /**
-   * @brief Load a native-spin .pt2 archive frozen with either graph schema.
-   * @param[in] model Path of the .pt2 model file.
-   * @param[in] gpu_rank The GPU rank.
-   * @param[in] file_content Unsupported for .pt2; must be empty.
-   **/
-  void init(const std::string& model,
-            const int& gpu_rank = 0,
-            const std::string& file_content = "") override;
 
-  double cutoff() const override {
-    assert(inited);
-    return rcut;
-  };
-  int numb_types() const override {
-    assert(inited);
-    return ntypes;
-  };
-  int numb_types_spin() const override {
-    assert(inited);
-    return ntypes_spin;
-  };
-  int dim_fparam() const override {
-    assert(inited);
-    return dfparam;
-  };
-  int dim_aparam() const override {
-    assert(inited);
-    return daparam;
-  };
+  double cutoff() const override { return rcut; }
+  int numb_types() const override { return ntypes; }
+  int numb_types_spin() const override { return ntypes_spin; }
+  int dim_fparam() const override { return dfparam; }
+  int dim_aparam() const override { return daparam; }
   /**
    * @brief The width of a charge/spin condition this model accepts.
    *
@@ -126,10 +88,7 @@ class NativeSpinPTExpt : public DeepSpinBackend, public ModelCitations {
    * the argument list, leaving a model that still serves a condition through
    * the fold shipped beside the inference lower.
    **/
-  int dim_chg_spin() const override {
-    assert(inited);
-    return settable_chgspin;
-  };
+  int dim_chg_spin() const override { return settable_chgspin; }
   /**
    * @brief Fix the charge/spin condition served for the rest of the run.
    *
@@ -152,80 +111,12 @@ class NativeSpinPTExpt : public DeepSpinBackend, public ModelCitations {
   bool requires_global_natoms() const override;
   void set_global_natoms(std::int64_t count) override;
   void get_type_map(std::string& type_map) override;
-  bool is_aparam_nall() const override { return false; };
-  bool has_default_fparam() const override {
-    assert(inited);
-    return has_default_fparam_;
-  };
-  std::vector<bool> get_use_spin() const override {
-    assert(inited);
-    return use_spin_;
-  };
+  bool is_aparam_nall() const override { return false; }
+  bool has_default_fparam() const override { return has_default_fparam_; }
+  std::vector<bool> get_use_spin() const override { return use_spin_; }
 
-  void computew(std::vector<double>& ener,
-                std::vector<double>& force,
-                std::vector<double>& force_mag,
-                std::vector<double>& virial,
-                std::vector<double>& atom_energy,
-                std::vector<double>& atom_virial,
-                const std::vector<double>& coord,
-                const std::vector<double>& spin,
-                const std::vector<int>& atype,
-                const std::vector<double>& box,
-                const std::vector<double>& fparam,
-                const std::vector<double>& aparam,
-                const bool atomic) override;
-  void computew(std::vector<double>& ener,
-                std::vector<float>& force,
-                std::vector<float>& force_mag,
-                std::vector<float>& virial,
-                std::vector<float>& atom_energy,
-                std::vector<float>& atom_virial,
-                const std::vector<float>& coord,
-                const std::vector<float>& spin,
-                const std::vector<int>& atype,
-                const std::vector<float>& box,
-                const std::vector<float>& fparam,
-                const std::vector<float>& aparam,
-                const bool atomic) override;
-  void computew(std::vector<double>& ener,
-                std::vector<double>& force,
-                std::vector<double>& force_mag,
-                std::vector<double>& virial,
-                std::vector<double>& atom_energy,
-                std::vector<double>& atom_virial,
-                const std::vector<double>& coord,
-                const std::vector<double>& spin,
-                const std::vector<int>& atype,
-                const std::vector<double>& box,
-                const int nghost,
-                const InputNlist& inlist,
-                const int& ago,
-                const std::vector<double>& fparam,
-                const std::vector<double>& aparam,
-                const bool atomic) override;
-  void computew(std::vector<double>& ener,
-                std::vector<float>& force,
-                std::vector<float>& force_mag,
-                std::vector<float>& virial,
-                std::vector<float>& atom_energy,
-                std::vector<float>& atom_virial,
-                const std::vector<float>& coord,
-                const std::vector<float>& spin,
-                const std::vector<int>& atype,
-                const std::vector<float>& box,
-                const int nghost,
-                const InputNlist& inlist,
-                const int& ago,
-                const std::vector<float>& fparam,
-                const std::vector<float>& aparam,
-                const bool atomic) override;
-
-  // Charge/spin-aware overloads.  This backend serves the condition in force
-  // rather than marshalling one per call, so a condition named here is
-  // checked against that state and rejected when it names another; the
-  // inherited defaults would drop it without a word.  An empty condition
-  // selects the state in force.
+  // An empty condition selects the state installed with set_charge_spin.
+  // An explicit condition must match the state of the compiled tables.
   void computew(std::vector<double>& ener,
                 std::vector<double>& force,
                 std::vector<double>& force_mag,
@@ -362,7 +253,6 @@ class NativeSpinPTExpt : public DeepSpinBackend, public ModelCitations {
   friend class ptexpt::ModelPackage;
   friend struct ptexpt::CanonicalInputs;
   friend struct ptexpt::CanonicalRequest;
-  void load_package(ptexpt::ModelPackage& package);
 
   /**
    * @brief Evaluate with a pre-built neighbor list (LAMMPS path).
@@ -494,10 +384,6 @@ class NativeSpinPTExpt : public DeepSpinBackend, public ModelCitations {
       const void* world = nullptr,
       const ptexpt::HaloTensors* halo = nullptr);
 
-  bool inited;
-  // Every width below is a property of the loaded archive.  They read as zero
-  // until ``init`` has run, so that a query on an uninitialised backend
-  // answers "none" rather than whatever the allocation happened to hold.
   int ntypes = 0;
   int ntypes_spin = 0;
   int dfparam = 0;
@@ -545,7 +431,7 @@ class NativeSpinPTExpt : public DeepSpinBackend, public ModelCitations {
   std::vector<std::string> type_map;
   std::vector<std::string> output_keys;  // sorted internal output key names
   // Device-resident (ntypes+1)^2 model-level pair-type keep table, uploaded
-  // once in ``init`` from the ``pair_exclude_types`` metadata field. An
+  // at model load from the ``pair_exclude_types`` metadata field. An
   // UNDEFINED tensor means no exclusion. Exclusion belongs to the graph build:
   // the ingestion seam applies it exactly once and the exported lower consumes
   // a pre-excluded payload.
@@ -580,6 +466,3 @@ class NativeSpinPTExpt : public DeepSpinBackend, public ModelCitations {
 };
 
 }  // namespace deepmd
-
-#endif  // BUILD_PT_EXPT_NATIVE_SPIN
-#endif  // BUILD_PYTORCH

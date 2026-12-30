@@ -841,7 +841,7 @@ class Model(ModelBase):
             )
         else:
             raise ValueError(
-                f"unknown neighbor_graph_method {method!r}; the dpmodel/jax backend "
+                f"unknown neighbor_graph_method {method!r}; the NumPy reference "
                 "supports 'dense'/'ase' only ('vesin'/'nv' require the pt_expt backend)."
             )
         xp = array_api_compat.array_namespace(atype)

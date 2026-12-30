@@ -2,19 +2,16 @@
 """On-disk layout and retention policy of periodic training checkpoints.
 
 A run writes one numbered file per checkpoint and keeps a fixed-size window of
-the most recent ones.  Both the naming and the pruning are pure filesystem
-concerns, independent of how a backend serializes its state, so they are
-described once here and shared by every backend.
+the most recent ones. Publication and pruning share a transaction so that a
+failed save leaves the restart pointer and the retained files consistent.
 """
 
 from __future__ import (
     annotations,
 )
 
-import json
 import logging
 import os
-import re
 import shutil
 import stat
 from contextlib import (
@@ -195,20 +192,18 @@ class CheckpointStore:
     def _stage_aliases(
         self, transaction: _CheckpointTransaction, path: Path, source: Path
     ) -> None:
-        """Stage the stable name and the backend's restart pointer."""
+        """Stage the stable name and the restart pointer."""
         alias = self.alias
         pending = transaction.stage(alias)
         if os.name != "nt":
             pending.symlink_to(
                 os.path.relpath(_entry_path(path), alias.parent.resolve())
             )
-        elif self.suffix in _DIRECTORY_CHECKPOINTS:
-            shutil.copytree(source, pending)
         else:
             shutil.copyfile(source, pending)
         if self.pointer_file is not None:
             pointer = transaction.stage(self.pointer_file)
-            pointer.write_text(alias.name if self.suffix == ".jax" else str(path))
+            pointer.write_text(str(path))
 
     def prune(self, current: Path) -> None:
         """Drop the checkpoints made obsolete by a fresh one.
@@ -262,71 +257,15 @@ def _mode(path: Path) -> int:
         return 0
 
 
-def _is_orbax_checkpoint(path: Path) -> bool:
-    # All live, EMA and merged JAX models contain these two Orbax items.
-    # Check each component separately so no symlink supplies their identity.
-    return (
-        stat.S_ISDIR(_mode(path / "state"))
-        and stat.S_ISREG(_mode(path / "state" / "_METADATA"))
-        and stat.S_ISDIR(_mode(path / "model_def_script"))
-        and stat.S_ISREG(_mode(path / "model_def_script" / "metadata"))
-    )
-
-
-def _is_tf2_checkpoint(path: Path) -> bool:
-    """Identify a single DeePMD CheckpointManager save without loading TF."""
-    files = {entry.name for entry in path.iterdir()}
-    metadata = {"checkpoint", "training_state.json"}
-    if not metadata <= files or any(
-        not stat.S_ISREG(_mode(path / name)) for name in files
-    ):
-        return False
-
-    # Re-ranking renames the directory but keeps the manager's relative prefix.
-    try:
-        pointer = (path / "checkpoint").read_text().partition("\n")[0]
-        state = json.loads((path / "training_state.json").read_text())
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return False
-    match = re.fullmatch(r'model_checkpoint_path: "([^"/\\]+)"', pointer)
-    if (
-        match is None
-        or not isinstance(state, dict)
-        or state.get("backend") != "TensorFlow2"
-        or not isinstance(state.get("model_def_script"), dict)
-    ):
-        return False
-    prefix = match.group(1)
-    # Only a complete set of shards belongs to this save. Extra entries may
-    # contain unrelated user data and prevent replacement or pruning.
-    expected = metadata | {f"{prefix}.index"}
-    shards = len(files) - len(expected)
-    expected.update(
-        f"{prefix}.data-{index:05d}-of-{shards:05d}" for index in range(shards)
-    )
-    return shards > 0 and files == expected
-
-
-_DIRECTORY_CHECKPOINTS = {".jax": _is_orbax_checkpoint, ".tf2": _is_tf2_checkpoint}
-
-
 def _is_checkpoint(path: Path) -> bool:
-    """Require the checkpoint type and directory layout declared by the suffix."""
-    mode = _mode(path)
-    recognize = _DIRECTORY_CHECKPOINTS.get(path.suffix)
-    if recognize is None:
-        return stat.S_ISREG(mode)
-    return stat.S_ISDIR(mode) and recognize(path)
+    """Only regular files are eligible for checkpoint retention and pruning."""
+    return stat.S_ISREG(_mode(path))
 
 
-def _check_destination(path: Path, *, directory: bool) -> int:
-    """Return the entry mode if publishing the requested type is safe."""
+def _check_destination(path: Path) -> int:
+    """Return the entry mode if publishing a checkpoint file is safe."""
     mode = _mode(path)
-    if not mode or stat.S_ISLNK(mode):
-        return mode
-    if directory and stat.S_ISDIR(mode) and _is_checkpoint(path):
-        return mode
-    if not directory and stat.S_ISREG(mode):
+    if not mode or stat.S_ISLNK(mode) or stat.S_ISREG(mode):
         return mode
     if stat.S_ISDIR(mode):
         raise IsADirectoryError(
@@ -339,25 +278,24 @@ def _check_layout(
     stores: Sequence[CheckpointStore], step: int | None = None
 ) -> set[Path]:
     """Return the required directories after reserving every output name."""
-    outputs: list[tuple[Path, bool]] = []
+    outputs: list[Path] = []
     for store in stores:
         if store.pointer_file is not None:
-            outputs.append((store.pointer_file, False))
-        directory = store.suffix in _DIRECTORY_CHECKPOINTS
-        outputs.append((store.alias, os.name == "nt" and directory))
+            outputs.append(store.pointer_file)
+        outputs.append(store.alias)
         if step is not None:
-            outputs.append((store.path_for(step), directory))
+            outputs.append(store.path_for(step))
 
     # Resolve parents only. Resolving an alias itself would conflate a valid
     # existing symlink with the numbered checkpoint it points to.
     reserved: set[Path] = set()
-    for path, _ in outputs:
+    for path in outputs:
         entry = _entry_path(path)
         if entry in reserved:
             raise ValueError(f"Duplicate checkpoint output: {path}")
         reserved.add(entry)
     folders = {s.directory for s in stores} | {s.prefix.parent for s in stores}
-    # A prefix inside a numbered checkpoint would be lost when it is pruned.
+    # A directory cannot also be a numbered checkpoint file.
     for folder in folders:
         for parent in (folder, *folder.parents):
             if _entry_path(parent) in reserved or any(
@@ -366,8 +304,8 @@ def _check_layout(
                 raise ValueError(
                     f"Checkpoint directory {folder} conflicts with output {parent}"
                 )
-    for path, directory in outputs:
-        _check_destination(path, directory=directory)
+    for path in outputs:
+        _check_destination(path)
     return folders
 
 
@@ -451,18 +389,14 @@ def publish_checkpoint(
 ) -> None:
     """Publish a complete checkpoint alone or as part of a larger save."""
     mode = staged.lstat().st_mode
-    if not stat.S_ISLNK(mode) and not _is_checkpoint(staged):
+    if not stat.S_ISLNK(mode) and not stat.S_ISREG(mode):
         raise ValueError(f"Unrecognized staged checkpoint: {staged}")
-    directory = stat.S_ISDIR(mode)
-    existing = _check_destination(destination, directory=directory)
+    existing = _check_destination(destination)
     scope = (
         _checkpoint_transaction() if transaction is None else nullcontext(transaction)
     )
     with scope as updates:
-        if existing and directory:
-            # A directory cannot replace a non-empty directory or a symlink.
-            updates.remove(destination)
-        if existing and not directory:
+        if existing:
             # Keep the old inode for rollback without a gap in the public name.
             # A symlink is backed up as a link, never its target.
             previous = updates._temporary(destination)
@@ -537,13 +471,12 @@ def build_checkpoint_stores(
         The resolved run length, needed to turn ``ckpt_keep_ratio`` into a
         keep count.
     ema_prefix : str or Path
-        Checkpoint prefix of the EMA family, derived by the backend from
-        ``save_ckpt``.
+        Checkpoint prefix of the EMA family, derived from ``save_ckpt``.
     rank : int, optional
         Global rank. Only the chief creates directories. The resolved
         retention is reported by each node's local chief when available.
     suffix : str, optional
-        Backend checkpoint suffix, including the leading dot.
+        Checkpoint file suffix, including the leading dot.
     run_on_chief : callable, optional
         Execute layout preparation on rank zero and synchronize failures.
 
@@ -581,7 +514,7 @@ def build_checkpoint_stores(
         prefix,
         save_dir=directory,
         max_keep=max_keep,
-        pointer_file=prefix.parent / "checkpoint" if suffix == ".jax" else "checkpoint",
+        pointer_file="checkpoint",
         suffix=suffix,
     )
     ema_store = CheckpointStore(

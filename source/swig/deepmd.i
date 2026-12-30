@@ -34,9 +34,3 @@ namespace std {
 %extend deepmd::hpp::DeepPotModelDevi {
    %template(compute) compute<double>;
 };
-%extend deepmd::hpp::DeepTensor {
-   %template(compute) compute<double>;
-};
-%extend deepmd::hpp::DipoleChargeModifier {
-   %template(compute) compute<double>;
-};

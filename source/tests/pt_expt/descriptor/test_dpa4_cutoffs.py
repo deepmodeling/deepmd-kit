@@ -154,47 +154,18 @@ def test_cutoff_backend_parity(rcut: list[float]) -> None:
     np.testing.assert_allclose(
         actual.detach().cpu().numpy(), expected, rtol=1e-10, atol=1e-11
     )
-    expected_grad = finite_difference_gradient(
-        lambda position: np.sum(portable(position, atype_np, nlist_np)[0] ** 2),
-        coord_np,
-    )
+
+    def squared_norm(position: np.ndarray) -> float:
+        return np.sum(portable(position, atype_np, nlist_np)[0] ** 2)
+
+    # Richardson extrapolation cancels the leading quadratic truncation error.
+    fine = finite_difference_gradient(squared_norm, coord_np, step=1e-3)
+    coarse = finite_difference_gradient(squared_norm, coord_np, step=2e-3)
+    expected_grad = (4 * fine - coarse) / 3
     np.testing.assert_allclose(
-        actual_grad.cpu().numpy(), expected_grad, rtol=1e-6, atol=2e-9
+        actual_grad.cpu().numpy(), expected_grad, rtol=1e-9, atol=1e-10
     )
     assert actual_grad.abs().max() > 1e-7
-
-
-@pytest.mark.parametrize("rcut", [[2.5, 4.0], [4.0, 2.5]])
-def test_cutoff_jax_jit_parity(rcut: list[float]) -> None:
-    """A cutoff schedule compiles under ``jax.jit`` with pt_expt values and forces."""
-    pytest.importorskip("flax")
-    from deepmd.jax.descriptor.dpa4 import DescrptDPA4 as JaxDescriptor
-    from deepmd.jax.env import (
-        jax,
-        jnp,
-    )
-
-    data = sensitive_data(descriptor_config(rcut))
-    model = ExportDescriptor.deserialize(data).to(env.DEVICE).eval()
-    inputs = system()
-    coord = inputs[0].detach().requires_grad_(True)
-    expected = model(coord, *inputs[1:])[0]
-    expected_grad = torch.autograd.grad(expected.square().sum(), coord)[0]
-    portable = JaxDescriptor.deserialize(data)
-    atype, nlist = (jnp.asarray(value.cpu().numpy()) for value in inputs[1:])
-
-    def descriptor(position: jnp.ndarray) -> jnp.ndarray:
-        return portable(position.reshape(1, -1), atype, nlist)[0]
-
-    position = jnp.asarray(coord.detach().cpu().numpy())
-    actual = jax.jit(descriptor)(position)
-    actual_grad = jax.jit(jax.grad(lambda x: jnp.sum(descriptor(x) ** 2)))(position)
-    np.testing.assert_allclose(
-        actual, expected.detach().cpu().numpy(), rtol=1e-10, atol=1e-11
-    )
-    np.testing.assert_allclose(
-        actual_grad, expected_grad.cpu().numpy(), rtol=1e-9, atol=1e-10
-    )
 
 
 @pytest.mark.parametrize(

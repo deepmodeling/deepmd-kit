@@ -14,7 +14,6 @@ from ..common import (
     ACTIVATION_FN_DICT,
     PRECISION_DICT,
     list_to_doc,
-    supported_backends,
 )
 
 
@@ -67,8 +66,7 @@ def descrpt_dpa2_args() -> list[Argument]:
             float,
             optional=True,
             default=0.0,
-            doc=supported_backends("pt", "jax", "pd", "pt_expt", "tf2")
-            + doc_env_protection,
+            doc=doc_env_protection,
         ),
         Argument("trainable", bool, optional=True, default=True, doc=doc_trainable),
         Argument("seed", [int, None], optional=True, doc=doc_seed),
@@ -85,8 +83,7 @@ def descrpt_dpa2_args() -> list[Argument]:
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt", "jax", "pd", "pt_expt", "tf2")
-            + doc_use_econf_tebd,
+            doc=doc_use_econf_tebd,
         ),
         Argument(
             "use_tebd_bias",
@@ -119,7 +116,7 @@ def dpa2_repinit_args() -> list[Argument]:
         "When `type_one_side` is False, the input is `input_ij = concat([r_ij, tebd_j, tebd_i])`. When `type_one_side` is True, the input is `input_ij = concat([r_ij, tebd_j])`. "
         "The output is `out_ij = embedding(input_ij)` for the pair-wise representation of atom i with neighbor j.\n"
         "- 'strip': Use a separate embedding network for the type embedding and combine its output with the radial embedding-network output. "
-        f"When `type_one_side` is False, the input is `input_t = concat([tebd_j, tebd_i])`. {supported_backends('pt', 'jax', 'pd', 'pt_expt', 'tf2')}When `type_one_side` is True, the input is `input_t = tebd_j`. "
+        "When `type_one_side` is False, the input is `input_t = concat([tebd_j, tebd_i])`. When `type_one_side` is True, the input is `input_t = tebd_j`. "
         "The output is `out_ij = embedding_t(input_t) * embedding_s(r_ij) + embedding_s(r_ij)` for the pair-wise representation of atom i with neighbor j."
     )
     doc_set_davg_zero = "Set the normalization average to zero. This option should be set when `atom_ener` in the energy fitting is used."
@@ -297,7 +294,7 @@ def dpa2_repformer_args() -> list[Argument]:
     doc_trainable_ln = (
         "Whether to use trainable shift and scale weights in layer normalization."
     )
-    doc_ln_eps = "The epsilon value for layer normalization. The default value for TensorFlow is set to 1e-3 to keep consistent with keras while set to 1e-5 in PyTorch and DP implementation."
+    doc_ln_eps = "The epsilon value for layer normalization. The default is 1e-5."
 
     return [
         # repformer args
@@ -568,8 +565,7 @@ def descrpt_dpa3_args() -> list[Argument]:
             float,
             optional=True,
             default=0.0,
-            doc=supported_backends("pt", "jax", "pd", "pt_expt", "tf2")
-            + doc_env_protection,
+            doc=doc_env_protection,
         ),
         Argument("trainable", bool, optional=True, default=True, doc=doc_trainable),
         Argument("seed", [int, None], optional=True, doc=doc_seed),
@@ -578,8 +574,7 @@ def descrpt_dpa3_args() -> list[Argument]:
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt", "jax", "pd", "pt_expt", "tf2")
-            + doc_use_econf_tebd,
+            doc=doc_use_econf_tebd,
         ),
         Argument(
             "use_tebd_bias",
@@ -614,8 +609,7 @@ def dpa3_repflow_args() -> list[Argument]:
     doc_a_rcut_smth = "Where to start smoothing for angle. For example the 1/r term is smoothed from `rcut` to `rcut_smth`."
     doc_a_sel = 'Maximally possible number of selected angle neighbors. It can be:\n\n\
     - `int`. The maximum number of neighbor atoms to be considered. We recommend it to be less than 200. \n\n\
-    - `str`. Can be "auto:factor" or "auto". "factor" is a float number larger than 1. This option will automatically determine the `sel`. In detail it counts the maximal number of neighbors within the cutoff radius for each type of neighbor, then multiply the maximum by the "factor". Finally, the number is rounded up to a multiple of 4. The option "auto" is equivalent to "auto:1.1". \n\n\
-    For JAX export, DPA3 uses static shapes and materializes angle-pair work arrays with size proportional to `nf * nloc * a_sel^2`. Keep `a_sel` no larger than needed, including when `use_dynamic_sel` is enabled.'
+    - `str`. Can be "auto:factor" or "auto". "factor" is a float number larger than 1. This option will automatically determine the `sel`. In detail it counts the maximal number of neighbors within the cutoff radius for each type of neighbor, then multiply the maximum by the "factor". Finally, the number is rounded up to a multiple of 4. The option "auto" is equivalent to "auto:1.1".'
     doc_a_compress_rate = (
         "The compression rate for angular messages. The default value is 0, indicating no compression. "
         " If a non-zero integer c is provided, the node and edge dimensions will be compressed "
@@ -689,8 +683,6 @@ def dpa3_repflow_args() -> list[Argument]:
         "without padding to a fixed selection numbers. "
         "When enabled, users can safely set larger values for `e_sel` or `a_sel` (e.g., 1200 or 300, respectively) "
         "to guarantee capturing all neighbors within the cutoff radius. "
-        "For JAX export, the static upper bound still controls memory use; in particular, angle-pair work arrays "
-        "scale as `nf * nloc * a_sel^2`. "
         "Note that when using dynamic selection, the `smooth_edge_update` must be True. "
     )
     doc_sel_reduce_factor = (

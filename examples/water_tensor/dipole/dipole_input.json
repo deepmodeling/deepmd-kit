@@ -5,6 +5,9 @@
       "O",
       "H"
     ],
+    "atom_exclude_types": [
+      1
+    ],
     "descriptor": {
       "type": "se_e2_a",
       "sel": [
@@ -27,9 +30,6 @@
     },
     "fitting_net": {
       "type": "dipole",
-      "sel_type": [
-        0
-      ],
       "neuron": [
         100,
         100,

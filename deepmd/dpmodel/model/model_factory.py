@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Construction of models from training configurations and backend registries."""
+"""Construction of models from training configurations and component registries."""
 
 import copy
+from collections.abc import (
+    Iterator,
+)
 from dataclasses import (
     dataclass,
 )
@@ -29,9 +32,6 @@ from deepmd.config.presets import (
 from deepmd.dpmodel.descriptor.base_descriptor import (
     BaseDescriptor,
 )
-from deepmd.dpmodel.fitting.dpa4_ener import (
-    _resolve_auto_neuron,
-)
 from deepmd.dpmodel.spin import (
     Spin,
     env_protection_descriptors,
@@ -45,9 +45,13 @@ DPA4_DESCRIPTOR_TYPES = (*DPA4_TYPES, "dpa4c", *DESCRIPTOR_TYPE_ALIASES["dpa4c"]
 _DPA4_FITTINGS = ("dpa4_ener", *FITTING_TYPE_ALIASES["dpa4_ener"])
 
 
-def model_type_for_fitting(fitting_type: str) -> str:
-    """Return the model registry key associated with a training fitting type."""
-    return "ener" if fitting_type == "direct_force_ener" else fitting_type
+def _descriptor_leaves(descriptor: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """Yield the configurations that own descriptor-local options."""
+    if descriptor.get("type") == "hybrid":
+        for child in descriptor["list"]:
+            yield from _descriptor_leaves(child)
+    else:
+        yield descriptor
 
 
 def validate_descriptors(model: dict[str, Any]) -> None:
@@ -57,9 +61,8 @@ def validate_descriptors(model: dict[str, Any]) -> None:
     descriptor = model.get("descriptor")
     if not isinstance(descriptor, dict):
         return
-    leaves = descriptor["list"] if descriptor.get("type") == "hybrid" else (descriptor,)
-    for leaf in leaves:
-        cls = BaseDescriptor.get_plugins().get(leaf.get("type"))
+    for leaf in _descriptor_leaves(descriptor):
+        cls = BaseDescriptor.find_class_by_type(leaf.get("type"))
         if cls is not None:
             cls.validate_config(leaf)
 
@@ -81,7 +84,7 @@ def resolve_property_model(model: dict[str, Any]) -> dict[str, Any] | None:
     family = str(descriptor.get("type", model.get("type", ""))).lower()
     if model_type in ("dpa4", "sezm") and family not in ("dpa4", "sezm"):
         raise ValueError(f"Model type {model_type!r} requires a DPA4 descriptor.")
-    desc_cls = BaseDescriptor.get_plugins().get(family)
+    desc_cls = BaseDescriptor.find_class_by_type(family)
     if desc_cls is None:
         return None
     defaults = desc_cls.property_head_defaults(descriptor)
@@ -192,25 +195,24 @@ def _prepare_bridge(data: dict) -> tuple[int, dict] | None:
 
 
 @dataclass(frozen=True, kw_only=True)
-class BackendModelFactory:
-    """Bind a backend's registries and constructors to the composition rules.
+class ModelFactory:
+    """Bind component registries and constructors to the composition rules.
 
     The model registry selects learned and composite output types. The atomic
-    constructors operate on live backend objects, preserving training state
+    constructors operate on live components, preserving training state
     and options that have no representation in a portable model record.
     """
 
     descriptor_base: type
     fitting_base: type
     model_base: type
-    backend_name: str
     atomic_model: type
     pairtab_model: type
     zbl_model: type
-    linear_atomic_model: type | None = None
-    inner_potential_model: type | None = None
-    spin_model: type | None = None
-    long_range_base: type | None = None
+    linear_atomic_model: type
+    inner_potential_model: type
+    spin_model: type
+    long_range_base: type
 
     def _property_config(self, data: dict) -> dict:
         if _has_bridging(data):
@@ -223,9 +225,7 @@ class BackendModelFactory:
             data = expand_model_preset(data)
         validate_srtab(data)
         if data.get("lora") is not None:
-            raise NotImplementedError(
-                f"`lora` is not supported in the {self.backend_name} backend."
-            )
+            raise NotImplementedError("`lora` is not supported.")
         is_property = data.get("fitting_net", {}).get("type") == "property"
         if is_property:
             data = self._property_config(data)
@@ -257,8 +257,7 @@ class BackendModelFactory:
         """Bind descriptor dimensions and conditioning to the fitting network."""
         if "type_embedding" in data:
             raise ValueError(
-                f"In the {self.backend_name} backend, type_embedding is not at the "
-                "model level, but within the descriptor."
+                "type_embedding is not at the model level. Set it within the descriptor."
             )
         if "fitting" in data:
             raise ValueError(
@@ -298,30 +297,12 @@ class BackendModelFactory:
                     f"which {type(descriptor).__name__} does not provide."
                 )
             fitting_data["embedding_width"] = width
-        if "direct" in fitting_type:
-            fitting_data["out_dim"] = descriptor.get_dim_emb()
-            if "ener" in fitting_type:
-                fitting_data["return_energy"] = True
-        if fitting_type == "property" and data.get("type") in DPA4_TYPES:
-            fitting_data["neuron"] = _resolve_auto_neuron(
-                fitting_data.get("neuron"),
-                dim_descrpt=fitting_data["dim_descrpt"],
-                numb_fparam=fitting_data.get("numb_fparam", 0),
-                numb_aparam=fitting_data.get("numb_aparam", 0),
-                dim_case_embd=fitting_data.get("dim_case_embd", 0),
-                case_film_embd=False,
-                use_aparam_as_mask=False,
-            )
         fitting = fitting_cls(**fitting_data)
         return descriptor, fitting, fitting_type
 
     def _learned_components(self, data: dict) -> tuple[dict, str]:
         """Build the descriptor, fitting and any requested long-range contribution."""
         config = data.get("long_range")
-        if config is not None and self.long_range_base is None:
-            raise NotImplementedError(
-                f"long-range modules are not supported in the {self.backend_name} backend"
-            )
         descriptor, fitting, fitting_type = self._model_components(data)
         components = {"descriptor": descriptor, "fitting": fitting}
         if config is not None:
@@ -336,10 +317,9 @@ class BackendModelFactory:
         return components, fitting_type
 
     def _standard_model(self, data: dict) -> Any:
-        """Build a learned output model through the backend model registry."""
+        """Build a learned output model through the model registry."""
         components, fitting_type = self._learned_components(data)
-        model_type = model_type_for_fitting(fitting_type)
-        model_cls = self.model_base.get_class_by_type(model_type)
+        model_cls = self.model_base.get_class_by_type(fitting_type)
         return model_cls(**components, **_model_options(data))
 
     def _learned_atomic_model(self, data: dict) -> Any:
@@ -347,14 +327,11 @@ class BackendModelFactory:
         components, _ = self._learned_components(data)
         return self.atomic_model(**components, **_model_options(data))
 
+    @staticmethod
     def _dpa4_config(
-        self, data: dict, *, composition_pairs: list[list[int]] | None = None
+        data: dict, *, composition_pairs: list[list[int]] | None = None
     ) -> dict:
         """Bind the DPA4 descriptor, fitting defaults and model-wide exclusions."""
-        if "dpa4_ener" not in self.model_base.get_plugins():
-            raise NotImplementedError(
-                f"The DPA4 model type is not supported in the {self.backend_name} backend."
-            )
         descriptor = {"type": "dpa4", **data.get("descriptor", {})}
         fitting = {"type": "dpa4_ener", **data.get("fitting_net", {})}
         if descriptor["type"] not in DPA4_TYPES:
@@ -362,10 +339,7 @@ class BackendModelFactory:
                 "Model type 'dpa4' requires a DPA4/SeZM descriptor, but got "
                 f"descriptor type '{descriptor['type']}'."
             )
-        if fitting["type"] not in _DPA4_FITTINGS and not (
-            fitting["type"] == "property"
-            and "dpa4_property" in self.model_base.get_plugins()
-        ):
+        if fitting["type"] not in _DPA4_FITTINGS:
             raise ValueError(
                 "Model type 'dpa4' requires the DPA4/SeZM energy fitting net, but "
                 f"got fitting_net type '{fitting['type']}'."
@@ -444,15 +418,8 @@ class BackendModelFactory:
         self, data: dict, *, conditioning: dict | None = None
     ) -> Any:
         """Compose atomic energies in input order, deriving the contact geometry once."""
-        if self.linear_atomic_model is None or self.inner_potential_model is None:
-            raise NotImplementedError(
-                f"linear_ener is not supported in the {self.backend_name} backend."
-            )
         if data.get("shared_dict"):
-            raise NotImplementedError(
-                f"`shared_dict` is not supported for linear_ener in the "
-                f"{self.backend_name} backend."
-            )
+            raise NotImplementedError("`shared_dict` is not supported for linear_ener.")
         if data.get("long_range") is not None:
             raise ValueError("Set `long_range` on a learned linear_ener sub-model.")
         data = {**data, "models": [dict(child) for child in data["models"]]}
@@ -498,10 +465,6 @@ class BackendModelFactory:
 
     def _native_spin_model(self, data: dict) -> Any:
         """Condition each learned descriptor and wrap the resulting atomic model."""
-        if "native_spin" not in self.model_base.get_plugins():
-            raise NotImplementedError(
-                f"Native spin is not supported in the {self.backend_name} backend."
-            )
         config = data["spin"]
         mode = parse_spin_scheme(config.get("scheme", "deepspin"))
         if mode is None:
@@ -533,10 +496,6 @@ class BackendModelFactory:
 
     def _spin_model(self, data: dict) -> Any:
         """Build a DeepSpin backbone with virtual types and pair exclusions."""
-        if self.spin_model is None:
-            raise NotImplementedError(
-                f"Spin model is not supported in the {self.backend_name} backend."
-            )
         spin = Spin(
             use_spin=normalize_spin_use_spin(
                 data["spin"]["use_spin"], data["type_map"]
@@ -549,13 +508,19 @@ class BackendModelFactory:
             exclude_types=data.get("pair_exclude_types")
         )
         data["pair_exclude_types"] = pairs
-        data["descriptor"]["exclude_types"] = pairs
+        # Each leaf owns its input statistics. SE-A allocates neighbor slots
+        # per type, including one virtual type for each physical type.
+        for leaf in _descriptor_leaves(data["descriptor"]):
+            leaf["exclude_types"] = pairs
+            if (
+                leaf["type"] in ("se_e2_a", *DESCRIPTOR_TYPE_ALIASES["se_e2_a"])
+                and len(leaf["sel"]) == spin.ntypes_real
+            ):
+                leaf["sel"] = leaf["sel"] * 2
         data["atom_exclude_types"] = spin.get_atom_exclude_types(
             exclude_types=data.get("atom_exclude_types")
         )
         for descriptor in env_protection_descriptors(data["descriptor"]):
             descriptor.setdefault("env_protection", 1e-6)
-        if data["descriptor"]["type"] == "se_e2_a":
-            data["descriptor"]["sel"] += data["descriptor"]["sel"]
         backbone = self._standard_model(data)
         return self.spin_model(backbone_model=backbone, spin=spin)

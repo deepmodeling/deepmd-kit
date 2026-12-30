@@ -162,26 +162,14 @@ def from_dense_quartet(
     with_csr: bool = False,
     canonicalize: bool = False,
 ) -> NeighborGraph:
-    """Convert a legacy extended quartet into a ghost-free NeighborGraph (CONVERTER).
+    """Convert a dense neighbor list to a graph over its local atoms.
 
-    This is a backward-compat CONVERTER (World 1 -> graph): it performs NO neighbor
-    search and INHERITS the ``sel`` truncation already baked into ``nlist``. Use it
-    only when a caller (an MD code, or the legacy dense path) already holds a
-    built quartet. In contrast, the carry-all graph builders search from RAW
-    coordinates and apply NO ``sel`` truncation: :func:`build_neighbor_graph`
-    (the ``neighbor_graph_method="dense"`` all-pairs route) and
-    :func:`build_neighbor_graph_ase` (the ``"ase"`` O(N) cell-list route).
-
-    For each valid neighbor slot it emits one edge with ``src = mapping[neighbor]``
-    (the neighbor's LOCAL owner -> ghost-free index), ``dst = center`` (local), and
-    ``edge_vec = extended_coord[neighbor] - extended_coord[center]`` (the ghost
-    coordinate already carries the periodic shift). Invalid slots (``nlist == -1``)
-    are dropped. Nodes are flattened with a ``frame * nloc`` offset; the edge axis
-    is padded/guarded via ``pad_and_guard_edges``.
-
-    Because every neighbor maps to a LOCAL owner, the resulting graph is ghost-free:
-    forces scatter to local atoms (periodic images of the same atom sum to one owner
-    through the ``src`` index), so no ``edge_scatter_index`` is needed (single-rank).
+    The list already determines neighbor selection, including any truncation
+    by ``sel``. Each valid slot contributes an edge from ``mapping[neighbor]``
+    to its local center. The displacement uses the image coordinate,
+    ``extended_coord[neighbor] - extended_coord[center]``, which includes the
+    periodic shift. Node indices have a ``frame * nloc`` offset, so forces on
+    images of the same atom accumulate at its local owner within that frame.
 
     Parameters
     ----------
@@ -192,16 +180,14 @@ def from_dense_quartet(
     mapping
         (nf, nall) extended -> local-owner index (local atoms map to themselves).
     layout
-        edge-axis length policy; ``None`` => dynamic (torch) with ``min_edges`` guards.
+        Edge-axis length policy for compact output. The default appends
+        ``min_edges`` masked guards.
     compact
-        If True (default), COMPACT real edges with ``nonzero`` and pad/guard via
-        :func:`pad_and_guard_edges` -- the data-dependent output shape breaks
-        jax.jit / torch.export. If False, emit a SHAPE-STATIC graph: every nlist
-        slot becomes an edge (``E = nf * nloc * nsel``, a static shape), invalid
-        slots (``nlist == -1``) get ``edge_mask=False``, zero ``edge_vec`` and a
-        ``src`` pointing at the center (in-range, masked) -- so no ``nonzero`` is
-        used and the converter is jit/export-traceable. The masked edges contribute
-        zero in a downstream ``segment_sum``, so the descriptor output is unchanged.
+        If True (default), select real edges with ``nonzero`` and apply
+        :func:`pad_and_guard_edges`. For a static shape during export, set
+        this to False to keep one edge per slot (``E = nf * nloc * nsel``).
+        Each invalid slot has a false mask, a zero displacement and the
+        center as its source, so its contribution to reductions vanishes.
     with_csr
         Whether to construct destination/source CSR views for a consumer that
         requires edge-grouped reductions.
@@ -351,7 +337,8 @@ def build_neighbor_graph(
         Inclusive cutoff radius. Only the center's own extended index is
         excluded, so distinct atoms may have zero separation.
     layout
-        edge-axis length policy; ``None`` => dynamic (torch) with ``min_edges`` guards.
+        Edge-axis length policy before pair exclusions. The default appends
+        masked guards when the graph has at least one node.
     with_csr
         Whether to construct destination/source CSR views for a consumer that
         requires edge-grouped reductions.

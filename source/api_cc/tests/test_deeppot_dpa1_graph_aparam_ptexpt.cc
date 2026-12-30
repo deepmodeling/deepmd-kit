@@ -24,7 +24,6 @@
 #include <vector>
 
 #include "DeepPot.h"
-#include "DeepPotPTExpt.h"
 #include "expected_ref.h"
 #include "neighbor_list.h"
 #include "test_utils.h"
@@ -59,16 +58,9 @@ class TestInferDpa1GraphAparamPtExpt : public ::testing::Test {
 
   static deepmd::DeepPot dp;
 
-  static void SetUpTestSuite() {
-#if defined(BUILD_PYTORCH) && BUILD_PT_EXPT
-    dp.init(kGraphModel);
-#endif
-  }
+  static void SetUpTestSuite() { dp.init(kGraphModel); }
 
   void SetUp() override {
-#if !defined(BUILD_PYTORCH) || !BUILD_PT_EXPT
-    GTEST_SKIP() << "Skip because PyTorch support is not enabled.";
-#endif
     deepmd_test::ExpectedRef ref;
     ref.load(kRefPath);
     expected_e = ref.get<VALUETYPE>("pbc", "expected_e");
@@ -89,8 +81,6 @@ class TestInferDpa1GraphAparamPtExpt : public ::testing::Test {
       }
     }
   };
-
-  void TearDown() override {};
 
   static void TearDownTestSuite() { dp = deepmd::DeepPot(); }
 };

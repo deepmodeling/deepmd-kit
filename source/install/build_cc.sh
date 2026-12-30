@@ -20,9 +20,7 @@ echo "Installing DeePMD-kit to ${INSTALL_PREFIX}"
 BUILD_TMP_DIR=${SCRIPT_PATH}/../build
 mkdir -p "${BUILD_TMP_DIR}"
 cd "${BUILD_TMP_DIR}"
-build_native_sdk -DENABLE_TENSORFLOW=ON \
-	-DENABLE_PYTORCH=ON \
-	-DUSE_TF_PYTHON_LIBS=TRUE \
+build_native_sdk -DENABLE_PYTORCH=ON \
 	-DUSE_PT_PYTHON_LIBS=TRUE \
 	"$@" \
 	${CMAKE_ARGS:-}

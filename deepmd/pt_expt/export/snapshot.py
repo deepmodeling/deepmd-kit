@@ -102,7 +102,7 @@ def _serialized_components(value: Any) -> Iterator[dict]:
 def kernel_levels(
     *, dpa4: bool, aoti: bool, graph: bool, device: torch.device
 ) -> dict[str, str]:
-    """Bind only operators supported by the selected backend and target."""
+    """Bind operators supported by the export format and target device."""
     from deepmd.pt_expt.kernels.utils import (
         cuda_infer_level,
     )
@@ -148,7 +148,7 @@ def _reject_unmerged_experts(model: torch.nn.Module) -> None:
     """Refuse a model whose experts are still mixed by a router.
 
     A deployed model has its experts merged for one scenario by
-    ``dp --pt-expt moe-merge``; the weights of elements may remain.
+    ``dp moe-merge``. Element-specific weights may remain.
     """
     from deepmd.dpmodel.model.expert_merge import (
         has_expert_router,
@@ -157,7 +157,7 @@ def _reject_unmerged_experts(model: torch.nn.Module) -> None:
     if has_expert_router(model):
         raise ValueError(
             "the model mixes experts by a router; merge them for a scenario "
-            "with `dp --pt-expt moe-merge` and export the merged model"
+            "with `dp moe-merge` and export the merged model"
         )
 
 
@@ -449,7 +449,7 @@ def compressed_export_unsupported_reason(
         Uncompressed model to freeze.
     device
         Explicit deployment target device. ``None`` resolves against the
-        configured backend device.
+        configured device.
 
     Returns
     -------

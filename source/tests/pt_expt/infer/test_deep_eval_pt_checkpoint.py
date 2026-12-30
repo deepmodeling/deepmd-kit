@@ -1,17 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Tests for loading pt_expt training checkpoints (`.pt`) for inference.
-
-Covers two pieces:
-
-1. ``Backend.detect_backend_by_model`` sniffs ``.pt`` content
-   (``.w`` weights -> pt_expt and ``.matrix`` weights -> pt, with only the
-   pt_expt-specific ``.b`` suffix used as a fallback) so that
-   ``dp test -m foo.pt`` routes to the right backend.
-2. ``pt_expt.DeepEval._load_pt`` reconstructs the model from
-   ``_extra_state["model_params"]``, loads ``state_dict``, and runs
-   inference in eager mode, producing outputs that match a direct
-   forward of the source model.
-"""
+"""Restore training checkpoints for eager inference and export selected heads."""
 
 import copy
 import os
@@ -28,9 +16,6 @@ import numpy as np
 import pytest
 import torch
 
-from deepmd.backend.backend import (
-    Backend,
-)
 from deepmd.config.presets import (
     expand_model_preset,
 )
@@ -47,14 +32,14 @@ from deepmd.infer import (
 from deepmd.infer.model_test import (
     build_tester,
 )
-from deepmd.pt_expt.checkpoint import (
-    detect_pt_checkpoint_backend,
-)
 from deepmd.pt_expt.descriptor.se_e2_a import (
     DescrptSeA,
 )
 from deepmd.pt_expt.entrypoints.main import (
     freeze,
+)
+from deepmd.pt_expt.export.serialization import (
+    serialize_model,
 )
 from deepmd.pt_expt.fitting import (
     EnergyFittingNet,
@@ -208,129 +193,23 @@ def _save_pt_checkpoint_compiled(
     torch.save({"model": state}, path)
 
 
-class TestPtCheckpointBackendDetection(unittest.TestCase):
-    """Checkpoint dialect detection must be conservative and deterministic."""
-
-    def test_parameter_name_matrix(self) -> None:
-        cases = {
-            "wrapped pt_expt weight with torch bias": (
-                {"model": {"layer.w": object(), "module.bias": object()}},
-                "pt-expt",
-            ),
-            "compiled graph constants do not identify the training backend": (
-                {
-                    "model.Default.original_model.layer.w": object(),
-                    "model.Default.compiled_forward_lower.layer.matrix": object(),
-                },
-                "pt-expt",
-            ),
-            "unwrapped pt weight": ({"layer.matrix": object()}, "pt"),
-            "pt_expt bias only": ({"layer.b": object()}, "pt-expt"),
-            "torch bias only": ({"layer.bias": object()}, None),
-            "mixed weights": (
-                {"left.w": object(), "right.matrix": object()},
-                None,
-            ),
-            "mixed biases": (
-                {"left.b": object(), "right.bias": object()},
-                None,
-            ),
-            "no string keys": ({1: object()}, None),
-            "non-mapping payload": (object(), None),
-            "wrapped non-mapping payload": ({"model": object()}, None),
-        }
-        for name, (checkpoint, expected) in cases.items():
-            with self.subTest(name=name):
-                self.assertEqual(
-                    detect_pt_checkpoint_backend(checkpoint),
-                    expected,
-                )
-
-
-class TestBackendDispatchPt(unittest.TestCase):
-    """``Backend.detect_backend_by_model`` must sniff `.pt` content."""
-
-    def setUp(self) -> None:
-        # Real pt_expt-trained checkpoint (uses `.w`/`.b` keys).
-        model, model_params = _build_model_and_params()
-        self.output_def = ModelOutputDef(model.atomic_output_def())
-        self.pt_expt_pt = tempfile.NamedTemporaryFile(suffix=".pt", delete=False).name
-        _save_pt_checkpoint(model, model_params, self.pt_expt_pt)
-
-        # Synthetic pt-style state dict (uses `.matrix`/`.bias` keys).
-        # We do not need to build a real pt model — only the keys matter
-        # for backend dispatch.
-        self.pt_pt = tempfile.NamedTemporaryFile(suffix=".pt", delete=False).name
-        torch.save(
-            {
-                "model": {
-                    "model.Default.atomic_model.descriptor.dummy.matrix": (
-                        torch.zeros(1)
-                    ),
-                    "model.Default.atomic_model.fitting_net.dummy.bias": (
-                        torch.zeros(1)
-                    ),
-                }
-            },
-            self.pt_pt,
-        )
-
-        # Mixed weight dialects are deliberately unclassified.
-        self.ambiguous_pt = tempfile.NamedTemporaryFile(suffix=".pt", delete=False).name
-        torch.save(
-            {
-                "model": {
-                    "left.w": torch.zeros(1),
-                    "right.matrix": torch.zeros(1),
-                }
-            },
-            self.ambiguous_pt,
-        )
-
-        # File that exists but is not a valid torch checkpoint — sniffing
-        # must fail gracefully and fall back to suffix dispatch.
-        self.bogus_pt = tempfile.NamedTemporaryFile(suffix=".pt", delete=False).name
-        with open(self.bogus_pt, "wb") as f:
-            f.write(b"not a real torch file")
-
-    def tearDown(self) -> None:
-        for p in (
-            self.pt_expt_pt,
-            self.pt_pt,
-            self.ambiguous_pt,
-            self.bogus_pt,
-        ):
-            if os.path.exists(p):
-                os.unlink(p)
-
-    def test_pt_expt_checkpoint_routes_to_pt_expt(self) -> None:
-        backend = Backend.detect_backend_by_model(self.pt_expt_pt)
-        self.assertIs(backend, Backend.get_backend("pt-expt"))
-        pt_evaluator = Backend.get_backend("pt")().deep_eval
-        with self.assertRaisesRegex(ValueError, "PT-expt parameter dialect"):
-            pt_evaluator(self.pt_expt_pt, self.output_def)
-
-    def test_pt_checkpoint_routes_to_pt(self) -> None:
-        backend = Backend.detect_backend_by_model(self.pt_pt)
-        self.assertIs(backend, Backend.get_backend("pt"))
-
-    def test_bogus_pt_falls_back_to_suffix(self) -> None:
-        # Sniffing fails (not a real torch archive) → suffix dispatch
-        # picks the pt backend (registered owner of `.pt`).
-        backend = Backend.detect_backend_by_model(self.bogus_pt)
-        self.assertIs(backend, Backend.get_backend("pt"))
-
-    def test_forced_pt_expt_rejects_other_dialects(self) -> None:
-        cases = (
-            (self.pt_pt, "regular `pt` parameter dialect"),
-            (self.ambiguous_pt, "Cannot determine the parameter dialect"),
-        )
-        for checkpoint, message in cases:
-            with self.subTest(checkpoint=checkpoint):
-                with self.assertRaisesRegex(ValueError, message):
-                    PtExptDeepEval(checkpoint, self.output_def)
-                with self.assertRaisesRegex(ValueError, message):
-                    freeze(checkpoint, checkpoint + ".pte")
+@pytest.mark.parametrize(
+    ("state", "message"),
+    [
+        (None, "Expected a model state dictionary"),
+        ({}, r"missing '_extra_state\.model_params'"),
+    ],
+)
+def test_invalid_checkpoint_rejected(
+    tmp_path: Path, state: dict | None, message: str
+) -> None:
+    """Inference and export both require a model state and its definition."""
+    checkpoint = tmp_path / "invalid.pt"
+    torch.save({"model": state}, checkpoint)
+    with pytest.raises(ValueError, match=message):
+        DeepEval(checkpoint)
+    with pytest.raises(ValueError, match=message):
+        freeze(str(checkpoint), str(tmp_path / "invalid.pte"))
 
 
 class TestPtExptLoadPt(unittest.TestCase):
@@ -383,18 +262,10 @@ class TestPtExptLoadPt(unittest.TestCase):
             )
 
     def test_eval_matches_source_model(self) -> None:
-        """Dispatch the checkpoint once and compare the requested outputs."""
-        backend = Backend.get_backend("pt-expt")
-        with (
-            mock.patch.object(
-                backend, "match_filename", wraps=backend.match_filename
-            ) as probe,
-            mock.patch("torch.load", wraps=torch.load) as read,
-        ):
+        """Load the checkpoint once and compare all sources with a direct forward."""
+        with mock.patch("torch.load", wraps=torch.load) as read:
             dp = DeepEval(self.pt_path)
-        probe.assert_called_once_with(self.pt_path)
         read.assert_called_once()
-        self.assertIsInstance(dp, DeepPot)
 
         rng = np.random.default_rng(GLOBAL_SEED)
         natoms = 5
@@ -402,8 +273,6 @@ class TestPtExptLoadPt(unittest.TestCase):
         coords = rng.random((1, natoms, 3)) * 8.0
         cells = np.eye(3).reshape(1, 9) * 10.0
         atom_types = np.array([i % nt for i in range(natoms)], dtype=np.int32)
-
-        e, f, v, ae, av = dp.eval(coords, cells, atom_types, atomic=True)
 
         coord_t = torch.tensor(
             coords, dtype=torch.float64, device=DEVICE
@@ -414,27 +283,20 @@ class TestPtExptLoadPt(unittest.TestCase):
         cell_t = torch.tensor(cells, dtype=torch.float64, device=DEVICE)
         ref = self.model.forward(coord_t, atype_t, cell_t, do_atomic_virial=True)
 
-        np.testing.assert_allclose(
-            e, ref["energy"].detach().cpu().numpy(), rtol=1e-10, atol=1e-10
-        )
-        np.testing.assert_allclose(
-            f, ref["force"].detach().cpu().numpy(), rtol=1e-10, atol=1e-10
-        )
-        np.testing.assert_allclose(
-            v, ref["virial"].detach().cpu().numpy(), rtol=1e-10, atol=1e-10
-        )
-        np.testing.assert_allclose(
-            ae,
-            ref["atom_energy"].detach().cpu().numpy(),
-            rtol=1e-10,
-            atol=1e-10,
-        )
-        np.testing.assert_allclose(
-            av,
-            ref["atom_virial"].detach().cpu().numpy(),
-            rtol=1e-10,
-            atol=1e-10,
-        )
+        record = serialize_model(self.model, self.model_params)
+        fields = ("energy", "force", "virial", "atom_energy", "atom_virial")
+        for source, potential in (
+            ("checkpoint", dp),
+            ("module", DeepEval(self.model)),
+            ("record", DeepEval(record)),
+        ):
+            with self.subTest(source=source):
+                self.assertIsInstance(potential, DeepPot)
+                outputs = potential.eval(coords, cells, atom_types, atomic=True)
+                for value, key in zip(outputs, fields, strict=True):
+                    np.testing.assert_allclose(
+                        value, ref[key].detach().cpu().numpy(), rtol=1e-10, atol=1e-10
+                    )
 
     def test_unsupported_extension_raises(self) -> None:
         """`.pth` and other unknown suffixes hit pt_expt's explicit error."""
@@ -1175,7 +1037,7 @@ class TestPtExptLoadPtMultiTask(unittest.TestCase):
         )
 
     def test_alias_and_case_insensitive_selection(self) -> None:
-        """Aliases and task names follow the regular PT selection rules."""
+        """Aliases and task names support case-insensitive selection."""
         coords = np.array([[[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]])
         cells = np.eye(3).reshape(1, 9) * 10.0
         atom_types = [0, 1]
@@ -1367,10 +1229,7 @@ class TestPtExptLoadPtNativeSpinDPA4(unittest.TestCase):
         self.assertEqual(hessian.shape, (1, width, width))
         self.assertGreater(np.linalg.norm(hessian), 0)
 
-    def test_auto_dispatch_and_eval_match_eager(self) -> None:
-        backend = Backend.detect_backend_by_model(self.pt_path)
-        self.assertIs(backend, Backend.get_backend("pt-expt"))
-
+    def test_spin_checkpoint_matches_eager(self) -> None:
         dp = DeepPot(
             self.pt_path,
             neighbor_graph_method="dense",
@@ -1438,8 +1297,6 @@ class TestPtExptLoadPtSpinMultiTask(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        from deepmd.pt_expt.model import get_model as pt_expt_get_model
-
         from .test_deep_eval_spin import (
             ATYPE,
             BOX,
@@ -1463,10 +1320,10 @@ class TestPtExptLoadPtSpinMultiTask(unittest.TestCase):
         cfg_b["fitting_net"]["seed"] = 7
 
         cls.model_a = (
-            pt_expt_get_model(copy.deepcopy(cfg_a)).to(torch.float64).to(DEVICE).eval()
+            get_model(copy.deepcopy(cfg_a)).to(torch.float64).to(DEVICE).eval()
         )
         cls.model_b = (
-            pt_expt_get_model(copy.deepcopy(cfg_b)).to(torch.float64).to(DEVICE).eval()
+            get_model(copy.deepcopy(cfg_b)).to(torch.float64).to(DEVICE).eval()
         )
 
         wrapper = ModelState(

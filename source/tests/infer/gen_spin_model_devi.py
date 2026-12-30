@@ -1,175 +1,34 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Generate deeppot_dpa_spin_md0.pt2 and deeppot_dpa_spin_md1.pt2 test models.
+"""Export two distinct virtual-spin models for model deviation tests."""
 
-The canonical model weights are stored in .yaml files (dpmodel serialization,
-committed to git).  This script converts them to .pt2 format.
-
-If the .yaml files do not yet exist, they are created from dpmodel with
-different seeds — but this should only be done once (the .yaml files are
-then committed).
-
-Prints reference values for C++ tests.
-"""
-
-import copy
 import os
-import sys
 
 import numpy as np
-
-# Ensure the source tree is on the path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-
 from gen_common import (
+    export_yaml,
     prepare_runtime,
     print_cpp_spin_values,
+    six_atom_inputs,
+    six_atom_spins,
 )
 
-# Model config (same architecture as gen_spin.py, different seeds)
-_BASE_CONFIG = {
-    "type_map": ["Ni", "O", "H"],
-    "descriptor": {
-        "type": "se_atten",
-        "sel": 30,
-        "rcut_smth": 2.0,
-        "rcut": 6.0,
-        "neuron": [2, 4, 8],
-        "axis_neuron": 4,
-        "attn": 5,
-        "attn_layer": 2,
-        "attn_dotr": True,
-        "attn_mask": False,
-        "activation_function": "tanh",
-        "scaling_factor": 1.0,
-        "normalize": True,
-        "temperature": 1.0,
-        "type_one_side": True,
-    },
-    "fitting_net": {
-        "neuron": [5, 5, 5],
-        "resnet_dt": True,
-    },
-    "spin": {
-        "use_spin": [True, False, False],
-        "virtual_scale": [0.3140, 0.0, 0.0],
-    },
-}
 
-
-def _build_yaml(yaml_path: str, seed: int) -> None:
-    """Build a dpmodel with given seed and save as .yaml."""
-    from deepmd.dpmodel.model.model import (
-        get_model,
-    )
-    from deepmd.dpmodel.serialization import (
-        save_dp_model,
-    )
-
-    cfg = copy.deepcopy(_BASE_CONFIG)
-    cfg["descriptor"]["seed"] = seed
-    cfg["fitting_net"]["seed"] = seed
-    model = get_model(cfg)
-    model_dict = model.serialize()
-
-    data = {
-        "model": model_dict,
-        "model_def_script": cfg,
-        "backend": "dpmodel",
-        "software": "deepmd-kit",
-        "version": "3.0.0",
-    }
-
-    print(f"Building dpmodel (seed={seed}) and saving to {yaml_path} ...")  # noqa: T201
-    save_dp_model(yaml_path, data)
-
-
-def main():
+def main() -> None:
     prepare_runtime()
-
-    from deepmd.entrypoints.convert_backend import (
-        convert_backend,
-    )
-
     base_dir = os.path.dirname(__file__)
-
-    # ---- 1. Ensure .yaml files exist ----
-    seeds = [1, 2]
-    yaml_paths = []
     pt2_paths = []
-    for idx, seed in enumerate(seeds):
-        yaml_path = os.path.join(base_dir, f"deeppot_dpa_spin_md{idx}.yaml")
-        yaml_paths.append(yaml_path)
-        if not os.path.exists(yaml_path):
-            _build_yaml(yaml_path, seed)
-        else:
-            print(f"Using existing {yaml_path}")  # noqa: T201
+    for idx in range(2):
+        stem = os.path.join(base_dir, f"deeppot_dpa_spin_md{idx}")
+        export_yaml(stem + ".yaml", stem + ".pt2")
+        pt2_paths.append(stem + ".pt2")
 
-    # ---- 2. Convert .yaml -> .pt2 ----
-    # Import deepmd.pt to register the backend
-    import deepmd.pt  # noqa: F401
-
-    for idx, yaml_path in enumerate(yaml_paths):
-        pt2_path = os.path.join(base_dir, f"deeppot_dpa_spin_md{idx}.pt2")
-        pt2_paths.append(pt2_path)
-        print(f"Converting to {pt2_path} ...")  # noqa: T201
-        convert_backend(INPUT=yaml_path, OUTPUT=pt2_path, atomic_virial=True)
-
-    print("Export done.")  # noqa: T201
-
-    # ---- 3. Run inference for both models ----
     from deepmd.infer import (
         DeepPot,
     )
 
-    coord = np.array(
-        [
-            12.83,
-            2.56,
-            2.18,
-            12.09,
-            2.87,
-            2.74,
-            0.25,
-            3.32,
-            1.68,
-            3.36,
-            3.00,
-            1.81,
-            3.51,
-            2.51,
-            2.60,
-            4.27,
-            3.22,
-            1.56,
-        ],
-        dtype=np.float64,
-    )
-    spin = np.array(
-        [
-            0.13,
-            0.02,
-            0.03,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.14,
-            0.10,
-            0.12,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-        ],
-        dtype=np.float64,
-    )
-    atype = [0, 1, 1, 0, 1, 1]
-    box = np.array([13.0, 0.0, 0.0, 0.0, 13.0, 0.0, 0.0, 0.0, 13.0], dtype=np.float64)
+    coord, box, atype = six_atom_inputs()
+    spin = six_atom_spins()
 
     for idx, pt2_path in enumerate(pt2_paths):
         dp = DeepPot(pt2_path)
@@ -177,7 +36,7 @@ def main():
         print(f"\n// Model {idx} total energy: {e[0, 0]:.18e}")  # noqa: T201
         print_cpp_spin_values(f"Model {idx} reference values", ae, f, fm, v, av)
 
-    # ---- 4. Also print LAMMPS 4-atom system reference values ----
+    # The LAMMPS reference uses two magnetic and two non-magnetic atoms.
     lmp_coord = np.array(
         [
             12.83,

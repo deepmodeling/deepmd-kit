@@ -1,4 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from types import (
+    ModuleType,
+)
+
 from .....seed import (
     GLOBAL_SEED,
 )
@@ -139,6 +143,17 @@ def FittingParamProperty(
         "dim_case_embd": numb_param,
     }
     return input_dict
+
+
+def fitting_cases(fitting: ModuleType) -> tuple:
+    """Pair each fitting head with its output-specific parameters."""
+    return (
+        (FittingParamEnergy, fitting.EnergyFittingNet),
+        (FittingParamDos, fitting.DOSFittingNet),
+        (FittingParamDipole, fitting.DipoleFitting),
+        (FittingParamPolar, fitting.PolarFitting),
+        (FittingParamProperty, fitting.PropertyFittingNet),
+    )
 
 
 class FittingTest(FittingTestCase):

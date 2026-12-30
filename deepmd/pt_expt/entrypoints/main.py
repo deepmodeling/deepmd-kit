@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Training entrypoint for the pt_expt backend."""
+"""Training, freezing and bias calibration of PyTorch models."""
 
-import argparse
 import logging
 import os
 from copy import (
@@ -18,8 +17,8 @@ from typing import (
     Any,
 )
 
-from deepmd.data.config import (
-    DataConfig,
+from deepmd.config.compat import (
+    drop_inert_checkpoint_options,
 )
 from deepmd.data.lmdb.system import (
     LmdbDataSystem,
@@ -43,7 +42,6 @@ from deepmd.dpmodel.train import (
 )
 from deepmd.dpmodel.train.entrypoint import (
     update_neighbor_stat,
-    validate_training_backend,
 )
 from deepmd.dpmodel.train.task_sampling import (
     task_sampling_mode,
@@ -115,35 +113,6 @@ def _update_changed_model_tensors(
             target_state_dict[key] = source_value
 
 
-def _build_data_system(
-    dataset_params: DataConfig,
-    type_map: list[str],
-    seed: int | None = None,
-    rank: int = 0,
-    world_size: int = 1,
-) -> Any:
-    """Bind native LMDB batching to the common grouped-data factory."""
-    if seed is None and world_size > 1:
-        seed = 0
-
-    def build_lmdb(
-        path: str, batch_size: int | str, auto_prob: str | None
-    ) -> LmdbDataSystem:
-        return LmdbDataSystem(
-            lmdb_path=path,
-            type_map=type_map,
-            batch_size=batch_size,
-            auto_prob_style=auto_prob,
-            seed=seed,
-            rank=rank,
-            world_size=world_size,
-        )
-
-    return get_data(
-        dataset_params, 0, type_map, None, lmdb_factory=build_lmdb, seed=seed
-    )
-
-
 def get_trainer(
     config: dict[str, Any],
     init_model: str | None = None,
@@ -162,9 +131,6 @@ def get_trainer(
     )
 
     training_params = config["training"]
-    validate_training_backend(
-        training_params, "pt_expt", optimizer=config.get("optimizer")
-    )
     multi_task = "model_dict" in config["model"]
 
     task_sampling_mode(
@@ -196,7 +162,7 @@ def get_trainer(
         task_config: TrainingTaskConfig,
     ) -> tuple[DeepmdDataSystem | LmdbDataSystem, Any | None, StatFileSpec]:
         type_map = list(task_config.model_params["type_map"])
-        train_data = _build_data_system(
+        train_data = get_data(
             task_config.training_data_params,
             type_map,
             seed=data_seed,
@@ -205,7 +171,7 @@ def get_trainer(
         )
         validation_data = None
         if task_config.validation_data_params is not None:
-            validation_data = _build_data_system(
+            validation_data = get_data(
                 dict(task_config.validation_data_params), type_map, seed=data_seed
             )
         return (
@@ -268,12 +234,11 @@ class SummaryPrinter(BaseSummaryPrinter):
 
         return torch.cuda.device_count()
 
-    def get_backend_info(self) -> dict:
-        """Get backend information."""
+    def get_runtime_info(self) -> dict:
+        """Describe the PyTorch runtime."""
         import torch
 
         return {
-            "Backend": "PyTorch Experimental",
             "PT Ver": f"v{torch.__version__}-g{torch.version.git_version[:11]}",
         }
 
@@ -287,9 +252,7 @@ class SummaryPrinter(BaseSummaryPrinter):
 
 
 class PTExptTrainEntrypoint(AbstractTrainEntrypoint):
-    """pt_expt implementation of the common training entrypoint pipeline."""
-
-    backend = "pt_expt"
+    """Coordinate input resolution, distributed setup and training."""
 
     def __init__(self) -> None:
         self.source: TrainingSource | None = None
@@ -346,6 +309,7 @@ class PTExptTrainEntrypoint(AbstractTrainEntrypoint):
             config["model"] = normalize_pt_model_params(
                 deepcopy(self.source.model_params)
             )
+            drop_inert_checkpoint_options(config["model"])
         if "RANDOM" in config["model"].get("model_dict", {}):
             raise ValueError("Model name can not be 'RANDOM' in multi-task mode!")
 
@@ -383,7 +347,7 @@ class PTExptTrainEntrypoint(AbstractTrainEntrypoint):
         return update_neighbor_stat(config, BaseModel.update_sel, multi_task=multi_task)
 
     def print_summary(self) -> None:
-        """Print pt_expt backend summary."""
+        """Print training summary."""
         if is_node_main_process():
             SummaryPrinter()()
 
@@ -451,7 +415,7 @@ def train(
     skip_neighbor_stat: bool = False,
     output: str = "out.json",
 ) -> None:
-    """Run training with the pt_expt backend.
+    """Run training with PyTorch.
 
     Parameters
     ----------
@@ -494,8 +458,9 @@ def freeze(
     *,
     with_comm: bool = True,
     compress: bool = False,
+    atomic_virial: bool = False,
 ) -> None:
-    """Freeze a pt_expt checkpoint into a .pte/.pt2 exported model.
+    """Freeze a training checkpoint into a .pte/.pt2 exported model.
 
     Parameters
     ----------
@@ -518,6 +483,9 @@ def freeze(
         default settings of ``dp compress`` and selects the accelerated graph
         schema for eligible ``.pt2`` models without compiling an intermediate
         artifact.
+    atomic_virial : bool, optional
+        Export atomic virials for a fixed-size neighbor list. Graph models
+        always include them.
     """
     from deepmd.pt_expt.export.checkpoint import (
         export_checkpoint,
@@ -530,6 +498,7 @@ def freeze(
         lower_kind=lower_kind,
         with_comm=with_comm,
         compress=compress,
+        atomic_virial=atomic_virial,
     )
     log_citations(keys)
 
@@ -544,7 +513,7 @@ def change_bias(
     model_branch: str | None = None,
     output: str | None = None,
 ) -> None:
-    """Change the output bias of a pt_expt model.
+    """Change the output bias of a trained model.
 
     Parameters
     ----------
@@ -567,16 +536,16 @@ def change_bias(
     """
     if not input_file.endswith(".pt"):
         raise ValueError(
-            "dp --pt-expt change-bias requires a .pt training checkpoint. "
-            "Frozen .pte and .pt2 inputs are unsupported. Run dp --pt-expt "
+            "dp change-bias requires a .pt training checkpoint. "
+            "Frozen .pte and .pt2 inputs are unsupported. Run dp "
             "change-bias on the original .pt checkpoint, then run "
-            "dp --pt-expt freeze on the updated checkpoint."
+            "dp freeze on the updated checkpoint."
         )
 
     if output is not None and output.endswith((".pte", ".pt2")):
         raise ValueError(
             "change-bias writes a training checkpoint. Use a .pt output, "
-            "then run dp --pt-expt freeze to create a .pte or .pt2 model."
+            "then run dp freeze to create a .pte or .pt2 model."
         )
 
     import torch
@@ -619,9 +588,7 @@ def change_bias(
         raise ValueError(f"Unsupported mode '{mode}'. Expected 'change' or 'set'.")
 
     payload = load_pt_checkpoint(input_file)
-    model_state_dict = checkpoint_weights(
-        payload.get("model", payload), require_dialect=True
-    )
+    model_state_dict = checkpoint_weights(payload.get("model", payload))
     selected, _, branch = select_checkpoint_head(
         model_state_dict, model_branch, require_head=True
     )
@@ -695,90 +662,3 @@ def change_bias(
     )
     torch.save(updated, output_path)
     log.info(f"Saved model to {output_path}")
-
-
-def main(args: list[str] | argparse.Namespace | None = None) -> None:
-    """Entry point for the pt_expt backend CLI.
-
-    Parameters
-    ----------
-    args : list[str] | argparse.Namespace | None
-        Command-line arguments or pre-parsed namespace.
-    """
-    from deepmd.loggers.loggers import (
-        set_log_handles,
-    )
-    from deepmd.main import (
-        parse_args,
-    )
-
-    if not isinstance(args, argparse.Namespace):
-        FLAGS = parse_args(args=args)
-    else:
-        FLAGS = args
-
-    set_log_handles(
-        FLAGS.log_level,
-        Path(FLAGS.log_path) if FLAGS.log_path else None,
-        mpi_log=None,
-    )
-    log.info("DeePMD-kit backend: pt_expt (PyTorch Exportable)")
-
-    if FLAGS.command == "train":
-        PTExptTrainEntrypoint().run(TrainEntrypointOptions.from_cli(**vars(FLAGS)))
-    elif FLAGS.command == "freeze":
-        freeze(
-            model=FLAGS.checkpoint_folder,
-            output=FLAGS.output,
-            head=FLAGS.head,
-            lower_kind=FLAGS.lower_kind,
-            compress=FLAGS.compress,
-            with_comm=not FLAGS.no_comm_artifact,
-        )
-    elif FLAGS.command == "change-bias":
-        change_bias(
-            input_file=FLAGS.INPUT,
-            mode=FLAGS.mode,
-            bias_value=FLAGS.bias_value,
-            datafile=FLAGS.datafile,
-            system=FLAGS.system,
-            numb_batch=FLAGS.numb_batch,
-            model_branch=FLAGS.model_branch,
-            output=FLAGS.output,
-        )
-    elif FLAGS.command == "moe-merge":
-        from deepmd.pt_expt.entrypoints.moe_merge import (
-            moe_merge,
-        )
-
-        moe_merge(
-            input_file=FLAGS.INPUT,
-            output=FLAGS.output,
-            elements=FLAGS.elements,
-            charge_spin=FLAGS.charge_spin,
-            head=FLAGS.head,
-        )
-    elif FLAGS.command == "compress":
-        if FLAGS.head is not None:
-            raise ValueError(
-                "dp --pt-expt compress accepts a frozen .pte or .pt2 model with "
-                "a single task. To select a task from a .pt checkpoint, use "
-                "dp --pt-expt freeze --compress -c MODEL.pt --task NAME."
-            )
-        from deepmd.pt_expt.entrypoints.compress import (
-            enable_compression,
-        )
-
-        enable_compression(
-            input_file=FLAGS.input,
-            output=FLAGS.output,
-            stride=FLAGS.step,
-            extrapolate=FLAGS.extrapolate,
-            check_frequency=FLAGS.frequency,
-            training_script=FLAGS.training_script,
-            recompute_min_nbor_dist=FLAGS.recompute_min_nbor_dist,
-        )
-    else:
-        raise RuntimeError(
-            f"Unsupported command '{FLAGS.command}' for the pt_expt backend."
-        )

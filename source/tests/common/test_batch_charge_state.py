@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """The batch boundary rejects a charge state no embedding row answers.
 
-Every backend reads its training batches through
+Training batches pass through
 :func:`deepmd.dpmodel.batch.normalize_batch`, whatever data system
 produced them, and the charge and multiplicity gathers behind the condition
 are unguarded. A value that names no table row therefore has to fail here, on

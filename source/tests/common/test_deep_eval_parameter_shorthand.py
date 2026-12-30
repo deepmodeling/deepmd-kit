@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Tests for backend-level DeepEval parameter normalization."""
+"""Tests for DeepEval parameter normalization."""
 
 import numpy as np
 import pytest
@@ -146,14 +146,13 @@ def test_dpmodel_batches_shared_parameter_views(
         {
             "model": get_model(model_def).serialize(),
             "model_def_script": model_def,
-            "backend": "dpmodel",
         },
     )
     coords = np.tile(np.arange(NATOMS * 3).reshape(1, NATOMS, 3) * 0.1, (NFRAMES, 1, 1))
     cells = np.tile(np.eye(3) * 10.0, (NFRAMES, 1, 1))
     atom_types = np.zeros(NATOMS, dtype=np.int32)
-    backend = DeepEval(path, auto_batch_size=NATOMS).deep_eval
-    evaluate_batch = backend._eval_model
+    evaluator = DeepEval(path, auto_batch_size=NATOMS).deep_eval
+    evaluate_batch = evaluator._eval_model
     batch_sizes = []
 
     def check_batch(coords, cells, atom_types, fparam, aparam_batch, request_defs):
@@ -166,8 +165,8 @@ def test_dpmodel_batches_shared_parameter_views(
             coords, cells, atom_types, fparam, aparam_batch, request_defs
         )
 
-    monkeypatch.setattr(backend, "_eval_model", check_batch)
-    actual = backend.eval(coords, cells, atom_types, fparam=FPARAM, aparam=aparam)
+    monkeypatch.setattr(evaluator, "_eval_model", check_batch)
+    actual = evaluator.eval(coords, cells, atom_types, fparam=FPARAM, aparam=aparam)
     expected = DeepEval(path, auto_batch_size=False).deep_eval.eval(
         coords,
         cells,
@@ -195,7 +194,7 @@ def test_dpmodel_batches_shared_parameter_views(
     ],
 )
 def test_invalid_parameter_size_is_rejected(fparam, aparam, message) -> None:
-    """Report the documented contract instead of a backend reshape failure."""
+    """Report the documented contract instead of a reshape failure."""
     with pytest.raises(RuntimeError, match=message):
         _standardize_fparam_aparam(
             fparam,

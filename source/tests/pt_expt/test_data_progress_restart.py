@@ -457,6 +457,70 @@ def test_restart_matches_uninterrupted_training(
             )
 
 
+def test_restart_frozen_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A restart preserves the recorded residual updates of a frozen descriptor."""
+    from .test_multitask import (
+        _descriptor_dpa3,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "data"
+    _write_directory(path)
+    config = _config(path, mode="directory", multitask=False)
+    config["model"]["descriptor"] = {**_descriptor_dpa3, "trainable": False, "seed": 1}
+    config["training"].update(numb_steps=3, save_freq=1)
+    config = normalize(config)
+    get_trainer(deepcopy(config)).run()
+    first = torch.load("model.ckpt-1.pt", weights_only=True)
+    second = torch.load("model.ckpt-2.pt", weights_only=True)
+    slots = first["optimizer_parameters"]
+    residuals = [i for i, (names, _) in enumerate(slots) if "_residual." in names[0]]
+    assert residuals
+    for index in residuals:
+        names, trainable = slots[index]
+        assert not trainable
+        assert torch.equal(first["model"][names[0]], second["model"][names[0]])
+
+    # The archived optimizer includes every residual even if a particular
+    # batch supplies no gradient and therefore creates no Adam state for it.
+    for index in residuals:
+        slots[index] = (slots[index][0], True)
+    torch.save(first, "legacy.pt")
+    get_trainer(deepcopy(config), restart_model="legacy.pt").run()
+    assert "trainable=False" in caplog.text
+    resumed = torch.load("model.ckpt-2.pt", weights_only=True)
+    assert resumed["optimizer_parameters"] == slots
+    assert any(
+        not torch.equal(first["model"][name], resumed["model"][name])
+        for index in residuals
+        for name in slots[index][0]
+    )
+
+    # Checkpoints without explicit gradient flags still carry Adam moments.
+    # Continuing from them must produce the same next update on active slots.
+    expected = torch.load("model.ckpt-3.pt", weights_only=True)
+    assert any(index in resumed["optimizer"]["state"] for index in residuals)
+    resumed.pop("optimizer_parameters")
+    torch.save(resumed, "no_flags.pt")
+    get_trainer(deepcopy(config), restart_model="no_flags.pt").run()
+    actual = torch.load("model.ckpt-3.pt", weights_only=True)
+    assert actual["optimizer_parameters"] == slots
+    torch.testing.assert_close(
+        actual["optimizer"], expected["optimizer"], rtol=0, atol=0
+    )
+    for index in residuals:
+        for name in slots[index][0]:
+            assert torch.equal(actual["model"][name], expected["model"][name])
+
+    # A partial change does not match either valid optimizer layout.
+    slots[residuals[0]] = (slots[residuals[0]][0], False)
+    torch.save(first, "partial.pt")
+    with pytest.raises(ValueError, match="trainability"):
+        get_trainer(deepcopy(config), restart_model="partial.pt")
+
+
 def test_restart_preserves_spin_elements(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

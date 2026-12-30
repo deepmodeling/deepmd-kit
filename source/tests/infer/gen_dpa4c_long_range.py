@@ -285,9 +285,6 @@ def _export_compressed(pt2_path: str, config: dict) -> None:
     data = {
         "model": model.serialize(),
         "model_def_script": config,
-        "backend": "dpmodel",
-        "software": "deepmd-kit",
-        "version": "3.0.0",
     }
     print(f"Exporting to {pt2_path} ...")  # noqa: T201
     deserialize_to_file(pt2_path, data, do_atomic_virial=True, lower_kind="auto")
@@ -303,9 +300,6 @@ def _export_graph(
     data = {
         "model": _model_dict(config),
         "model_def_script": config,
-        "backend": "dpmodel",
-        "software": "deepmd-kit",
-        "version": "3.0.0",
     }
     print(f"Exporting to {stem}.pt2 (lower_kind='graph') ...")  # noqa: T201
     deserialize_to_file(f"{stem}.pt2", data, do_atomic_virial=True, lower_kind="graph")

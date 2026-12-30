@@ -15,15 +15,10 @@
 //     instead of silently dropping the MPI ghost-embedding exchange.
 #include <gtest/gtest.h>
 
-#include <fstream>
 #include <vector>
 
 #include "DeepPot.h"
-// Include the PT_Expt headers so BUILD_PT_EXPT / BUILD_PT_EXPT_SPIN are
-// visible to the GTEST_SKIP guard below.
-#include "DeepPotPTExpt.h"
 #include "DeepSpin.h"
-#include "DeepSpinPTExpt.h"
 #include "common.h"
 #include "neighbor_list.h"
 #include "test_utils.h"
@@ -33,19 +28,11 @@ constexpr const char* kPotCorrupt =
     "../../tests/infer/deeppot_dpa3_mpi_corrupt_with_comm.pt2";
 constexpr const char* kSpinCorrupt =
     "../../tests/infer/deeppot_dpa3_spin_mpi_corrupt_with_comm.pt2";
-
-bool file_exists(const char* path) {
-  std::ifstream f(path);
-  return f.good();
-}
 }  // namespace
 
 // The local-mapping model cannot exchange features across domains. A rank
 // with no ghosts must make the same dispatch decision as its neighbors.
 TEST(TestDeepPotPTExptCommunication, local_mapping_without_ghosts) {
-#if !defined(BUILD_PYTORCH) || !BUILD_PT_EXPT
-  GTEST_SKIP() << "PyTorch export support is disabled.";
-#endif
   deepmd::DeepPot model("../../tests/infer/deeppot_dpa3.pt2");
   std::vector<double> coord{1, 1, 1, 2, 2, 2, 3, 2, 3};
   std::vector<int> types{0, 1, 1};
@@ -103,14 +90,6 @@ class TestDeepPotPTExptWithCommLoadFailure : public ::testing::Test {
   deepmd::DeepPot dp;
 
   void SetUp() override {
-#if !defined(BUILD_PYTORCH) || !BUILD_PT_EXPT
-    GTEST_SKIP() << "Skip because PyTorch / pt_expt support is not enabled.";
-#endif
-    if (!file_exists(kPotCorrupt)) {
-      GTEST_SKIP() << "Skipping: " << kPotCorrupt
-                   << " not found. Run source/tests/infer/"
-                      "gen_corrupt_with_comm.py first.";
-    }
     // Init must succeed: the with-comm loader fails internally and the
     // catch block keeps the regular single-rank artifact usable.
     ASSERT_NO_THROW(dp.init(kPotCorrupt));
@@ -189,18 +168,7 @@ class TestDeepSpinPTExptWithCommLoadFailure : public ::testing::Test {
 
   deepmd::DeepSpin dp;
 
-  void SetUp() override {
-#if !defined(BUILD_PYTORCH) || !BUILD_PT_EXPT_SPIN
-    GTEST_SKIP() << "Skip because PyTorch / pt_expt spin support is not "
-                    "enabled.";
-#endif
-    if (!file_exists(kSpinCorrupt)) {
-      GTEST_SKIP() << "Skipping: " << kSpinCorrupt
-                   << " not found. Run source/tests/infer/"
-                      "gen_corrupt_with_comm.py first.";
-    }
-    ASSERT_NO_THROW(dp.init(kSpinCorrupt));
-  }
+  void SetUp() override { ASSERT_NO_THROW(dp.init(kSpinCorrupt)); }
 };
 
 TEST_F(TestDeepSpinPTExptWithCommLoadFailure, single_rank_compute_succeeds) {

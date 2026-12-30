@@ -14,20 +14,10 @@ It is noted that multiple instances of the client allow for computing, in parall
 
 `water.json` is the parameter file for the client `dp_ipi`, and an example is provided:
 
-```json
-{
-  "verbose": false,
-  "use_unix": true,
-  "port": 31415,
-  "host": "localhost",
-  "graph_file": "graph.pb",
-  "coord_file": "conf.xyz",
-  "atom_type": {
-    "OW": 0,
-    "HW1": 1,
-    "HW2": 1
-  }
-}
+```{literalinclude} ../../examples/water/ipi/water.json
+---
+language: json
+---
 ```
 
 The option **`use_unix`** is set to `true` to activate the Unix domain socket, otherwise, the Internet socket is used.
@@ -38,7 +28,7 @@ The option **`port`** should be the same as that in input.xml:
 <port>31415</port>
 ```
 
-The option **`graph_file`** provides the file name of the frozen model. The model can have either double or single float precision interface.
+Set `graph_file` to the path of the [compiled `.pt2` model](../freeze/freeze.md) for the client device.
 
 The `dp_ipi` gets the atom names from an [XYZ file](https://en.wikipedia.org/wiki/XYZ_file_format) provided by **`coord_file`** (meanwhile ignores all coordinates in it) and translates the names to atom types by rules provided by **`atom_type`**.
 

@@ -348,9 +348,7 @@ class TestEnergyLossHessian(TestEnergyLossBase):
         self.assertFalse(hessian_req.atomic)
         self.assertEqual(hessian_req.special_shape, "hessian")
 
-        system = (
-            Path(__file__).resolve().parents[2] / "pt" / "hessian" / "data" / "H8C4N2O"
-        )
+        system = Path(__file__).resolve().parents[2] / "data" / "hessian" / "H8C4N2O"
         data = DeepmdData(str(system), type_map=["C", "H", "N", "O"])
         data.add(
             hessian_req.key,

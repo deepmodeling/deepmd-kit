@@ -1,82 +1,42 @@
 # Complete held-out evaluation
 
-Read this reference when labeled DeePMD systems are used to select a checkpoint
-or admit a model for production. A bounded smoke test is not a complete
-held-out evaluation.
+Select the checkpoint on validation data. Use independent held-out systems to estimate errors for the selected checkpoint and the intended deployment artifact. Keep correlated frames from one trajectory together when splitting data.
 
-## Admit the data
+## Check system coverage
 
-- Keep held-out systems independent of training and validation by system,
-  trajectory, or source family; do not randomly split correlated adjacent frames.
-- Enumerate every held-out system and all of its `set.*` directories.
-- Set `natoms` to the number of whitespace-separated entries in `type.raw`.
-  Require coordinate and force widths of `3 * natoms`, one energy row per frame,
-  nine box values per periodic frame, and finite values for every evaluated label.
-- When `type_map.raw` is present, interpret `type.raw` as zero-based indices into
-  that ordered map and compare model and data types by element identity. When it
-  is absent, require provenance that the dataset indices already follow the
-  candidate model's ordered type map. Fail closed when neither contract is
-  established; never copy dataset indices into an assumed model map.
+Enumerate every held-out system and its `set.*` directories. For fixed-composition NumPy data, count the entries of `type.raw`. Expect three coordinate and force components per atom, one total energy per labeled frame and nine cell values per periodic frame. Check alignment and finite values for every evaluated label.
 
-## Run every system
+Decode `type.raw` through the ordered `type_map.raw` and map by element name. Without a dataset type map, verify the original index convention before comparison. A missing label contributes no sample to that metric.
 
-Use the backend required by the exact candidate artifact. For a DPA4/SeZM native
-checkpoint, run one command per held-out system. Use a unique, suffix-free
-detail prefix such as `system_000` or `system_001`; the energy detail writer
-replaces a path suffix with `.e.out`, `.e_peratom.out`, and `.f.out`. A dotted
-identifier such as `system.000` would therefore collide with another system
-after suffix replacement:
+## Evaluate all frames
+
+Use a fresh detail prefix per system, artifact and head. This example evaluates a single-head checkpoint. Replace `selected` and `system_000` with identifiers for the actual evaluation.
 
 ```bash
-detail_root="details/selected-SHA256"
-test ! -e "$detail_root" || exit 1
-mkdir -p "$detail_root"
-detail_prefix="$detail_root/system_000"
-dp --pt test -m selected.pt -s held_out/system_000 -n 0 -d "$detail_prefix"
+mkdir -p details
+mkdir details/selected || exit 1
+dp test -m selected.pt -s held_out/system_000 -n 0 -d details/selected/system_000
 ```
 
-`-n 0` evaluates all frames. Require explicit `-m`, `-s`, and a unique `-d`
-prefix for each system. Preserve the command, log, true exit code, checkpoint
-SHA256, and dataset identity. Do not overwrite existing detail files silently.
-
-For a native multi-task checkpoint, inspect its branches and pass the admitted
-branch during evaluation:
+For a multi-task checkpoint, inspect the branches and test one explicitly.
 
 ```bash
-dp --pt show selected.pt model-branch
-dp --pt test -m selected.pt -s held_out/system_000 -n 0 \
-    -d "$detail_prefix" --head SELECTED_BRANCH
+dp show selected.pt model-branch
+mkdir -p details
+mkdir details/selected_head || exit 1
+dp test -m selected.pt -s held_out/system_000 -n 0 -d details/selected_head/system_000 --head SELECTED_BRANCH
 ```
 
-A frozen selected `.pt2` is already single-head; do not pass `--head` to it.
+The `-n 0` option selects all frames. For an exported single-head artifact omit `--head`. Avoid dotted prefixes such as `system.000` because the detail writer replaces the suffix. Preserve the command, exit status, log, model checksum and dataset identity.
 
-## Validate detail outputs
+## Check detail rows
 
-For an energy model, retain the emitted total-energy (`.e.out`),
-energy-per-atom (`.e_peratom.out`), and force (`.f.out`) details. Retain
-virial/stress details only when both reference labels and model outputs exist.
-Require:
+For ordinary energy models, `.e.out` contains reference and predicted totals, `.e_peratom.out` contains the corresponding per-atom values and `.f.out` contains reference and predicted force components. Check that the energy files cover all frames and that the force file contains one row per atom slot per frame. For padded systems, exclude vacant slots and use each frame's real atom count. Use the per-atom energy columns directly or divide total errors by the real count exactly once.
 
-- energy rows equal the evaluated frame count;
-- force rows equal `frames * natoms`, with xyz stored as columns;
-- all reference and prediction values are finite;
-- energy-per-atom errors come directly from `.e_peratom.out`, or total-energy
-  errors are divided by `natoms` exactly once.
+Verify label availability against the source data before interpreting detail columns. Only count labeled frames and valid atoms. Check that every included prediction and reference is finite. Report unavailable metrics as `N/A`. Keep virial and stress conventions and units explicit.
 
-Reject missing systems, partial frame coverage, reused detail prefixes, and
-results tied to another checkpoint hash.
+## Report results
 
-## Report and decide
+Report per-system MAE, RMSE, units, sample counts and the standard deviation of each reference quantity. For overall errors, accumulate the absolute and squared errors and their valid counts before dividing and taking the square root for RMSE. If producing parity plots, put the reference on the horizontal axis, prediction on the vertical axis and include an equal-scale identity line.
 
-For every available label, report per-system MAE, RMSE, units, sample count, and
-the population standard deviation (`ddof=0`) of the corresponding held-out
-reference values. Report an absent label as `N/A`, never zero. Aggregate from all
-retained rows; do not average per-system RMSE values.
-
-Build parity plots from unrounded detail rows, with reference on x, prediction on
-y, an equal-aspect `y=x` line, system identity, checkpoint hash, units, sample
-count, RMSE, and reference-label standard deviation.
-
-Admit the candidate only when every declared held-out system is complete and the
-declared thresholds pass. Training logs, a successful freeze, or a LAMMPS
-canary cannot replace this evaluation.
+List any missing systems, labels, frames or failed commands. Compare the complete results with the declared accuracy requirements before recommending deployment.

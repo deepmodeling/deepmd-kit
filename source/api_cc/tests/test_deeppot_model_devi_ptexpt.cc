@@ -9,7 +9,6 @@
 #include <vector>
 
 #include "DeepPot.h"
-#include "DeepPotPTExpt.h"
 #include "expected_ref.h"
 #include "neighbor_list.h"
 #include "test_utils.h"
@@ -36,23 +35,14 @@ class TestInferDeepPotModeDeviPtExpt : public ::testing::Test {
   static deepmd::DeepPotModelDevi dp_md;
 
   static void SetUpTestSuite() {
-#if defined(BUILD_PYTORCH) && BUILD_PT_EXPT
     dp0.init("../../tests/infer/model_devi_md0.pt2");
     dp1.init("../../tests/infer/model_devi_md1.pt2");
     dp_md.init(
         std::vector<std::string>({"../../tests/infer/model_devi_md0.pt2",
                                   "../../tests/infer/model_devi_md1.pt2"}));
-#endif
   }
 
-  void SetUp() override {
-#if !defined(BUILD_PYTORCH) || !BUILD_PT_EXPT
-    GTEST_SKIP() << "Skip because PyTorch support is not enabled.";
-#endif
-    natoms = coord.size() / 3;
-  };
-
-  void TearDown() override {};
+  void SetUp() override { natoms = coord.size() / 3; };
 
   static void TearDownTestSuite() {
     dp0 = deepmd::DeepPot();

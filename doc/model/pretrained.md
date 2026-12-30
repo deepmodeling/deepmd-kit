@@ -1,51 +1,18 @@
-# Use `dp pretrained` to download built-in models
+# Use a pretrained model
 
-The `dp pretrained` command provides a simple way to download built-in pre-trained models and store them in a local cache.
-
-## Command syntax
+Supply a local `.pt` training checkpoint or a frozen `.pte` or `.pt2` model. Use [`dp show`](show-model-info.md) to check the model's element order before preparing data.
 
 ```bash
-dp pretrained download <MODEL> [--cache-dir <PATH>]
+dp show pretrained.pt type-map descriptor fitting-net
+dp test -m pretrained.pt -s system
 ```
 
-- `<MODEL>`: the built-in model name.
-- `--cache-dir <PATH>`: optional cache directory. If omitted, DeePMD-kit uses the default cache path.
-
-## Available built-in models
-
-You can run `dp pretrained download -h` to see the currently supported model list in your installed version.
-
-Examples in this release include:
-
-- `DPA-3.3-1M`
-- `DPA-3.2-5M`
-- `DPA-3.1-3M`
-- `DPA3-Omol-Large`
-
-## Examples
-
-```bash
-# Download to default cache directory
-dp pretrained download DPA-3.2-5M
-
-# Download to a custom cache directory
-dp pretrained download DPA-3.2-5M --cache-dir ./models
-```
-
-The command prints the local path of the downloaded model file on success.
-
-## Use downloaded models in DeepPot
-
-Using `DeepPot`, you do **not** have to run `dp pretrained download` first.
-
-Pass the built-in model name directly:
+For Python inference with a single-task energy model, pass the file path to `DeepPot`.
 
 ```python
 from deepmd.infer import DeepPot
 
-pot = DeepPot("DPA-3.2-5M")
+pot = DeepPot("pretrained.pt")
 ```
 
-If the model file is not already present in the local cache, DeePMD-kit will download and cache it automatically when resolving the model name.
-
-Built-in model names are user-facing selectors; backend details are handled internally.
+To adapt the model to a new dataset, see [fine-tuning](../train/finetuning.md). To continue an interrupted run, use the [training checkpoint](../train/training-advanced.md#resume-training) containing the optimizer state.

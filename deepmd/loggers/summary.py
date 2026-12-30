@@ -27,10 +27,7 @@ log = logging.getLogger(__name__)
 
 
 class SummaryPrinter(ABC):
-    """Base summary printer.
-
-    Backends should inherit from this class and implement the abstract methods.
-    """
+    """Print build information and the active training environment."""
 
     # http://patorjk.com/software/taag. Font:Big"
     WELCOME = (
@@ -56,7 +53,7 @@ class SummaryPrinter(ABC):
         """Print build and current running cluster configuration summary."""
         nodename, nodelist = get_host_names()
         build_info = self.BUILD.copy()
-        build_info.update(self.get_backend_info())
+        build_info.update(self.get_runtime_info())
         if len(nodelist) > 1:
             build_info.update(
                 {
@@ -117,11 +114,11 @@ class SummaryPrinter(ABC):
 
     @abstractmethod
     def is_built_with_cuda(self) -> bool:
-        """Check if the backend is built with CUDA."""
+        """Check if the runtime is built with CUDA."""
 
     @abstractmethod
     def is_built_with_rocm(self) -> bool:
-        """Check if the backend is built with ROCm."""
+        """Check if the runtime is built with ROCm."""
 
     @abstractmethod
     def get_compute_device(self) -> str:
@@ -135,6 +132,6 @@ class SummaryPrinter(ABC):
     def get_device_name(self) -> str | None:
         """Get the device name (e.g., NVIDIA A800-SXM4-80GB) if available."""
 
-    def get_backend_info(self) -> dict:
-        """Get backend information."""
+    def get_runtime_info(self) -> dict:
+        """Get runtime information."""
         return {}

@@ -9,14 +9,15 @@ from typing import (
 import pytest
 from dargs.dargs import (
     ArgumentError,
+    ArgumentKeyError,
     ArgumentTypeError,
 )
 
+from deepmd.config.compat import (
+    drop_inert_checkpoint_options,
+)
 from deepmd.dpmodel.train.amp import (
     AmpSchedule,
-)
-from deepmd.dpmodel.train.entrypoint import (
-    validate_training_backend,
 )
 from deepmd.utils.argcheck import (
     normalize,
@@ -53,9 +54,6 @@ def test_amp_schedule() -> None:
     ):
         with pytest.raises(ValueError, match=r"training\.enable_amp"):
             normalize({"training": {"enable_amp": invalid}})
-    for backend in ("jax", "tf", "tf2", "pt", "pd"):
-        with pytest.raises(ValueError, match=backend):
-            validate_training_backend({"enable_amp": "fp16:0"}, backend)
 
 
 def test_checkpoint_defaults() -> None:
@@ -130,29 +128,58 @@ def _training_input(data: dict[str, Any] | list[dict[str, Any]]) -> dict[str, An
     }
 
 
+def test_stored_dpa4_input_preserves_training_controls() -> None:
+    """Discard inert defaults from saved inputs without changing training precision."""
+    defaults = {
+        "data_stat_full": False,
+        "srtab_add_bias": True,
+        "use_compile": False,
+        "enable_tf32": True,
+        "lora": None,
+    }
+    source = _training_input({"systems": "dataset"})
+    source["model"].update(type="dpa4", descriptor={"type": "dpa4"}, **defaults)
+    source["training"].update(acc_freq=1, enable_tf32=False)
+
+    normalized = normalize(source)
+    assert defaults.keys().isdisjoint(normalized["model"])
+    assert "acc_freq" not in normalized["training"]
+    assert normalized["training"]["enable_tf32"] is False
+
+    source["model"]["enable_tf32"] = False
+    source["training"]["enable_tf32"] = True
+    with pytest.raises(ArgumentKeyError, match="enable_tf32"):
+        normalize(source)
+
+    drop_inert_checkpoint_options(source["model"])
+    inherited = normalize(source)
+    assert inherited["model"] == normalized["model"]
+    assert inherited["training"]["enable_tf32"] is True
+
+    source["training"]["acc_freq"] = 2
+    with pytest.raises(ArgumentKeyError, match="acc_freq"):
+        normalize(source)
+
+
 @pytest.mark.parametrize(
-    ("backend", "optimizer", "option", "value"),
+    "kind,option,default,override",
     [
-        ("jax", {"type": "HybridMuon", "enable_gram": False}, "flash_muon", True),
-        ("tf2", {"type": "Adam"}, "adam_eps", 1e-8),
-        ("tf2", {"type": "AdamW"}, "adam_eps", 1e-8),
+        ("HybridMuon", "flash_muon", True, False),
+        ("Adam", "adam_eps", 1e-8, 1e-6),
+        ("AdamW", "adam_eps", 1e-8, 1e-6),
     ],
 )
-def test_backend_optimizer_round_trip(
-    backend: str, optimizer: dict[str, Any], option: str, value: bool | float
+def test_optimizer_round_trip(
+    kind: str, option: str, default: bool | float, override: bool | float
 ) -> None:
-    """Backend defaults must produce a reusable training input."""
+    """Saved training inputs preserve both defaults and explicit options."""
     source = _training_input({"systems": "dataset"})
-    source["optimizer"] = optimizer
-    normalized = normalize(source, backend=backend)
-    assert optimizer.items() <= normalized["optimizer"].items()
-    assert option not in normalized["optimizer"]
-    reloaded = normalize(normalized, backend=backend)
-    assert reloaded["optimizer"] == normalized["optimizer"]
-
-    source["optimizer"] = {**optimizer, option: value}
-    with pytest.raises(NotImplementedError, match=option):
-        normalize(source, backend=backend)
+    source["optimizer"] = {"type": kind}
+    assert normalize(source)["optimizer"][option] == default
+    source["optimizer"][option] = override
+    normalized = normalize(source)
+    assert normalized["optimizer"][option] == override
+    assert normalize(normalized)["optimizer"] == normalized["optimizer"]
 
 
 def test_training_groups_normalize_aliases_without_mutating_input() -> None:

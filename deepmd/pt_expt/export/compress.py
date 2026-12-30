@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Build and export compressed pt_expt inference models."""
+"""Build and export compressed inference models."""
 
 import logging
 from typing import (
@@ -10,6 +10,9 @@ import torch
 
 from deepmd.dpmodel.common import (
     to_numpy_array,
+)
+from deepmd.dpmodel.compression.domain import (
+    resolve_min_nbor_dist,
 )
 from deepmd.dpmodel.model.expert_merge import (
     learned_atomic_models,
@@ -34,6 +37,9 @@ from deepmd.pt_expt.model.graph_lower import (
 )
 from deepmd.pt_expt.neighbor.canonical_graph import (
     CANONICAL_LOWER_KIND,
+)
+from deepmd.pt_expt.neighbor.selection import (
+    UpdateSel,
 )
 
 if TYPE_CHECKING:
@@ -66,37 +72,6 @@ def can_auto_compress(model: "BaseModel") -> bool:
     return True
 
 
-def _measure_min_nbor_dist(training_script: str) -> float:
-    """Measure the minimal neighbor distance from the training data.
-
-    This is a dense all-pairs pass over every frame, so callers run it only
-    when the tabulation actually consumes the statistic.
-
-    Returns
-    -------
-    float
-        The shortest neighbor distance in the training data.
-    """
-    from deepmd.common import (
-        j_loader,
-    )
-    from deepmd.config.compat import (
-        update_deepmd_input,
-    )
-    from deepmd.data.system import (
-        get_neighbor_stat_data,
-    )
-    from deepmd.pt_expt.neighbor.selection import (
-        UpdateSel,
-    )
-
-    jdata = update_deepmd_input(j_loader(training_script))
-    train_data = get_neighbor_stat_data(
-        jdata["training"]["training_data"], jdata["model"].get("type_map")
-    )
-    return UpdateSel().get_min_nbor_dist(train_data)
-
-
 def compress_file(
     input_file: str,
     output: str,
@@ -107,7 +82,7 @@ def compress_file(
     training_script: str | None,
     recompute_min_nbor_dist: bool,
 ) -> list[str]:
-    """Compress a frozen model while preserving the source neighborhood."""
+    """Compress a frozen model while preserving its neighborhood and outputs."""
     model_dict = serialize_from_file(input_file)
     model = deserialize_export_model(
         model_dict, restore_network=bool(model_dict.get("auxiliary_tables"))
@@ -132,6 +107,7 @@ def compress_file(
         training_script=training_script,
         min_nbor_dist=saved_min_nbor_dist,
         model_def_script=model_dict.get("model_def_script"),
+        do_atomic_virial=model_dict.get("do_atomic_virial", False),
         recompute_min_nbor_dist=recompute_min_nbor_dist,
     )
 
@@ -146,6 +122,7 @@ def compress_model(
     training_script: str | None = None,
     min_nbor_dist: float | None = None,
     model_def_script: dict | None = None,
+    do_atomic_virial: bool = False,
     lower_kind: str = "auto",
     with_comm: bool = True,
     recompute_min_nbor_dist: bool = False,
@@ -171,6 +148,9 @@ def compress_model(
         Fallback minimum neighbor distance from artifact metadata.
     model_def_script
         Training model configuration to preserve in the exported artifact.
+    do_atomic_virial
+        Include the per-atom virial correction for a neighbor-list program.
+        Graph programs always include this correction.
     lower_kind
         Input layout requested by the caller. Compression preserves the
         selected neighborhood, including any limit on the neighbor count.
@@ -190,57 +170,13 @@ def compress_model(
     # === Step 1. Resolve the domain required by the compression tables. ===
     form = deployment_lower(model, lower_kind, prefer_graph=True)
     model.atomic_model.check_compression_features()
-    # Branch on whether compression consumes the statistic: measuring it is a
-    # dense all-pairs pass over the training data, so a model whose tabulation
-    # domain is fixed analytically never scans.
-    # A distance on the model wins over one recovered from artifact metadata.
-    saved_min_nbor_dist = model.get_min_nbor_dist()
-    if saved_min_nbor_dist is None:
-        saved_min_nbor_dist = min_nbor_dist
-
-    if model.compression_needs_min_nbor_dist():
-        if recompute_min_nbor_dist:
-            log.info(
-                "Recompute the minimal neighbor distance from the training "
-                "data, ignoring the one saved in the model."
-            )
-            if training_script is None:
-                raise ValueError(
-                    "Recomputing the minimal neighbor distance requires the "
-                    "training script and data (via -t,--training-script)."
-                )
-            min_nbor_dist = _measure_min_nbor_dist(training_script)
-        elif saved_min_nbor_dist is not None:
-            min_nbor_dist = saved_min_nbor_dist
-        else:
-            log.info(
-                "Minimal neighbor distance is not saved in the model, "
-                "compute it from the training data."
-            )
-            if training_script is None:
-                raise ValueError(
-                    "The model does not have a minimum neighbor distance. "
-                    "Provide training_script to compression, or freeze without "
-                    "--compress and then run 'dp --pt-expt compress -i model.pte "
-                    "-o compressed.pte -t INPUT.json' with the training script "
-                    "and data."
-                )
-            min_nbor_dist = _measure_min_nbor_dist(training_script)
-    else:
-        if recompute_min_nbor_dist:
-            log.warning(
-                "--recompute-min-nbor-dist does not apply to this model: its "
-                "tabulation domain is fixed analytically, so no neighbor "
-                "statistics are measured. Ignoring the flag."
-            )
-        else:
-            log.info(
-                "The model tabulates over an analytically bounded domain; "
-                "skipping the neighbor statistics."
-            )
-        # Carry a measured distance through untouched; leave it absent when
-        # the model has none, rather than inventing one.
-        min_nbor_dist = saved_min_nbor_dist
+    min_nbor_dist = resolve_min_nbor_dist(
+        model,
+        UpdateSel(),
+        training_script,
+        saved=min_nbor_dist,
+        recompute=recompute_min_nbor_dist,
+    )
 
     # ``enable_compression`` reads the value off the model, so a descriptor
     # that ignores it still needs a number there. That placeholder stays local
@@ -266,11 +202,6 @@ def compress_model(
     original = (
         None if model.atomic_model.requires_full_neighbor_list() else model.serialize()
     )
-    from deepmd.pt_expt.kernels.tabulate_ops import (
-        ensure_fake_registered,
-    )
-
-    ensure_fake_registered()
 
     log.info("Enabling compression...")
     model.enable_compression(
@@ -307,6 +238,7 @@ def compress_model(
         if trace_original
         else compressed,
         model_json_override=compressed if trace_original else None,
+        do_atomic_virial=do_atomic_virial,
         lower_kind="nlist" if form == "nlist" else lower_kind,
         with_comm=with_comm,
     )

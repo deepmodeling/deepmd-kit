@@ -2,11 +2,9 @@
 #include <string>
 #include <vector>
 
-#include "DataModifier.h"
 #include "DeepBaseModel.h"
 #include "DeepPot.h"
 #include "DeepSpin.h"
-#include "DeepTensor.h"
 #include "neighbor_list.h"
 
 namespace deepmd {
@@ -98,20 +96,4 @@ struct DP_DeepSpinModelDevi : DP_DeepBaseModelDevi {
   DP_DeepSpinModelDevi(deepmd::DeepSpinModelDevi& dp);
 
   deepmd::DeepSpinModelDevi dp;
-};
-
-struct DP_DeepTensor {
-  DP_DeepTensor();
-  DP_DeepTensor(deepmd::DeepTensor& dt);
-
-  deepmd::DeepTensor dt;
-  std::string exception;
-};
-
-struct DP_DipoleChargeModifier {
-  DP_DipoleChargeModifier();
-  DP_DipoleChargeModifier(deepmd::DipoleChargeModifier& dcm);
-
-  deepmd::DipoleChargeModifier dcm;
-  std::string exception;
 };

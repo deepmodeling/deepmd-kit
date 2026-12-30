@@ -2,9 +2,7 @@
 """Shared infrastructure for the LAMMPS Python tests.
 
 Model paths, expected values, and scenario-specific assertions stay in their
-test modules. This module owns setup that must remain identical across model
-formats and backends, so changes to the LAMMPS test system have one source of
-truth.
+test modules. Shared setup keeps the physical inputs consistent across models.
 """
 
 from __future__ import (
@@ -22,7 +20,6 @@ from pathlib import (
     Path,
 )
 from typing import (
-    TYPE_CHECKING,
     Any,
 )
 
@@ -33,11 +30,6 @@ from write_lmp_data import (
     write_lmp_data,
 )
 
-if TYPE_CHECKING:
-    from lammps import (
-        PyLammps,
-    )
-
 
 def run_pressure(lmp: Any) -> np.ndarray:
     """Run zero steps and return the six pressure components."""
@@ -45,12 +37,6 @@ def run_pressure(lmp: Any) -> np.ndarray:
     return np.array(
         [lmp.get_thermo(key) for key in ("pxx", "pyy", "pzz", "pxy", "pxz", "pyz")]
     )
-
-
-def require_backend(environment_variable: str, backend_name: str) -> None:
-    """Skip the current module when its compiled backend is unavailable."""
-    if os.environ.get(environment_variable, "1") != "1":
-        pytest.skip(f"Skip test because {backend_name} support is not enabled.")
 
 
 def remove_test_files(*paths: Path) -> None:
@@ -87,7 +73,7 @@ def atomic_lammps_commands(
     atom_map: str | None = None,
     masses: tuple[float, ...] = (16, 2),
 ) -> list[str]:
-    """Build the atomic setup shared by the core and PyLammps interfaces."""
+    """Build the initial atomic system in the selected LAMMPS units."""
     if units not in {"metal", "real", "si"}:
         raise ValueError("units should be metal, real, or si")
 
@@ -109,60 +95,6 @@ def atomic_lammps_commands(
     timestep = {"metal": 0.0005, "real": 0.5, "si": 5e-16}[units]
     commands.extend([f"timestep {timestep}", "fix 1 all nve"])
     return commands
-
-
-def make_atomic_lammps(
-    data_file: Path,
-    units: str = "metal",
-    *,
-    boundary: str = "p p p",
-    atom_map: str | None = None,
-    masses: tuple[float, ...] = (16, 2),
-) -> PyLammps:
-    """Create the standard two-type atomic LAMMPS test system.
-
-    ``atom_map="no"`` deliberately omits ``atom_modify`` because LAMMPS
-    rejects ``atom_modify map no``; this preserves the no-map failure-path
-    tests used by the graph-model fixtures.
-    """
-    from lammps import (
-        PyLammps,
-    )
-
-    commands = atomic_lammps_commands(
-        data_file, units, boundary=boundary, atom_map=atom_map, masses=masses
-    )
-    lammps = PyLammps()
-    lammps.lmp.commands_list(commands)
-    return lammps
-
-
-def make_spin_lammps(
-    data_file: Path,
-    units: str = "metal",
-    *,
-    boundary: str = "p p p",
-) -> PyLammps:
-    """Create the standard two-type DeepSpin LAMMPS test system."""
-    from lammps import (
-        PyLammps,
-    )
-
-    if units != "metal":
-        raise ValueError("units for spin should be metal")
-
-    lammps = PyLammps()
-    lammps.units(units)
-    lammps.boundary(boundary)
-    lammps.atom_style("spin")
-    lammps.neighbor("2.0 bin")
-    lammps.neigh_modify("every 10 delay 0 check no")
-    lammps.read_data(data_file.resolve())
-    lammps.mass("1 58")
-    lammps.mass("2 16")
-    lammps.timestep(0.0005)
-    lammps.fix("1 all nve")
-    return lammps
 
 
 def run_mpi_pair_runner(
@@ -352,8 +284,6 @@ def check_water_outputs(
     units: str,
     *,
     centroid: bool,
-    atol: float = 1e-12,
-    virial_atol: float = 1e-12,
 ) -> tuple[float, np.ndarray, np.ndarray]:
     """Compare energy and ID-ordered atomic outputs on the current frame."""
     energy_scale, force_scale, pressure_scale = WATER_UNITS[units]
@@ -364,19 +294,19 @@ def check_water_outputs(
     assert energy == pytest.approx(
         reference["expected_e"].sum() * energy_scale,
         rel=1e-6,
-        abs=atol * min(1.0, energy_scale),
+        abs=1e-12 * min(1.0, energy_scale),
     )
     assert forces == pytest.approx(
         reference["expected_f"].reshape(-1) * force_scale,
         rel=1e-6,
-        abs=atol * min(1.0, force_scale),
+        abs=1e-12 * min(1.0, force_scale),
     )
     if centroid:
         # LAMMPS centroid stress has the opposite sign to the DeepPot virial.
         stress = np.array(lmp.gather("c_v", 1, 9)).reshape(-1, 9)
         virial = reference["expected_v"].reshape(-1, 9)[:, CENTROID_ORDER]
         assert -stress / pressure_scale == pytest.approx(
-            virial * energy_scale, rel=1e-6, abs=virial_atol
+            virial * energy_scale, rel=1e-6, abs=1e-12
         )
     return energy, ids, forces
 
@@ -390,6 +320,7 @@ def check_water(
     coeff: str = "* *",
     boundary: str = "p p p",
     atom_map: str | None = "yes",
+    masses: tuple[float, ...] = (16, 2),
     centroid: bool = True,
 ) -> tuple[float, np.ndarray, np.ndarray]:
     """Check initial water outputs and advance one step with the same model."""
@@ -399,7 +330,7 @@ def check_water(
     with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as lmp:
         lmp.commands_list(
             atomic_lammps_commands(
-                data_file, units, boundary=boundary, atom_map=atom_map
+                data_file, units, boundary=boundary, atom_map=atom_map, masses=masses
             )
         )
         lmp.command(f"pair_style deepmd {model.resolve()}")

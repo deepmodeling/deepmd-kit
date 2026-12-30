@@ -1,9 +1,4 @@
-# se_e2_a + energy; types are O and H; type_one_side=True.
-# Source model is deeppot_sea.yaml (the dpmodel-serialized variant);
-# reference values regenerated from deeppot_sea.pth. The earlier
-# fixture deeppot.yaml used type_one_side=False which blocks pt_expt
-# export (make_fx hits a data-dependent symbolic-int guard on the
-# ndim=2 NetworkCollection), so .pte/.pt2 cases were unreachable.
+# Water energies, forces, virials and internal features for deeppot_sea.yaml.
 key: se_e2_a
 filename: deeppot_sea.yaml
 ntypes: 2

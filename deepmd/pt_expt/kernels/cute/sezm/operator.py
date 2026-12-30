@@ -28,6 +28,9 @@ from typing import (
 
 import torch
 
+from deepmd.dpmodel.descriptor.dpa4_nn.activation import (
+    GatedActivation,
+)
 from deepmd.pt_expt.kernels.so2 import (
     mixing_stack_supported,
     uniform_mixer,
@@ -96,7 +99,7 @@ def _pack_weights(conv: SO2Convolution) -> _PackedWeights:
     gate_w, has_gate = [], []
     for layer in range(n_layers):
         non_linear = conv.non_linearities[layer]
-        if type(non_linear).__name__ == "GatedActivation" and non_linear.lmax > 0:
+        if isinstance(non_linear, GatedActivation) and non_linear.lmax > 0:
             gate_w.append(
                 non_linear.gate_linear.weight.view(
                     conv.so2_focus_dim, conv.n_focus, conv.lmax * conv.so2_focus_dim
@@ -286,7 +289,7 @@ def _is_supported(conv: SO2Convolution) -> bool:
         or conv.mixing_layers != _SUPPORTED_LAYERS
         or conv.node_wise_grid_product is not None
         # The fused operator gathers only the source rows.
-        or getattr(conv, "two_source_message", False)
+        or conv.two_source_message
     ):
         return False
     mixer = conv.radial_degree_mixer

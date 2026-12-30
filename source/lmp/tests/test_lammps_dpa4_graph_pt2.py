@@ -30,7 +30,6 @@ from lammps_test_utils import (
     check_empty_graph_rank,
     check_graph_mpi,
     remove_test_files,
-    require_backend,
     requires_mpi,
     run_pressure,
     write_water_data_variants,
@@ -66,7 +65,6 @@ type_HO = np.array([2, 1, 1, 2, 1, 1])
 
 
 def setup_module() -> None:
-    require_backend("ENABLE_PYTORCH", "PyTorch")
     assert pb_file.is_file(), f"Missing graph archive from gen_dpa4.py: {pb_file}"
     write_water_data_variants(
         box, coord, type_OH, type_HO, data_file, data_type_map_file, data_file_si

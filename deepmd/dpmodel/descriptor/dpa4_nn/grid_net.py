@@ -13,9 +13,6 @@ coefficients.  The public shapes are:
 The only nonlinear scalar functions are SwiGLU, sigmoid, and softmax on the
 ``l=0`` scalar branch.  Non-scalar grid values use channel-linear maps and
 point-wise products so equivariance is governed by the projector quadrature.
-
-This module is the dpmodel (array-API) port of
-``deepmd.pt.model.descriptor.sezm_nn.grid_net``.
 """
 
 from __future__ import (
@@ -1693,14 +1690,8 @@ class BaseGridNet(ExpertContainer, NativeOP):
         # einsum "gdk,ndfkc->ngfc" (with to_grid reshaped (G, D, K)) as a
         # broadcast batched matmul: the contracted (d, k) axes are flattened
         # (d outer, k inner) and to_grid is already stored as (G, D*K).
-        #
-        # Two alternatives were measured on the Pro shape and both lost, so
-        # this spelling is deliberate: folding the node axis into the GEMM
-        # (`xp_einsum("gj,njc->ngc")`) costs 5 ms per step, and stating the
-        # five-axis contraction the way the pt backend does
-        # (`xp_einsum("gdk,ndfkc->ngfc")`) costs 3.6 ms. The same contraction
-        # is faster there and slower here, so the choice belongs to the graph
-        # around it rather than to the contraction itself.
+        # Keeping the node axis as the batch dimension avoids folding it
+        # into the matrix product or materializing a five-axis contraction.
         coeff_dk = xp.permute_dims(coeff_view, (0, 1, 3, 2, 4))  # (N, D, K, F, C)
         coeff_flat = xp.reshape(
             coeff_dk, (n_batch, coeff_dim * self.n_frames, n_focus * n_channels)
@@ -1828,7 +1819,7 @@ class BaseGridNet(ExpertContainer, NativeOP):
             )
 
     def _variables(self) -> dict[str, Any]:
-        """Collect weights keyed by the pt ``state_dict`` key names."""
+        """Collect weights keyed by PyTorch state-dict names."""
         variables = collect_module_variables(self, ("scalar_gate",))
         if self.op_type in {"mlp", "branch"}:
             for key, value in self.grid_op.serialize()["@variables"].items():
@@ -1844,7 +1835,7 @@ class BaseGridNet(ExpertContainer, NativeOP):
         return variables
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
-        """Load weights keyed by the pt ``state_dict`` key names."""
+        """Load weights keyed by PyTorch state-dict names."""
         prec = PRECISION_DICT[self.precision.lower()]
         restore_module_variables(self, variables, ("scalar_gate",))
         if self.op_type in {"mlp", "branch"}:

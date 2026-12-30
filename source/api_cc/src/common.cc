@@ -9,45 +9,8 @@
 #include <string>
 
 #include "AtomMap.h"
-#include "BackendPlugin.h"
 #include "select_map.h"
 #include "version.h"
-
-static std::vector<std::string> split(const std::string& input_,
-                                      const std::string& delimiter) {
-  std::string input = input_;
-  size_t pos = 0;
-  std::vector<std::string> res;
-  while ((pos = input.find(delimiter)) != std::string::npos) {
-    res.push_back(input.substr(0, pos));
-    input.erase(0, pos + delimiter.length());
-  }
-  res.push_back(input);
-  return res;
-}
-
-bool deepmd::model_compatable(std::string& model_version) {
-  std::vector<std::string> words_mv = split(model_version, ".");
-  std::vector<std::string> words_gmv = split(global_model_version, ".");
-  if (words_mv.size() != 2) {
-    throw deepmd::deepmd_exception("invalid graph model version string " +
-                                   model_version);
-  }
-  if (words_gmv.size() != 2) {
-    throw deepmd::deepmd_exception("invalid supported model version string " +
-                                   global_model_version);
-  }
-  int model_version_major = atoi(words_mv[0].c_str());
-  int model_version_minor = atoi(words_mv[1].c_str());
-  int MODEL_VERSION_MAJOR = atoi(words_gmv[0].c_str());
-  int MODEL_VERSION_MINOR = atoi(words_gmv[1].c_str());
-  if (model_version_major != MODEL_VERSION_MAJOR ||
-      model_version_minor > MODEL_VERSION_MINOR) {
-    return false;
-  } else {
-    return true;
-  }
-}
 
 template <typename VALUETYPE>
 void deepmd::select_by_type(std::vector<int>& fwd_map,
@@ -260,17 +223,6 @@ void deepmd::remap_comm_sendlist(std::vector<std::vector<int>>& new_sendlist,
   }
 }
 
-std::vector<std::intptr_t> deepmd::pack_comm_sendlist_pointers(
-    int* const* sendlist, int nswap) {
-  std::vector<std::intptr_t> pointer_addresses;
-  pointer_addresses.reserve(nswap);
-  for (int iswap = 0; iswap < nswap; ++iswap) {
-    pointer_addresses.push_back(
-        reinterpret_cast<std::intptr_t>(sendlist[iswap]));
-  }
-  return pointer_addresses;
-}
-
 void deepmd::NeighborListData::copy_from_nlist(const InputNlist& inlist,
                                                const int natoms) {
   int inum = natoms >= 0 ? natoms : inlist.inum;
@@ -389,20 +341,11 @@ void deepmd::get_env_nthreads(int& num_intra_nthreads,
       std::getenv("DP_INTRA_OP_PARALLELISM_THREADS");
   const char* env_inter_nthreads =
       std::getenv("DP_INTER_OP_PARALLELISM_THREADS");
-  // backward compatibility
-  const char* env_intra_nthreads_tf =
-      std::getenv("TF_INTRA_OP_PARALLELISM_THREADS");
-  const char* env_inter_nthreads_tf =
-      std::getenv("TF_INTER_OP_PARALLELISM_THREADS");
   const char* env_omp_nthreads = std::getenv("OMP_NUM_THREADS");
   if (env_intra_nthreads &&
       std::string(env_intra_nthreads) != std::string("") &&
       atoi(env_intra_nthreads) >= 0) {
     num_intra_nthreads = atoi(env_intra_nthreads);
-  } else if (env_intra_nthreads_tf &&
-             std::string(env_intra_nthreads_tf) != std::string("") &&
-             atoi(env_intra_nthreads_tf) >= 0) {
-    num_intra_nthreads = atoi(env_intra_nthreads_tf);
   } else {
     throw_env_not_set_warning("DP_INTRA_OP_PARALLELISM_THREADS");
   }
@@ -410,10 +353,6 @@ void deepmd::get_env_nthreads(int& num_intra_nthreads,
       std::string(env_inter_nthreads) != std::string("") &&
       atoi(env_inter_nthreads) >= 0) {
     num_inter_nthreads = atoi(env_inter_nthreads);
-  } else if (env_inter_nthreads_tf &&
-             std::string(env_inter_nthreads_tf) != std::string("") &&
-             atoi(env_inter_nthreads_tf) >= 0) {
-    num_inter_nthreads = atoi(env_inter_nthreads_tf);
   } else {
     throw_env_not_set_warning("DP_INTER_OP_PARALLELISM_THREADS");
   }
@@ -421,16 +360,6 @@ void deepmd::get_env_nthreads(int& num_intra_nthreads,
         atoi(env_omp_nthreads) >= 0)) {
     throw_env_not_set_warning("OMP_NUM_THREADS");
   }
-}
-
-void deepmd::load_op_library() { load_op_library(DPBackend::Unknown); }
-
-std::string deepmd::name_prefix(const std::string& scope) {
-  std::string prefix = "";
-  if (scope != "") {
-    prefix = scope + "/";
-  }
-  return prefix;
 }
 
 template void deepmd::select_map<int>(std::vector<int>& out,
@@ -530,10 +459,6 @@ void deepmd::read_file_to_string(std::string model, std::string& file_content) {
   }
 }
 
-void deepmd::convert_pbtxt_to_pb(std::string fn_pb_txt, std::string fn_pb) {
-  convert_pbtxt_to_pb_from_plugin(fn_pb_txt, fn_pb);
-}
-
 void deepmd::print_summary(const std::string& pre) {
   int num_intra_nthreads, num_inter_nthreads;
   deepmd::get_env_nthreads(num_intra_nthreads, num_inter_nthreads);
@@ -542,45 +467,18 @@ void deepmd::print_summary(const std::string& pre) {
   std::cout << pre << "source branch:      " + global_git_branch << "\n";
   std::cout << pre << "source commit:      " + global_git_hash << "\n";
   std::cout << pre << "source commit at:   " + global_git_date << "\n";
-  std::cout << pre << "support model ver.: " + global_model_version << "\n";
-#if defined(GOOGLE_CUDA)
+#if defined(DEEPMD_USE_CUDA)
   std::cout << pre << "build variant:      cuda"
             << "\n";
-#elif defined(TENSORFLOW_USE_ROCM)
+#elif defined(DEEPMD_USE_ROCM)
   std::cout << pre << "build variant:      rocm"
             << "\n";
 #else
   std::cout << pre << "build variant:      cpu"
             << "\n";
 #endif
-  std::cout << pre
-            << "set tf intra_op_parallelism_threads: " << num_intra_nthreads
+  std::cout << pre << "intra_op_parallelism_threads: " << num_intra_nthreads
             << "\n";
-  std::cout << pre
-            << "set tf inter_op_parallelism_threads: " << num_inter_nthreads
+  std::cout << pre << "inter_op_parallelism_threads: " << num_inter_nthreads
             << std::endl;
-}
-
-deepmd::DPBackend deepmd::get_backend(const std::string& model) {
-  auto has_suffix = [](const std::string& value, const std::string& suffix) {
-    return value.length() >= suffix.length() &&
-           value.substr(value.length() - suffix.length()) == suffix;
-  };
-  if (model.length() >= 4 && model.substr(model.length() - 4) == ".pth") {
-    return deepmd::DPBackend::PyTorch;
-  } else if (model.length() >= 4 &&
-             model.substr(model.length() - 4) == ".pt2") {
-    return deepmd::DPBackend::PyTorchExportable;
-  } else if (model.length() >= 3 && model.substr(model.length() - 3) == ".pb") {
-    return deepmd::DPBackend::TensorFlow;
-  } else if (has_suffix(model, ".savedmodel") ||
-             has_suffix(model, ".savedmodeltf")) {
-    return deepmd::DPBackend::JAX;
-  } else if ((model.length() >= 5 &&
-              model.substr(model.length() - 5) == ".json") ||
-             (model.length() >= 8 &&
-              model.substr(model.length() - 8) == ".pdmodel")) {
-    return deepmd::DPBackend::Paddle;
-  }
-  throw deepmd::deepmd_exception("Unsupported model file format");
 }

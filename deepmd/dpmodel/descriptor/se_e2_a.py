@@ -25,7 +25,6 @@ from deepmd.dpmodel.array_api import (
 from deepmd.dpmodel.common import (
     cast_precision,
     to_numpy_array,
-    to_numpy_dtype,
 )
 from deepmd.dpmodel.compression.tables import (
     DPTabulate,
@@ -105,8 +104,8 @@ class DescrptSeA(NativeOP, BaseDescriptor):
         (\mathcal{G}^i)_j = \mathcal{N}(s(r_{ji}))
 
     :math:`\mathcal{G}^i_< \in \mathbb{R}^{N \times M_2}` takes first :math:`M_2` columns of
-    :math:`\mathcal{G}^i`. The equation of embedding network :math:`\mathcal{N}` can be found at
-    :meth:`deepmd.tf.utils.network.embedding_net`.
+    :math:`\mathcal{G}^i`. See :class:`deepmd.dpmodel.nn.network.EmbeddingNet` for
+    the embedding network.
 
     Parameters
     ----------
@@ -345,12 +344,8 @@ class DescrptSeA(NativeOP, BaseDescriptor):
         Parameters
         ----------
         merged : Union[Callable[[], list[dict]], list[dict]]
-            - list[dict]: A list of data samples from various data systems.
-                Each element, `merged[i]`, is a data dictionary containing `keys`: `paddle.Tensor`
-                originating from the `i`-th data system.
-            - Callable[[], list[dict]]: A lazy function that returns data samples in the above format
-                only when needed. Since the sampling process can be slow and memory-intensive,
-                the lazy function helps by only sampling once.
+            One dictionary of sampled arrays per system, or a callable that
+            loads the samples only when the statistics need to be computed.
         path : Optional[DPPath]
             The path to the stat file.
 
@@ -409,7 +404,6 @@ class DescrptSeA(NativeOP, BaseDescriptor):
             self,
             self.neuron,
             self.type_one_side,
-            self.exclude_types,
             self.activation_function,
         )
         lower, upper = table.build(
@@ -433,23 +427,11 @@ class DescrptSeA(NativeOP, BaseDescriptor):
         """Store tabulated embedding-net data in the descriptor state."""
         compress_data = []
         compress_info = []
-        dtype = to_numpy_dtype(self.davg.dtype)
-        ndim = 1 if self.type_one_side else 2
-        for embedding_idx in range(self.ntypes**ndim):
-            if self.type_one_side:
-                ii = embedding_idx
-                ti = -1
-            else:
-                ii = embedding_idx // self.ntypes
-                ti = embedding_idx % self.ntypes
-            if self.type_one_side:
-                net = "filter_-1_net_" + str(ii)
-            else:
-                net = "filter_" + str(ti) + "_net_" + str(ii)
-            if net not in table_data:
-                compress_data.append(np.asarray([], dtype=dtype))
-                compress_info.append(np.asarray([], dtype=dtype))
-                continue
+        dtype = self.davg.dtype
+        # NetworkCollection stores the center index as the fastest axis.
+        centers = (-1,) if self.type_one_side else range(self.ntypes)
+        for neighbor, center in itertools.product(range(self.ntypes), centers):
+            net = f"filter_{center}_net_{neighbor}"
             compress_data.append(np.asarray(table_data[net], dtype=dtype))
             compress_info.append(
                 np.asarray(
@@ -620,20 +602,8 @@ class DescrptSeA(NativeOP, BaseDescriptor):
 
     def serialize(self) -> dict:
         """Serialize the descriptor to dict."""
-        # Serialization version history:
-        #   v2: original format
-        #   v3: added optional "compress" key for model compression state
-        #       (tabulated embedding-net polynomial coefficients).
-        #       Uncompressed models stay at v2 for full backward compatibility.
-        #
-        # Why serialize compression state here:
-        #   The pt and tf backends persist compression via their native
-        #   framework save mechanisms (torch.jit.save / tf.saved_model),
-        #   which capture the full runtime state including tabulated data.
-        #   The pt_expt backend uses serialize() -> model.json -> deserialize()
-        #   as the primary persistence path (.pte files), so compression state
-        #   must survive this round-trip.  All backends accept v3 in
-        #   deserialize() to allow cross-backend loading of compressed models.
+        # Version 3 stores the tabulated embedding coefficients so compressed
+        # models survive a portable record round trip. Plain models use version 2.
         data = {
             "@class": "Descriptor",
             "type": "se_e2_a",

@@ -16,8 +16,8 @@ from deepmd.dpmodel.common import (
     to_numpy_array,
 )
 
-# Type alias for array_api compatible arrays
-Array = np.ndarray | Any  # Any to support JAX, PyTorch, etc. arrays
+# Array API tensors need no runtime dependency on PyTorch.
+Array = np.ndarray | Any
 
 
 def xp_nonempty_count(size: int, count: int) -> int:
@@ -33,11 +33,9 @@ def xp_nonempty_count(size: int, count: int) -> int:
 def xp_index_iota(value: Array) -> Array:
     """Return ``[0, ..., value.shape[0] - 1]`` without an avoidable scan.
 
-    Eager backends expose the data-dependent length as a concrete Python
-    integer, so ``arange`` avoids allocating an all-ones temporary and running a
-    cumulative sum over the full candidate stream.  Traced backends can carry a
-    symbolic length that ``arange`` can not consume portably; retain the scan
-    construction there to preserve TensorFlow and torch.export compatibility.
+    For concrete lengths, ``arange`` avoids a full-length temporary and scan.
+    A symbolic length during ``torch.export`` may be data-dependent, so the
+    scan uses the input shape directly.
     """
     xp = array_api_compat.array_namespace(value)
     length = value.shape[0]
@@ -57,14 +55,11 @@ def xp_asarray_nodetach(
     dtype: Any = None,
     device: Any = None,
 ) -> Array:
-    """``xp.asarray`` that preserves autograd for backend tensors.
+    """Convert an array without detaching a tensor in the target namespace.
 
-    ``torch.asarray`` detaches its input from the autograd graph, so calling
-    ``xp.asarray`` on a weight attribute that is already a backend tensor
-    (e.g. a ``torch.nn.Parameter`` registered by the pt_expt backend)
-    silently breaks gradient flow to that weight. Backend tensors already in
-    ``xp`` are therefore returned as-is, with an optional differentiable dtype
-    cast via ``xp.astype``.
+    ``torch.asarray`` detaches its input, including ``torch.nn.Parameter``
+    weights. Arrays already in ``xp`` retain their gradient history through
+    the optional dtype cast and device transfer.
 
     An array from another namespace cannot retain its autograd graph. It is
     converted through NumPy before entering ``xp``; this also performs the
@@ -81,13 +76,6 @@ def xp_asarray_nodetach(
     """
     if array_api_compat.is_array_api_obj(obj):
         if array_api_compat.array_namespace(obj) is xp:
-            # NNX variables expose the JAX namespace but are not JAX array
-            # leaves. Materialize their differentiable array value before
-            # passing it to compiled array operations.
-            if array_api_compat.is_jax_namespace(
-                xp
-            ) and not array_api_compat.is_jax_array(obj):
-                obj = xp.asarray(obj)
             if dtype is not None and obj.dtype != dtype:
                 obj = xp.astype(obj, dtype)
             if device is not None and array_api_compat.device(obj) != device:
@@ -180,14 +168,8 @@ def xp_complex_from_parts(real: Array, imag: Array) -> Array:
 
 
 def xp_matmul(left: Array, right: Array) -> Array:
-    """Multiply matrices using the backend's active precision policy."""
+    """Multiply two arrays in their common namespace."""
     xp = array_api_compat.array_namespace(left, right)
-    if array_api_compat.is_jax_namespace(xp):
-        from deepmd.jax.utils.precision import (
-            matmul,
-        )
-
-        return matmul(left, right)
     return xp.matmul(left, right)
 
 
@@ -214,10 +196,8 @@ def xp_einsum(subscripts: str, *operands: Array) -> Array:
     costliest kernel of a training step (a 15x penalty on the affected
     contraction). Stating the contraction leaves that choice to the backend.
 
-    Every backend this project targets (NumPy, PyTorch, JAX) ships an
-    ``einsum``, so it is dispatched directly where available. The array-API
-    fallback below serves the remaining namespaces (``array_api_strict``, used
-    by the conformance tests) and is restricted to what those need.
+    NumPy and PyTorch provide native ``einsum`` implementations. The Array API
+    implementation covers the contractions needed by ``array_api_strict``.
 
     Parameters
     ----------
@@ -247,12 +227,6 @@ def xp_einsum(subscripts: str, *operands: Array) -> Array:
         return torch.einsum(subscripts, *operands)
     if array_api_compat.is_numpy_array(operands[0]):
         return np.einsum(subscripts, *operands)
-    if array_api_compat.is_jax_namespace(array_api_compat.array_namespace(*operands)):
-        from deepmd.jax.utils.precision import (
-            einsum,
-        )
-
-        return einsum(subscripts, *operands)
     return _xp_einsum_fallback(subscripts, *operands)
 
 
@@ -335,7 +309,7 @@ def xp_take_first_n(arr: Array, dim: int, n: int) -> Array:
     For torch tensors, uses ``torch.index_select`` so that
     ``torch.export`` does not emit a contiguity guard that would
     prevent the ``nall == nloc`` (no-PBC) case from working.
-    For numpy / jax, uses regular slicing.
+    Other namespaces use regular slicing.
     """
     if array_api_compat.is_torch_array(arr):
         import torch
@@ -348,51 +322,14 @@ def xp_take_first_n(arr: Array, dim: int, n: int) -> Array:
 
 
 def xp_scatter_sum(input: Array, dim: int, index: Array, src: Array) -> Array:
-    """Reduces all values from the src tensor to the indices specified in the index tensor.
-
-    This function is similar to PyTorch's scatter_add and JAX's scatter_sum.
-    It adds values from src to input at positions specified by index along the given dimension.
-    """
+    """Add values from ``src`` to ``input`` at ``index`` along ``dim``."""
     if array_api_compat.is_torch_array(input):
         # PyTorch: use scatter_add (non-mutating version) for better performance
         import torch
 
         return torch.scatter_add(input, dim, index, src)
 
-    # Generic array_api implementation (works for JAX, NumPy, array-api-strict, etc.)
     xp = array_api_compat.array_namespace(input)
-    if getattr(xp, "__name__", "") == "deepmd._vendors.ndtensorflow":
-        import tensorflow as tf
-
-        input_tensor = input.unwrap()
-        index_tensor = tf.cast(index.unwrap(), tf.int64)
-        src_tensor = src.unwrap()
-        rank = input_tensor.shape.rank
-        if rank is None:
-            raise ValueError("xp_scatter_sum requires a statically known rank")
-        dim = dim + rank if dim < 0 else dim
-        src_shape = tf.shape(src_tensor, out_type=tf.int64)
-        coords = []
-        for axis in range(rank):
-            if axis == dim:
-                coord = index_tensor
-            else:
-                view_shape = [1] * rank
-                view_shape[axis] = src_shape[axis]
-                coord = tf.broadcast_to(
-                    tf.reshape(tf.range(src_shape[axis], dtype=tf.int64), view_shape),
-                    src_shape,
-                )
-            coords.append(coord)
-        scatter_indices = tf.reshape(tf.stack(coords, axis=-1), (-1, rank))
-        scatter_updates = tf.reshape(src_tensor, (-1,))
-        scattered = tf.scatter_nd(
-            scatter_indices,
-            scatter_updates,
-            tf.shape(input_tensor, out_type=tf.int64),
-        )
-        return xp.asarray(input_tensor + scattered)
-
     # Create flat index array matching input shape
     idx = xp.arange(input.size, dtype=xp.int64, device=array_api_compat.device(input))
     idx = xp.reshape(idx, input.shape)
@@ -414,45 +351,20 @@ def xp_scatter_sum(input: Array, dim: int, index: Array, src: Array) -> Array:
 
 
 def xp_add_at(x: Array, indices: Array, values: Array) -> Array:
-    """Adds values to the specified indices of x in place or returns new x (for JAX)."""
+    """Accumulate rows at repeated indices, returning a new tensor for PyTorch."""
     xp = array_api_compat.array_namespace(x, indices, values)
     if array_api_compat.is_numpy_array(x):
-        # NumPy: supports np.add.at (in-place)
         xp.add.at(x, indices, values)
         return x
-
-    elif array_api_compat.is_jax_array(x):
-        # JAX: functional update, not in-place
-        return x.at[indices].add(values)
-    elif array_api_compat.is_torch_array(x):
-        # PyTorch: use index_add (non-mutating version)
+    if array_api_compat.is_torch_array(x):
         import torch
 
         return torch.index_add(x, 0, indices, values)
-    elif getattr(xp, "__name__", "") == "deepmd._vendors.ndtensorflow":
-        import tensorflow as tf
-
-        x_tensor = x.unwrap()
-        indices_tensor = tf.reshape(tf.cast(indices.unwrap(), tf.int64), (-1,))
-        values_tensor = values.unwrap()
-        # unsorted_segment_sum rather than scatter_nd: both accumulate repeated
-        # indices, but scatter_nd rejects a destination with no elements even
-        # when the updates are empty too, which a descriptor call with zero
-        # edges legitimately produces.
-        updates = tf.math.unsorted_segment_sum(
-            values_tensor,
-            indices_tensor,
-            tf.shape(x_tensor, out_type=tf.int64)[0],
-        )
-        return xp.asarray(x_tensor + updates)
-    else:
-        # Fallback for array_api_strict: use basic indexing only
-        # may need a more efficient way to do this
-        n = indices.shape[0]
-        for i in range(n):
-            idx = int(indices[i])
-            x[idx, ...] = x[idx, ...] + values[i, ...]
-        return x
+    # Basic indexing keeps repeated updates ordered in array_api_strict.
+    for i in range(indices.shape[0]):
+        idx = int(indices[i])
+        x[idx, ...] = x[idx, ...] + values[i, ...]
+    return x
 
 
 def xp_hint_dynamic_size(x: Array) -> None:
@@ -464,8 +376,7 @@ def xp_hint_dynamic_size(x: Array) -> None:
     as sizes; ``torch._check`` expresses the nonnegative constraint without
     guarding on a concrete value.
 
-    No-op for numpy / jax / eager-torch concrete shapes — safe to call
-    unconditionally from dpmodel code (torch imported lazily, torch arrays only).
+    Concrete shapes need no hint. Only PyTorch inputs trigger a torch import.
     """
     if array_api_compat.is_torch_array(x):
         import torch
@@ -494,93 +405,28 @@ def xp_maximum_at(x: Array, indices: Array, values: Array) -> Array:
     Returns
     -------
     Array
-        The updated array (modified in place and returned for NumPy; a new
-        array for JAX/PyTorch).
+        PyTorch returns a new tensor. NumPy updates the array in place.
     """
     xp = array_api_compat.array_namespace(x, indices, values)
     if array_api_compat.is_numpy_array(x):
-        # NumPy: in-place ufunc reduction at the given indices.
         xp.maximum.at(x, indices, values)
         return x
-
-    elif array_api_compat.is_jax_array(x):
-        # JAX: functional indexed-max update, not in-place.
-        return x.at[indices].max(values)
-    elif array_api_compat.is_torch_array(x):
+    if array_api_compat.is_torch_array(x):
         import torch
 
         index = indices.reshape([-1] + [1] * (values.ndim - 1)).expand_as(values)
         return torch.scatter_reduce(
             x, 0, index, values, reduce="amax", include_self=True
         )
-    elif getattr(xp, "__name__", "") == "deepmd._vendors.ndtensorflow":
-        import tensorflow as tf
-
-        x_tensor = x.unwrap()
-        indices_tensor = tf.reshape(tf.cast(indices.unwrap(), tf.int64), (-1,))
-        values_tensor = values.unwrap()
-        reduced = tf.math.unsorted_segment_max(
-            values_tensor,
-            indices_tensor,
-            tf.shape(x_tensor, out_type=tf.int64)[0],
-        )
-        if values_tensor.dtype.is_floating:
-            # TensorFlow uses the lowest finite value as the identity of
-            # unsorted_segment_max. Restore the true maximum-at identity when
-            # every update for a touched segment element is negative infinity.
-            all_negative_infinity = (
-                tf.math.unsorted_segment_min(
-                    tf.cast(
-                        tf.math.is_inf(values_tensor) & (values_tensor < 0),
-                        tf.int32,
-                    ),
-                    indices_tensor,
-                    tf.shape(x_tensor, out_type=tf.int64)[0],
-                )
-                > 0
-            )
-            reduced = tf.where(
-                all_negative_infinity,
-                tf.cast(float("-inf"), values_tensor.dtype),
-                reduced,
-            )
-        segment_counts = tf.math.unsorted_segment_sum(
-            tf.ones_like(indices_tensor, dtype=tf.int32),
-            indices_tensor,
-            tf.shape(x_tensor, out_type=tf.int64)[0],
-        )
-        touched = segment_counts > 0
-        touched_shape = tf.concat(
-            [
-                tf.reshape(tf.shape(x_tensor, out_type=tf.int64)[0], (1,)),
-                tf.ones(tf.rank(x_tensor) - 1, dtype=tf.int64),
-            ],
-            axis=0,
-        )
-        touched = tf.reshape(touched, touched_shape)
-        return xp.asarray(tf.where(touched, tf.maximum(x_tensor, reduced), x_tensor))
-    else:
-        # Fallback for array_api_strict: basic indexing only.
-        n = indices.shape[0]
-        for i in range(n):
-            idx = int(indices[i])
-            x[idx, ...] = xp.maximum(x[idx, ...], values[i, ...])
-        return x
+    for i in range(indices.shape[0]):
+        idx = int(indices[i])
+        x[idx, ...] = xp.maximum(x[idx, ...], values[i, ...])
+    return x
 
 
 def xp_sigmoid(x: Array) -> Array:
-    """Compute the sigmoid function.
-
-    JAX and PyTorch have optimized sigmoid implementations.
-    See https://github.com/jax-ml/jax/discussions/15617
-    """
-    if array_api_compat.is_jax_array(x):
-        from deepmd.jax.env import (
-            jax,
-        )
-
-        return jax.nn.sigmoid(x)
-    elif array_api_compat.is_torch_array(x):
+    """Compute the sigmoid function."""
+    if array_api_compat.is_torch_array(x):
         import torch
 
         return torch.sigmoid(x)
@@ -611,36 +457,13 @@ def xp_softmax(logits: Array) -> Array:
 def xp_erf(x: Array) -> Array:
     """Compute the error function.
 
-    Used by the exact (non-approximated) GELU. The array API has no ``erf``, so
-    each backend's own implementation is used; NumPy goes through SciPy, which
-    is already a core dependency.
+    The exact GELU requires the derivative of ``erf``. PyTorch provides a
+    differentiable implementation. NumPy and Array API inputs use SciPy.
     """
-    if array_api_compat.is_jax_array(x):
-        from deepmd.jax.env import (
-            jax,
-        )
-
-        return jax.scipy.special.erf(x)
-    elif array_api_compat.is_torch_array(x):
+    if array_api_compat.is_torch_array(x):
         import torch
 
         return torch.special.erf(x)
-
-    xp = array_api_compat.array_namespace(x)
-    if getattr(xp, "__name__", "") == "deepmd._vendors.ndtensorflow":
-        import tensorflow as tf
-
-        # The NumPy round-trip below cannot serve TensorFlow. Under
-        # ``tf.function`` the conversion is refused outright, and in eager mode
-        # it detaches the erf factor from the tape, which leaves the exact GELU
-        # differentiating to Phi(x) alone -- silently, and for every backend
-        # user of ``gelu_erf`` rather than only Uni-Mol.
-        #
-        # Imported directly rather than through ``deepmd.tf2.env`` for symmetry
-        # with the JAX branch above: that module raises at import time unless
-        # eager execution is on, and this branch has to work inside
-        # ``tf.function``, where it is not.
-        return xp.asarray(tf.math.erf(x.unwrap()))
 
     from scipy.special import (
         erf,
@@ -648,15 +471,12 @@ def xp_erf(x: Array) -> Array:
 
     if array_api_compat.is_numpy_array(x):
         return erf(x)
-    # array-api-strict and friends: round-trip through NumPy.
+    xp = array_api_compat.array_namespace(x)
     return xp.asarray(erf(np.asarray(x)), dtype=x.dtype)
 
 
 def xp_setitem_at(x: Array, mask: Array, values: Array) -> Array:
     """Set items at boolean mask indices.
-
-    For JAX and PyTorch arrays, returns a new array (non-mutating).
-    For NumPy arrays, modifies in-place and returns the same array.
 
     Parameters
     ----------
@@ -670,19 +490,10 @@ def xp_setitem_at(x: Array, mask: Array, values: Array) -> Array:
     Returns
     -------
     Array
-        Modified array (new array for JAX/PyTorch, same array for NumPy)
+        PyTorch returns a new tensor. NumPy updates the array in place.
     """
-    if array_api_compat.is_jax_array(x):
-        # JAX doesn't support in-place item assignment
-        return x.at[mask].set(values)
-    elif array_api_compat.is_torch_array(x):
-        # PyTorch: clone to avoid mutating the input (non-mutating version)
-        import torch
-
-        result = torch.clone(x)
-        result[mask] = values
-        return result
-    # Standard item assignment for NumPy, array-api-strict, etc.
+    if array_api_compat.is_torch_array(x):
+        x = x.clone()
     x[mask] = values
     return x
 
@@ -690,17 +501,14 @@ def xp_setitem_at(x: Array, mask: Array, values: Array) -> Array:
 def xp_uniform(like: Array, size: int, low: float = 0.0, high: float = 1.0) -> Array:
     """Draw ``size`` uniform samples in ``[low, high)`` on ``like``'s device.
 
-    Each backend uses its own generator: TensorFlow draws with
-    ``tf.random.uniform`` so traced graphs advance the runtime RNG, torch draws
-    with ``torch.rand`` (so ``setup_seed`` replays it without a host copy), and
-    other backends use :mod:`deepmd.utils.random`. Draws are therefore not
-    comparable across backends -- use only for a per-forward random stream,
-    never where a parity test looks.
+    PyTorch uses its device generator so ``setup_seed`` replays draws
+    without a host copy. The reference path uses :mod:`deepmd.utils.random`.
+    The two streams are independent.
 
     Parameters
     ----------
     like : Array
-        Reference array supplying backend, dtype and device.
+        Reference array supplying the namespace, dtype and device.
     size : int
         Number of samples to draw.
     low : float
@@ -713,18 +521,6 @@ def xp_uniform(like: Array, size: int, low: float = 0.0, high: float = 1.0) -> A
     Array
         Samples of shape ``(size,)`` matching ``like``.
     """
-    xp = array_api_compat.array_namespace(like)
-    if getattr(xp, "__name__", "") == "deepmd._vendors.ndtensorflow":
-        import tensorflow as tf
-
-        sample_shape = tf.reshape(tf.cast(size, tf.int32), (1,))
-        samples = tf.random.uniform(
-            sample_shape,
-            minval=low,
-            maxval=high,
-            dtype=like.dtype,
-        )
-        return xp.asarray(samples)
     if array_api_compat.is_torch_array(like):
         import torch
 
@@ -733,6 +529,7 @@ def xp_uniform(like: Array, size: int, low: float = 0.0, high: float = 1.0) -> A
         )
     from deepmd.utils import random as dp_random
 
+    xp = array_api_compat.array_namespace(like)
     drawn = np.asarray(dp_random.random(size)) * (high - low) + low
     return xp.astype(
         xp_asarray_nodetach(xp, drawn, device=array_api_compat.device(like)),
@@ -743,11 +540,7 @@ def xp_uniform(like: Array, size: int, low: float = 0.0, high: float = 1.0) -> A
 def xp_bincount(x: Array, weights: Array | None = None, minlength: int = 0) -> Array:
     """Counts the number of occurrences of each value in x."""
     xp = array_api_compat.array_namespace(x)
-    if (
-        array_api_compat.is_numpy_array(x)
-        or array_api_compat.is_jax_array(x)
-        or array_api_compat.is_torch_array(x)
-    ):
+    if array_api_compat.is_numpy_array(x) or array_api_compat.is_torch_array(x):
         result = xp.bincount(x, weights=weights, minlength=minlength)
     else:
         if weights is None:

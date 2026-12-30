@@ -12,6 +12,9 @@ from unittest import (
 
 import pytest
 
+from deepmd.dpmodel.compression import (
+    domain,
+)
 from deepmd.dpmodel.serialization import (
     read_saved_min_nbor_dist,
 )
@@ -52,7 +55,7 @@ from .model.test_graph_export_with_comm import (
             {"min_nbor_dist": 2.5, "@variables": {"min_nbor_dist": 8.0}},
             (2.5, "the model file"),
         ),
-        # "@variables", the cross-backend location that dp convert-backend writes
+        # Portable models can also store the statistic with their variables.
         (
             None,
             {"@variables": {"min_nbor_dist": 3.5}},
@@ -78,7 +81,7 @@ def test_read_saved_min_nbor_dist(
 
 def test_recompute_min_nbor_dist_flag_defaults_to_false() -> None:
     """The compress parser exposes the flag and leaves it off by default."""
-    args = ["--pt-expt", "compress", "-i", "in.pt2", "-o", "out.pt2"]
+    args = ["compress", "-i", "in.pt2", "-o", "out.pt2"]
     assert parse_args(args).recompute_min_nbor_dist is False
     assert parse_args([*args, "--recompute-min-nbor-dist"]).recompute_min_nbor_dist
 
@@ -169,9 +172,9 @@ def _run_compression(
     monkeypatch.setattr(model, "enable_compression", mock.Mock())
     monkeypatch.setattr(compress_mod, "deserialize_to_file", export)
     monkeypatch.setattr(
-        compress_mod,
+        domain,
         "_measure_min_nbor_dist",
-        lambda script: (scans.append(script), 9.99)[1],
+        lambda script, selector: (scans.append(script), 9.99)[1],
     )
     enable_compression(
         input_file="in.pt2",

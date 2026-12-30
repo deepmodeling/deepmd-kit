@@ -156,9 +156,7 @@ class NeighborGraph:
 
 @dataclass
 class GraphLayout:
-    """Length policy: the only torch/jax difference. None => dynamic axis (torch);
-    int => static capacity (jax/paddle padding target).
-    """
+    """Optional capacities for padded graph axes and guards for dynamic edges."""
 
     edge_capacity: int | None = None
     angle_capacity: int | None = None
@@ -192,10 +190,9 @@ def pad_and_guard_edges(
     edge_vec
         (E_real, 3) per-edge displacement of the real edges.
     capacity
-        Target edge-axis length ``E_max``. ``None`` (torch dynamic) appends
-        exactly ``min_edges`` masked dummy edges so the axis has a known lower
-        bound and shape-stable guards for export; an int (jax static) pads to
-        ``E_max = capacity`` and raises ``ValueError`` on overflow.
+        A dynamic axis (``None``) appends ``min_edges`` masked entries to
+        provide a lower bound for export. An integer pads the axis to the
+        specified capacity and raises ``ValueError`` on overflow.
     min_edges
         Number of dummy edges appended when ``capacity is None``.
     pad_value
@@ -249,10 +246,9 @@ def pad_and_guard_angles(
     angle_index
         (2, A_real) ``[edge_a, edge_b]`` edge endpoints of the real angles.
     angle_capacity
-        Target angle-axis length ``A_max``. ``None`` (torch dynamic) appends
-        exactly ``min_angles`` masked dummy angles so the axis has a known lower
-        bound and shape-stable guards for export; an int (jax static) pads to
-        ``A_max = angle_capacity`` and raises ``ValueError`` on overflow.
+        A dynamic axis (``None``) appends ``min_angles`` masked entries to
+        provide a lower bound for export. An integer pads the axis to the
+        specified capacity and raises ``ValueError`` on overflow.
     min_angles
         Number of dummy angles appended when ``angle_capacity is None``.
     pad_value
@@ -285,25 +281,17 @@ def pad_and_guard_angles(
 
 
 def frame_id_from_n_node(n_node: Array, n_total: int | None = None) -> Array:
-    """Node->frame map for a flat node axis: ``repeat(arange(nf), n_node)``.
-
-    Uses ``searchsorted(cumulative_sum(n_node), arange(N), side="right")``
-    or JAX's fixed-output-length ``repeat``. The JAX form supports symbolic
-    frame and node dimensions during StableHLO export.
+    """Assign flat nodes to frames using cumulative node counts.
 
     Parameters
     ----------
     n_node
-        Per-frame node counts.  Shape ``(nf,)``.
+        Per-frame node counts with shape (nf,).
     n_total
-        Size of the (possibly padded) flat node axis ``N``.  ``None`` (the
-        numpy/eager default) falls back to ``int(sum(n_node))``; pass a STATIC
-        value to keep the function trace-friendly under jax.jit / export, where
-        ``int()`` on the traced sum is not allowed (mirrors
-        :func:`node_validity_mask`).  Padding nodes ``[sum(n_node), n_total)``
-        are CLAMPED to the last frame (``nf - 1``) so a downstream
-        ``segment_sum(..., num_segments=nf)`` stays in range; they carry no real
-        edge, so this assignment is unused downstream.
+        Length of the flat node axis, including optional padding. The eager
+        default uses ``int(sum(n_node))``. Pass the axis length explicitly
+        during tracing to avoid reading the sum on the host. Padding nodes
+        belong to the last frame so per-frame reductions stay in range.
 
     Returns
     -------
@@ -315,15 +303,6 @@ def frame_id_from_n_node(n_node: Array, n_total: int | None = None) -> Array:
     dev = array_api_compat.device(n_node)
     if n_total is None:
         n_total = int(xp.sum(n_node))
-    if array_api_compat.is_jax_array(n_node):
-        # A fixed output length makes repeat traceable with symbolic frame
-        # and node axes. Its padding convention assigns remaining slots to
-        # the final frame, matching the compact-prefix contract below.
-        return xp.repeat(
-            xp.arange(n_node.shape[0], dtype=xp.int64, device=dev),
-            n_node,
-            total_repeat_length=n_total,
-        )
     idx = xp.arange(n_total, dtype=n_node.dtype, device=dev)
     boundaries = xp.cumulative_sum(n_node)  # (nf,) upper bounds, exclusive
     frame_id = xp.astype(xp.searchsorted(boundaries, idx, side="right"), xp.int64)

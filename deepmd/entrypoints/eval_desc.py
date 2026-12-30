@@ -47,7 +47,7 @@ def eval_desc(
     output : str
         output directory for descriptor files
     head : str, optional
-        (Supported backend: PyTorch) Task head if in multi-task mode.
+        Task head if in multi-task mode.
     dtype : str
         Output dtype for descriptor arrays: ``"fp32"``, ``"fp64"``, or
         ``"native"``.

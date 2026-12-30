@@ -31,9 +31,7 @@ def generator(monkeypatch, tmp_path):
     from deepmd.dpmodel import (
         serialization,
     )
-    from deepmd.entrypoints import (
-        convert_backend,
-    )
+    from deepmd.pt_expt.export import serialization as export_serialization
 
     monkeypatch.setattr(module, "__file__", str(tmp_path / "gen_spin.py"))
     monkeypatch.setattr(module, "prepare_runtime", lambda: None)
@@ -54,10 +52,12 @@ def generator(monkeypatch, tmp_path):
         )
     }
 
-    def export(**kwargs):
-        calls["exports"].append(kwargs)
+    def export(path, record, *, do_atomic_virial):
+        assert record is data
+        assert do_atomic_virial is True
+        calls["exports"].append(path)
         calls["events"].append("export")
-        Path(kwargs["OUTPUT"]).write_bytes(b"separately exported model")
+        Path(path).write_bytes(b"separately exported model")
 
     def reuse(src, dst, model_data):
         calls["reuse"].append((src, dst, model_data))
@@ -68,32 +68,18 @@ def generator(monkeypatch, tmp_path):
         calls["yaml_loads"].append(path)
         return data
 
+    load_record = serialization.load_dp_model
+    potential = infer.DeepPot
+
     class DeepPot:
         def __init__(self, path):
             self.path = Path(path).name
             calls["loads"].append(self.path)
+            source = Path(__file__).with_name("deeppot_dpa_spin.yaml")
+            self.model = potential(load_record(str(source)), device="cpu")
 
         def eval(self, coord, box, atype, *, atomic, spin):
-            natoms = len(atype)
-            offset = 100.0 if box is None else 10.0
-            # Distinct arrays catch switched fields, and distinct PBC/NoPBC
-            # values catch writing both sidecar sections from the same eval.
-            outputs = tuple(
-                np.arange(np.prod(shape), dtype=np.float64).reshape(shape)
-                + offset
-                + index
-                for index, shape in enumerate(
-                    (
-                        (1, 1),
-                        (1, natoms, 3),
-                        (1, 9),
-                        (1, natoms, 1),
-                        (1, natoms, 9),
-                        (1, natoms, 3),
-                        (1, natoms, 1),
-                    )
-                )
-            )
+            outputs = self.model.eval(coord, box, atype, atomic=atomic, spin=spin)
             calls["evals"].append(
                 (
                     self.path,
@@ -115,7 +101,7 @@ def generator(monkeypatch, tmp_path):
         calls["events"].append("reference")
         write_ref(path, **kwargs)
 
-    monkeypatch.setattr(convert_backend, "convert_backend", export)
+    monkeypatch.setattr(export_serialization, "deserialize_to_file", export)
     monkeypatch.setattr(serialization, "load_dp_model", load_yaml)
     monkeypatch.setattr(module, "reuse_pt2", reuse)
     monkeypatch.setattr(infer, "DeepPot", DeepPot)
@@ -137,12 +123,12 @@ def _assert_diagnostics(calls, directory):
     spin = np.zeros((6, 3))
     spin[0] = [0.13, 0.02, 0.03]
     spin[3] = [0.14, 0.10, 0.12]
-    assert calls["loads"] == ["deeppot_dpa_spin.pt2", "deeppot_dpa_spin.pth"]
-    assert len(calls["evals"]) == 3
+    assert calls["loads"] == ["deeppot_dpa_spin.pt2"]
+    assert len(calls["evals"]) == 2
     for index, (path, actual_coord, box, atype, atomic, actual_spin, _) in enumerate(
         calls["evals"]
     ):
-        assert path == f"deeppot_dpa_spin.{('pt2', 'pt2', 'pth')[index]}"
+        assert path == "deeppot_dpa_spin.pt2"
         assert atomic is True
         assert atype == [0, 1, 1, 0, 1, 1]
         np.testing.assert_array_equal(actual_coord, coord)
@@ -175,14 +161,11 @@ def _assert_diagnostics(calls, directory):
     assert "[nopbc]" in Path(path).read_text()
 
 
-def _export(directory, name):
-    args = {
-        "INPUT": str((directory / name).with_suffix(".yaml")),
-        "OUTPUT": str(directory / name),
-    }
-    if name.endswith(".pt2"):
-        args["atomic_virial"] = True
-    return args
+def _assert_exports(calls, directory, names):
+    assert calls["yaml_loads"] == [
+        str((directory / name).with_suffix(".yaml")) for name in names
+    ]
+    assert calls["exports"] == [str(directory / name) for name in names]
 
 
 def _complete_dpa3(directory):
@@ -193,12 +176,8 @@ def _complete_dpa3(directory):
 def test_standalone_preserves_all_exports_and_diagnostics(generator):
     module, calls, directory, _ = generator
     module.main()
-    assert calls["exports"] == [
-        _export(directory, name)
-        for name in ("deeppot_dpa_spin.pth", "deeppot_dpa_spin.pt2", *_DPA3_MODELS)
-    ]
+    _assert_exports(calls, directory, ("deeppot_dpa_spin.pt2", *_DPA3_MODELS))
     assert not calls["reuse"]
-    assert not calls["yaml_loads"]
     _assert_diagnostics(calls, directory)
 
 
@@ -207,25 +186,25 @@ def test_dpa3_only_exports_both_variants_without_baseline_or_diagnostics(generat
     # A missing baseline must not trigger its construction in this mode.
     (directory / "deeppot_dpa_spin.yaml").unlink()
     module.main(dpa3_only=True)
-    assert calls["exports"] == [_export(directory, name) for name in _DPA3_MODELS]
-    for key in ("reuse", "loads", "evals", "refs", "yaml_loads"):
+    _assert_exports(calls, directory, _DPA3_MODELS)
+    for key in ("reuse", "loads", "evals", "refs"):
         assert not calls[key]
-    for extension in ("yaml", "pth", "pt2", "expected"):
+    for extension in ("yaml", "pt2", "expected"):
         assert not (directory / f"deeppot_dpa_spin.{extension}").exists()
 
 
-def test_reuse_copies_checked_model0_then_exports_pth_and_keeps_diagnostics(generator):
+def test_reuse_copies_checked_model0_and_keeps_diagnostics(generator):
     module, calls, directory, data = generator
     _complete_dpa3(directory)
     module.main(reuse_model_devi=True)
-    assert calls["exports"] == [_export(directory, "deeppot_dpa_spin.pth")]
+    assert not calls["exports"]
     assert len(calls["reuse"]) == 1
     src, dst, actual_data = calls["reuse"][0]
     assert Path(src) == directory / "deeppot_dpa_spin_md0.pt2"
     assert Path(dst) == directory / "deeppot_dpa_spin.pt2"
     assert actual_data is data
     assert calls["yaml_loads"] == [str(directory / "deeppot_dpa_spin.yaml")]
-    assert calls["events"] == ["reuse", "export", "eval", "eval", "reference", "eval"]
+    assert calls["events"] == ["reuse", "eval", "eval", "reference"]
     assert Path(dst).read_bytes() == Path(src).read_bytes()
     for name in _DPA3_MODELS:
         assert (directory / name).read_bytes() == name.encode()

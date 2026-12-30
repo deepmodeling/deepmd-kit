@@ -153,7 +153,7 @@ Cite DeePMD-kit and methods
 
    Zeng_JChemTheoryComput_2023_v19_p1261
 
-- If DPLR is used, or `se_e2_r` and `hybrid` are used,
+- If `se_e2_r` and `hybrid` are used,
 
 .. bibliography::
    :filter: False
@@ -194,13 +194,6 @@ Cite DeePMD-kit and methods
    :filter: False
 
    Zeng_EnergyFuels_2021_v35_p762
-
-- If NVNMD is used,
-
-.. bibliography::
-   :filter: False
-
-   Mo_npjComputMater_2022_v8_p107
 
 - If fitting properties (e.g. band gap) or multi-task fine-tuning is used,
 

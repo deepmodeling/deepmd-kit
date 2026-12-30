@@ -5,10 +5,6 @@ from __future__ import (
     annotations,
 )
 
-from typing import (
-    ClassVar,
-)
-
 import pytest
 
 from dpa_adapt.config.manager import (
@@ -19,40 +15,25 @@ from dpa_adapt.mft import (
 )
 
 
-class _FakePropertyTuner:
-    """Tuner-shaped object configured for downstream_task_type='property'.
-
-    Bypasses MFTFineTuner.__init__ so tests don't need a real ckpt.
-    """
-
-    pretrained = "/share/DPA-3.1-3M.pt"
-    aux_branch = "SPICE2"
-    aux_prob = 0.5
-    type_map: ClassVar[list[str]] = ["H", "C", "N", "O"]
-    # aux fitting_net pulled from ckpt — an ener config (the actual SPICE2 head)
-    fitting_net_params: ClassVar[dict[str, object]] = {
-        "type": "ener",
-        "neuron": [240, 240, 240],
-    }
-    downstream_task_type = "property"
-    property_name = "homo"
-    task_dim = 1
-    intensive = True
-    learning_rate = 1e-3
-    stop_lr = 1e-5
-    max_steps = 1000
-    batch_size = "auto:32"
-    seed = 42
-    output_dir = "/tmp/mft_property_test"
-    save_freq = 500
-    disp_freq = 100
-    train_data = "/data/qm9_train"
-    aux_data = "/data/spice2"
-    valid_data = None
+def _property_config(name: str, task_dim: int = 1, intensive: bool = True) -> dict:
+    tuner = MFTFineTuner(
+        "model.pt",
+        aux_branch="SPICE2",
+        type_map=["H", "C", "N", "O"],
+        fitting_net_params={"type": "ener", "neuron": [240, 240, 240]},
+        property_name=name,
+        task_dim=task_dim,
+        intensive=intensive,
+    )
+    tuner.train_data = ["qm9"]
+    tuner.aux_data = ["spice2"]
+    return MFTConfigManager(tuner).build(
+        {"type_map": tuner.type_map, "descriptor": {"type": "dpa3"}}
+    )
 
 
 def test_property_task_heads() -> None:
-    config = MFTConfigManager(_FakePropertyTuner()).build()
+    config = _property_config("homo")
     models = config["model"]["model_dict"]
     fitting = models["property"]["fitting_net"]
     assert fitting["type"] == "property"
@@ -85,12 +66,7 @@ def test_property_task_extensive_property():
     """When intensive=False, the property head reflects that — extensive
     properties like total dipole moment use sum-pool.
     """
-
-    class _T(_FakePropertyTuner):
-        property_name = "total_dipole"
-        intensive = False
-
-    config = MFTConfigManager(_T()).build()
+    config = _property_config("total_dipole", intensive=False)
     fn = config["model"]["model_dict"]["property"]["fitting_net"]
     assert fn["intensive"] is False
     assert fn["property_name"] == "total_dipole"
@@ -98,12 +74,7 @@ def test_property_task_extensive_property():
 
 def test_property_task_multidim_task_dim():
     """task_dim > 1 is honored (e.g. multitask HOMO+LUMO regression)."""
-
-    class _T(_FakePropertyTuner):
-        task_dim = 2
-        property_name = "homo_lumo"
-
-    config = MFTConfigManager(_T()).build()
+    config = _property_config("homo_lumo", task_dim=2)
     fn = config["model"]["model_dict"]["property"]["fitting_net"]
     assert fn["task_dim"] == 2
 

@@ -12,7 +12,6 @@
 
 class TestTabulateSeA : public ::testing::Test {
  protected:
-  // em_x = tf.random.uniform([4, 16], minval=0, maxval=0.2, dtype = tf.float64)
   std::vector<double> info = {0, 0.2, 0.4, 0.01, 0.1, -1};
   std::vector<double> em_x = {0.0343909,  0.11357423, 0.0858676,  0.19337772,
                               0.1935728,  0.0477744,  0.05845198, 0.19080509,
@@ -784,7 +783,7 @@ TEST_F(TestTabulateSeA, empty_neighbors_cpu) {
   }
 }
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 TEST_F(TestTabulateSeA, tabulate_fusion_se_a_gpu) {
   std::vector<double> xyz_scatter(nloc * nnei * last_layer_size, 0.0);
 
@@ -1029,7 +1028,7 @@ TEST_F(TestTabulateSeA, tabulate_fusion_se_a_grad_gpu_padding_modes) {
     compare_cpu_gpu(&test_two_embed, is_sorted);
   }
 }
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#endif  // DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 
 class TestTabulateSeASortedPaddingTwoEmbed : public ::testing::Test {
  protected:
@@ -1106,7 +1105,7 @@ class TestTabulateSeASortedPaddingTwoEmbed : public ::testing::Test {
     return dz_dy;
   }
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
   std::vector<double> forward_gpu(
       const std::vector<double>& test_two_embed) const {
     std::vector<double> descriptor(nloc * 4 * last_layer_size);
@@ -1204,7 +1203,7 @@ class TestTabulateSeASortedPaddingTwoEmbed : public ::testing::Test {
     deepmd::delete_device_memory(dz_dy_dtwo_dev);
     return dz_dy;
   }
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#endif  // DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 };
 
 TEST_F(TestTabulateSeASortedPaddingTwoEmbed,
@@ -1247,7 +1246,7 @@ TEST_F(TestTabulateSeASortedPaddingTwoEmbed,
   EXPECT_NEAR(actual[0], 1.0, 1e-12);
 }
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 TEST_F(TestTabulateSeASortedPaddingTwoEmbed,
        two_embed_gradient_matches_forward_gpu) {
   constexpr double step = 1e-6;
@@ -1292,4 +1291,4 @@ TEST_F(TestTabulateSeASortedPaddingTwoEmbed,
   }
   EXPECT_NEAR(actual[0], 1.0, 1e-12);
 }
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#endif  // DEEPMD_USE_CUDA || DEEPMD_USE_ROCM

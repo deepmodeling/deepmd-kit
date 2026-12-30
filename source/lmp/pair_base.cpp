@@ -7,7 +7,6 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
-#include <map>
 #include <sstream>
 
 #include "atom.h"
@@ -39,7 +38,6 @@
 #include "deepmd_version.h"
 #include "modify_lookup.h"
 #include "pair_base.h"
-#include "pt2_metadata.h"
 
 using namespace LAMMPS_NS;
 using namespace std;
@@ -67,67 +65,26 @@ int PairDeepBaseModel::get_node_rank() {
 #endif
 }
 
-std::string PairDeepBaseModel::get_file_content(const std::string& model) {
-  // .pt2 (AOTInductor) models do not support in-memory loading.
-  // Return empty so that init() loads from the file path directly.
-  if (is_pt2_path(model)) {
-    return std::string();
-  }
-  int myrank = 0, root = 0;
-  MPI_Comm_rank(world, &myrank);
-  int nchar = 0;
-  std::string file_content;
-  if (myrank == root) {
-    deepmd_compat::read_file_to_string(model, file_content);
-    nchar = file_content.size();
-  }
-  MPI_Bcast(&nchar, 1, MPI_INT, root, world);
-  char* buff = (char*)malloc(sizeof(char) * nchar);
-  if (myrank == root) {
-    memcpy(buff, file_content.c_str(), sizeof(char) * nchar);
-  }
-  MPI_Bcast(buff, nchar, MPI_CHAR, root, world);
-  file_content.resize(nchar);
-  for (unsigned ii = 0; ii < nchar; ++ii) {
-    file_content[ii] = buff[ii];
-  }
-  free(buff);
-  return file_content;
-}
-
-std::vector<std::string> PairDeepBaseModel::get_file_content(
-    const std::vector<std::string>& models) {
-  std::vector<std::string> file_contents(models.size());
-  for (unsigned ii = 0; ii < models.size(); ++ii) {
-    file_contents[ii] = get_file_content(models[ii]);
-  }
-  return file_contents;
-}
-
 void PairDeepBaseModel::parse_spin_vector_option(
-    vector<double>& values,
     const string& option,
     int& iarg,
     int narg,
     char** arg,
     bool (*is_key)(const string&)) {
-  // PairDeepMD and PairDeepSpin intentionally share this parser so their
-  // bounds checks, keyword rejection, and numeric validation cannot drift.
-  // The option takes one value per spin type the model declares; a model that
-  // declares none, a model of the pt backend, takes no such option.
+  // Each option takes one number per spin type. The archive fixes the
+  // virtual displacements, so the pair style only validates these inputs.
   if (numb_types_spin == 0) {
     error->all(FLERR, "Illegal " + option +
                           ", the model carries its spin parameters and takes "
                           "no " +
                           option + " option");
   }
-  values.resize(numb_types_spin);
   for (int ii = 0; ii < numb_types_spin; ++ii) {
     if (iarg + ii + 1 >= narg || is_key(arg[iarg + ii + 1])) {
       error->all(FLERR, "Illegal " + option + ", the dimension should be " +
                             to_string(numb_types_spin));
     }
-    values[ii] = utils::numeric(FLERR, arg[iarg + ii + 1], false, lmp);
+    utils::numeric(FLERR, arg[iarg + ii + 1], false, lmp);
   }
   iarg += numb_types_spin + 1;
 }
@@ -459,14 +416,6 @@ std::vector<double> PairDeepBaseModel::step_parameters(bool override_frame) {
   return atomic;
 }
 
-void PairDeepBaseModel::cum_sum(std::map<int, int>& sum,
-                                std::map<int, int>& vec) {
-  sum[0] = 0;
-  for (int ii = 1; ii < vec.size(); ++ii) {
-    sum[ii] = sum[ii - 1] + vec[ii - 1];
-  }
-}
-
 PairDeepBaseModel::PairDeepBaseModel(LAMMPS* lmp, ModelStyle style)
     : Pair(lmp), model_style(style), model_deviation(lmp) {
   if (style == ModelStyle::DPA4Spin &&
@@ -546,8 +495,6 @@ void PairDeepBaseModel::reset_options() {
   fix_aparam_id.clear();
   fix_fparam_index = -1;
   ttm_fix_id.clear();
-  virtual_len.clear();
-  spin_norm.clear();
   type_idx_map.clear();
 }
 
@@ -645,8 +592,7 @@ void PairDeepBaseModel::parse_options(int narg,
         iarg += 2;
       }
     } else if (key == "virtual_len" || key == "spin_norm") {
-      auto& values = key == "virtual_len" ? virtual_len : spin_norm;
-      parse_spin_vector_option(values, key, iarg, narg, arg, is_key);
+      parse_spin_vector_option(key, iarg, narg, arg, is_key);
     }
   }
 }

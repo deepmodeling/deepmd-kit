@@ -16,8 +16,15 @@ from typing import (
 from deepmd.common import (
     j_loader,
 )
+from deepmd.config.branches import (
+    CheckpointHead,
+    resolve_task,
+)
 from deepmd.config.compat import (
     update_deepmd_input,
+)
+from deepmd.config.multi_task import (
+    cascade_top_level_defaults,
 )
 from deepmd.data.config import (
     data_group_configs,
@@ -90,7 +97,7 @@ def test(
     atomic : bool
         whether per atom quantities should be computed
     head : Optional[str], optional
-        (Supported backend: PyTorch) Task head to test if in multi-task mode.
+        Task name or alias for multi-task models and data configurations.
     symm_virial : bool
         Compare symmetric virials and stresses, including detail outputs.
     **kwargs
@@ -104,12 +111,18 @@ def test(
     if numb_test == 0:
         # only float has inf, but should work for min
         numb_test = float("inf")
+    model_head: CheckpointHead = head
     if train_json is not None or valid_json is not None:
         input_json = train_json if train_json is not None else valid_json
         data_kind = "training" if train_json is not None else "validation"
         jdata = j_loader(input_json)
         jdata = update_deepmd_input(jdata)
-        data_params = jdata.get("training", {}).get(f"{data_kind}_data")
+        training = jdata.get("training", {})
+        if "data_dict" in training:
+            cascade_top_level_defaults(jdata["model"])
+            model_head = resolve_task(jdata["model"]["model_dict"], head)
+            training = training["data_dict"][model_head.name]
+        data_params = training.get(f"{data_kind}_data")
         if not data_params:
             raise RuntimeError(f"No {data_kind} data found in input json")
         all_sys = []
@@ -140,7 +153,7 @@ def test(
         dp_random.seed(rand_seed % (2**32))
 
     # init model
-    dp = DeepEval(model, head=head)
+    dp = DeepEval(model, head=model_head)
     tester = build_tester(dp, atomic=atomic, symm_virial=symm_virial)
     if symm_virial:
         log.info("# symm_v=1")

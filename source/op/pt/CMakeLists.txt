@@ -1,16 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
-# The SDK exposes both execution headers independently of the active backends.
-# Only the PT plugin and operators include them in the build tree.
 if(DEEPMD_INSTALL_SDK)
   install(
     FILES runtime/cuda_execution_stream.h runtime/graph_replay.h
     DESTINATION include/deepmd
     ${DEEPMD_SDK_COMPONENT})
-endif()
-
-if(NOT ENABLE_PYTORCH)
-  return()
 endif()
 
 option(
@@ -21,12 +15,7 @@ option(
 add_library(deepmd_op_pt MODULE)
 deepmd_target_defaults(deepmd_op_pt OPENMP MPI)
 target_include_directories(deepmd_op_pt PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(deepmd_op_pt PRIVATE ${TORCH_LIBRARIES})
-if(OP_CXX_ABI_PT EQUAL OP_CXX_ABI)
-  target_link_libraries(deepmd_op_pt PRIVATE ${LIB_DEEPMD})
-else()
-  target_link_libraries(deepmd_op_pt PRIVATE ${LIB_DEEPMD}_compat_cxxabi)
-endif()
+target_link_libraries(deepmd_op_pt PRIVATE ${TORCH_LIBRARIES} ${LIB_DEEPMD})
 if(APPLE)
   set_target_properties(deepmd_op_pt PROPERTIES INSTALL_RPATH "@loader_path")
 else()

@@ -184,7 +184,7 @@ void use_nei_info_cpu(int* nlist,
                       const int ntypes,
                       const bool b_nlist_map);
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 /**
  * @brief Validate that every host neighbor-list row fits a GPU row buffer.
  *
@@ -230,9 +230,9 @@ void use_nlist_map(int* nlist,
                    const int nloc,
                    const int nnei);
 
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#endif  // DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 // build neighbor list.
 // outputs
 //	nlist, max_list_size
@@ -288,7 +288,7 @@ void use_nei_info_gpu(int* nlist,
                       const int ntypes,
                       const bool b_nlist_map);
 
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#endif  // DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 
 }  // namespace deepmd
 

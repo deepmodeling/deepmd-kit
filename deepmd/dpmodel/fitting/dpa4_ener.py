@@ -1,9 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""SeZM (DPA4) GLU energy fitting network, dpmodel implementation.
-
-Mirrors ``deepmd.pt.model.task.sezm_ener`` with the array-API ``call``
-convention and the pt-state_dict-key serialization contract.
-"""
+"""SeZM (DPA4) GLU energy fitting network with PyTorch state-dict names."""
 
 import math
 from collections.abc import (
@@ -402,7 +398,7 @@ class GLUFittingNet(ExpertContainer, NativeOP):
         return layers
 
     def serialize(self) -> dict[str, Any]:
-        """Serialize the network to a dict (pt state_dict key contract)."""
+        """Serialize the network using PyTorch state-dict names."""
         variables: dict[str, Any] = {}
         for prefix, layer in self._named_layers().items():
             variables[f"{prefix}.matrix"] = to_numpy_array(layer.w)

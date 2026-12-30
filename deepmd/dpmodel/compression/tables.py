@@ -3,7 +3,7 @@
 
 Provides the pure-math functions for model compression tabulation:
 activation derivatives, chain-rule derivative propagation, and
-embedding-net forward pass. Used by both pt and pt_expt backends.
+embedding-net forward pass.
 """
 
 import logging
@@ -266,38 +266,18 @@ class DPTabulate(BaseTabulate):
         self,
         descrpt: Any,
         neuron: list[int],
-        type_one_side: bool,
-        exclude_types: list[list[int]] | None = None,
+        type_one_side: bool = False,
         activation_fn: str = "tanh",
-        suffix: str = "",
-        *,
-        activation_fn_name: str | None = None,
     ) -> None:
-        exclude_types = [] if exclude_types is None else exclude_types
-        if activation_fn_name is not None:
-            activation_fn = activation_fn_name
-        super().__init__(descrpt, neuron, type_one_side, exclude_types)
-
+        super().__init__(descrpt, neuron, type_one_side)
         self.descrpt_type = self._get_descrpt_type()
-        # Serialized SE networks are complete. Exclusions mask real
-        # neighbors, but vacant slots still use these same networks.
-        if self.descrpt_type in ("A", "R"):
-            self.exclude_types = []
-        self.suffix = suffix
-        self.activation_fn = activation_fn
         self.functype = ACTIVATION_TO_FUNCTYPE.get(activation_fn, -1)
         if self.functype == -1:
             raise ValueError(f"Unsupported activation function: {activation_fn}")
         self._activation_fn = get_activation_fn(activation_fn)
 
-        supported_descrpt_type = ("Atten", "A", "T", "T_TEBD", "R")
-        if self.descrpt_type in supported_descrpt_type:
-            self.sel_a = self.descrpt.get_sel()
-            self.rcut = self.descrpt.get_rcut()
-            self.rcut_smth = self.descrpt.get_rcut_smth()
-        else:
-            raise RuntimeError("Unsupported descriptor")
-
+        self.rcut = self.descrpt.get_rcut()
+        self.rcut_smth = self.descrpt.get_rcut_smth()
         serialized = self.descrpt.serialize()
         # For DPA2, use the repinit sub-block's serialized data
         if self.descrpt_type == "Atten" and "repinit_variable" in serialized:
@@ -309,7 +289,6 @@ class DPTabulate(BaseTabulate):
         self.ntypes = self.descrpt.get_ntypes()
 
         self.layer_size = self._get_layer_size()
-        self.table_size = self._get_table_size()
 
         self.bias = self._get_bias()
         self.matrix = self._get_matrix()

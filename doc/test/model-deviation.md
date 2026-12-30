@@ -54,7 +54,7 @@ The maximum model deviation of forces $\epsilon_{\boldsymbol F,\text{max}}$ in a
 One can also use a subcommand to calculate the deviation of predicted forces or virials for a bunch of models in the following way:
 
 ```bash
-dp model-devi -m graph.000.pb graph.001.pb graph.002.pb graph.003.pb -s ./data -o model_devi.out
+dp model-devi -m model.000.pt model.001.pt model.002.pt model.003.pt -s ./data -o model_devi.out
 ```
 
 where `-m` specifies model files to be calculated, `-s` gives the data to be evaluated, `-o` the file to which model deviation results are dumped. Here is more information on this sub-command:

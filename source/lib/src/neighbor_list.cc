@@ -989,7 +989,7 @@ template int deepmd::build_nlist_cpu<float>(InputNlist& nlist,
                                             const int& nframes,
                                             const int* type);
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 int deepmd::validate_nlist_gpu_capacity(const InputNlist& nlist,
                                         const int row_capacity) {
   int max_numneigh = 0;
@@ -1037,4 +1037,4 @@ void deepmd::free_nlist_gpu_device(InputNlist& gpu_nlist) {
   delete_device_memory(gpu_nlist.numneigh);
   delete_device_memory(gpu_nlist.firstneigh);
 }
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#endif  // DEEPMD_USE_CUDA || DEEPMD_USE_ROCM

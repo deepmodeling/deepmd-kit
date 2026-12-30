@@ -4,9 +4,6 @@ SO(2)-equivariant message-passing layers for DPA4/SeZM.
 
 This module defines the reduced-layout SO(2) linear operator and the
 edge convolution used inside SeZM interaction blocks.
-
-This module is the dpmodel (array-API) port of
-``deepmd.pt.model.descriptor.sezm_nn.so2``.
 """
 
 from __future__ import (
@@ -407,8 +404,7 @@ class SO2Linear(NativeOP):
             The array namespace. When ``None``, both the namespace and device
             are derived from ``self.weight_m0``.
         device : Any, optional
-            The target device. ``None`` uses the backend default, including
-            the device assigned by a functional backend during tracing.
+            The target device. ``None`` uses the array namespace default.
 
         Returns
         -------
@@ -507,8 +503,7 @@ class SO2Linear(NativeOP):
             The array namespace. When ``None``, both the namespace and device
             are derived from ``self.weight_m0``.
         device : Any, optional
-            The target device. ``None`` uses the backend default, including
-            the device assigned by a functional backend during tracing.
+            The target device. ``None`` uses the array namespace default.
 
         Returns
         -------

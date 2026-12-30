@@ -1,113 +1,114 @@
 # DPA-ADAPT: Atomistic DPA Adaptation for Property Tasks
 
-**DPA-ADAPT** (`dpa-adapt`, Python import `dpa_adapt`) is a toolkit for adapting pretrained DPA models to downstream atomistic property prediction tasks. The main CLI is `dpa-adapt`; the optional short alias is `dpaad`. No DeePMD-kit JSON configs or `dp train` pipelines to write.
+DPA-ADAPT adapts pretrained DPA models to atomistic property prediction
+tasks. Use the `dpa_adapt` Python package or the `dpa-adapt` command
+(short alias `dpaad`). The toolkit prepares the DeePMD training input
+for neural models.
 
 ## Installation
 
 ```bash
-pip install deepmd-kit[dpa-adapt]
+pip install 'deepmd-kit[dpa-adapt]'
 ```
 
-Installs `scikit-learn`, `dpdata`, `ase`, `rdkit`, and `e3nn` alongside DeePMD-kit. For GPU PyTorch, install your preferred PyTorch build first.
+This installs PyTorch, scikit-learn, dpdata, ASE and RDKit alongside DeePMD-kit.
+For GPU use, install your preferred PyTorch build first.
 
 ## Quickstart
 
-For a complete runnable example (QM9 HOMO–LUMO gap, ~5 min on CPU), see [`../../examples/dpa_adapt/`](../../examples/dpa_adapt/).
+Supply the path to your pretrained DPA checkpoint as `pretrained="model.pt"`
+in Python or `--pretrained model.pt` on the command line. The model's type
+map must cover the elements in the dataset. The
+[QM9 HOMO–LUMO gap example](../../examples/dpa_adapt/) includes training
+and test data for two strategies.
+
+For a multi-task checkpoint, list the branches before choosing the source
+for adaptation.
+
+```bash
+dp show multitask.pt model-branch
+```
+
+Use `model_branch` (`--model-branch`) for descriptor extraction,
+`frozen_sklearn`, `frozen_head` and `finetune`. For `mft`, select an
+energy branch with `aux_branch` (`--aux-branch`). Omit these options for
+a single-task checkpoint.
 
 ## Fine-tuning strategies
 
-The strategy is the core choice. All four share the same pre-trained DPA backbone and differ in how much of it gets updated:
+| Strategy         | What is trained                                                          |
+| ---------------- | ------------------------------------------------------------------------ |
+| `frozen_sklearn` | A scikit-learn regressor on pooled descriptors                           |
+| `frozen_head`    | A new property head with the descriptor held fixed                       |
+| `finetune`       | The descriptor and a new property head together                          |
+| `mft`            | A shared descriptor, a downstream head and an auxiliary force-field head |
 
-| Strategy         | Core Mechanism                                  | Target Data Size | Primary Use Case                                                              |
-| :--------------- | :---------------------------------------------- | :--------------- | :---------------------------------------------------------------------------- |
-| `frozen_sklearn` | Frozen backbone + scikit-learn regressor        | Small (\<1k)     | Ultra-fast benchmarking & prototyping                                         |
-| `frozen_head`    | Frozen backbone + DeePMD property fitting head  | Medium (1k–10k)  | Train only the property head while keeping the pretrained DPA backbone frozen |
-| `finetune`       | End-to-end full parameter fine-tuning           | Large (>10k)     | Maximum accuracy on large datasets                                            |
-| `mft`            | Multi-task co-training (property + force field) | Small / low-data | Mitigating representation collapse                                            |
+### frozen_sklearn
 
-### frozen_sklearn — CPU-only, scikit-learn predictor
-
-Freezes the DPA backbone as a feature extractor and fits a scikit-learn
-regressor on the pooled descriptors. No GPU, no `dp train` — fastest path
-for small datasets.
+Use a pretrained descriptor to fit a scikit-learn regressor without a
+DeePMD training run.
 
 ```python
+from dpa_adapt import DPAFineTuner
+
 model = DPAFineTuner(
-    pretrained="DPA-3.1-3M",
+    pretrained="model.pt",
     strategy="frozen_sklearn",
-    predictor="rf",  # "rf" | "linear" | "mlp"
-    pooling="mean",  # "mean" | "sum" | "mean+std" | "mean+std+max+min"
-    model_branch=None,  # multi-task branch for descriptor extraction
-    fparam_dim=0,  # > 0 reads set.*/fparam.npy and concatenates to descriptor
+    predictor="rf",
+    pooling="mean",
     seed=42,
 )
 model.fit(train_data="/data/train/*", target_key="homo")
 pred = model.predict(data="/data/test")
-metrics = model.evaluate(data="/data/test")  # .mae, .rmse, .r2
+metrics = model.evaluate(data="/data/test")
 ```
 
-| Parameter      | Type            | Default        | Description                                                           |
-| -------------- | --------------- | -------------- | --------------------------------------------------------------------- |
-| `pretrained`   | `str`           | `"DPA-3.1-3M"` | Checkpoint path or built-in name                                      |
-| `predictor`    | `str`           | `"rf"`         | `"rf"` (random forest), `"linear"` (Ridge), `"mlp"` (MLPRegressor)    |
-| `pooling`      | `str`           | `"mean"`       | `"mean"`, `"sum"`, `"mean+std"`, `"mean+std+max+min"`                 |
-| `model_branch` | `str` or `None` | `None`         | Multi-task branch for descriptor extraction (e.g. `"Domains_Drug"`)   |
-| `fparam_dim`   | `int`           | `0`            | Dimension of per-frame context features; > 0 reads `set.*/fparam.npy` |
-| `seed`         | `int`           | `42`           | Random seed for the sklearn head                                      |
+| Parameter      | Type            | Default  | Description                                                           |
+| -------------- | --------------- | -------- | --------------------------------------------------------------------- |
+| `pretrained`   | `str`           | Required | Path to the pretrained checkpoint                                     |
+| `predictor`    | `str`           | `"rf"`   | `"rf"` (random forest), `"linear"` (Ridge), `"mlp"` (MLPRegressor)    |
+| `pooling`      | `str`           | `"mean"` | `"mean"`, `"sum"`, `"mean+std"`, `"mean+std+max+min"`                 |
+| `model_branch` | `str` or `None` | `None`   | Multi-task branch for descriptor extraction                           |
+| `fparam_dim`   | `int`           | `0`      | Dimension of per-frame context features; > 0 reads `set.*/fparam.npy` |
+| `seed`         | `int`           | `42`     | Random seed for the sklearn head                                      |
 
-### frozen_head / finetune — dp train with frozen or trainable backbone
+### frozen_head and finetune
 
-Both delegate to `dp --pt train` and accept the same parameters. The only
-difference: `frozen_head` freezes the DPA backbone (train only the fitting
-head), while `finetune` updates all parameters end-to-end.
-
-`frozen_head` suits medium datasets (1k–10k); `finetune` targets large datasets (>10k, GPU required).
+Both strategies train a property head using the same options.
+`frozen_head` keeps the pretrained descriptor fixed and `finetune`
+updates its parameters. Supply both training and validation data
+(`--train-data` and `--valid-data` on the command line). Use separate
+output directories for independent runs. An existing checkpoint at or beyond `max_steps` is reused.
 
 ```python
+from dpa_adapt import DPAFineTuner
+
 model = DPAFineTuner(
-    pretrained="DPA-3.1-3M",
-    strategy="frozen_head",  # "frozen_head" | "finetune"
-    # ---- task ----
+    pretrained="model.pt",
+    strategy="frozen_head",
     property_name="homo",
     task_dim=1,
-    intensive=True,  # True = intensive (mean-pooled), False = extensive
-    init_branch="SPICE2",  # checkpoint branch for descriptor init
-    # ---- fitting net ----
-    fitting_net_params=None,  # dict overriding fitting_net fields, e.g.
-    # {                             #   {"neuron": [128,128,128], "activation_function": "relu"}
-    #   "neuron": [128, 128],       #   (default: neuron=[240,240,240], tanh, resnet_dt=True)
-    #   "activation_function": "relu",
-    # },
-    # ---- learning rate ----
-    learning_rate=1e-3,  # start_lr
-    stop_lr=1e-5,  # end_lr
-    decay_steps=None,  # None → 1000; or explicit int
-    warmup_steps=0,  # linear LR warmup (0 = disabled)
-    # ---- training ----
+    intensive=True,
+    learning_rate=1e-3,
+    stop_lr=1e-5,
     max_steps=100_000,
-    batch_size="auto:512",  # deepmd-kit batch_size spec
-    loss_function="mse",  # "mse" | "smooth_mae"
-    # ---- optional ----
-    fparam_dim=0,  # > 0 reads set.*/fparam.npy → numb_fparam
+    batch_size="auto:512",
     seed=42,
-    # ---- output ----
     output_dir="./dpa_output",
-    save_freq=10_000,
-    disp_freq=1_000,
 )
 model.fit(train_data="/data/train", valid_data="/data/valid")
 pred = model.predict(data="/data/test")
-metrics = model.evaluate(data="/data/test")  # .mae, .rmse, .r2
+metrics = model.evaluate(data="/data/test")
 ```
 
 | Parameter            | Type             | Default            | Description                                                                           |
 | -------------------- | ---------------- | ------------------ | ------------------------------------------------------------------------------------- |
-| `pretrained`         | `str`            | `"DPA-3.1-3M"`     | Checkpoint path or built-in name                                                      |
+| `pretrained`         | `str`            | Required           | Path to the pretrained checkpoint                                                     |
 | `strategy`           | `str`            | `"frozen_sklearn"` | `"frozen_head"` (freeze backbone) or `"finetune"` (full update)                       |
 | `property_name`      | `str`            | `"property"`       | Label key under `set.*/`, e.g. `"homo"` reads `set.*/homo.npy`                        |
 | `task_dim`           | `int`            | `1`                | Output dimensionality of the property fitting net                                     |
 | `intensive`          | `bool`           | `True`             | `True` = mean-pool over atoms (intensive); `False` = sum (extensive)                  |
-| `init_branch`        | `str`            | `"SPICE2"`         | Checkpoint branch used to initialise the descriptor                                   |
+| `init_branch`        | `str` or `None`  | `None`             | Branch for descriptor initialization. Defaults to `model_branch`                      |
 | `fitting_net_params` | `dict` or `None` | `None`             | Overrides for fitting-net fields (`neuron`, `activation_function`, `resnet_dt`, etc.) |
 | `learning_rate`      | `float`          | `1e-3`             | Start learning rate (`start_lr` in deepmd-kit `exp` scheduler)                        |
 | `stop_lr`            | `float`          | `1e-5`             | End learning rate                                                                     |
@@ -122,66 +123,39 @@ metrics = model.evaluate(data="/data/test")  # .mae, .rmse, .r2
 | `save_freq`          | `int`            | `10_000`           | Checkpoint save interval in steps                                                     |
 | `disp_freq`          | `int`            | `1_000`            | Log display interval in steps                                                         |
 
-### mft — Multi-task fine-tuning (property + force field)
+### mft
 
-Jointly trains a downstream property head with an auxiliary force/energy head
-on a shared DPA descriptor, preventing representation collapse on small
-datasets. Requires GPU. Inherits all `frozen_head`/`finetune` parameters
-plus the MFT-specific ones below.
+Train a downstream head and an auxiliary energy and force head on a
+shared descriptor. Provide both the downstream systems and the auxiliary
+force-field systems to `fit`. The example uses a single-task energy
+checkpoint.
 
 ```python
+from dpa_adapt import DPAFineTuner
+
 model = DPAFineTuner(
-    pretrained="/path/to/DPA-3.1-3M.pt",
+    pretrained="model.pt",
     strategy="mft",
-    # ---- task (same as frozen_head/finetune) ----
     property_name="homo",
-    task_dim=1,
-    intensive=True,
-    init_branch="SPICE2",
-    # ---- MFT-specific ----
-    aux_branch="MP_traj_v024_alldata_mixu",  # checkpoint branch for aux force head
-    aux_prob=0.5,  # aux sampling weight (downstream = 1 - aux_prob)
-    downstream_task_type="property",  # "property" (default) | "ener" (legacy)
-    type_map=None,  # global (shared) type map; must be union of
-    #   both datasets' elements (auto-detect)
-    aux_batch_size=None,  # batch size for aux head (None = auto)
-    downstream_batch_size=None,  # batch size for downstream head (None = auto)
-    # ---- fitting net (aux head only; downstream uses property defaults) ----
-    fitting_net_params=None,  # None = auto-read from checkpoint
-    # ---- learning rate ----
-    learning_rate=1e-3,
-    stop_lr=1e-5,
-    decay_steps=None,  # None → 1000 (property) or 5000 (ener)
-    warmup_steps=0,
-    # ---- training ----
+    aux_prob=0.5,
+    downstream_task_type="property",
     max_steps=50_000,
-    batch_size="auto:32",
-    # ---- optional ----
-    fparam_dim=0,
-    seed=42,
-    # ---- output ----
     output_dir="./mft_output",
-    save_freq=10_000,
-    disp_freq=1_000,
 )
-model.fit(train_data="/data/train", aux_data="/data/spice2")
+model.fit(train_data="/data/train", aux_data="/data/force_field")
 pred = model.predict(data="/data/test")
-metrics = model.evaluate(data="/data/test")  # .mae, .rmse, .r2
+metrics = model.evaluate(data="/data/test")
 ```
 
-**Shared parameters** — all `frozen_head`/`finetune` parameters above also apply to MFT.
-
-**MFT-specific parameters:**
-
-| Parameter               | Type                  | Default                       | Description                                                                                                                                                                                                   |
-| ----------------------- | --------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `aux_branch`            | `str`                 | `"MP_traj_v024_alldata_mixu"` | Checkpoint branch to initialize the auxiliary force/energy head. Use `dp --pt show <ckpt> model-branch` to list options.                                                                                      |
-| `aux_prob`              | `float`               | `0.5`                         | Sampling weight for the aux branch. Downstream weight = `1.0 - aux_prob`.                                                                                                                                     |
-| `downstream_task_type`  | `str`                 | `"property"`                  | `"property"` (intensive scalar head, e.g. HOMO/LUMO) or `"ener"` (force-field head, legacy mode)                                                                                                              |
-| `type_map`              | `list[str]` or `None` | `None`                        | Global (shared) type map for MFT. Both branches share a single descriptor, so this must be the **union** of all elements appearing in either dataset. Auto-detected from the pretrained checkpoint if `None`. |
-| `aux_batch_size`        | `str` or `None`       | `None`                        | Batch size for aux head; auto-selected if `None`                                                                                                                                                              |
-| `downstream_batch_size` | `int` or `None`       | `None`                        | Batch size for downstream head; auto-selected if `None`                                                                                                                                                       |
-| `fitting_net_params`    | `dict` or `None`      | `None`                        | Overrides for the **aux** fitting net; downstream uses property defaults. `None` = auto-read from checkpoint.                                                                                                 |
+| Parameter               | Type                   | Default      | Description                                                                                                         |
+| ----------------------- | ---------------------- | ------------ | ------------------------------------------------------------------------------------------------------------------- |
+| `aux_branch`            | `str`                  | `"Default"`  | Energy branch to use for the descriptor and auxiliary head                                                          |
+| `aux_prob`              | `float`                | `0.5`        | Auxiliary sampling weight. The downstream weight is `1.0 - aux_prob` for property tasks and `1.0` for energy tasks. |
+| `downstream_task_type`  | `str`                  | `"property"` | Use `"property"` for a property head or `"ener"` for an energy head.                                                |
+| `type_map`              | `list[str]` or `None`  | `None`       | Shared type map covering both datasets. Defaults to the selected checkpoint branch.                                 |
+| `aux_batch_size`        | `str`, `int` or `None` | `None`       | Batch size for the auxiliary task                                                                                   |
+| `downstream_batch_size` | `str`, `int` or `None` | `None`       | Batch size for the downstream task                                                                                  |
+| `fitting_net_params`    | `dict` or `None`       | `None`       | Energy fitting network parameters. Defaults to the selected checkpoint branch.                                      |
 
 ## Data preparation
 
@@ -244,6 +218,8 @@ dpa-adapt data convert --input "calcs/**/OUTCAR" --output ./npy_root --fmt vasp/
 Lower-level helpers:
 
 ```python
+import numpy as np
+
 from dpa_adapt import convert, attach_labels, check_data
 
 convert("OUTCAR", "./npy", fmt="vasp/outcar")
@@ -262,50 +238,76 @@ check_data("/data/system")  # → list[Issue]
 For the full option list and supported dpdata formats, see
 [`input_formats.md`](input_formats.md).
 
-### Context features (fparam)
+### Model inputs and context features
 
-fparam lets you condition the model on system-level context such as temperature, humidity, pressure, or any per-frame scalar. All strategies use the same interface: place `fparam.npy` of shape `(n_frames, fparam_dim)` in each `set.*/` directory alongside `coord.npy` and declare the dimension at construction.
+Descriptor extraction and `frozen_sklearn` read the selected checkpoint's
+inputs from each `set.*/` directory in frame order. Supply `charge_spin.npy`
+with shape `(n_frames, 2)` for charge and spin multiplicity, `fparam.npy`
+for frame parameters and `aparam.npy` for atomic parameters as required
+by the checkpoint. A missing optional input uses the model default for
+that set. Changing a condition invalidates the cached descriptors.
+
+To add downstream context such as temperature or pressure, set
+`fparam_dim` to the number of columns in each `set.*/fparam.npy`.
+The file must contain one row per frame.
 
 ```python
-# works identically for frozen_sklearn, frozen_head, finetune, and mft
-model = DPAFineTuner(strategy="frozen_sklearn", fparam_dim=2)
+model = DPAFineTuner(pretrained="model.pt", strategy="frozen_sklearn", fparam_dim=2)
 model.fit(train_data="data/train", target_key="property")
-# fparam.npy is read automatically — no conditions= dict needed
 ```
 
-| Strategy                           | How fparam is used                                                                 |
-| ---------------------------------- | ---------------------------------------------------------------------------------- |
-| `frozen_sklearn`                   | columns are standardized via `ConditionManager` and concatenated to the descriptor |
-| `frozen_head` / `finetune` / `mft` | passed into the fitting net as `numb_fparam`                                       |
+- `frozen_sklearn` standardizes the columns and appends them to the pooled descriptors.
+- `frozen_head`, `finetune` and property MFT pass the columns to the new property head.
+- Energy MFT reuses the selected energy head. A positive `fparam_dim` must
+  match the head's `numb_fparam`.
 
 ## Inference and uncertainty
 
-After training, save a portable frozen bundle and load it with `DPAPredictor` — no training dependencies required:
+### Scikit-learn bundles
+
+After fitting a [`frozen_sklearn` model](#frozen_sklearn), use `freeze()` to save the fitted
+regressor, pooling settings and checkpoint path. Keep the original
+`.pt` checkpoint accessible at that path for descriptor extraction.
+Load only trusted bundles with `DPAPredictor`. On the command line,
+`dpa-adapt fit --strategy frozen_sklearn` saves the bundle to the path
+specified by `--output` (default `frozen_model.pth`).
 
 ```python
-model.freeze("model.pth")
-
 from dpa_adapt import DPAPredictor
 
-pred = DPAPredictor("model.pth")
-result = pred.predict("/data/test")  # DotDict: .predictions
-metrics = pred.evaluate("/data/test")  # DotDict: .mae, .rmse, .r2
+model.freeze("regressor.pth")
+predictor = DPAPredictor("regressor.pth")
+result = predictor.predict("/data/test", return_uncertainty=True)
+metrics = predictor.evaluate("/data/test")
 ```
 
-Uncertainty estimation is available for `frozen_sklearn` models:
-
-- **RF**: native out-of-bag variance, always available
-- **MLP**: committee of N independently-seeded clones; set `n_committee` at load time
-- **Ridge**: not supported
+For a random forest, `result.uncertainty` is the standard deviation across
+trees. For an MLP, fit a committee of independently seeded regressors
+before requesting uncertainty. Ridge regression does not provide an
+uncertainty estimate.
 
 ```python
-pred = DPAPredictor("model.pth", n_committee=5)
-result = pred.predict("/data/test", return_uncertainty=True)
-# result.predictions  — shape (n,)
-# result.uncertainty  — shape (n,), std across committee members
+predictor = DPAPredictor("mlp.pth", n_committee=5)
+predictor.fit("/data/train", target_key="homo")
+result = predictor.predict("/data/test", return_uncertainty=True)
 ```
 
-Uncertainty estimates can drive active learning (query most uncertain candidates) or feed into Bayesian optimization over composition space.
+### Neural models
+
+For `frozen_head`, `finetune` and `mft`, `fit()` writes a `.pt` checkpoint to
+`output_dir` (CLI option `--output-dir`). Use the fitted instance to predict and evaluate on labeled
+`deepmd/npy` systems. For an MFT downstream energy task, use `evaluate()`
+to obtain predictions and metrics. To export the trained downstream
+model, call `model.freeze("model.pte")` or `model.freeze("model.pt2")`.
+
+You can also run [`dp test`](../test/test.md) directly on a checkpoint.
+Select `--task property` for an MFT property head or `--task DOWNSTREAM`
+for an MFT energy head.
+
+```bash
+dp test -m ./dpa_output/model.ckpt-100000.pt -s /data/test
+dp test -m ./mft_output/model.ckpt-50000.pt -s /data/test --task property
+```
 
 ## Cross-validation
 
@@ -336,7 +338,7 @@ result = cross_validate(model, systems, label_key="energy", cv=5, group_by=formu
 ```python
 from dpa_adapt import (
     DPAFineTuner,  # fine-tune (strategies: frozen_sklearn, frozen_head, finetune, mft)
-    DPAPredictor,  # inference from frozen bundles
+    DPAPredictor,  # inference from scikit-learn bundles
     extract_descriptors,  # standalone descriptor extraction
     cross_validate,  # leak-proof cross-validation
     train_test_split,  # formula-grouped splitting
@@ -353,7 +355,7 @@ Standalone descriptor extraction:
 ```python
 X = extract_descriptors(
     "/data/systems",
-    pretrained="/path/to/DPA-3.1-3M.pt",
+    pretrained="model.pt",
     pooling="mean+std",
 )
 # → np.ndarray (n_frames, feat_dim * 2)
@@ -364,10 +366,10 @@ X = extract_descriptors(
 | Command                                                       | Description                                                         |
 | ------------------------------------------------------------- | ------------------------------------------------------------------- |
 | `dpa-adapt fit` / `dpaad fit`                                 | Fine-tune (`--strategy frozen_sklearn\|frozen_head\|finetune\|mft`) |
-| `dpa-adapt predict` / `dpaad predict`                         | Predict with a frozen `.pth` bundle                                 |
-| `dpa-adapt evaluate` / `dpaad evaluate`                       | Evaluate against stored labels                                      |
+| `dpa-adapt predict` / `dpaad predict`                         | Predict with a scikit-learn bundle                                  |
+| `dpa-adapt evaluate` / `dpaad evaluate`                       | Evaluate a scikit-learn bundle                                      |
 | `dpa-adapt extract-descriptors` / `dpaad extract-descriptors` | Extract pooled DPA descriptors to `.npy`                            |
-| `dpa-adapt cv` / `dpaad cv`                                   | Cross-validate                                                      |
+| `dpa-adapt cv` / `dpaad cv`                                   | Cross-validate a scikit-learn model                                 |
 | `dpa-adapt data convert` / `dpaad data convert`               | Convert structure / CSV → `deepmd/npy`                              |
 | `dpa-adapt data validate` / `dpaad data validate`             | Sanity-check `deepmd/npy` directories                               |
 | `dpa-adapt data attach-labels` / `dpaad data attach-labels`   | Inject `.npy` label arrays                                          |
@@ -381,17 +383,17 @@ dpa-adapt data convert --input POSCAR --output ./npy
 dpaad data convert --input data.csv --output ./npy --fmt smiles \
     --property-col homo
 
-# Fine-tune
-dpa-adapt fit --train-data ./npy/train --pretrained DPA-3.1-3M \
-    --strategy frozen_sklearn --predictor rf --target-key homo --output model.pth
+# Fit a scikit-learn regressor
+dpa-adapt fit --train-data ./npy/train --pretrained model.pt \
+    --strategy frozen_sklearn --predictor rf --target-key homo --output regressor.pth
 
 # MFT
-dpaad fit --train-data /data/qm9 --aux-data /data/spice2 \
-    --pretrained /path/to/DPA-3.1-3M.pt --strategy mft --target-key homo
+dpaad fit --train-data /data/qm9 --aux-data /data/force_field \
+    --pretrained model.pt --strategy mft --target-key homo
 
-# Predict / evaluate
-dpa-adapt predict --model model.pth --data ./npy/test --output pred.npy
-dpa-adapt evaluate --model model.pth --data ./npy/test
+# Predict and evaluate with the scikit-learn bundle
+dpa-adapt predict --model regressor.pth --data ./npy/test --output pred.npy
+dpa-adapt evaluate --model regressor.pth --data ./npy/test
 ```
 
 `dpa-adapt --help` and `dpaad --help` do not load torch — all heavy imports are lazy.

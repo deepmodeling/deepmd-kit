@@ -1,12 +1,4 @@
-# Interpolation or combination with a pairwise potential {{ tensorflow_icon }} {{ pytorch_icon }} {{ jax_icon }} {{ dpmodel_icon }}
-
-> [!NOTE]
-> **Short-range interpolation backends**: TensorFlow and TensorFlow 2
-> {{ tensorflow_icon }}, PyTorch-TorchScript and PyTorch-Exportable {{ pytorch_icon }}, JAX
-> {{ jax_icon }}, DP {{ dpmodel_icon }}
->
-> **Linear-combination backends**: TensorFlow {{ tensorflow_icon }}, PyTorch-TorchScript and
-> PyTorch-Exportable {{ pytorch_icon }}, DP {{ dpmodel_icon }}
+# Interpolation or combination with a pairwise potential
 
 ## Theory
 
@@ -49,8 +41,7 @@ In the range $[r_a, r_b]$, the DP model smoothly switched off and the pairwise p
 where the scale $\alpha_s$ is a tunable scale of the interatomic distance $r_{ij}$.
 The pairwise potential $u^{\textrm{pair}}(r)$ is defined by a user-defined table that provides the value of $u^{\textrm{pair}}$ on an evenly discretized grid from 0 to the cutoff distance.[^1]
 
-DeePMD-kit also supports combination with a pairwise potential
-{{ tensorflow_icon }} {{ pytorch_icon }} {{ dpmodel_icon }}:
+A linear model can also add a pairwise potential to the learned energy.
 
 ```math
   E_i = E_i^{\mathrm{DP}} + E_i^{\mathrm{pair}},
@@ -86,29 +77,20 @@ The interaction should be smooth at the cut-off distance.
 
 {ref}`sw_rmin <model/sw_rmin>` and {ref}`sw_rmax <model/sw_rmax>` must be smaller than the cutoff radius of the DP model.
 
-## Combination with a pairwise potential {{ tensorflow_icon }} {{ pytorch_icon }} {{ dpmodel_icon }}
+## Combination with a pairwise potential
 
-To combine with a pairwise potential, use the [linear model](./linear.md):
+Set `weights` to `"sum"` in a [linear model](./linear.md) and include a `pairtab` component alongside the learned model. The [water example](../../examples/water/d3/input.json) uses the following component.
 
 ```json
-"model": {
-  "type": "linear_ener",
-  "weights": "sum",
-  "models": [
-    {
-      "_comment": "Here uses a normal DP model"
-    },
-    {
-      "type": "pairtab",
-      "tab_file": "dftd3.txt",
-      "rcut": 10.0,
-      "sel": 534
-    }
-  ]
+{
+  "type": "pairtab",
+  "tab_file": "dftd3.txt",
+  "rcut": 10.0,
+  "sel": 534
 }
 ```
 
-The {ref}`rcut <model[pairtab]/rcut>` can be larger than that of the DP model.
+The `rcut` can be larger than that of the DP model.
 
 > [!NOTE]
 > The above example shows an example of combining D3 dispersion.

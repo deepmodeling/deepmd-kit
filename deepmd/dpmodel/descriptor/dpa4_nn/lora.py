@@ -14,20 +14,16 @@ This module adds two things:
   matmul that does not depend on the number of edges or nodes.
 
 * ``apply_lora_to_sezm``, ``merge_lora_into_base`` and a few helpers that
-  drive the fine-tune policy (which submodules stay trainable, which ones
-  remain frozen) and the merged-checkpoint export used by
-  ``Trainer.save_model_merged``.
+  select trainable submodules and fold the low-rank updates into the
+  original weights.
 
 Naming convention: the LoRA parameter names -- ``A_by_l``, ``B_by_l``,
 ``A_m0``, ``B_m0``, ``A_m``, ``B_m`` -- intentionally do **not** start with
-``adam_`` / ``adamw_`` and do not contain ``bias``.  ``HybridMuon.get_adam_route``
+``adam_`` / ``adamw_`` and do not contain ``bias``.  ``get_adam_route``
 therefore classifies them as ``muon`` and, because the tensors have the
 same rank structure as the corresponding base weights, the slice-mode
 matrix view gives per-``l`` / per-``|m|``-group Newton-Schulz updates that
 match the base training recipe.
-
-This module is the dpmodel (array-API) port of
-``deepmd.pt.model.descriptor.sezm_nn.lora``.
 """
 
 from __future__ import (
@@ -496,11 +492,8 @@ _UNFREEZE_LEAF_NAMES: frozenset[str] = frozenset(
         "adamw_focus_compete_w",
         "adamw_pseudo_query",
         "focus_compete_bias",
-        # LoRA adapter deltas: pt makes them trainable ``nn.Parameter`` at
-        # construction, but the dpmodel tracks trainability per module, so the
-        # owning ``LoRASO3``/``LoRASO2`` must be marked trainable here for its
-        # low-rank delta to receive gradients (the frozen base is restored by
-        # the backend, e.g. pt_expt ``_LORA_FROZEN_BASE``).
+        # Mark the owning LoRASO3 or LoRASO2 module as trainable so its
+        # low-rank updates can receive gradients.
         "A_by_l",
         "B_by_l",
         "A_m0",
@@ -644,18 +637,6 @@ def _get_submodule_or_none(root: NativeOP, path: str) -> Any:
     return obj
 
 
-def _clear_sezm_compile_cache(model: NativeOP) -> None:
-    """No-op retained for parity with the PyTorch backend.
-
-    In PyTorch, LoRA injection or merge replaces submodules and therefore
-    invalidates any ``torch.compile`` / inductor callable captured on the
-    module graph, which must be cleared before the next forward.  The dpmodel
-    (array-API) backend compiles nothing, so there is no cache to clear and
-    this function intentionally does nothing.
-    """
-    return
-
-
 def _swap_submodule(parent: Any, attr: str, new_module: NativeOP) -> None:
     """Replace ``parent.attr`` with ``new_module``.
 
@@ -697,8 +678,7 @@ def apply_lora_to_sezm(
     Parameters
     ----------
     model
-        A ``SeZMModel`` instance (or any ``NativeOP`` containing SeZM
-        ``SO3Linear`` / ``SO2Linear`` submodules).
+        A ``NativeOP`` containing ``SO3Linear`` or ``SO2Linear`` submodules.
     rank
         LoRA rank applied uniformly to every adapter.
     alpha
@@ -802,76 +782,6 @@ def apply_lora_to_sezm(
     return model
 
 
-def fold_lora_state_dict_keys(state_dict: dict[str, np.ndarray], prefix: str) -> None:
-    """Fold LoRA adapter keys into base weight keys in *state_dict* (in-place).
-
-    Scans for SO3-style ``A_by_l``/``B_by_l`` pairs and SO2-style
-    ``A_m0``/``B_m0``/``A_m.*``/``B_m.*`` groups under *prefix*.  For each
-    pair whose corresponding base weight key also exists, the delta
-    ``einsum(B, A) * scaling`` is added to the weight and the adapter keys
-    are popped.  ``lora_scaling`` is read from *state_dict* when present;
-    otherwise ``1.0`` is assumed (the default when ``alpha == rank``).
-
-    Called by ``DescrptSeZM._load_from_state_dict`` so that a LoRA-trained
-    checkpoint can be loaded into a plain (non-LoRA) descriptor transparently.
-
-    Parameters
-    ----------
-    state_dict
-        Flat state dict to mutate in place.
-    prefix
-        Key prefix that scopes the scan (e.g. ``"model.Default.atomic_model.descriptor."``).
-    """
-    # === SO3: fold A_by_l / B_by_l into weight ===
-    so3_prefixes = [
-        k[: -len("A_by_l")]
-        for k in list(state_dict)
-        if k.startswith(prefix) and k.endswith(".A_by_l")
-    ]
-    for sp in so3_prefixes:
-        a_key, b_key, w_key = sp + "A_by_l", sp + "B_by_l", sp + "weight"
-        if b_key not in state_dict or w_key not in state_dict:
-            continue
-        a = state_dict.pop(a_key)
-        b = state_dict.pop(b_key)
-        scaling_tensor = state_dict.pop(sp + "lora_scaling", None)
-        scaling = float(scaling_tensor) if scaling_tensor is not None else 1.0
-        state_dict[w_key] = (
-            state_dict[w_key] + np.transpose(np.matmul(b, a), (0, 2, 1)) * scaling
-        )
-
-    # === SO2: fold A_m0 / B_m0 and A_m.* / B_m.* into weight_m0 / weight_m.* ===
-    so2_prefixes = [
-        k[: -len("A_m0")]
-        for k in list(state_dict)
-        if k.startswith(prefix) and k.endswith(".A_m0")
-    ]
-    for sp in so2_prefixes:
-        a0_key, b0_key, w0_key = sp + "A_m0", sp + "B_m0", sp + "weight_m0"
-        if b0_key not in state_dict or w0_key not in state_dict:
-            continue
-        scaling_tensor = state_dict.pop(sp + "lora_scaling", None)
-        scaling = float(scaling_tensor) if scaling_tensor is not None else 1.0
-        a0 = state_dict.pop(a0_key)
-        b0 = state_dict.pop(b0_key)
-        state_dict[w0_key] = (
-            state_dict[w0_key] + np.transpose(np.matmul(b0, a0), (1, 0)) * scaling
-        )
-        m_idx = 0
-        while True:
-            a_key = sp + f"A_m.{m_idx}"
-            b_key = sp + f"B_m.{m_idx}"
-            w_key = sp + f"weight_m.{m_idx}"
-            if a_key not in state_dict:
-                break
-            a_m = state_dict.pop(a_key)
-            b_m = state_dict.pop(b_key)
-            state_dict[w_key] = (
-                state_dict[w_key] + np.transpose(np.matmul(b_m, a_m), (1, 0)) * scaling
-            )
-            m_idx += 1
-
-
 def build_merged_state_dict(
     module: NativeOP,
     state_dict: dict[str, np.ndarray] | None = None,
@@ -881,27 +791,17 @@ def build_merged_state_dict(
     """
     Produce a plain (LoRA-free) state dict from a LoRA-augmented module.
 
-    Walks ``module.named_modules()`` and, for every ``LoRASO3`` /
-    ``LoRASO2`` submodule, folds ``ΔW = BA·scaling`` into the base weight
-    key and removes the ``A``/``B`` keys.  The returned dict has the same
-    key set as a same-topology SeZM that has never been LoRA-wrapped, and
-    is suitable for loading into a plain SeZM model with ``strict=True``.
-
-    Non-destructive: when ``state_dict`` is ``None`` a deep copy of
-    ``module.state_dict()`` is taken; when the caller provides a
-    ``state_dict`` it is assumed to already be a detached copy (e.g. the
-    full-gathered state dict from FSDP2) and is *mutated in place* for
-    efficiency.
+    For each ``LoRASO3`` or ``LoRASO2`` submodule, fold the scaled
+    low-rank product into its base weight and remove the adapter keys.
 
     Parameters
     ----------
     module
-        The LoRA-augmented module tree.  Only used for structural
-        information (LoRA submodule prefixes, ``scaling``, ``weight_m``
-        length); its parameters are not modified.
+        The LoRA module tree supplying the adapter names and scaling factors.
+        Its parameters are unchanged.
     state_dict
-        Optional pre-collected state dict (e.g. gathered from FSDP2).  If
-        ``None``, ``deepcopy(module.state_dict())`` is used.
+        Flat dictionary of arrays to update in place. If omitted, the
+        function copies the arrays from ``module``.
     prefix
         Prefix to prepend to every LoRA submodule name when looking keys
         up in ``state_dict``.  Use this when the caller has state keyed
@@ -942,27 +842,6 @@ def build_merged_state_dict(
     return state
 
 
-def strip_lora_from_extra_state(extra_state: dict[str, Any]) -> dict[str, Any]:
-    """
-    Drop any ``lora`` entry from ``_extra_state["model_params"]``.
-
-    Handles both single-task (``model_params`` is the model config) and
-    multi-task (``model_params["model_dict"][<branch>]`` is each branch's
-    config).  Returns a deep-copied dict; the input is not mutated.
-    """
-    out = deepcopy(extra_state)
-    model_params = out.get("model_params")
-    if not isinstance(model_params, dict):
-        return out
-    model_params.pop("lora", None)
-    model_dict = model_params.get("model_dict")
-    if isinstance(model_dict, dict):
-        for branch_cfg in model_dict.values():
-            if isinstance(branch_cfg, dict):
-                branch_cfg.pop("lora", None)
-    return out
-
-
 def merge_lora_into_base(model: NativeOP) -> NativeOP:
     """
     Destructively replace every ``LoRASO3`` / ``LoRASO2`` with its merged
@@ -984,5 +863,4 @@ def merge_lora_into_base(model: NativeOP) -> NativeOP:
             replacements.append((parent, attr, mod.merge_into_base()))
     for parent, attr, new_mod in replacements:
         _swap_submodule(parent, attr, new_mod)
-    _clear_sezm_compile_cache(model)
     return model

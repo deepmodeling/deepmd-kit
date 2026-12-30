@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
-#include <cstdint>
-#include <cstring>
+#include <algorithm>
+#include <cstddef>
 #include <iostream>
 #include <set>
 #include <string>
@@ -16,14 +16,6 @@
 namespace deepmd {
 
 typedef double ENERGYTYPE;
-enum DPBackend { TensorFlow, PyTorch, PyTorchExportable, Paddle, JAX, Unknown };
-
-/**
- * @brief Get the backend of the model.
- * @param[in] model The model name.
- * @return The backend of the model.
- **/
-DPBackend get_backend(const std::string& model);
 
 struct NeighborListData {
   /// Array stores the core region atom's index
@@ -49,13 +41,6 @@ struct NeighborListData {
   void make_inlist(InputNlist& inlist);
   void padding();
 };
-
-/**
- * @brief Check if the model version is supported.
- * @param[in] model_version The model version.
- * @return Whether the model is supported (true or false).
- **/
-bool model_compatable(std::string& model_version);
 
 /**
  * @brief Get forward and backward map of selected atoms by
@@ -178,19 +163,6 @@ void remap_comm_sendlist(std::vector<std::vector<int>>& new_sendlist,
                          const std::vector<int>& fwd_map);
 
 /**
- * @brief Pack one communication send-list pointer address per MPI swap.
- *
- * The corresponding send counts describe the number of atom indices behind
- * each pointer; they do not change the length of the pointer-address array.
- *
- * @param[in] sendlist Array of send-list pointers indexed by swap.
- * @param[in] nswap Number of communication swaps.
- * @return Integer pointer addresses with exactly nswap entries.
- */
-std::vector<std::intptr_t> pack_comm_sendlist_pointers(int* const* sendlist,
-                                                       int nswap);
-
-/**
  * @brief Get the number of threads from the environment variable.
  * @details A warning will be thrown if environment variables are not set.
  * @param[out] num_intra_nthreads The number of intra threads. Read from
@@ -200,88 +172,8 @@ std::vector<std::intptr_t> pack_comm_sendlist_pointers(int* const* sendlist,
  **/
 void get_env_nthreads(int& num_intra_nthreads, int& num_inter_nthreads);
 
-/**
- * @brief Serialize the TensorFlow ``ConfigProto`` used by the TF-C-API
- *        ``DeepPotJAX`` session, without depending on protobuf.
- * @details The bytes are equivalent to this Python config:
- *   config = tf.ConfigProto(allow_soft_placement=True)
- *   config.intra_op_parallelism_threads = num_intra_nthreads
- *   config.inter_op_parallelism_threads = num_inter_nthreads
- *   config.gpu_options.allow_growth = True
- *   config.gpu_options.per_process_gpu_memory_fraction = gpu_memory_fraction
- * The thread counts are protobuf varints, so values >= 128 take more than one
- * byte. The fixed64 double is written in host byte order, which matches the
- * protobuf little-endian wire format on the supported platforms.
- * @param[in] num_intra_nthreads intra_op_parallelism_threads (>= 0).
- * @param[in] num_inter_nthreads inter_op_parallelism_threads (>= 0).
- * @param[in] gpu_memory_fraction per_process_gpu_memory_fraction.
- * @return The serialized ConfigProto.
- * @throws deepmd::deepmd_exception If a thread count is negative.
- **/
-inline std::vector<std::uint8_t> serialize_jax_session_config(
-    const int num_intra_nthreads,
-    const int num_inter_nthreads,
-    const double gpu_memory_fraction) {
-  if (num_intra_nthreads < 0 || num_inter_nthreads < 0) {
-    throw deepmd::deepmd_exception(
-        "The thread counts of the JAX session config must be non-negative, "
-        "got intra_op_parallelism_threads=" +
-        std::to_string(num_intra_nthreads) +
-        " and inter_op_parallelism_threads=" +
-        std::to_string(num_inter_nthreads));
-  }
-  auto append_varint = [](std::vector<std::uint8_t>& out, std::uint32_t value) {
-    while (value >= 0x80u) {
-      out.push_back(static_cast<std::uint8_t>((value & 0x7fu) | 0x80u));
-      value >>= 7u;
-    }
-    out.push_back(static_cast<std::uint8_t>(value));
-  };
-  std::vector<std::uint8_t> config;
-  // intra_op_parallelism_threads (field 2, varint)
-  config.push_back(0x10);
-  append_varint(config, static_cast<std::uint32_t>(num_intra_nthreads));
-  // inter_op_parallelism_threads (field 5, varint)
-  config.push_back(0x28);
-  append_varint(config, static_cast<std::uint32_t>(num_inter_nthreads));
-  // gpu_options (field 6, length-delimited, 11 bytes):
-  // per_process_gpu_memory_fraction (field 1, fixed64)
-  config.insert(config.end(), {0x32, 0xb, 0x9});
-  std::uint8_t bytes[sizeof(double)];
-  std::memcpy(bytes, &gpu_memory_fraction, sizeof(double));
-  config.insert(config.end(), bytes, bytes + sizeof(double));
-  // gpu_options.allow_growth (field 4, varint) = true
-  config.insert(config.end(), {0x20, 0x1});
-  // allow_soft_placement (field 7, varint) = true
-  config.insert(config.end(), {0x38, 0x1});
-  return config;
-}
-
-/**
- * @brief Dynamically load OP library. This should be called before loading
- * graphs.
- */
+/** Load the operators required by the exported model runtime. */
 void load_op_library();
-
-/**
- * @brief Dynamically load the OP library required by a backend.
- */
-void load_op_library(DPBackend backend);
-
-/** @struct deepmd::deepmd_exception
- **/
-
-/**
- * @brief Throw exception if TensorFlow doesn't work.
- **/
-struct tf_exception : public deepmd::deepmd_exception {
- public:
-  tf_exception() : deepmd::deepmd_exception("TensorFlow Error!") {};
-  tf_exception(const std::string& msg)
-      : deepmd::deepmd_exception(std::string("TensorFlow Error: ") + msg) {};
-};
-
-std::string name_prefix(const std::string& name_scope);
 
 /**
  * @brief Read model file to a string.
@@ -289,13 +181,6 @@ std::string name_prefix(const std::string& name_scope);
  * @param[out] file_content Content of the model file.
  **/
 void read_file_to_string(std::string model, std::string& file_content);
-
-/**
- * @brief Convert pbtxt to pb.
- * @param[in] fn_pb_txt Filename of the pb txt file.
- * @param[in] fn_pb Filename of the pb file.
- **/
-void convert_pbtxt_to_pb(std::string fn_pb_txt, std::string fn_pb);
 
 /**
  * @brief Print the summary of DeePMD-kit, including the version and the build
@@ -360,11 +245,6 @@ void fold_back(std::vector<VT>& out,
  * an empty table as "no exclusion" (identity) just like the Python
  * ``pair_excl is None`` early-exit.
  *
- * This lives in the backend-agnostic ``common.h`` (not ``commonPT.h``) so both
- * the libtorch apply-helpers (``applyPairExclusion*`` in ``commonPT.h``) and
- * the torch-free TF-C-API ``DeepPotJAX`` ingestion seam share one canonical
- * table builder.
- *
  * @param ntypes Number of real atom types.
  * @param exclude_types List of excluded ``(ti, tj)`` type pairs.
  */
@@ -392,57 +272,4 @@ inline std::vector<int> buildPairExcludeTable(
   return type_mask;
 }
 
-/**
- * @brief Dense-nlist pair-type exclusion on a plain flat ``int64`` neighbour
- *        list: erase excluded-type neighbours to ``-1`` in place.
- *
- * Torch-free twin of ``applyPairExclusionNlist`` (``commonPT.h``, which works
- * on
- * ``torch::Tensor``); used by the TF-C-API ``DeepPotJAX`` ingestion seam, which
- * cannot depend on libtorch.  Same keep-table convention as
- * ``buildPairExcludeTable`` / ``applyPairExclusionNlist``: keep index
- * ``center_type * (ntypes+1) + neighbour_type``.  An empty ``type_mask_table``
- * is identity (no-op), mirroring the ``pair_excl is None`` early-exit.
- *
- * Exclusion is a BUILD-time transform (decision #18/A4): the exported
- * ``call_lower_*`` consumes a pre-excluded nlist and never re-applies it, so
- * this is the single application site for the JAX/tf2 SavedModel LAMMPS path.
- *
- * @param nlist Flat ``nloc * max_size`` neighbour list (extended-space indices;
- *   ``-1`` == empty slot), modified in place.
- * @param atype Extended atom types; ``atype[i] >= 0`` for real atoms.  Indexed
- *   by the centre id ``ii < nloc`` and by each neighbour id in ``nlist``.
- * @param type_mask_table Flat ``(ntypes+1)^2`` keep table from
- *   ``buildPairExcludeTable``.  Empty => identity.
- * @param ntypes Number of real atom types.
- * @param nloc Number of local (centre) atoms.
- * @param max_size Neighbours per centre (row stride of ``nlist``).
- */
-inline void applyPairExcludeNlistVec(std::vector<std::int64_t>& nlist,
-                                     const std::vector<int>& atype,
-                                     const std::vector<int>& type_mask_table,
-                                     const int ntypes,
-                                     const int nloc,
-                                     const int max_size) {
-  if (type_mask_table.empty()) {
-    return;
-  }
-  const int n1 = ntypes + 1;
-  for (int ii = 0; ii < nloc; ++ii) {
-    const int ti = atype[ii];  // centre type
-    for (int jj = 0; jj < max_size; ++jj) {
-      const std::int64_t nb = nlist[static_cast<size_t>(ii) * max_size + jj];
-      if (nb < 0) {
-        continue;  // empty slot
-      }
-      const int tj = atype[static_cast<size_t>(nb)];  // neighbour type
-      if (tj < 0) {
-        continue;  // padding atom; nothing to exclude
-      }
-      if (type_mask_table[static_cast<size_t>(ti) * n1 + tj] == 0) {
-        nlist[static_cast<size_t>(ii) * max_size + jj] = -1;
-      }
-    }
-  }
-}
 }  // namespace deepmd

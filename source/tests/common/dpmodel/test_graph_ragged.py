@@ -28,10 +28,7 @@ def test_frame_id_ragged():
 
 
 def test_frame_id_static_n_total():
-    """A static ``n_total`` (jax/export trace-friendly path) matches the default
-    ``int(sum(n_node))`` path exactly when ``n_total == sum(n_node)``; a PADDED
-    ``n_total`` assigns the padding tail to the last frame.
-    """
+    """A static node count preserves frame IDs and pads the last frame."""
     n_node = np.array([3, 5, 2], dtype=np.int64)  # sum = 10
     # exact n_total reproduces the default (None) path
     np.testing.assert_array_equal(

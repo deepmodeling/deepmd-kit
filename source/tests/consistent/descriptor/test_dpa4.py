@@ -5,7 +5,6 @@ from typing import (
     ClassVar,
 )
 
-import pytest
 from dargs import (
     Argument,
 )
@@ -17,57 +16,21 @@ from deepmd.utils.argcheck import (
 
 from ..common import (
     INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_JAX,
-    INSTALLED_PT,
     INSTALLED_PT_EXPT,
-    INSTALLED_TF2,
     parameterized_cases,
 )
 from .common import (
     DescriptorTest,
 )
 
-if INSTALLED_PT:
-    from deepmd.pt.model.descriptor.sezm import DescrptSeZM as DescrptDPA4PT
-else:
-    DescrptDPA4PT = None
 if INSTALLED_PT_EXPT:
     from deepmd.pt_expt.descriptor.dpa4 import DescrptDPA4 as DescrptDPA4PTExpt
 else:
     DescrptDPA4PTExpt = None
-if INSTALLED_TF2:
-    from deepmd.tf2.descriptor.dpa4 import DescrptDPA4 as DescrptDPA4TF2
-else:
-    DescrptDPA4TF2 = None
-if INSTALLED_JAX:
-    from deepmd.jax.descriptor.dpa4 import DescrptDPA4 as DescrptDPA4JAX
-else:
-    DescrptDPA4JAX = None
 if INSTALLED_ARRAY_API_STRICT:
     from ...array_api_strict.descriptor.dpa4 import DescrptDPA4 as DescrptDPA4Strict
 else:
     DescrptDPA4Strict = None
-
-# not implemented
-DescrptDPA4TF = None
-
-
-@pytest.mark.parametrize(
-    "descriptor",
-    [
-        impl
-        for impl in (DescrptDPA4PT, DescrptDPA4JAX, DescrptDPA4TF2)
-        if impl is not None
-    ],
-)
-def test_unsupported_descriptor_options(descriptor: type) -> None:
-    """Backends without the corresponding architecture reject active options."""
-    for option in (
-        {"env_seed_embed_dim": 32},
-        {"use_element_prior": True},
-    ):
-        with pytest.raises(NotImplementedError, match="pt_expt"):
-            descriptor(rcut=4.0, sel=8, ntypes=2, type_map=["O", "H"], **option)
 
 
 DPA4_CASE_FIELDS = (
@@ -113,7 +76,7 @@ DPA4_CURATED_CASES = (
     dpa4_case(s2_activation=[False, False]),
     # gaussian radial basis
     dpa4_case(basis_type="gaussian"),
-    # the /fix suffix is accepted by every backend and evaluates like its family
+    # The /fix suffix preserves the radial basis family.
     dpa4_case(basis_type="gaussian/fix"),
     # float32 baseline
     dpa4_case(precision="float32"),
@@ -142,20 +105,8 @@ DPA4_CURATED_CASES = (
 @parameterized_cases(*DPA4_CURATED_CASES)
 class TestDPA4(DescriptorTest, unittest.TestCase):
     mixed_types = True
-    skip_dp = False
-    skip_tf = True
-    skip_tf2 = not INSTALLED_TF2 or DescrptDPA4TF2 is None
-    skip_jax = not INSTALLED_JAX or DescrptDPA4JAX is None
-    skip_pd = True
-    skip_pt_expt = not INSTALLED_PT_EXPT
-    skip_array_api_strict = not INSTALLED_ARRAY_API_STRICT
-    tf_class = DescrptDPA4TF
-    tf2_class = DescrptDPA4TF2
     dp_class = DescrptDPA4DP
-    pt_class = DescrptDPA4PT
     pt_expt_class = DescrptDPA4PTExpt
-    jax_class = DescrptDPA4JAX
-    pd_class = None
     array_api_strict_class = DescrptDPA4Strict
     args: ClassVar[list] = [
         *descrpt_se_zm_args(),
@@ -191,14 +142,8 @@ class TestDPA4(DescriptorTest, unittest.TestCase):
             "grid_mlp": grid_mlp,
             "so3_readout": so3_readout,
             "random_gamma": False,
-            # JAX currently supports DPA4 without the backend-specific AMP
-            # policy. Keep cross-backend consistency cases within that shared
-            # feature subset; AMP behavior has dedicated backend tests.
             "use_amp": False,
             "precision": precision,
             "trainable": False,
             "seed": 20251208,
         }
-
-    def build_tf(self, obj: Any, suffix: str) -> tuple[list, dict]:
-        raise NotImplementedError("DPA4 is not implemented in TensorFlow")

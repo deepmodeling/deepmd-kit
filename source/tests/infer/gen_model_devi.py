@@ -9,25 +9,18 @@ DeepPotModelDevi tests. Prints precomputed reference values for C++ tests.
 
 import copy
 import os
-import sys
 
 import numpy as np
-
-# Ensure the source tree is on the path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-
 from gen_common import (
+    model_record,
     prepare_runtime,
+    six_atom_inputs,
     write_expected_ref,
 )
 
 
-def main():
+def main() -> None:
     prepare_runtime()
-
-    from deepmd.dpmodel.model.model import (
-        get_model,
-    )
 
     # ---- 1. Model config (SE(A) + fparam + aparam + default_fparam) ----
     config = {
@@ -70,11 +63,8 @@ def main():
     # (same arch + different seeds produces near-identical small random forces).
     fitting_neurons = [[5, 5, 5], [10, 10, 10]]
 
-    from deepmd.pt.utils.serialization import (  # noqa: F401
-        deserialize_to_file,
-    )
     from deepmd.pt_expt.export.serialization import (
-        deserialize_to_file as pt_expt_deserialize_to_file,
+        deserialize_to_file,
     )
 
     base_dir = os.path.dirname(__file__)
@@ -85,20 +75,9 @@ def main():
         cfg["descriptor"]["seed"] = seed
         cfg["fitting_net"]["seed"] = seed
         cfg["fitting_net"]["neuron"] = fitting_neurons[idx]
-        model = get_model(cfg)
-        model_dict = model.serialize()
-        data = {
-            "model": model_dict,
-            "model_def_script": cfg,
-            "backend": "dpmodel",
-            "software": "deepmd-kit",
-            "version": "3.0.0",
-        }
         pt2_path = os.path.join(base_dir, f"model_devi_md{idx}.pt2")
         print(f"Exporting to {pt2_path} ...")  # noqa: T201
-        pt_expt_deserialize_to_file(
-            pt2_path, copy.deepcopy(data), do_atomic_virial=True
-        )
+        deserialize_to_file(pt2_path, model_record(cfg), do_atomic_virial=True)
         models.append(pt2_path)
 
     print("Export done.")  # noqa: T201
@@ -108,31 +87,8 @@ def main():
         DeepPot,
     )
 
-    coord = np.array(
-        [
-            12.83,
-            2.56,
-            2.18,
-            12.09,
-            2.87,
-            2.74,
-            0.25,
-            3.32,
-            1.68,
-            3.36,
-            3.00,
-            1.81,
-            3.51,
-            2.51,
-            2.60,
-            4.27,
-            3.22,
-            1.56,
-        ],
-        dtype=np.float64,
-    )
-    atype = [0, 0, 0, 0, 0, 0]
-    box = np.array([13.0, 0.0, 0.0, 0.0, 13.0, 0.0, 0.0, 0.0, 13.0], dtype=np.float64)
+    coord, box, _ = six_atom_inputs()
+    atype = [0] * 6
     fparam_val = np.array([0.25852028], dtype=np.float64)
     aparam_val = np.array([0.25852028] * 6, dtype=np.float64)
 

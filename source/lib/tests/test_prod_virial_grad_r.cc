@@ -111,7 +111,7 @@ TEST_F(TestProdVirialGradR, cpu) {
   // printf("\n");
 }
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 TEST_F(TestProdVirialGradR, gpu) {
   std::vector<double> grad_net(nloc * ndescrpt);
   int n_a_sel = nnei;
@@ -143,4 +143,4 @@ TEST_F(TestProdVirialGradR, gpu) {
   // }
   // printf("\n");
 }
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#endif  // DEEPMD_USE_CUDA || DEEPMD_USE_ROCM

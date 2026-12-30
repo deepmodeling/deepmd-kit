@@ -11,9 +11,6 @@ from typing import (
     Any,
 )
 
-from deepmd.config.loss import (
-    validate_loss_backend,
-)
 from deepmd.dpmodel.loss import (
     DOSLoss,
     EnergyLoss,
@@ -33,8 +30,6 @@ from deepmd.dpmodel.model.base_model import (
 def build_losses(
     config: Mapping[str, Any],
     models: Mapping[str, Any],
-    *,
-    backend: str,
 ) -> dict[str, Loss]:
     """Bind one independent objective to each live model in task order.
 
@@ -49,7 +44,6 @@ def build_losses(
         params = deepcopy(
             config["loss_dict"][key] if multi_task else config.get("loss", {})
         )
-        validate_loss_backend(params, backend)
         kind = params.pop("type", "ener")
         if kind in ("ener", "ener_spin", "dos"):
             params["starter_learning_rate"] = start_lr
@@ -79,5 +73,5 @@ def build_losses(
         elif kind == "unimol":
             losses[key] = UniMolLoss(**params)
         else:
-            raise ValueError(f"Unsupported loss type for {backend}: {kind}")
+            raise ValueError(f"Unsupported loss type: {kind}")
     return losses

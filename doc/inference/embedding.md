@@ -4,16 +4,12 @@ A trained model can export learned representations ("embeddings") for downstream
 analysis, such as clustering, visualization, or training auxiliary models. A
 single forward pass produces the embeddings without computing forces or virials.
 
-> [!NOTE]
-> **Supported backends**: PyTorch {{ pytorch_icon }} and PyTorch Exportable
-> {{ pytorch_icon }}. The PyTorch backend serves every descriptor-fitting model,
-> including DPA4/SeZM and DP+ZBL or other linear combinations. The PyTorch
-> Exportable backend serves models whose descriptor has a graph form, such as
-> DPA1, DPA2, DPA4 and DPA4C, including ZBL-bridged DPA4 and DPA4C. A combination
-> reports the embeddings of its first descriptor-fitting sub-model. Both backends
-> serve energy, dipole, polarizability, dos and property models, though the
-> `structural_feature` is only physically meaningful for energy models. Spin
-> models are not supported.
+Use a non-spin model with a descriptor that supports graph evaluation.
+Examples include DPA1, DPA2, DPA4 and DPA4C, including ZBL-bridged DPA4
+and DPA4C. A combination reports the embeddings of its first
+descriptor-fitting sub-model. Energy, dipole, polarizability, DOS and
+property models can expose embeddings. The structural sum has a physical
+interpretation only for energy models.
 
 Three embeddings are produced for each frame:
 
@@ -34,14 +30,13 @@ The embeddings of a model can be evaluated and saved using `dp embed`. A
 typical usage is
 
 ```bash
-dp embed -m model.ckpt.pt -s /path/to/system -o embedding.hdf5
+dp embed -m model.pt -s /path/to/system -o embedding.hdf5
 ```
 
 where `-m` gives the model, `-s` the path to the system directory (or `-f` for a
 datafile listing system directories, one per line), and `-o` the output HDF5
-file. Use a training checkpoint (`.pt`) or a frozen model (`.pth`, `.pt2`
-or `.pte`). For DPA4/SeZM energy models without spin, `dp embed` accepts
-`.pt2` files from both `dp --pt freeze` and `dp --pt-expt freeze`.
+file. Use a training checkpoint (`.pt`) or a model [frozen](../freeze/freeze.md)
+with `dp freeze` (`.pt2` or `.pte`). A frozen model must contain its weights.
 Use `--dtype` to choose the output precision (`fp32`, `fp64`, or `native`; default
 `fp32`). Reading from a multi-task model additionally accepts `--task`
 (aliases: `--head`, `--model-branch`) to select the model branch.
@@ -101,7 +96,7 @@ The same embeddings are available from the Python inference interface:
 from deepmd.infer import DeepPot
 import numpy as np
 
-dp = DeepPot("model.ckpt.pt")
+dp = DeepPot("model.pt")
 coord = np.array([[1, 0, 0], [0, 0, 1.5], [1, 0, 3]]).reshape([1, -1])
 cell = np.diag(10 * np.ones(3)).reshape([1, -1])
 atype = [1, 0, 1]
@@ -119,7 +114,7 @@ them through `charge_spin`, one `[charge, multiplicity]` pair per frame with sha
 model serves one condition at a time, so all frames of a call must share the same
 pair.
 
-For a PyTorch Exportable linear combination with runtime charge/spin
+For a linear combination with runtime charge/spin
 conditioning, omitting `charge_spin` requires all charge-conditioned sub-models
 to define matching `default_chg_spin` values, including compressed sub-models
 whose condition is folded into tables. If the defaults differ or any is missing,

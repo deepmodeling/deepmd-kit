@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Cross-backend consistency tests for output statistics and their cache."""
+"""Check output statistics and cache reuse against direct fits."""
 
-from collections.abc import (
-    Callable,
-)
 from pathlib import (
     Path,
 )
@@ -21,24 +18,6 @@ from deepmd.dpmodel.stats.bias import (
 from deepmd.utils.path import (
     DPPath,
 )
-
-from ..common import (
-    INSTALLED_PD,
-    INSTALLED_PT,
-)
-
-if INSTALLED_PT:
-    from deepmd.pt.utils.stat import compute_output_stats as compute_output_stats_pt
-    from deepmd.pt.utils.utils import to_numpy_array as to_numpy_array_pt
-    from deepmd.pt_expt.runtime.tensor import (
-        to_torch_tensor,
-    )
-if INSTALLED_PD:
-    from deepmd.pd.utils.stat import compute_output_stats as compute_output_stats_pd
-    from deepmd.pd.utils.utils import to_numpy_array as to_numpy_array_pd
-    from deepmd.pd.utils.utils import (
-        to_paddle_tensor,
-    )
 
 
 def _sample(mixed_type: bool, labels: str = "global") -> dict:
@@ -59,16 +38,6 @@ def _sample(mixed_type: bool, labels: str = "global") -> dict:
         data["atype"][1, -1] = 1
         data["real_natoms_vec"] = np.array([[4, 4, 2, 2], [4, 4, 1, 3]], dtype=np.int64)
     return data
-
-
-def _backend(backend: str, sample: dict) -> tuple[Callable, Callable, dict]:
-    if backend == "dp":
-        return compute_output_stats, np.asarray, sample
-    if backend == "pt":
-        data = {key: to_torch_tensor(value) for key, value in sample.items()}
-        return compute_output_stats_pt, to_numpy_array_pt, data
-    data = {key: to_paddle_tensor(value) for key, value in sample.items()}
-    return compute_output_stats_pd, to_numpy_array_pd, data
 
 
 @pytest.mark.parametrize("mixed_type", [False, True])
@@ -101,34 +70,12 @@ def test_output_statistics(
     np.testing.assert_allclose(bias["energy"], expected, rtol=1e-10, atol=1e-10)
     np.testing.assert_allclose(std["energy"], expected_std, rtol=1e-10, atol=1e-10)
 
-    for name, installed in (("pt", INSTALLED_PT), ("pd", INSTALLED_PD)):
-        if installed:
-            compute, as_numpy, data = _backend(name, sample)
-            result = compute([data], 2, ["energy"])
-            np.testing.assert_array_equal(as_numpy(data[counts_key]), counts)
-            for actual, reference in zip(result, (bias, std), strict=True):
-                np.testing.assert_allclose(
-                    as_numpy(actual["energy"]),
-                    reference["energy"],
-                    rtol=1e-10,
-                    atol=1e-10,
-                    err_msg=name,
-                )
 
-
-@pytest.mark.parametrize("backend", ["dp", "pt", "pd"])
-def test_output_stats_cache_depends_on_model_predictions(
-    tmp_path: Path, backend: str
-) -> None:
+def test_output_stats_cache_depends_on_model_predictions(tmp_path: Path) -> None:
     """Only absolute statistics with equivalent bias constraints are reusable."""
-    if backend == "pt" and not INSTALLED_PT:
-        pytest.skip("PyTorch is not installed")
-    if backend == "pd" and not INSTALLED_PD:
-        pytest.skip("PaddlePaddle is not installed")
     sample = _sample(True)
     sample["coord"] = np.zeros((2, 4, 3))
     sample["box"] = None
-    compute, as_numpy, data = _backend(backend, sample)
     filename = str(tmp_path / "stat.h5")
     with h5py.File(filename, "w"):
         pass
@@ -155,7 +102,7 @@ def test_output_stats_cache_depends_on_model_predictions(
         return bias
 
     def load(preset: dict | None) -> tuple[dict, dict]:
-        return compute(
+        return compute_output_stats(
             no_sampling,
             2,
             ["energy"],
@@ -165,20 +112,18 @@ def test_output_stats_cache_depends_on_model_predictions(
         )
 
     def check_absolute(preset: dict | None) -> np.ndarray:
-        computed = compute(
-            [data], 2, ["energy"], stat_file_path=path, preset_bias=preset
+        computed = compute_output_stats(
+            [sample], 2, ["energy"], stat_file_path=path, preset_bias=preset
         )
         expected = expected_bias(preset)
         residual = labels - counts @ expected
-        bias = as_numpy(computed[0]["energy"])
+        bias = computed[0]["energy"]
         np.testing.assert_allclose(bias, expected[:, None])
         np.testing.assert_allclose(
-            as_numpy(computed[1]["energy"]), np.full((2, 1), residual.std()), atol=1e-14
+            computed[1]["energy"], np.full((2, 1), residual.std()), atol=1e-14
         )
         for actual, cached in zip(computed, load(preset), strict=True):
-            np.testing.assert_array_equal(
-                as_numpy(cached["energy"]), as_numpy(actual["energy"])
-            )
+            np.testing.assert_array_equal(cached["energy"], actual["energy"])
         return bias
 
     preset = {"energy": [None, [0.25]]}
@@ -193,19 +138,19 @@ def test_output_stats_cache_depends_on_model_predictions(
 
         expected = expected_bias(preset, value)
         for target in (path, fresh_path):
-            bias, _ = compute(
-                [data],
+            bias, _ = compute_output_stats(
+                [sample],
                 2,
                 ["energy"],
                 stat_file_path=target,
                 model_forward=predict,
                 preset_bias=preset,
             )
-            np.testing.assert_allclose(as_numpy(bias["energy"]), expected[:, None])
+            np.testing.assert_allclose(bias["energy"], expected[:, None])
         assert not list(fresh_dir.iterdir())
 
     # A residual fit must leave the absolute cache intact.
-    np.testing.assert_array_equal(as_numpy(load(preset)[0]["energy"]), original)
+    np.testing.assert_array_equal(load(preset)[0]["energy"], original)
 
     # Removing, adding or changing a constraint changes the fitted free rows.
     for constraint in (

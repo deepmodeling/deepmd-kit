@@ -87,7 +87,7 @@ inline void prod_env_mat_r_cpu(FPTYPE* em,
                      sec);
 }
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 template <typename FPTYPE>
 void prod_env_mat_a_gpu(FPTYPE* em,
                         FPTYPE* em_deriv,
@@ -175,13 +175,6 @@ inline void prod_env_mat_r_gpu(FPTYPE* em,
                      array_int, array_longlong, max_nbor_size, avg, std, nloc,
                      nall, 1, rcut, rcut_smth, sec);
 }
-
-void env_mat_nbor_update(InputNlist& inlist,
-                         InputNlist& gpu_inlist,
-                         int& max_nbor_size,
-                         int*& nbor_list_dev,
-                         const int* mesh,
-                         const int size);
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#endif  // DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 
 }  // namespace deepmd

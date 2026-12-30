@@ -25,7 +25,6 @@ from deepmd.dpmodel.common import (
     cast_precision,
     get_xp_precision,
     to_numpy_array,
-    to_numpy_dtype,
 )
 from deepmd.dpmodel.compression.tables import (
     DPTabulate,
@@ -328,12 +327,8 @@ class DescrptSeR(NativeOP, BaseDescriptor):
         Parameters
         ----------
         merged : Union[Callable[[], list[dict]], list[dict]]
-            - list[dict]: A list of data samples from various data systems.
-                Each element, `merged[i]`, is a data dictionary containing `keys`: `paddle.Tensor`
-                originating from the `i`-th data system.
-            - Callable[[], list[dict]]: A lazy function that returns data samples in the above format
-                only when needed. Since the sampling process can be slow and memory-intensive,
-                the lazy function helps by only sampling once.
+            One dictionary of sampled arrays per system, or a callable that
+            loads the samples only when the statistics need to be computed.
         path : Optional[DPPath]
             The path to the stat file.
 
@@ -392,7 +387,6 @@ class DescrptSeR(NativeOP, BaseDescriptor):
             self,
             self.neuron,
             self.type_one_side,
-            self.exclude_types,
             self.activation_function,
         )
         lower, upper = table.build(
@@ -416,13 +410,9 @@ class DescrptSeR(NativeOP, BaseDescriptor):
         """Store tabulated embedding-net data in the descriptor state."""
         compress_data = []
         compress_info = []
-        dtype = to_numpy_dtype(self.davg.dtype)
-        for embedding_idx in range(self.ntypes):
-            net = "filter_-1_net_" + str(embedding_idx)
-            if net not in table_data:
-                compress_data.append(np.asarray([], dtype=dtype))
-                compress_info.append(np.asarray([], dtype=dtype))
-                continue
+        dtype = self.davg.dtype
+        for neighbor in range(self.ntypes):
+            net = f"filter_-1_net_{neighbor}"
             compress_data.append(np.asarray(table_data[net], dtype=dtype))
             compress_info.append(
                 np.asarray(

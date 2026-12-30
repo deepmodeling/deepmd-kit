@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import numpy as np
 
+from ....seed import (
+    GLOBAL_SEED,
+)
+
 
 def type_map_cases() -> list[tuple[tuple[str, ...], tuple[str, ...], bool]]:
     """Cover one-hot residual widths and electronic-configuration map changes.
@@ -38,7 +42,6 @@ def type_map_cases() -> list[tuple[tuple[str, ...], tuple[str, ...], bool]]:
     ]
 
 
-# originally copied from source/tests/pt/model/test_env_mat.py
 class TestCaseSingleFrameWithNlist:
     def setUp(self) -> None:
         # nloc == 3, nall == 4
@@ -47,7 +50,7 @@ class TestCaseSingleFrameWithNlist:
         self.nf, self.nt = 2, 2
         self.dim_descrpt = 100
         self.dim_embed = 20
-        rng = np.random.default_rng()
+        rng = np.random.default_rng(GLOBAL_SEED)
         self.coord_ext = np.array(
             [
                 [0, 0, 0],

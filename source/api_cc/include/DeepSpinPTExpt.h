@@ -1,15 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
-#ifdef BUILD_PYTORCH
-#if __has_include(<torch/csrc/inductor/aoti_package/model_package_loader.h>)
-#define BUILD_PT_EXPT_SPIN 1
-#else
-#define BUILD_PT_EXPT_SPIN 0
-#endif
-
-#if BUILD_PT_EXPT_SPIN
-
 #include <torch/torch.h>
 
 #include "DeepSpin.h"
@@ -28,20 +19,13 @@ namespace deepmd {
  * @brief PyTorch Exportable (AOTInductor .pt2) implementation for Deep
  *Potential with spin.
  **/
-class DeepSpinPTExpt : public DeepSpinBackend, public ModelCitations {
+class DeepSpinPTExpt : public DeepSpinBackend {
  public:
-  DeepSpinPTExpt();
-  virtual ~DeepSpinPTExpt();
-  DeepSpinPTExpt(const std::string& model,
-                 const int& gpu_rank = 0,
-                 const std::string& file_content = "");
-  void init(const std::string& model,
-            const int& gpu_rank = 0,
-            const std::string& file_content = "");
+  explicit DeepSpinPTExpt(ptexpt::ModelPackage& package);
+  ~DeepSpinPTExpt() override;
 
  private:
   friend class ptexpt::ModelPackage;
-  void load_package(ptexpt::ModelPackage& package);
 
   /**
    * @brief Evaluate with nlist (LAMMPS path — extended forces).
@@ -84,30 +68,12 @@ class DeepSpinPTExpt : public DeepSpinBackend, public ModelCitations {
                const bool atomic);
 
  public:
-  double cutoff() const {
-    assert(inited);
-    return rcut;
-  };
-  int numb_types() const {
-    assert(inited);
-    return ntypes;
-  };
-  int numb_types_spin() const {
-    assert(inited);
-    return ntypes_spin;
-  };
-  int dim_fparam() const {
-    assert(inited);
-    return dfparam;
-  };
-  int dim_aparam() const {
-    assert(inited);
-    return daparam;
-  };
-  int dim_chg_spin() const override {
-    assert(inited);
-    return dchgspin;
-  };
+  double cutoff() const override { return rcut; }
+  int numb_types() const override { return ntypes; }
+  int numb_types_spin() const override { return ntypes_spin; }
+  int dim_fparam() const override { return dfparam; }
+  int dim_aparam() const override { return daparam; }
+  int dim_chg_spin() const override { return dchgspin; }
   /**
    * @brief Fix the charge/spin condition served for the rest of the run.
    *
@@ -119,82 +85,11 @@ class DeepSpinPTExpt : public DeepSpinBackend, public ModelCitations {
    * @param[in] charge_spin The condition, of length ``dim_chg_spin()``.
    **/
   void set_charge_spin(const std::vector<double>& charge_spin) override;
-  void get_type_map(std::string& type_map);
-  bool is_aparam_nall() const {
-    assert(inited);
-    return aparam_nall;
-  };
-  std::vector<bool> get_use_spin() const override {
-    assert(inited);
-    return use_spin_;
-  };
-  bool has_default_fparam() const {
-    assert(inited);
-    return has_default_fparam_;
-  };
+  void get_type_map(std::string& type_map) override;
+  bool is_aparam_nall() const override { return aparam_nall; }
+  std::vector<bool> get_use_spin() const override { return use_spin_; }
+  bool has_default_fparam() const override { return has_default_fparam_; }
 
-  // forward to template class (no charge_spin — uses default_chg_spin_
-  // fallback)
-  void computew(std::vector<double>& ener,
-                std::vector<double>& force,
-                std::vector<double>& force_mag,
-                std::vector<double>& virial,
-                std::vector<double>& atom_energy,
-                std::vector<double>& atom_virial,
-                const std::vector<double>& coord,
-                const std::vector<double>& spin,
-                const std::vector<int>& atype,
-                const std::vector<double>& box,
-                const std::vector<double>& fparam,
-                const std::vector<double>& aparam,
-                const bool atomic);
-  void computew(std::vector<double>& ener,
-                std::vector<float>& force,
-                std::vector<float>& force_mag,
-                std::vector<float>& virial,
-                std::vector<float>& atom_energy,
-                std::vector<float>& atom_virial,
-                const std::vector<float>& coord,
-                const std::vector<float>& spin,
-                const std::vector<int>& atype,
-                const std::vector<float>& box,
-                const std::vector<float>& fparam,
-                const std::vector<float>& aparam,
-                const bool atomic);
-  void computew(std::vector<double>& ener,
-                std::vector<double>& force,
-                std::vector<double>& force_mag,
-                std::vector<double>& virial,
-                std::vector<double>& atom_energy,
-                std::vector<double>& atom_virial,
-                const std::vector<double>& coord,
-                const std::vector<double>& spin,
-                const std::vector<int>& atype,
-                const std::vector<double>& box,
-                const int nghost,
-                const InputNlist& inlist,
-                const int& ago,
-                const std::vector<double>& fparam,
-                const std::vector<double>& aparam,
-                const bool atomic);
-  void computew(std::vector<double>& ener,
-                std::vector<float>& force,
-                std::vector<float>& force_mag,
-                std::vector<float>& virial,
-                std::vector<float>& atom_energy,
-                std::vector<float>& atom_virial,
-                const std::vector<float>& coord,
-                const std::vector<float>& spin,
-                const std::vector<int>& atype,
-                const std::vector<float>& box,
-                const int nghost,
-                const InputNlist& inlist,
-                const int& ago,
-                const std::vector<float>& fparam,
-                const std::vector<float>& aparam,
-                const bool atomic);
-
-  // charge_spin overloads — pass runtime charge/spin per call
   void computew(std::vector<double>& ener,
                 std::vector<double>& force,
                 std::vector<double>& force_mag,
@@ -259,7 +154,6 @@ class DeepSpinPTExpt : public DeepSpinBackend, public ModelCitations {
                 const bool atomic) override;
 
  private:
-  bool inited;
   int ntypes;
   int ntypes_spin;
   int dfparam;
@@ -278,13 +172,10 @@ class DeepSpinPTExpt : public DeepSpinBackend, public ModelCitations {
   std::vector<std::string> type_map;
   std::vector<std::string> output_keys;
   bool do_atomic_virial;  // whether model was exported with atomic virial corr
-  // Reserved fields preserve the installed backend's binary layout.
-  bool reserved_ = false;
-  int nnei;  // expected nlist nnei dimension (= sum(sel))
+  int nnei;               // expected nlist nnei dimension (= sum(sel))
   NeighborListData nlist_data;
   at::Tensor mapping_tensor;     // cached mapping tensor (LAMMPS path)
   at::Tensor firstneigh_tensor;  // cached nlist tensor (LAMMPS path)
-  at::Tensor reserved_tensors_[2];
   std::unique_ptr<torch::inductor::AOTIModelPackageLoader> loader;
   // Optional with-comm artifact for multi-rank GNN spin inference.
   bool has_comm_artifact_ = false;
@@ -296,6 +187,3 @@ class DeepSpinPTExpt : public DeepSpinBackend, public ModelCitations {
 };
 
 }  // namespace deepmd
-
-#endif  // BUILD_PT_EXPT_SPIN
-#endif  // BUILD_PYTORCH

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Shared test mixins and utilities for pt and pt_expt."""
+"""Shared test mixins and utilities for model tests."""
 
 import numpy as np
 

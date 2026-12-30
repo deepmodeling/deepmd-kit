@@ -79,6 +79,9 @@ from torch import (
     Tensor,
 )
 
+from deepmd.dpmodel.descriptor.dpa4_nn.norm import (
+    ScalarRMSNorm,
+)
 from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
     destination_operand,
 )
@@ -1135,12 +1138,9 @@ class SO2ValueTrainCuda:
             dst = edge_cache.dst
             dst_order, dst_rowptr = cached_edge_csr(edge_cache, "dst", x_dst.shape[0])
         apply_alpha = bool(conv.focus_compete and conv.n_focus > 1)
-        # A real competition norm hands its learnable scales to the operator,
-        # which folds the per-focus RMS normalization into the head; the
-        # identity norm (``nn.Identity`` on ``pt``, an unbound ``None`` hook
-        # on ``dpmodel``) passes nothing.
+        # The competition head folds in per-focus RMS normalization when
+        # the convolution supplies its learnable scales.
         norm = conv.focus_compete_norm if apply_alpha else None
-        has_norm = norm is not None and type(norm).__name__ != "Identity"
         x_local, _z_all, _u_final, _alpha = _value_train_op(
             x,
             src,
@@ -1151,7 +1151,7 @@ class SO2ValueTrainCuda:
             cb,
             conv.adamw_focus_compete_w if apply_alpha else None,
             conv.focus_compete_bias if apply_alpha else None,
-            norm.adam_scale if has_norm else None,
+            norm.adam_scale if norm is not None else None,
             w0_all,
             w1_all,
             gw_all,
@@ -1161,7 +1161,7 @@ class SO2ValueTrainCuda:
             apply_alpha,
             float(conv.focus_softmax_tau),
             float(conv.focus_label_smoothing),
-            float(norm.eps) if has_norm else 0.0,
+            float(norm.eps) if norm is not None else 0.0,
             x_dst,
             dst,
             dst_order,
@@ -1187,17 +1187,8 @@ def make_cuda_so2_value(conv: SO2Convolution) -> SO2ValueTrainCuda | None:
     c_wide = conv.n_focus * conv.so2_focus_dim
     if conv.n_focus > 4 or c_wide > 384 or (c_wide > 256 and conv.lmax != 6):
         return None
-    if conv.focus_compete and conv.n_focus > 1:
-        # The identity competition norm is spelled ``nn.Identity`` on the pt
-        # backend and an unbound (``None``) hook on the dpmodel/pt_expt one;
-        # the per-focus RMS norm runs inside the operator off its
-        # ``adam_scale`` parameter. Any other norm module has no closed
-        # form here.
-        norm = conv.focus_compete_norm
-        if norm is not None and type(norm).__name__ not in (
-            "Identity",
-            "ScalarRMSNorm",
-        ):
-            return None
+    norm = conv.focus_compete_norm
+    if norm is not None and not isinstance(norm, ScalarRMSNorm):
+        return None
     ensure_registered()
     return SO2ValueTrainCuda(conv)

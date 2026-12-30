@@ -43,10 +43,6 @@ type_OH = np.array([1, 2, 2, 1, 2, 2])
 
 
 def setup_module() -> None:
-    if os.environ.get("ENABLE_PYTORCH", "1") != "1":
-        pytest.skip(
-            "Skip test because PyTorch support is not enabled.",
-        )
     write_lmp_data(box, coord, type_OH, data_file)
 
 

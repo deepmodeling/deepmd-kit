@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Backend-independent training entrypoint pipeline."""
+"""Training configuration and execution lifecycle."""
 
 from __future__ import (
     annotations,
@@ -10,9 +10,6 @@ import logging
 from abc import (
     ABC,
     abstractmethod,
-)
-from collections.abc import (
-    Mapping,
 )
 from dataclasses import (
     dataclass,
@@ -35,14 +32,8 @@ from deepmd.data.system import (
     get_neighbor_stat_data,
 )
 
-from .amp import (
-    AmpSchedule,
-)
 from .data import (
     iter_training_task_configs,
-)
-from .task_sampling import (
-    validate_task_sampling_backend,
 )
 
 if TYPE_CHECKING:
@@ -53,48 +44,6 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
-def validate_training_backend(
-    training: Mapping[str, Any],
-    backend: str,
-    *,
-    optimizer: Mapping[str, Any] | None = None,
-) -> None:
-    """Reject unsupported training options before setting up the runtime."""
-    validate_task_sampling_backend(training, backend)
-    AmpSchedule.parse(training.get("enable_amp"), backend=backend)
-    if backend != "pd" and training.get("acc_freq", 1) != 1:
-        raise NotImplementedError(
-            f"The {backend} backend requires training.acc_freq=1."
-        )
-    if backend != "tf" and training.get("mixed_precision") is not None:
-        raise NotImplementedError(
-            f"The {backend} backend does not support training.mixed_precision."
-        )
-    if optimizer is not None or "opt_type" in training:
-        from deepmd.config.arguments.optimization import (
-            validate_optimizer_backend,
-        )
-
-        if optimizer is not None and not isinstance(optimizer, Mapping):
-            raise ValueError(f"optimizer must be a mapping, got {optimizer!r}.")
-        optimizer = optimizer or {}
-        # Legacy training.opt_type takes precedence during input conversion.
-        kind = training.get("opt_type", optimizer.get("type", "Adam"))
-        validate_optimizer_backend(kind, backend)
-        if (
-            backend == "jax"
-            and optimizer.get("flash_muon")
-            and not optimizer.get("enable_gram", True)
-        ):
-            raise NotImplementedError(
-                "JAX training does not support optimizer.flash_muon."
-            )
-        if backend == "tf2" and "adam_eps" in optimizer:
-            raise NotImplementedError(
-                "TF2 training does not support optimizer.adam_eps."
-            )
-
-
 def update_neighbor_stat(
     config: dict[str, Any],
     update_sel: Callable[
@@ -103,7 +52,7 @@ def update_neighbor_stat(
     *,
     multi_task: bool | None = None,
 ) -> tuple[dict[str, Any], float | dict[str, float | None] | None]:
-    """Apply the backend's selection rule and retain each task's minimum distance."""
+    """Update neighbor selections and retain each task's minimum distance."""
     log.info(
         "Calculate neighbor statistics... (add --skip-neighbor-stat to skip this step)"
     )
@@ -125,36 +74,20 @@ def update_neighbor_stat(
 
 @dataclass
 class TrainEntrypointOptions:
-    """Common command options for backend train entrypoints."""
+    """Options for the training command."""
 
     input_file: str
     output: str = "out.json"
     init_model: str | None = None
     restart: str | None = None
-    init_frz_model: str | None = None
     finetune: str | None = None
     model_branch: str = ""
     use_pretrain_script: bool = False
     skip_neighbor_stat: bool = False
-    force_load: bool = False
-
-    @classmethod
-    def from_cli(cls, *, INPUT: str, **kwargs: Any) -> TrainEntrypointOptions:
-        """Forward training arguments after removing dispatch and logging fields."""
-        for name in ("backend", "command", "log_level", "log_path", "mpi_log"):
-            kwargs.pop(name, None)
-        return cls(input_file=INPUT, **kwargs)
 
 
 class AbstractTrainEntrypoint(ABC):
-    """Shared pipeline for backend train entrypoints.
-
-    Backend subclasses keep ownership of backend-specific feature handling,
-    neighbor-stat updates, distributed setup, data construction, and trainer
-    construction.  This pipeline only coordinates the common command flow.
-    """
-
-    backend: str | None = None
+    """Prepare the training configuration and manage the runtime lifecycle."""
 
     def run(self, options: TrainEntrypointOptions) -> None:
         """Run the training entrypoint."""
@@ -162,12 +95,6 @@ class AbstractTrainEntrypoint(ABC):
         self.validate_options(options)
         options = self.prepare_options(options)
         config = self.load_config(options.input_file)
-        if self.backend is not None:
-            validate_training_backend(
-                config.get("training", {}),
-                self.backend,
-                optimizer=config.get("optimizer"),
-            )
         if "model" in config:
             # Version-0 inputs gain their model section only in update_input.
             config["model"] = expand_model_preset(config["model"])
@@ -207,15 +134,6 @@ class AbstractTrainEntrypoint(ABC):
 
     def validate_options(self, options: TrainEntrypointOptions) -> None:
         """Reject unsupported or ineffective requests before any input is read."""
-        if options.init_frz_model is not None:
-            raise NotImplementedError(
-                f"{self.backend} training does not support --init-frz-model "
-                "(init_frz_model)."
-            )
-        if options.force_load:
-            raise NotImplementedError(
-                f"{self.backend} training does not support --force-load."
-            )
         sources = (options.init_model, options.restart, options.finetune)
         if sum(path is not None for path in sources) > 1:
             raise ValueError(
@@ -237,7 +155,7 @@ class AbstractTrainEntrypoint(ABC):
         config: dict[str, Any],
         options: TrainEntrypointOptions,
     ) -> dict[str, Any]:
-        """Apply backend-specific config preprocessing before argcheck."""
+        """Resolve model and training options before input normalization."""
         return config
 
     def is_multi_task(self, config: dict[str, Any]) -> bool:
@@ -259,7 +177,7 @@ class AbstractTrainEntrypoint(ABC):
             normalize,
         )
 
-        return normalize(config, multi_task=multi_task, backend=self.backend)
+        return normalize(config, multi_task=multi_task)
 
     def update_neighbor_stat(
         self,
@@ -277,7 +195,7 @@ class AbstractTrainEntrypoint(ABC):
             json.dump(config, fp, indent=4)
 
     def print_summary(self) -> None:
-        """Print backend summary information."""
+        """Print the training environment summary."""
         return None
 
     def setup_run(
@@ -285,7 +203,7 @@ class AbstractTrainEntrypoint(ABC):
         options: TrainEntrypointOptions,
         config: dict[str, Any],
     ) -> None:
-        """Set up backend runtime state before trainer execution."""
+        """Set up runtime state before trainer execution."""
         return None
 
     def teardown_run(
@@ -293,7 +211,7 @@ class AbstractTrainEntrypoint(ABC):
         options: TrainEntrypointOptions,
         config: dict[str, Any],
     ) -> None:
-        """Tear down backend runtime state after trainer execution."""
+        """Tear down runtime state after trainer execution."""
         return None
 
     @abstractmethod
@@ -303,5 +221,5 @@ class AbstractTrainEntrypoint(ABC):
         options: TrainEntrypointOptions,
         neighbor_stat: Any,
     ) -> None:
-        """Build backend data/trainer objects and run training."""
+        """Construct the data sources and trainer, then run training."""
         raise NotImplementedError

@@ -1,9 +1,4 @@
-# Descriptor DPA-2 {{ tensorflow_icon }} {{ pytorch_icon }} {{ jax_icon }} {{ paddle_icon }} {{ dpmodel_icon }}
-
-> [!NOTE]
-> **Supported backends**: TensorFlow 2 {{ tensorflow_icon }}, PyTorch-TorchScript and
-> PyTorch-Exportable {{ pytorch_icon }}, JAX {{ jax_icon }}, Paddle
-> {{ paddle_icon }}, DP {{ dpmodel_icon }}
+# Descriptor DPA-2
 
 The DPA-2 model implementation. See [DPA-2 paper](https://doi.org/10.1038/s41524-024-01493-2) for more details.
 
@@ -55,49 +50,22 @@ Consistent with the DPA-2 design goals in the paper, the model family is built t
 
 DPA-2 is designed for multi-task pre-training with a shared descriptor and task-specific downstream heads. See [Multi-task training](../train/multi-task-training.md) for workflow details.
 
-## Requirements of installation {{ pytorch_icon }}
-
-If one wants to run the DPA-2 model on LAMMPS, the customized OP library for the Python interface must be installed when [freezing the model](../freeze/freeze.md).
-
-The customized OP library for the Python interface is installed by default when building DeePMD-kit from source.
-
-If one runs LAMMPS with MPI, the customized OP library for the C++ interface should be compiled against the same MPI library as the runtime MPI.
-If one runs LAMMPS with MPI and CUDA devices, it is recommended to compile the customized OP library for the C++ interface with a [CUDA-Aware MPI](https://developer.nvidia.com/mpi-solutions-gpus) library and CUDA,
-otherwise the communication between GPU cards falls back to the slower CPU implementation.
-
-## Limitations of the JAX backend with LAMMPS {{ jax_icon }}
-
-When using the JAX backend, 2 or more MPI ranks are not supported. One must set `map` to `yes` using the [`atom_modify`](https://docs.lammps.org/atom_modify.html) command.
-
-```lammps
-atom_modify map yes
-```
-
-See the example `examples/water/lmp/jax_dpa.lammps`.
-
 ## Data format
 
 DPA-2 supports both the [standard data format](../data/system.md) and the [mixed type data format](../data/system.md#mixed-type).
 
 ## Type embedding
 
-Type embedding is within this descriptor with the {ref}`tebd_dim <model[standard]/descriptor[dpa2]/tebd_dim>` argument.
+Set {ref}`repinit.tebd_dim <model[standard]/descriptor[dpa2]/repinit/tebd_dim>` to choose the type embedding dimension.
 
 ## Model compression
 
-Model compression is supported when {ref}`repinit/tebd_input_mode <model[standard]/descriptor[dpa2]/repinit/tebd_input_mode>` is `strip`.
+Use `"strip"` for {ref}`repinit.tebd_input_mode <model[standard]/descriptor[dpa2]/repinit/tebd_input_mode>` to tabulate the type embedding and geometric parts of `repinit`. See the [compression example](../../examples/water/dpa2/input_torch_compressible.json). Compression stores tables in the model file. The exported DPA-2 program still evaluates the original network.
 
-- If {ref}`repinit/attn_layer <model[standard]/descriptor[dpa2]/repinit/attn_layer>` is `0`, both the type embedding and geometric parts inside `repinit` are compressed.
-- If `repinit/attn_layer` is not `0`, only the type embedding tables are compressed and the geometric attention layers remain as neural networks.
+## Neighbor selection
 
-An example is given in `examples/water/dpa2/input_torch_compressible.json`.
-For PyTorch Exportable, compression stores the tables in the model file.
-The exported DPA-2 program still evaluates the original network.
-
-## Neighbor selection in PyTorch Exportable {{ pytorch_icon }}
-
-For an uncompressed DPA-2 energy model without spin, PyTorch Exportable
-defaults to a graph for training, checkpoint inference and freezing when
+For an uncompressed DPA-2 energy model without spin, DeePMD-kit
+uses a graph by default for training, checkpoint inference and freezing when
 `repinit.use_three_body` is `false`, `repinit.tebd_input_mode` is
 `"concat"` or `"strip"`, and `set_davg_zero` is `true` in both `repinit`
 and `repformer`. The `input_torch_medium.json` example enables three-body
@@ -117,7 +85,7 @@ available. Without a filename extension, the command writes `model.pt2` for
 a graph and `model.pte` for a fixed-size list.
 
 ```bash
-dp --pt-expt freeze -c model.ckpt.pt -o model
+dp freeze -c model.ckpt.pt -o model
 ```
 
 Use `--lower-kind graph` to require a graph or `--lower-kind nlist` to
@@ -125,7 +93,7 @@ select a fixed-size list even when a graph is available. For example, to
 use a fixed-size list with LAMMPS, specify the `.pt2` extension.
 
 ```bash
-dp --pt-expt freeze -c model.ckpt.pt -o model.pt2 --lower-kind nlist
+dp freeze -c model.ckpt.pt -o model.pt2 --lower-kind nlist
 ```
 
 For multi-rank LAMMPS, freeze to `.pt2` without `--single-rank` so the model

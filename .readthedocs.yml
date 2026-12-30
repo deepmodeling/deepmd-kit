@@ -7,9 +7,10 @@ build:
     post_create_environment:
       - pip install uv
     post_install:
-      # RTD renders documentation without executing custom PyTorch operators.
+      # AutoAPI reads the source tree and the command help uses the Python package.
       - DP_ENABLE_PYTORCH=0 VIRTUAL_ENV=$READTHEDOCS_VIRTUALENV_PATH uv pip install -r doc/requirements.txt
   apt_packages:
+    - doxygen
     - inkscape
 sphinx:
   configuration: doc/conf.py

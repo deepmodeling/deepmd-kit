@@ -73,17 +73,6 @@ EXAMPLE_DIR = os.path.join(
 )
 
 
-def run_dp(cmd: str) -> int:
-    """Run DP directly from the entry point."""
-    cmds = cmd.split()
-    if cmds[0] == "dp":
-        cmds = cmds[1:]
-    else:
-        raise RuntimeError("The command is not dp")
-    main(cmds)
-    return 0
-
-
 def _make_config(data_dir: str) -> dict:
     """Build a minimal config dict for change-bias tests."""
     return {
@@ -293,9 +282,8 @@ class TestChangeBias(unittest.TestCase):
 
     def test_change_bias_with_data(self) -> None:
         output_path = os.path.join(self.tmpdir, "model_data_bias.pt")
-        run_dp(
-            f"dp --pt-expt change-bias {self.model_path} "
-            f"-s {self.data_file[0]} -o {output_path}"
+        main(
+            ["change-bias", self.model_path, "-s", self.data_file[0], "-o", output_path]
         )
         updated_model = self._load_model_from_ckpt(output_path)
         updated_bias = to_numpy(updated_model.get_out_bias())
@@ -322,10 +310,8 @@ class TestChangeBias(unittest.TestCase):
             np.save(folder / "numb_copy.npy", copies)
 
         output = Path(self.tmpdir) / "weighted.pt"
-        run_dp(
-            f"dp --pt-expt change-bias {self.model_path} "
-            f"-m set -n 0 -s {root} -o {output}"
-        )
+        args = ["change-bias", self.model_path, "-m", "set", "-n", "0"]
+        main([*args, "-s", str(root), "-o", str(output)])
         model = self._load_model_from_ckpt(str(output))
         np.testing.assert_allclose(to_numpy(model.get_out_bias()).ravel(), [1.0, 0.6])
 
@@ -337,10 +323,7 @@ class TestChangeBias(unittest.TestCase):
             f.writelines([sys + "\n" for sys in self.data_file])
 
         output_path = os.path.join(self.tmpdir, "model_file_bias.pt")
-        run_dp(
-            f"dp --pt-expt change-bias {self.model_path} "
-            f"-f {tmp_file.name} -o {output_path}"
-        )
+        main(["change-bias", self.model_path, "-f", tmp_file.name, "-o", output_path])
         updated_model = self._load_model_from_ckpt(output_path)
         updated_bias = to_numpy(updated_model.get_out_bias())
         original_bias = np.array(self.original_bias)
@@ -353,9 +336,15 @@ class TestChangeBias(unittest.TestCase):
     def test_change_bias_with_user_defined(self) -> None:
         user_bias = [0.1, 3.2]
         output_path = os.path.join(self.tmpdir, "model_user_bias.pt")
-        run_dp(
-            f"dp --pt-expt change-bias {self.model_path} "
-            f"-b {' '.join(str(v) for v in user_bias)} -o {output_path}"
+        main(
+            [
+                "change-bias",
+                self.model_path,
+                "-b",
+                *map(str, user_bias),
+                "-o",
+                output_path,
+            ]
         )
         updated_model = self._load_model_from_ckpt(output_path)
         updated_bias = to_numpy(updated_model.get_out_bias())
@@ -367,7 +356,7 @@ class TestChangeBias(unittest.TestCase):
         energies = []
         for checkpoint in (self.model_path, output_path):
             frozen = checkpoint + ".pte"
-            run_dp(f"dp --pt-expt freeze -c {checkpoint} -o {frozen}")
+            main(["freeze", "-c", checkpoint, "-o", frozen])
             energy, _, _ = DeepPot(frozen).eval(coords, None, types)
             energies.append(energy)
         shift = (expected_bias - self.original_bias).ravel()[types].sum()
@@ -378,10 +367,9 @@ class TestChangeBias(unittest.TestCase):
             with self.subTest(suffix=suffix):
                 output = Path(self.tmpdir) / ("existing" + suffix)
                 output.write_bytes(b"existing deployment")
-                with self.assertRaisesRegex(ValueError, "dp --pt-expt freeze"):
+                with self.assertRaisesRegex(ValueError, "dp freeze"):
                     main(
                         [
-                            "--pt-expt",
                             "change-bias",
                             self.model_path,
                             "-b",
@@ -406,10 +394,7 @@ class TestChangeBias(unittest.TestCase):
         torch.save(state_dict, alias_path)
 
         user_bias = [0.1, 3.2]
-        run_dp(
-            f"dp --pt-expt change-bias {alias_path} "
-            f"-b {' '.join(str(v) for v in user_bias)} -o {output_path}"
-        )
+        main(["change-bias", alias_path, "-b", *map(str, user_bias), "-o", output_path])
         updated_state = torch.load(output_path, map_location=DEVICE, weights_only=True)[
             "model"
         ]
@@ -433,12 +418,9 @@ def test_change_bias_rejects_frozen_input(tmp_path, suffix, output_suffix, exist
     output = tmp_path / f"output{output_suffix}"
     if exists:
         output.write_bytes(b"existing content")
-    with pytest.raises(
-        ValueError, match=r"original \.pt checkpoint.*dp --pt-expt freeze"
-    ):
+    with pytest.raises(ValueError, match=r"original \.pt checkpoint.*dp freeze"):
         main(
             [
-                "--pt-expt",
                 "change-bias",
                 str(frozen),
                 "-f",
@@ -575,10 +557,8 @@ class TestChangeBiasMultiTask(unittest.TestCase):
     def test_user_defined_bias_changes_one_branch(self) -> None:
         output_path = os.path.join(self.tmpdir, "model_user_bias.pt")
         user_bias = [0.1, 3.2]
-        run_dp(
-            f"dp --pt-expt change-bias {self.model_path} --task model_1 "
-            f"-b {' '.join(str(v) for v in user_bias)} -o {output_path}"
-        )
+        args = ["change-bias", self.model_path, "--task", "model_1"]
+        main([*args, "-b", *map(str, user_bias), "-o", output_path])
         changed = self._changed(output_path)
         self.assertEqual(list(changed), ["model.model_1.atomic_model.out_bias"])
         np.testing.assert_allclose(
@@ -589,10 +569,8 @@ class TestChangeBiasMultiTask(unittest.TestCase):
     def test_data_changes_one_branch(self) -> None:
         output_path = os.path.join(self.tmpdir, "model_data_bias.pt")
         # ``--model-branch`` and ``--head`` are aliases of ``--task``.
-        run_dp(
-            f"dp --pt-expt change-bias {self.model_path} --model-branch model_2 "
-            f"-s {self.data_file} -o {output_path}"
-        )
+        args = ["change-bias", self.model_path, "--model-branch", "model_2"]
+        main([*args, "-s", self.data_file, "-o", output_path])
         changed = self._changed(output_path)
         self.assertIn("model.model_2.atomic_model.out_bias", changed)
         for key in changed:
@@ -600,12 +578,10 @@ class TestChangeBiasMultiTask(unittest.TestCase):
 
     def test_branch_is_required(self) -> None:
         output_path = os.path.join(self.tmpdir, "model_refused.pt")
-        for branch in ("", "--head model_3 "):
+        for branch in ([], ["--head", "model_3"]):
+            args = ["change-bias", self.model_path, *branch]
             with self.assertRaisesRegex(ValueError, "--task"):
-                run_dp(
-                    f"dp --pt-expt change-bias {self.model_path} {branch}"
-                    f"-b 0.1 3.2 -o {output_path}"
-                )
+                main([*args, "-b", "0.1", "3.2", "-o", output_path])
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "a second device is needed")

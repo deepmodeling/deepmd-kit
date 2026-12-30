@@ -133,7 +133,7 @@ TEST_F(TestProdForceA, cpu) {
   // printf("\n");
 }
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 TEST_F(TestProdForceA, gpu) {
   std::vector<double> force(nframes * nall * 3, 0.0);
   int n_a_sel = nnei;
@@ -161,4 +161,4 @@ TEST_F(TestProdForceA, gpu) {
     EXPECT_LT(fabs(force[jj] - expected_force[jj]), 1e-5);
   }
 }
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#endif  // DEEPMD_USE_CUDA || DEEPMD_USE_ROCM

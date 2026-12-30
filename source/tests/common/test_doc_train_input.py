@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Training input documentation and backend visibility."""
+"""Training input documentation and nested argument defaults."""
 
 import json
 
@@ -24,22 +24,6 @@ def test_training_input_json(
     fields = {arg["name"]: arg for arg in json.loads(capsys.readouterr().out)}
     assert ("model_dict" in fields["model"]["sub_fields"]) == multi_task
     assert ("data_dict" in fields["training"]["sub_fields"]) == multi_task
-
-
-def test_backend_visibility(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name, backend in {
-        "first": argcheck.BackendDocumentation("First"),
-        "hidden": argcheck.BackendDocumentation("Hidden", visible=False),
-        "last": argcheck.BackendDocumentation("Last"),
-    }.items():
-        monkeypatch.setitem(argcheck.BACKEND_DOCUMENTATION, name, backend)
-    label = argcheck.supported_backends("last", "hidden", "first", "last")
-    assert label.index("First") < label.index("Last")
-    assert label.count("Last") == 1
-    assert "Hidden" not in label
-    assert argcheck.supported_backends("hidden") == ""
-    with pytest.raises(ValueError):
-        argcheck.supported_backends("missing")
 
 
 def test_nested_plugin_defaults() -> None:

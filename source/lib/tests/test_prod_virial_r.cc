@@ -178,7 +178,7 @@ TEST_F(TestProdVirialR, cpu) {
   // printf("\n");
 }
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 TEST_F(TestProdVirialR, gpu) {
   std::vector<double> virial(9, 0.0);
   std::vector<double> atom_virial(nall * 9, 0.0);
@@ -225,4 +225,4 @@ TEST_F(TestProdVirialR, gpu) {
     EXPECT_LT(fabs(atom_virial[jj] - expected_atom_virial[jj]), 1e-5);
   }
 }
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#endif  // DEEPMD_USE_CUDA || DEEPMD_USE_ROCM

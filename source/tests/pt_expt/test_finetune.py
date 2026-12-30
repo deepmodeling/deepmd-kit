@@ -503,7 +503,7 @@ class TestFinetuneCLI(unittest.TestCase):
         self, artifact: str, pretrained: dict, use_pretrain_script: bool
     ) -> None:
         """Fine-tune in an isolated output directory and verify the chosen policy."""
-        from deepmd.pt_expt.entrypoints.main import (
+        from deepmd.main import (
             main,
         )
 

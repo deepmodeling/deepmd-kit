@@ -1,11 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """PyTorch registries and runtime policy for model construction."""
 
-import logging
-from functools import (
-    cache,
-)
-
 from deepmd.dpmodel.atomic_model.inner_potential import (
     InnerPotentialAtomicModel as InnerPotentialAtomicModelDP,
 )
@@ -13,7 +8,7 @@ from deepmd.dpmodel.atomic_model.pairtab_atomic_model import (
     PairTabAtomicModel as PairTabAtomicModelDP,
 )
 from deepmd.dpmodel.model.model_factory import (
-    BackendModelFactory,
+    ModelFactory,
     resolve_property_model,
 )
 from deepmd.pt_expt.common import (
@@ -44,34 +39,16 @@ from deepmd.pt_expt.model.spin_ener_model import (
     SpinEnergyModel,
 )
 
-log = logging.getLogger(__name__)
 
-
-@cache
-def _warn_compile_option() -> None:
-    log.warning(
-        "`model.use_compile` has no effect on the pt_expt backend. "
-        "Set `training.enable_compile` instead."
-    )
-
-
-class _TorchModelFactory(BackendModelFactory):
+class _TorchModelFactory(ModelFactory):
     def _property_config(self, data: dict) -> dict:
         return resolve_property_model(data) or data
-
-    def _dpa4_config(
-        self, data: dict, *, composition_pairs: list[list[int]] | None = None
-    ) -> dict:
-        if data.get("use_compile"):
-            _warn_compile_option()
-        return super()._dpa4_config(data, composition_pairs=composition_pairs)
 
 
 get_model = _TorchModelFactory(
     descriptor_base=BaseDescriptor,
     fitting_base=BaseFitting,
     model_base=BaseModel,
-    backend_name="pt_expt",
     atomic_model=DPModel.atomic_model_cls,
     pairtab_model=auto_wrapped_class(PairTabAtomicModelDP),
     zbl_model=DPZBLModel,

@@ -56,11 +56,13 @@ from deepmd.utils.argcheck import (
 from .compile_utils import (
     REQUIRES_SUPPORTED_COMPILE,
 )
+from .data_files import (
+    WATER_DATA,
+)
 from .ddp_launcher import (
     launch_worker,
 )
 from .test_multitask import (
-    _PT_DATA,
     _descriptor_se_e2_a,
     _make_multitask_config,
 )
@@ -1675,12 +1677,6 @@ def _worker_experts_gradients(rank, world_size, port, data_dir, result_dict):
 class TestDDPExperts(unittest.TestCase):
     """DDP training of DPA4.5 with MoE, with HybridMuon."""
 
-    @classmethod
-    def setUpClass(cls) -> None:
-        if not os.path.isdir(_PT_DATA):
-            raise unittest.SkipTest(f"Test data not found: {_PT_DATA}")
-        cls.data_dir = _PT_DATA
-
     def _train(self, multi_task: bool, compiled: bool, zero_stage: int = 0) -> None:
         port = _find_free_port()
         result_dict = mp.Manager().dict()
@@ -1690,7 +1686,7 @@ class TestDDPExperts(unittest.TestCase):
                 "_worker_experts_train",
                 2,
                 port,
-                self.data_dir,
+                WATER_DATA,
                 multi_task,
                 compiled,
                 zero_stage,
@@ -1728,7 +1724,7 @@ class TestDDPExperts(unittest.TestCase):
         result_dict = mp.Manager().dict()
         mp.spawn(
             launch_worker,
-            args=("_worker_experts_gradients", 2, port, self.data_dir, result_dict),
+            args=("_worker_experts_gradients", 2, port, WATER_DATA, result_dict),
             nprocs=2,
             join=True,
         )

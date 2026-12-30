@@ -47,7 +47,7 @@ TEST(TestDeepmdException, deepmdexception) {
 }
 
 TEST(TestDeepmdException, deepmdexception_nofile) {
-  ASSERT_THROW(deepmd::hpp::DeepPot("_no_such_file.pb"),
+  ASSERT_THROW(deepmd::hpp::DeepPot("_no_such_file.pt2"),
                deepmd::hpp::deepmd_exception);
 }
 

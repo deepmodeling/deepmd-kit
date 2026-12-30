@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import os
-from typing import (
-    ClassVar,
+from pathlib import (
+    Path,
 )
 
 import pytest
@@ -14,37 +13,119 @@ from dpa_adapt.mft import (
 )
 
 
-class FakeTuner:
-    pretrained = "/share/DPA-3.1-3M.pt"
-    aux_branch = "MP_traj_v024_alldata_mixu"
-    aux_prob = 0.5
-    type_map: ClassVar[list[str]] = ["Cu", "O"]
-    fitting_net_params: ClassVar[dict[str, object]] = {
-        "type": "ener",
-        "neuron": [240, 240, 240],
-    }
-    downstream_task_type = "ener"
-    learning_rate = 1e-3
-    stop_lr = 1e-5
-    max_steps = 1000
-    batch_size = "auto:32"
-    seed = 42
-    output_dir = "/tmp/mft_test"
-    save_freq = 500
-    disp_freq = 100
-    train_data = "/data/downstream"
-    aux_data = "/data/aux"
-    valid_data = None
-
-
-def test_training_save_ckpt_under_output_dir():
-    """save_ckpt pins the checkpoint prefix under output_dir, so DeePMD writes
-    model.ckpt-*.pt where _freeze_ckpt()/evaluate()/predict() later look.
-    """
-    config = MFTConfigManager(FakeTuner()).build()
-    assert config["training"]["save_ckpt"] == os.path.join(
-        "/tmp/mft_test", "model.ckpt"
+def test_training_systems_and_outputs(tmp_path: Path) -> None:
+    tuner = MFTFineTuner(
+        "model.pt",
+        aux_branch="auxiliary",
+        downstream_task_type="ener",
+        type_map=["Cu", "O"],
+        fitting_net_params={"type": "ener", "neuron": [240, 240, 240]},
+        output_dir=str(tmp_path),
     )
+    tuner.train_data = ["d1", "d2"]
+    tuner.aux_data = ["a1", "a2", "a3"]
+    tuner.valid_data = ["valid1", "valid2"]
+    params = {
+        "type_map": ["O", "Cu"],
+        "descriptor": {"type": "dpa3", "exclude_types": [[1, 1]]},
+        "pair_exclude_types": [[0, 0]],
+        "atom_exclude_types": [0],
+        "preset_out_bias": {"energy": [-4.5, -3.0]},
+        "fitting_net": {"vacuum_ref": True},
+    }
+    config = MFTConfigManager(tuner).build(params)
+    model = config["model"]
+    assert model["shared_dict"]["shared_descriptor"]["exclude_types"] == [[0, 0]]
+    for branch in model["model_dict"].values():
+        assert branch["pair_exclude_types"] == [[1, 1]]
+        assert branch["atom_exclude_types"] == [1]
+        assert branch["preset_out_bias"]["energy"] == [[-3.0], [-4.5]]
+        assert branch["fitting_net"]["vacuum_ref"]
+    assert config["training"]["save_ckpt"] == str(tmp_path / "model.ckpt")
+    data = config["training"]["data_dict"]
+    assert data["DOWNSTREAM"]["training_data"]["systems"] == ["d1", "d2"]
+    assert data["auxiliary"]["training_data"]["systems"] == ["a1", "a2", "a3"]
+    assert data["DOWNSTREAM"]["validation_data"] == {
+        "systems": ["valid1", "valid2"],
+        "batch_size": "auto:32",
+    }
+
+
+@pytest.mark.parametrize("interaction", ["long_range", "use_srtab"])
+def test_auxiliary_potential(interaction: str, tmp_path: Path, pretrained: str) -> None:
+    """Before training, the selected energy, force and virial survive joint setup."""
+    import torch
+
+    from deepmd.pt_expt.model import (
+        get_model,
+    )
+    from deepmd.pt_expt.model.state import (
+        ModelState,
+    )
+    from deepmd.pt_expt.train.finetune import (
+        get_finetune_rules,
+        transfer_finetune_weights,
+    )
+    from deepmd.pt_expt.train.multi_task import (
+        preprocess_shared_params,
+    )
+    from dpa_adapt.trainer import (
+        load_pretrained,
+    )
+
+    _, params, _ = load_pretrained(pretrained, "selected")
+    if interaction == "long_range":
+        params["descriptor"] = {
+            "type": "dpa4c",
+            "rcut": 3.0,
+            "channels": 8,
+            "lmax": 2,
+            "n_radial": 4,
+            "precision": "float64",
+            "seed": 17,
+        }
+        params["long_range"] = {
+            "type": "latent_charge",
+            "charge_net": {"neuron": [8], "seed": 43},
+            "kernel": {"type": "les", "alpha": 0.8},
+        }
+        params["preset_out_bias"] = {"energy": [-1.0, -2.0]}
+        params["fitting_net"]["vacuum_ref"] = True
+    else:
+        table = tmp_path / "table.txt"
+        table.write_text("0 3 2 1\n1 1 1 1\n2 0 0 0\n")
+        params.update(use_srtab=str(table), sw_rmin=0.6, sw_rmax=2.0, smin_alpha=0.37)
+
+    original = get_model(params).eval()
+    checkpoint = tmp_path / "energy.pt"
+    torch.save({"model": ModelState(original, params).state_dict()}, checkpoint)
+    tuner = MFTFineTuner(
+        str(checkpoint),
+        property_name="gap",
+        type_map=params["type_map"],
+        fitting_net_params={"n_neuron": [16, 16], "seed": 97},
+    )
+    source, params, _ = load_pretrained(tuner.pretrained, tuner.aux_branch)
+    model, _ = preprocess_shared_params(MFTConfigManager(tuner).build(params)["model"])
+    model, rules = get_finetune_rules(source, model, change_model_params=False)
+    heads = model["model_dict"]
+    assert interaction not in heads["property"]
+    assert "preset_out_bias" not in heads["property"]
+    target = get_model(heads["Default"]).eval()
+    transfer_finetune_weights(source, target, heads["Default"], rules["Default"])
+    coords = original.atomic_model.out_bias.new_tensor(
+        [[[0.0, 0.0, 0.0], [1.15, 0.0, 0.0], [0.0, 1.4, 0.0]]]
+    )
+    types = torch.tensor([[0, 1, 0]], device=coords.device)
+    expected = original(coords, types)
+    actual = target(coords, types)
+    for key in ("energy", "force", "virial"):
+        torch.testing.assert_close(actual[key], expected[key])
+
+    if interaction == "use_srtab":
+        tuner.type_map = list(reversed(params["type_map"]))
+        with pytest.raises(ValueError, match=r"use_srtab.*type_map"):
+            MFTConfigManager(tuner).build(params)
 
 
 def test_mft_delegate_preserves_omitted_type_map_as_none():
@@ -55,7 +136,7 @@ def test_mft_delegate_preserves_omitted_type_map_as_none():
         DPAFineTuner,
     )
 
-    ft = DPAFineTuner(strategy="mft", property_name="homo")
+    ft = DPAFineTuner("model.pt", strategy="mft", property_name="homo")
     assert ft.type_map == []  # frozen-sklearn path keeps a concrete list
     assert ft._ensure_mft().type_map is None  # MFT delegate gets None
 
@@ -66,7 +147,9 @@ def test_mft_fit_type_map_updates_delegate(monkeypatch):
         DPAFineTuner,
     )
 
-    ft = DPAFineTuner(strategy="mft", property_name="homo", type_map=["Cu", "O"])
+    ft = DPAFineTuner(
+        "model.pt", strategy="mft", property_name="homo", type_map=["Cu", "O"]
+    )
     ft._ensure_mft()
 
     captured = {}
@@ -89,250 +172,36 @@ def test_mft_fit_type_map_updates_delegate(monkeypatch):
     assert captured["delegate_type_map"] == ["H", "C", "N", "O"]
 
 
-def test_build_cmd_flags():
-    cm = MFTConfigManager(FakeTuner())
-    cmd = cm.build_cmd("input.json")
-    assert "--use-pretrain-script" not in cmd
-    assert "--model-branch" not in cmd
-    assert "--finetune" in cmd
-    assert cmd[cmd.index("--finetune") + 1] == "/share/DPA-3.1-3M.pt"
-    assert "--skip-neighbor-stat" in cmd
-
-
-def test_systems_accepts_list():
-    t = FakeTuner()
-    t.train_data = ["/data/d1", "/data/d2"]
-    t.aux_data = ["/data/a1", "/data/a2", "/data/a3"]
-    config = MFTConfigManager(t).build()
-    dd = config["training"]["data_dict"]
-    assert dd["DOWNSTREAM"]["training_data"]["systems"] == ["/data/d1", "/data/d2"]
-    assert dd["MP_traj_v024_alldata_mixu"]["training_data"]["systems"] == [
-        "/data/a1",
-        "/data/a2",
-        "/data/a3",
-    ]
-
-
-def test_validation_data_written_to_downstream_branch():
-    t = FakeTuner()
-    t.valid_data = ["/data/valid1", "/data/valid2"]
-    config = MFTConfigManager(t).build()
-    downstream = config["training"]["data_dict"]["DOWNSTREAM"]
-    assert downstream["validation_data"] == {
-        "systems": ["/data/valid1", "/data/valid2"],
-        "batch_size": "auto:32",
-    }
-
-
-def test_aux_prob_out_of_range_raises():
-    t = FakeTuner()
-    t.aux_prob = 1.5
-    with pytest.raises(ValueError, match="aux_prob"):
-        MFTConfigManager(t).build()
-
-
-def test_fitting_net_default_when_none():
-    t = FakeTuner()
-    t.fitting_net_params = None
-    config = MFTConfigManager(t).build()
-    md = config["model"]["model_dict"]
-    assert md["MP_traj_v024_alldata_mixu"]["fitting_net"] == {"type": "ener"}
-    assert md["DOWNSTREAM"]["fitting_net"] == {"type": "ener"}
-
-
-# --- MFTFineTuner.__init__ auto-reading fitting_net from checkpoint ----------
-
-
-def _fake_sd(branches):
-    """Build a minimal state_dict mirroring the real checkpoint layout."""
-    return {
-        "model": {
-            "_extra_state": {
-                "model_params": {
-                    "model_dict": {
-                        name: {"fitting_net": fn} for name, fn in branches.items()
-                    }
-                }
-            }
-        }
-    }
-
-
-def test_explicit_fitting_net_params_skips_ckpt_load(monkeypatch):
-    """Backward compat: when user supplies fitting_net_params, the
-    checkpoint is not touched and the user's value is kept verbatim.
-    """
-    import torch
-
-    def _explode(*args, **kwargs):
-        raise AssertionError(
-            "torch.load must not be called when fitting_net_params is provided"
-        )
-
-    monkeypatch.setattr(torch, "load", _explode)
-
+def test_explicit_fitting_net_params_skip_checkpoint() -> None:
     custom = {"type": "ener", "neuron": [123, 456], "resnet_dt": True}
-    t = MFTFineTuner(
-        pretrained="/does/not/exist.pt",
-        aux_branch="Domains_Alloy",
+    tuner = MFTFineTuner(
+        pretrained="unavailable.pt",
         property_name="homo",
         fitting_net_params=custom,
     )
-    assert t.fitting_net_params == custom
+    assert tuner.fitting_net_params == custom
 
 
-def test_fitting_net_params_auto_read_from_ckpt(monkeypatch):
-    """When fitting_net_params is omitted, MFTFineTuner pulls it out of the
-    checkpoint at the documented nested path.
-    """
-    import torch
+def test_read_auxiliary_fitting_net(pretrained: str) -> None:
+    tuner = MFTFineTuner(pretrained, aux_branch="source", property_name="gap")
+    assert tuner.fitting_net_params["neuron"] == [16, 16]
 
-    expected = {"type": "ener", "neuron": [240, 240, 240], "resnet_dt": True}
-    fake = _fake_sd(
-        {
-            "Domains_Alloy": expected,
-            "MP_traj_v024_alldata_mixu": {"type": "ener", "neuron": [120, 120]},
-        }
+    invalid = MFTFineTuner(pretrained, aux_branch="missing", property_name="gap")
+    with pytest.raises(ValueError, match=r"missing.*first.*selected"):
+        _ = invalid.fitting_net_params
+
+
+def test_check_shared_type_map(pretrained: str, systems_npy: list[str]) -> None:
+    """The inferred or supplied map must cover both training datasets."""
+    tuner = MFTFineTuner(pretrained, aux_branch="selected", property_name="gap")
+    (Path(systems_npy[1]) / "type_map.raw").write_text("O\nC\n")
+    with pytest.raises(ValueError, match=r"Elements.*C"):
+        tuner.fit(systems_npy[0], systems_npy[1])
+    assert tuner.type_map == ["H", "O"]
+
+    explicit = MFTFineTuner(
+        pretrained, aux_branch="selected", property_name="gap", type_map=["H"]
     )
-    monkeypatch.setattr(torch, "load", lambda *a, **kw: fake)
-
-    t = MFTFineTuner(
-        pretrained="/does/not/exist.pt",
-        aux_branch="Domains_Alloy",
-        property_name="homo",
-    )
-    assert t.fitting_net_params == expected
-
-
-class TestAutoTypeMap:
-    """When type_map is not provided, MFTFineTuner auto-detects it from the
-    checkpoint and validates data type_maps.
-    """
-
-    def _fake_ckpt_sd(self, type_map=None):
-        """Minimal DPA-3.1-3M-like state_dict with a shared type_map."""
-        if type_map is None:
-            type_map = ["H", "He", "Li", "Be", "B", "C", "N", "O"]
-        return {
-            "model": {
-                "_extra_state": {
-                    "model_params": {
-                        "shared_dict": {
-                            "dpa3_descriptor": {"type": "dpa3"},
-                            "type_map": type_map,
-                        },
-                        "model_dict": {
-                            "Domains_Alloy": {
-                                "fitting_net": {"type": "ener"},
-                            },
-                        },
-                    }
-                }
-            }
-        }
-
-    def test_resolved_type_map_reaches_config(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The checkpoint type map is shared by the generated training heads."""
-        import torch
-
-        monkeypatch.setattr(torch, "load", lambda *a, **kw: self._fake_ckpt_sd())
-        tuner = MFTFineTuner(
-            pretrained="/fake.pt",
-            aux_branch="Domains_Alloy",
-            property_name="homo",
-        )
-        assert tuner.type_map is None
-        tuner.train_data = "/data/downstream"
-        tuner.aux_data = "/data/aux"
-        tuner._validate_and_resolve_type_map(tuner.train_data, tuner.aux_data)
-        assert tuner.type_map == ["H", "He", "Li", "Be", "B", "C", "N", "O"]
-
-        config = MFTConfigManager(tuner).build()
-        assert config["model"]["shared_dict"]["type_map"] == tuner.type_map
-
-    def test_explicit_type_map_still_respected(self, monkeypatch):
-        """When user passes type_map explicitly, it is used verbatim."""
-        import torch
-
-        monkeypatch.setattr(
-            torch,
-            "load",
-            lambda *a, **kw: self._fake_ckpt_sd(),
-        )
-
-        t = MFTFineTuner(
-            pretrained="/fake.pt",
-            aux_branch="Domains_Alloy",
-            property_name="homo",
-            type_map=["Cu", "O"],
-        )
-        t.train_data = "/data/downstream"
-        t.aux_data = "/data/aux"
-
-        config = MFTConfigManager(t).build()
-        shared = config["model"]["shared_dict"]
-        assert shared["type_map"] == ["Cu", "O"]
-
-    def test_data_type_map_validated_against_checkpoint(self, monkeypatch, tmp_path):
-        """If data type_map.raw contains elements not in the checkpoint,
-        _validate_and_resolve_type_map raises ValueError.
-        """
-        import numpy as np
-        import torch
-
-        monkeypatch.setattr(
-            torch,
-            "load",
-            lambda *a, **kw: self._fake_ckpt_sd(),
-        )
-
-        t = MFTFineTuner(
-            pretrained="/fake.pt",
-            aux_branch="Domains_Alloy",
-            property_name="homo",
-        )
-
-        # Create a system with an unsupported element
-        sysdir = tmp_path / "sys"
-        sysdir.mkdir()
-        (sysdir / "type.raw").write_text("0\n1\n")
-        (sysdir / "type_map.raw").write_text("Pu\nU\n")
-        sd = sysdir / "set.000"
-        sd.mkdir()
-        np.save(sd / "coord.npy", np.zeros((1, 6)))
-        np.save(sd / "box.npy", np.eye(3).reshape(1, 9))
-
-        with pytest.raises(ValueError, match="Pu"):
-            t._validate_and_resolve_type_map(str(sysdir), str(tmp_path))
-
-
-def test_unknown_aux_branch_raises_with_branch_list(monkeypatch):
-    """If aux_branch is not in the checkpoint, the error names the bad
-    branch and lists what IS available.  With lazy loading the error is
-    raised on first access to ``fitting_net_params``, not at construction.
-    """
-    import torch
-
-    fake = _fake_sd(
-        {
-            "Domains_Alloy": {"type": "ener"},
-            "MP_traj_v024_alldata_mixu": {"type": "ener"},
-            "Omat24": {"type": "ener"},
-        }
-    )
-    monkeypatch.setattr(torch, "load", lambda *a, **kw: fake)
-
-    t = MFTFineTuner(
-        pretrained="/does/not/exist.pt",
-        aux_branch="NotARealBranch",
-        property_name="homo",
-    )
-    with pytest.raises(ValueError) as exc_info:
-        _ = t.fitting_net_params  # triggers lazy load
-    msg = str(exc_info.value)
-    assert "NotARealBranch" in msg
-    assert "Domains_Alloy" in msg
-    assert "MP_traj_v024_alldata_mixu" in msg
-    assert "Omat24" in msg
+    with pytest.raises(ValueError, match=r"Elements.*O"):
+        explicit.fit(systems_npy[0], systems_npy[0])
+    assert explicit.type_map == ["H"]

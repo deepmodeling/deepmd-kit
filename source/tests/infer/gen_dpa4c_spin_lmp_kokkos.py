@@ -64,9 +64,6 @@ def _build_model_data() -> dict:
     return {
         "model": model.serialize(),
         "model_def_script": copy.deepcopy(CFG),
-        "backend": "pt_expt",
-        "software": "deepmd-kit",
-        "version": "3.0.0",
     }
 
 

@@ -3,11 +3,10 @@
   "use_unix": true,
   "port": 31415,
   "host": "localhost",
-  "graph_file": "graph.pb",
+  "graph_file": "model.pt2",
   "coord_file": "conf.xyz",
   "atom_type": {
-    "OW": 0,
-    "HW1": 1,
-    "HW2": 1
+    "O": 0,
+    "H": 1
   }
 }

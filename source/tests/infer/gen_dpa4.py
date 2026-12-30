@@ -20,7 +20,6 @@ import numpy as np
 
 # The standalone generator shares the model and weights with the Python tests.
 _BASE = Path(__file__).resolve().parent
-sys.path.insert(0, str(_BASE.parents[2]))
 sys.path.insert(0, str(_BASE.parent))
 
 from dpa4_fixtures import (
@@ -126,9 +125,6 @@ def main() -> None:
     data = {
         "model": weights,
         "model_def_script": config,
-        "backend": "dpmodel",
-        "software": "deepmd-kit",
-        "version": "3.0.0",
     }
     deserialize_to_file(str(archive), data, do_atomic_virial=True, lower_kind="graph")
     portable = serialize_from_file(str(archive))

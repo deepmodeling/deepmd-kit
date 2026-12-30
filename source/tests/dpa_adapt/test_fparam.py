@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # Tests for fparam (frame-level condition input) support.
-# Heavy deps (torch, dpdata, dp subprocess) are mocked throughout.
 
 from __future__ import (
     annotations,
@@ -220,6 +219,8 @@ def test_cli_fparam_dim_parsed():
     args = parser.parse_args(
         [
             "fit",
+            "--pretrained",
+            "model.pt",
             "--train-data",
             "x",
             "--fparam-dim",
@@ -239,6 +240,8 @@ def test_cli_fparam_dim_default_zero():
     args = parser.parse_args(
         [
             "fit",
+            "--pretrained",
+            "model.pt",
             "--train-data",
             "x",
         ]
@@ -246,61 +249,31 @@ def test_cli_fparam_dim_default_zero():
     assert args.fparam_dim == 0
 
 
-# ---------------------------------------------------------------------------
-# Tests: MFTFineTuner.fit() calls _validate_fparam
-# ---------------------------------------------------------------------------
+def test_mft_requires_downstream_fparam(systems_npy: list[str]) -> None:
+    """The property branch validates its conditions before loading the source."""
+    from dpa_adapt import (
+        MFTFineTuner,
+    )
+
+    tuner = MFTFineTuner("model.pt", property_name="gap", fparam_dim=3)
+    with pytest.raises(DPADataError, match="is missing"):
+        tuner.fit(train_data=systems_npy, aux_data=systems_npy)
 
 
-def test_mft_fparam_validate_called_on_fit():
-    """MFTFineTuner.fit() calls _validate_fparam when fparam_dim > 0."""
-    with (
-        patch("dpa_adapt.trainer.DPATrainer._validate_fparam") as mock_validate,
-        patch("dpa_adapt.config.manager.MFTConfigManager") as mock_cm_class,
-        patch("dpa_adapt.mft.subprocess.Popen") as mock_popen,
-    ):
-        from dpa_adapt.mft import (
-            MFTFineTuner,
-        )
+def test_mft_energy_input_width(pretrained: str, systems_npy: list[str]) -> None:
+    """A transferred energy head must accept the requested frame parameters."""
+    from pathlib import (
+        Path,
+    )
 
-        mock_process = mock_popen.return_value
-        mock_process.stdout = []
-        mock_process.returncode = 0
+    from dpa_adapt import (
+        MFTFineTuner,
+    )
 
-        mft = MFTFineTuner(
-            pretrained="dummy.pt",
-            property_name="homo",
-            fparam_dim=3,
-            type_map=["H"],
-        )
-        mft.fit(train_data="dummy_train", aux_data="dummy_aux")
-
-        mock_validate.assert_called_once()
-        args, _kwargs = mock_validate.call_args
-        assert args[0] == "dummy_train"
-        assert args[1] == 3
-
-
-def test_mft_fparam_validate_skipped_when_zero():
-    """MFTFineTuner.fit() does NOT call _validate_fparam when fparam_dim=0."""
-    with (
-        patch("dpa_adapt.trainer.DPATrainer._validate_fparam") as mock_validate,
-        patch("dpa_adapt.config.manager.MFTConfigManager") as mock_cm_class,
-        patch("dpa_adapt.mft.subprocess.Popen") as mock_popen,
-    ):
-        from dpa_adapt.mft import (
-            MFTFineTuner,
-        )
-
-        mock_process = mock_popen.return_value
-        mock_process.stdout = []
-        mock_process.returncode = 0
-
-        mft = MFTFineTuner(
-            pretrained="dummy.pt",
-            property_name="homo",
-            fparam_dim=0,
-            type_map=["H"],
-        )
-        mft.fit(train_data="dummy_train", aux_data="dummy_aux")
-
-        mock_validate.assert_not_called()
+    data = Path(systems_npy[0]) / "set.000"
+    np.save(data / "fparam.npy", np.zeros((2, 2)))
+    tuner = MFTFineTuner(
+        pretrained, aux_branch="source", downstream_task_type="ener", fparam_dim=2
+    )
+    with pytest.raises(ValueError, match=r"numb_fparam=0.*fparam_dim=2"):
+        tuner.fit(systems_npy[0], systems_npy[1])

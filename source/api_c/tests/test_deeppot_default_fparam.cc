@@ -12,7 +12,6 @@
 #include "deepmd.hpp"
 #include "test_utils.h"
 
-// 1e-10 cannot pass; unclear bug or not
 #undef EPSILON
 #define EPSILON (std::is_same<VALUETYPE, double>::value ? 1e-7 : 1e-4)
 
@@ -63,10 +62,7 @@ class TestInferDeepPotDefaultFParam : public ::testing::Test {
   deepmd::hpp::DeepPot dp;
 
   void SetUp() override {
-#ifndef BUILD_PYTORCH
-    GTEST_SKIP() << "Skip because PyTorch support is not enabled.";
-#endif
-    dp.init("../../tests/infer/fparam_aparam_default.pth");
+    dp.init("../../tests/infer/fparam_aparam_default.pt2");
 
     natoms = expected_e.size();
     EXPECT_EQ(natoms * 3, expected_f.size());
@@ -83,8 +79,6 @@ class TestInferDeepPotDefaultFParam : public ::testing::Test {
       }
     }
   };
-
-  void TearDown() override {};
 };
 
 TYPED_TEST_SUITE(TestInferDeepPotDefaultFParam, ValueTypes);
@@ -95,7 +89,10 @@ TYPED_TEST(TestInferDeepPotDefaultFParam, attrs) {
   EXPECT_EQ(dp.dim_fparam(), 1);
   EXPECT_EQ(dp.dim_aparam(), 1);
   EXPECT_TRUE(dp.has_default_fparam());
-  EXPECT_TRUE(dp.get_citation_keys().empty());
+  const std::vector<std::string> citations = {
+      "Zhang_BookChap_NIPS_2018_v31_p4436",
+      "Zhang_PhysPlasmas_2020_v27_p122704", "Zeng_2023_TTMDPMD"};
+  EXPECT_EQ(dp.get_citation_keys(), citations);
 }
 
 TYPED_TEST(TestInferDeepPotDefaultFParam, cpu_build_nlist_empty_fparam) {

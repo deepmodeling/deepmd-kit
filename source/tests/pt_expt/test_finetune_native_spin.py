@@ -34,9 +34,11 @@ from deepmd.dpmodel.model.expert_merge import (
 from deepmd.dpmodel.train.finetune import (
     FinetuneRuleBuilder,
 )
+from deepmd.main import (
+    main,
+)
 from deepmd.pt_expt.entrypoints.main import (
     get_trainer,
-    main,
 )
 from deepmd.pt_expt.model import (
     get_model,

@@ -25,7 +25,7 @@ from deepmd.infer import (
     DeepPot,
 )
 from deepmd.main import (
-    parse_args,
+    main,
 )
 from deepmd.pt_expt.entrypoints import main as entrypoints
 from deepmd.pt_expt.export import compress as compression
@@ -67,34 +67,18 @@ def test_freeze_cli_compression_option(
 ) -> None:
     checkpoint = tmp_path / "model.pt"
     checkpoint.touch()
-    args = ["--pt-expt", "freeze", "-c", str(checkpoint)]
+    args = ["freeze", "-c", str(checkpoint)]
     if compress:
         args.append("--compress")
     if no_comm:
         args.append(no_comm)
-    flags = parse_args(args)
     with (
-        mock.patch("deepmd.loggers.loggers.set_log_handles"),
+        mock.patch("deepmd.loggers.set_log_handles"),
         mock.patch.object(entrypoints, "freeze") as freeze,
     ):
-        entrypoints.main(flags)
+        main(args)
     assert freeze.call_args.kwargs["compress"] is compress
     assert freeze.call_args.kwargs["with_comm"] is (no_comm is None)
-
-
-@pytest.mark.parametrize("backend", ["pt", "tf", "pd", "jax"])
-@pytest.mark.parametrize(
-    "option", ["--compress", "--single-rank", "--no-comm-artifact"]
-)
-def test_freeze_cli_rejects_unsupported_compression(
-    backend: str, option: str, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Unsupported backends reject compression instead of ignoring the flag."""
-    with pytest.raises(SystemExit) as error:
-        parse_args([f"--{backend}", "freeze", option])
-    assert error.value.code == 2
-    message = capsys.readouterr().err
-    assert option in message and "requires --pt-expt" in message
 
 
 def test_freeze_missing_neighbor_statistics_explains_compression_command(
@@ -103,7 +87,7 @@ def test_freeze_missing_neighbor_statistics_explains_compression_command(
     """Models needing data statistics point to the CLI that accepts them."""
     checkpoint = _write_checkpoint(tmp_path / "model.pt", "dense")
     output = tmp_path / "model.pte"
-    with pytest.raises(ValueError, match="dp --pt-expt compress") as error:
+    with pytest.raises(ValueError, match="dp compress") as error:
         entrypoints.freeze(str(checkpoint), str(output), compress=True)
     assert "without --compress" in str(error.value)
     assert not output.exists()
@@ -129,14 +113,18 @@ def test_freeze_preserves_dpa1_neighborhood(
     torch.save({"model": wrapper.state_dict()}, checkpoint)
     output = str(tmp_path / "model.pt2")
 
+    args = ["freeze", "-c", str(checkpoint), "-o", output, "--lower-kind", lower_kind]
+    if compress:
+        args.append("--compress")
+    if lower_kind == "nlist":
+        args.append("--atomic-virial")
     with mock.patch("deepmd.pt_expt.export.package.compile_programs", return_value={}):
-        entrypoints.freeze(
-            str(checkpoint), output, compress=compress, lower_kind=lower_kind
-        )
+        main(args)
     record = serialization.serialize_from_file(output)
     bounded = disabled or lower_kind == "nlist"
     assert record["lower_input_kind"] == ("nlist" if bounded else "graph")
     assert record["bounded_neighbors"] is bounded
+    assert record["do_atomic_virial"] is (lower_kind == "nlist" or not bounded)
     assert ("compress" in record["model"]["descriptor"]) is compress
     assert record.get("auxiliary_tables", False) is compress
 

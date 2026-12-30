@@ -1,8 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-from deepmd.utils.entry_point import (
-    load_entry_point,
-)
-
 from .common import (
     DEFAULT_PRECISION,
     PRECISION_DICT,
@@ -36,6 +32,3 @@ __all__ = [
     "get_reduce_name",
     "model_check_output",
 ]
-
-
-load_entry_point("deepmd.dpmodel")

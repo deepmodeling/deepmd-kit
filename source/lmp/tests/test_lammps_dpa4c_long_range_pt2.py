@@ -29,11 +29,9 @@ import pytest
 from expected_ref import (
     read_expected_ref,
 )
-from lammps import (
-    PyLammps,
-)
+from lammps import lammps as Lammps
 from lammps_test_utils import (
-    make_atomic_lammps,
+    atomic_lammps_commands,
     run_mpi_pair_runner,
 )
 from write_lmp_data import (
@@ -55,24 +53,12 @@ ref_file = (
 compressed_pt2_file = pt2_file.with_name("deeppot_dpa4c_long_range_compressed.pt2")
 periodic_pt2_file = pt2_file.with_name("deeppot_dpa4c_long_range_periodic.pt2")
 # A model without a long-range module, for a model deviation beside one.
-short_range_file = pt2_file.with_name("deeppot_sea.pth")
+short_range_file = pt2_file.with_name("deeppot_sea.pt2")
 compressed_ref_file = ref_file.with_name("deeppot_dpa4c_long_range_compressed.expected")
 data_file = Path(__file__).parent / "data_dpa4c_long_range_pt2.lmp"
 periodic_data_file = Path(__file__).parent / "data_dpa4c_long_range_periodic_pt2.lmp"
 replicated_data_file = Path(__file__).parent / "data_dpa4c_long_range_grid_pt2.lmp"
 mpi_runner = Path(__file__).parent / "run_mpi_pair_deepmd_dpa3_pt2.py"
-
-# Guarded with try/except because the generator only runs when PyTorch is
-# built; matrices that disable PyTorch still load this file at collection time.
-try:
-    _ref = read_expected_ref(ref_file)
-    expected_e_default = float(np.sum(_ref["default"]["expected_e"]))
-    expected_f_default = _ref["default"]["expected_f"].reshape(6, 3)
-    expected_e_explicit = float(np.sum(_ref["explicit"]["expected_e"]))
-    expected_f_explicit = _ref["explicit"]["expected_f"].reshape(6, 3)
-except FileNotFoundError:
-    expected_e_default = expected_f_default = None
-    expected_e_explicit = expected_f_explicit = None
 
 
 def _read_ref(path: Path) -> dict | None:
@@ -119,8 +105,6 @@ expected_v_to_lammps = [0, 6, 7, 3, 1, 8, 4, 5, 2]
 
 
 def setup_module() -> None:
-    if os.environ.get("ENABLE_PYTORCH", "1") != "1":
-        pytest.skip("Skip test because PyTorch support is not enabled.")
     write_lmp_data(box, coord, type_OH, data_file)
     write_lmp_data(periodic_box, coord, type_OH, periodic_data_file)
 
@@ -131,123 +115,76 @@ def teardown_module() -> None:
             os.remove(path)
 
 
-def _lammps(boundary: str, data: Path = data_file) -> PyLammps:
-    if not pt2_file.is_file():
-        pytest.skip(f"Skip because {pt2_file} was not generated.")
-    return make_atomic_lammps(data, boundary=boundary, atom_map="yes")
+def _lammps(boundary: str, data: Path = data_file) -> Lammps:
+    lmp = Lammps(cmdargs=["-log", "none", "-screen", "none"])
+    lmp.commands_list(atomic_lammps_commands(data, boundary=boundary, atom_map="yes"))
+    return lmp
 
 
-@pytest.fixture
-def lammps():
-    lmp = _lammps("f f f")
-    yield lmp
-    lmp.close()
+def _check_reference(
+    lmp: Lammps, ref: dict, section: str, *, atol: float | None = None
+) -> None:
+    """Compare the energy and ID-ordered forces with the reference frame."""
+    lmp.command("run 0")
+    assert lmp.get_thermo("pe") == pytest.approx(np.sum(ref[section]["expected_e"]))
+    forces = np.array(lmp.gather_atoms("f", 1, 3))
+    expected = ref[section]["expected_f"].reshape(-1)
+    assert forces == pytest.approx(expected, abs=atol)
 
 
-@pytest.fixture
-def lammps_periodic():
-    lmp = _lammps("p p p")
-    yield lmp
-    lmp.close()
+@pytest.mark.parametrize(
+    ("section", "options"), [("default", ""), ("explicit", "charge_spin 1.0 2.0")]
+)
+def test_pair_deepmd(section: str, options: str) -> None:
+    with _lammps("f f f") as lmp:
+        lmp.command(f"pair_style deepmd {pt2_file} {options}")
+        lmp.command("pair_coeff * *")
+        _check_reference(lmp, read_expected_ref(ref_file), section)
+        if section == "default":
+            lmp.command("run 1")
 
 
-def test_pair_deepmd(lammps) -> None:
-    lammps.pair_style(f"deepmd {pt2_file.resolve()}")
-    lammps.pair_coeff("* *")
-    lammps.run(0)
-    assert lammps.eval("pe") == pytest.approx(expected_e_default)
-    for ii in range(6):
-        assert lammps.atoms[ii].force == pytest.approx(
-            expected_f_default[lammps.atoms[ii].id - 1]
-        )
-    lammps.run(1)
-
-
-def test_pair_deepmd_charge_spin(lammps) -> None:
-    lammps.pair_style(f"deepmd {pt2_file.resolve()} charge_spin 1.0 2.0")
-    lammps.pair_coeff("* *")
-    lammps.run(0)
-    assert lammps.eval("pe") == pytest.approx(expected_e_explicit)
-    for ii in range(6):
-        assert lammps.atoms[ii].force == pytest.approx(
-            expected_f_explicit[lammps.atoms[ii].id - 1]
-        )
-
-
-def test_periodic_boundary_is_rejected(lammps_periodic) -> None:
-    lammps_periodic.pair_style(f"deepmd {pt2_file.resolve()}")
-    lammps_periodic.pair_coeff("* *")
-    with pytest.raises(Exception, match="long-range module"):
-        lammps_periodic.run(0)
+def test_periodic_boundary_is_rejected() -> None:
+    with _lammps("p p p") as lmp:
+        lmp.command(f"pair_style deepmd {pt2_file}")
+        lmp.command("pair_coeff * *")
+        with pytest.raises(Exception, match="long-range module"):
+            lmp.command("run 0")
 
 
 @pytest.mark.parametrize("long_range_first", [True, False])
-def test_model_deviation_periodic_boundary_is_rejected(
-    lammps_periodic, long_range_first: bool, tmp_path: Path
+@pytest.mark.parametrize(
+    ("boundary", "message"),
+    [("p p p", "long-range module"), ("f f f", "every model carries one")],
+)
+def test_model_deviation_rejects_mixed_boundaries(
+    long_range_first: bool, tmp_path: Path, boundary: str, message: str
 ) -> None:
-    """Any model of a model deviation with a long-range module confines it."""
-    if not short_range_file.is_file():
-        pytest.skip(f"Skip because {short_range_file} was not generated.")
+    """All models of a deviation must accept the same cell representation."""
     models = [pt2_file, short_range_file]
     if not long_range_first:
         models.reverse()
-    lammps_periodic.pair_style(
-        "deepmd "
-        + " ".join(str(model.resolve()) for model in models)
-        + f" out_freq 1 out_file {tmp_path / 'model_devi.out'}"
-    )
-    lammps_periodic.pair_coeff("* *")
-    with pytest.raises(Exception, match="long-range module"):
-        lammps_periodic.run(0)
+    with _lammps(boundary) as lmp:
+        lmp.command(
+            f"pair_style deepmd {models[0]} {models[1]} "
+            f"out_freq 1 out_file {tmp_path / 'model_devi.out'}"
+        )
+        lmp.command("pair_coeff * *")
+        with pytest.raises(Exception, match=message):
+            lmp.command("run 0")
 
 
-@pytest.mark.parametrize("long_range_first", [True, False])
-def test_model_deviation_without_cell_needs_long_range_throughout(
-    lammps, long_range_first: bool, tmp_path: Path
-) -> None:
-    """A non-periodic model deviation passes no cell, which every model must serve."""
-    if not short_range_file.is_file():
-        pytest.skip(f"Skip because {short_range_file} was not generated.")
-    models = [pt2_file, short_range_file]
-    if not long_range_first:
-        models.reverse()
-    lammps.pair_style(
-        "deepmd "
-        + " ".join(str(model.resolve()) for model in models)
-        + f" out_freq 1 out_file {tmp_path / 'model_devi.out'}"
-    )
-    lammps.pair_coeff("* *")
-    with pytest.raises(Exception, match="every model carries one"):
-        lammps.run(0)
-
-
-def test_model_deviation_of_long_range_models(lammps, tmp_path: Path) -> None:
+def test_model_deviation_of_long_range_models(tmp_path: Path) -> None:
     """Models that all carry a long-range module serve a non-periodic deviation."""
     md_file = tmp_path / "model_devi.out"
-    lammps.pair_style(
-        f"deepmd {pt2_file.resolve()} {pt2_file.resolve()} "
-        f"out_freq 1 out_file {md_file}"
-    )
-    lammps.pair_coeff("* *")
-    lammps.run(0)
-    assert lammps.eval("pe") == pytest.approx(expected_e_default)
-    for ii in range(6):
-        assert lammps.atoms[ii].force == pytest.approx(
-            expected_f_default[lammps.atoms[ii].id - 1]
+    with _lammps("f f f") as lmp:
+        lmp.command(
+            f"pair_style deepmd {pt2_file} {pt2_file} out_freq 1 out_file {md_file}"
         )
+        lmp.command("pair_coeff * *")
+        _check_reference(lmp, read_expected_ref(ref_file), "default")
     md = np.loadtxt(md_file)
     assert md[1:] == pytest.approx(np.zeros(md.shape[0] - 1), abs=1e-10)
-
-
-def _check_reference(lmp: PyLammps, ref: dict, section: str) -> None:
-    """Compare the energy and the forces of a run with a reference section."""
-    lmp.run(0)
-    assert lmp.eval("pe") == pytest.approx(float(np.sum(ref[section]["expected_e"])))
-    expected_f = ref[section]["expected_f"].reshape(6, 3)
-    for ii in range(6):
-        assert lmp.atoms[ii].force == pytest.approx(
-            expected_f[lmp.atoms[ii].id - 1], abs=1e-8
-        )
 
 
 @pytest.mark.parametrize("periodic", [False, True], ids=["cluster", "periodic"])
@@ -257,8 +194,6 @@ def test_pair_deepmd_dpa4_graph(periodic: bool) -> None:
     model = pt2_file.with_name(stem + ".pt2")
     if periodic and not model.is_file():
         pytest.skip("The periodic graph fixture requires PyTorch >= 2.12.")
-    # Unlike the mesh export, the cluster fixture is required when pt-expt
-    # support is enabled. A missing fixture must not silently skip this path.
     assert model.is_file(), f"Missing DPA4 graph regression fixture: {model}"
     reference = read_expected_ref(model.with_suffix(".expected"))
     boundary, data, section = (
@@ -266,13 +201,10 @@ def test_pair_deepmd_dpa4_graph(periodic: bool) -> None:
         if periodic
         else ("f f f", data_file, "default")
     )
-    lmp = make_atomic_lammps(data, boundary=boundary, atom_map="yes")
-    try:
-        lmp.pair_style(f"deepmd {model.resolve()}")
-        lmp.pair_coeff("* *")
-        _check_reference(lmp, reference, section)
-    finally:
-        lmp.close()
+    with _lammps(boundary, data) as lmp:
+        lmp.command(f"pair_style deepmd {model}")
+        lmp.command("pair_coeff * *")
+        _check_reference(lmp, reference, section, atol=1e-8)
 
 
 @pytest.mark.parametrize("bridged", [False, True])
@@ -292,24 +224,22 @@ def test_pair_deepmd_periodic_module(
     reference = bridged_periodic_ref if bridged else periodic_ref
     if reference is None or not model.is_file():
         pytest.skip(f"Skip because {model} was not generated.")
-    lmp = _lammps(boundary, periodic_data_file)
-    lmp.pair_style(f"deepmd {model.resolve()}")
-    lmp.pair_coeff("* *")
-    _check_reference(lmp, reference, section)
-    lmp.run(1)
-    lmp.close()
+    with _lammps(boundary, periodic_data_file) as lmp:
+        lmp.command(f"pair_style deepmd {model}")
+        lmp.command("pair_coeff * *")
+        _check_reference(lmp, reference, section, atol=1e-8)
+        lmp.command("run 1")
 
 
 @pytest.mark.parametrize("model", [pt2_file, periodic_pt2_file])
 def test_partially_periodic_boundary_is_rejected(model: Path) -> None:
     if not model.is_file():
         pytest.skip(f"Skip because {model} was not generated.")
-    lmp = _lammps("p p f", periodic_data_file)
-    lmp.pair_style(f"deepmd {model.resolve()}")
-    lmp.pair_coeff("* *")
-    with pytest.raises(Exception, match="every dimension"):
-        lmp.run(0)
-    lmp.close()
+    with _lammps("p p f", periodic_data_file) as lmp:
+        lmp.command(f"pair_style deepmd {model}")
+        lmp.command("pair_coeff * *")
+        with pytest.raises(Exception, match="every dimension"):
+            lmp.command("run 0")
 
 
 mpi_available = pytest.mark.skipif(

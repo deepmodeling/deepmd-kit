@@ -15,9 +15,6 @@ from expected_ref import (
     read_expected_ref,
 )
 from lammps import lammps as Lammps
-from lammps_test_utils import (
-    require_backend,
-)
 from write_lmp_data import (
     write_lmp_data_spin,
 )
@@ -53,7 +50,6 @@ type_NiO = np.array([1, 1, 1, 2, 2, 2])
 
 @pytest.mark.parametrize("explicit", [False, True])
 def test_pair_deepspin_charge_spin(tmp_path: Path, explicit: bool) -> None:
-    require_backend("ENABLE_PYTORCH", "PyTorch")
     if not pb_file.exists():
         pytest.skip(f"Missing {pb_file.name}")
     refs = read_expected_ref(pb_file.with_suffix(".expected"))

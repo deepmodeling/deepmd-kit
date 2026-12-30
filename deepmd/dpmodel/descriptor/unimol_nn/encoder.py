@@ -61,24 +61,14 @@ def softmax(x, axis: int = -1):  # noqa: ANN001, ANN201
 
 
 def dropout(x, p: float, training: bool):  # noqa: ANN001, ANN201
-    """Apply dropout, but only while training.
-
-    deepmd has no dropout anywhere else, and the array API has no random
-    numbers, so this dispatches to torch when a training step actually needs
-    it. Inference, which is what the array-API backends are for, is the
-    identity. Training on a non-torch backend is refused rather than silently
-    dropping the regularisation, which would be a quiet parity bug.
-    """
+    """Apply PyTorch dropout during training and leave inference inputs unchanged."""
     if not training or p <= 0.0:
         return x
     if array_api_compat.is_torch_array(x):
         import torch
 
         return torch.nn.functional.dropout(x, p=p, training=True)
-    raise NotImplementedError(
-        "dropout during training is only implemented for the PyTorch backends; "
-        "the array-API path is for inference"
-    )
+    raise NotImplementedError("Training with dropout requires a PyTorch tensor.")
 
 
 def norm_loss(x, eps: float = 1e-10, tolerance: float = 1.0):  # noqa: ANN001, ANN201
@@ -193,7 +183,7 @@ class GaussianLayer(NativeOP):
         self.single_precision_basis = single_precision_basis
         self.precision = precision
         # All four tables are trained. They are layers rather than bare arrays
-        # because a bare array becomes a buffer on the torch backends, and a
+        # because PyTorch registers a bare array as a buffer, and a
         # buffer never receives a gradient: the whole geometry pathway would
         # sit frozen at its initial values. Each gets its own seed, or they
         # would draw identical numbers wherever their shapes agree.

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // Test C++ inference for pt_expt (.pt2) backend.
-// Uses the same model (converted from deeppot_sea.pth) and shared universal
-// DeepPot reference values to verify PTExpt-specific behavior.
+// The SE-A cases use the shared periodic and nonperiodic references.
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -9,19 +8,16 @@
 #include <fstream>
 #include <vector>
 
+#include "../src/pt_expt/commonPTExpt.h"
+#include "../src/pt_expt/hostPTExpt.h"
+#include "../src/pt_expt/rankedPTExpt.h"
 #include "DeepPot.h"
 #include "DeepPotPTExpt.h"
 #include "deeppot_multiframe_test_common.h"
 #include "deeppot_universal_test_common.h"
 #include "neighbor_list.h"
-#include "ptexpt_test_utils.h"
-
-#if defined(BUILD_PYTORCH) && BUILD_PT_EXPT
-#include "../src/pt_expt/commonPTExpt.h"
-#include "../src/pt_expt/hostPTExpt.h"
-#include "../src/pt_expt/rankedPTExpt.h"
 #include "pt2_metadata.h"
-#endif
+#include "ptexpt_test_utils.h"
 
 template <class VALUETYPE>
 class TestInferDeepPotAPtExpt : public ::testing::Test {
@@ -36,17 +32,7 @@ class TestInferDeepPotAPtExpt : public ::testing::Test {
 
   static deepmd::DeepPot dp;
 
-  static void SetUpTestSuite() {
-#if defined(BUILD_PYTORCH) && BUILD_PT_EXPT
-    dp.init("../../tests/infer/deeppot_sea.pt2");
-#endif
-  }
-
-  void SetUp() override {
-#if !defined(BUILD_PYTORCH) || !BUILD_PT_EXPT
-    GTEST_SKIP() << "Skip because PyTorch support is not enabled.";
-#endif
-  }
+  static void SetUpTestSuite() { dp.init("../../tests/infer/deeppot_sea.pt2"); }
 
   static void TearDownTestSuite() { dp = deepmd::DeepPot(); }
 };
@@ -56,7 +42,6 @@ deepmd::DeepPot TestInferDeepPotAPtExpt<VALUETYPE>::dp;
 
 TYPED_TEST_SUITE(TestInferDeepPotAPtExpt, ValueTypes);
 
-#if defined(BUILD_PYTORCH) && BUILD_PT_EXPT
 template <typename Value>
 class TestPtExptReciprocalNlist : public ::testing::Test {};
 
@@ -353,7 +338,6 @@ TEST(TestPtExptMetadata, chg_spin_table_ranges_count_mismatch_throws) {
   EXPECT_THROW(deepmd::ptexpt::read_chg_spin_table_ranges(too_many, 2),
                deepmd::deepmd_exception);
 }
-#endif
 
 TYPED_TEST(TestInferDeepPotAPtExpt, cpu_lmp_nlist_atomic) {
   using VALUETYPE = TypeParam;
@@ -607,17 +591,11 @@ TYPED_TEST(TestInferDeepPotAPtExpt, cpu_build_nlist_nframes) {
 }
 
 TEST(TestDeepPotPTExptParser, load_nonexistent_file) {
-#if !defined(BUILD_PYTORCH) || !BUILD_PT_EXPT
-  GTEST_SKIP() << "Skip because PyTorch support is not enabled.";
-#endif
   deepmd::DeepPot dp;
   EXPECT_THROW(dp.init("nonexistent_model.pt2"), deepmd::deepmd_exception);
 }
 
 TEST(TestDeepPotPTExptParser, load_invalid_zip) {
-#if !defined(BUILD_PYTORCH) || !BUILD_PT_EXPT
-  GTEST_SKIP() << "Skip because PyTorch support is not enabled.";
-#endif
   std::string tmpfile = "test_invalid.pt2";
   {
     std::ofstream ofs(tmpfile, std::ios::binary);
@@ -630,9 +608,6 @@ TEST(TestDeepPotPTExptParser, load_invalid_zip) {
 }
 
 TEST(TestDeepPotPTExptParser, load_tiny_file) {
-#if !defined(BUILD_PYTORCH) || !BUILD_PT_EXPT
-  GTEST_SKIP() << "Skip because PyTorch support is not enabled.";
-#endif
   std::string tmpfile = "test_tiny.pt2";
   {
     std::ofstream ofs(tmpfile, std::ios::binary);

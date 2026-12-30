@@ -1,7 +1,4 @@
-# Long-range latent charges {{ pytorch_icon }}
-
-> [!NOTE]
-> **Supported backends**: PyTorch Exportable {{ pytorch_icon }} (`dp --pt-expt`)
+# Long-range latent charges
 
 A short-range model sees each atom only through the neighbors within its
 cutoff. Interactions that decay slowly with distance, such as those between
@@ -41,7 +38,7 @@ composition of models.
 ## Configuration
 
 The module is a `long_range` section of an energy model, beside the
-descriptor and the fitting. It is available in the pt-expt backend with the
+descriptor and the fitting. Use it with the
 [DPA4](./dpa4.md) descriptor, whose model section sets `"type": "dpa4"`, and
 with the [DPA4C](./dpa4c.md) descriptor:
 
@@ -189,8 +186,7 @@ constrained.
 Pairs in `pair_exclude_types` interact neither through the descriptor nor
 through the long-range module. Use `descriptor.exclude_types` to exclude pairs
 only from the neural network and retain ZBL and long-range interactions.
-To preserve whole-model exclusions from older DPA4/SeZM configurations,
-move these pairs to `pair_exclude_types`. In an explicit `linear_ener` composition, put
+In an explicit `linear_ener` composition, put
 `pair_exclude_types` on the composition: its children share one neighbor
 graph and one long-range pair topology. The reciprocal-space sum of a periodic
 system is global and excludes no pair, so `pair_exclude_types` is not
@@ -206,8 +202,8 @@ numbers or the mesh of each batch are built outside the compiled region and
 enter it as inputs of dynamic size. Compiled training of a periodic model in
 the `pme` mode on the CPU requires PyTorch 2.13 or later.
 
-`dp --pt-expt freeze` exports the model, long-range module included, to
-`.pt2` or `.pte`, and `dp --pt-expt compress` compresses its descriptor into a
+`dp freeze` exports the model, long-range module included, to
+`.pt2` or `.pte`, and `dp compress` compresses its descriptor into a
 `.pt2` archive while the networks of the long-range module stay as they are.
 Freezing a model with `periodic: true` to `.pt2` requires PyTorch 2.12 or
 later, except for a model that the dedicated operator described below

@@ -912,9 +912,8 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         xp = array_api_compat.array_namespace(graph.edge_vec)
 
         # === Step 1. Place the precomputed type table in the graph namespace ===
-        # A converted dpmodel may already store the table in the active
-        # namespace. Conversion is required only for a direct NumPy-defined
-        # descriptor evaluated with JAX or another array backend.
+        # A NumPy-defined descriptor can receive a graph in another namespace.
+        # A table already in the graph namespace requires no conversion.
         type_namespace = array_api_compat.array_namespace(type_embedding)
         if type_namespace is not xp:
             type_embedding = xp.asarray(

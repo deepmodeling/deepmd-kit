@@ -66,8 +66,6 @@ class DeepTensor(DeepEval):
             Not used in this model
         aparam
             Not used in this model
-        efield
-            Not used in this model
         mixed_type
             Whether to perform the mixed_type mode.
             If True, the input data has the mixed_type format (see doc/model/train_se_atten.md),
@@ -227,25 +225,4 @@ class DeepTensor(DeepEval):
                     ),
                 ]
             )
-        )
-
-
-class OldDeepTensor(DeepTensor):
-    """Old tensor models from v1, which has no gradient output."""
-
-    # See https://github.com/deepmodeling/deepmd-kit/blob/1d1b251a2c5f05d1401aa89be792f9ed18b8f096/source/train/Model.py#L264
-    def eval_full(
-        self,
-        coords: np.ndarray,
-        cells: np.ndarray | None,
-        atom_types: np.ndarray,
-        atomic: bool = False,
-        fparam: np.ndarray | None = None,
-        aparam: np.ndarray | None = None,
-        mixed_type: bool = False,
-        **kwargs: dict,
-    ) -> tuple[np.ndarray, ...]:
-        """Unsupported method."""
-        raise RuntimeError(
-            "This model does not support eval_full method. Use eval instead."
         )

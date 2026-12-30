@@ -1,7 +1,8 @@
 Integrate with third-party packages
 ===================================
 
-Note that the model for inference is required to be compatible with the DeePMD-kit package. See `Model compatibility <../troubleshooting/model-compatability.html>`_ for details.
+See :doc:`Model compatibility <../troubleshooting/model-compatability>`
+for supported files and deployment requirements.
 
 .. toctree::
    :maxdepth: 1
@@ -9,7 +10,6 @@ Note that the model for inference is required to be compatible with the DeePMD-k
    dpdata
    ase
    lammps-command
-   jaxmd
    ipi
    gromacs
    nvalchemi

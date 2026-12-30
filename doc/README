@@ -1,3 +1,16 @@
-Building the documentation requires Python 3.11 or newer because the `docs`
-extra uses MyST-Parser 5.1 and Sphinx 8. Doxygen must also be installed to build
-the HTML documentation.
+Building the documentation requires Python 3.11 or newer, Doxygen and
+Inkscape. From the repository root in a separate virtual environment, run
+
+    DP_ENABLE_PYTORCH=0 python -m pip install -r doc/requirements.txt
+    make -C doc html
+
+Alternatively, to create a conda environment from the doc directory, run
+
+    DP_ENABLE_PYTORCH=0 conda env create -f environment.yml
+    conda activate RTD
+    make html
+
+Sphinx reads notebook sources without executing cells. AutoAPI extracts
+Python API documentation statically. The documentation commands do not
+require a PyTorch runtime or compiled DeePMD-kit operators. Open
+doc/_build/html/index.html to preview the result.

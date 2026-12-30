@@ -37,8 +37,6 @@ from typing import (
 
 import numpy as np
 
-# Ensure the source tree is on the path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 # Ensure source/tests is on the path for dpa4_fixtures (this script runs
 # standalone, outside pytest's package machinery, so the usual `from
 # ...dpa4_fixtures import ...` relative import used by the test suite does
@@ -316,7 +314,7 @@ def main():
     prepare_runtime()
 
     from deepmd.pt_expt.export.serialization import (
-        deserialize_to_file as pt_expt_deserialize_to_file,
+        deserialize_to_file,
     )
 
     base_dir = os.path.dirname(__file__)
@@ -336,16 +334,11 @@ def main():
     data = {
         "model": model_dict,
         "model_def_script": NATIVE_SPIN_CONFIG,
-        "backend": "dpmodel",
-        "software": "deepmd-kit",
-        "version": "3.0.0",
     }
 
     # === Step 2. Export the native-spin graph ===
     print(f"Exporting to {base_pt2} (lower_kind='graph') ...")  # noqa: T201
-    pt_expt_deserialize_to_file(
-        base_pt2, data, do_atomic_virial=True, lower_kind="graph"
-    )
+    deserialize_to_file(base_pt2, data, do_atomic_virial=True, lower_kind="graph")
     print("Export done.")  # noqa: T201
     _check_metadata(base_pt2, [])
     e_base = _eval_and_write_ref(

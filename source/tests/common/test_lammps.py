@@ -1,36 +1,34 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+"""Exercise the installed wheel's LAMMPS plugin with a frozen water model."""
+
 import os
 import subprocess
-import unittest
-
-from deepmd.tf.utils.convert import (  # noqa: TID253
-    convert_pbtxt_to_pb,
+from pathlib import (
+    Path,
 )
+
+import pytest
 
 from .common import (
     infer_path,
 )
 
 
-@unittest.skipIf(
-    os.environ.get("CIBUILDWHEEL", "0") != "1",
-    "Only test under cibuildwheel environment",
+@pytest.mark.skipif(
+    os.environ.get("CIBUILDWHEEL") != "1", reason="Requires the installed LAMMPS wheel"
 )
-class TestLAMMPS(unittest.TestCase):
-    """Test LAMMPS in cibuildwheel environment."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.work_dir = infer_path
-
-        convert_pbtxt_to_pb(
-            str(cls.work_dir / "deeppot.pbtxt"), str(cls.work_dir / "deep_pot.pb")
-        )
-
-    @unittest.skipIf(
-        os.environ.get("CUDA_VERSION", "").startswith("11"),
-        "CUDA 11.x wheel uses PyTorch 2.3 which is not ABI compatible with TensorFlow",
+def test_lammps(tmp_path: Path) -> None:
+    from deepmd.dpmodel.serialization import (
+        load_dp_model,
     )
-    def test_lmp(self) -> None:
-        in_file = (self.work_dir / "in.test").absolute()
-        subprocess.check_call(["lmp", "-in", str(in_file)], cwd=str(self.work_dir))
+    from deepmd.pt_expt.export.serialization import (
+        deserialize_to_file,
+    )
+
+    water = infer_path.resolve().parents[2] / "examples" / "water" / "lmp" / "water.lmp"
+    data = load_dp_model(str(infer_path / "deeppot_sea.yaml"))
+    deserialize_to_file(str(tmp_path / "model.pt2"), data, do_atomic_virial=True)
+    subprocess.check_call(
+        ["lmp", "-var", "water", str(water), "-in", str(infer_path / "in.test")],
+        cwd=tmp_path,
+    )

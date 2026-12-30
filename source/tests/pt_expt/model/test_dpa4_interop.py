@@ -1,11 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Fast (no-AOTI) tests for DPA4/SeZM model contracts and legacy checkpoint interop.
-
-``BaseModel.deserialize`` recognises legacy pt ``SeZMModel`` wrappers (top-level
-``type`` in {SeZM, sezm, dpa4}) and ``sezm_atomic`` atomic dicts, validates the
-versions, strips the pt-only ``dens`` head state, and rejects pt-only features
-that pt_expt does not implement.
-"""
+"""DPA4 optimizer routing, spin configuration and model serialization."""
 
 from __future__ import (
     annotations,
@@ -19,13 +13,8 @@ import torch
 from deepmd.config.compat import (
     update_deepmd_input,
 )
-from deepmd.dpmodel.descriptor.dpa4_serialization import (
-    normalize_sezm_atomic,
-)
-from deepmd.pt.model.model import get_model as pt_get_model
-from deepmd.pt_expt.model import get_model as pt_expt_get_model
-from deepmd.pt_expt.model.ener_model import (
-    EnergyModel,
+from deepmd.pt_expt.model import (
+    get_model,
 )
 from deepmd.pt_expt.model.model import (
     BaseModel,
@@ -41,8 +30,6 @@ from deepmd.utils.argcheck import (
     normalize,
 )
 
-# Small fp64 DPA4 config (channels 8, n_radial 4, lmax 1, mmax 1, n_blocks 1)
-# -- only large enough to serialize a real pt SeZM wrapper + sezm_atomic dict.
 _DPA4_RAW_CONFIG = {
     "type": "dpa4",
     "type_map": ["O", "H"],
@@ -79,20 +66,7 @@ def _normalize_model(model: dict) -> dict:
     return config["model"]
 
 
-@pytest.fixture(scope="module")
-def pt_dpa4_model():
-    """Build one real pt SeZMModel (fp64, eval); reused across tests.
-
-    Each test calls ``.serialize()`` fresh (it returns new nested dicts), so
-    in-place mutation of the serialized payload is isolated per test.
-    """
-    model_params = _normalize_model(_DPA4_RAW_CONFIG)
-    model = pt_get_model(copy.deepcopy(model_params)).to(torch.float64)
-    model.eval()
-    return model
-
-
-def _forward_smoke(model: EnergyModel) -> dict:
+def _forward_smoke(model: torch.nn.Module) -> dict:
     """Run a tiny forward pass to prove the deserialized model is functional."""
     model = model.to(env.DEVICE)
     generator = torch.Generator(device=env.DEVICE).manual_seed(1)
@@ -153,7 +127,7 @@ class TestDPA4Interop:
         elif layout == "default":
             config = hybrid
             config["descriptor"] = config["descriptor"]["list"][0]
-        model = pt_expt_get_model(config).to("cpu")
+        model = get_model(config).to("cpu")
         patterns = model.adam_route_patterns()
         parameters = dict(model.named_parameters())
         routed_inputs = (
@@ -213,14 +187,14 @@ class TestDPA4Interop:
         assert "momentum_buffer" in optimizer.state[parameters[control]]
 
     @pytest.mark.parametrize("child_protection", [None, 0.05])
-    def test_pt_spin_hybrid_routes_explicit_env_protection(
+    def test_spin_hybrid_routes_explicit_env_protection(
         self,
         child_protection: float | None,
     ) -> None:
-        """The PT factory preserves explicit hybrid-level protection."""
+        """A child descriptor may override the shared environment protection."""
         descriptor = {
             "type": "se_e2_a",
-            "sel": [4, 4],
+            "sel": [4] if child_protection is None else [4, 4],
             "rcut": 6.0,
             "rcut_smth": 5.5,
             "neuron": [4, 8],
@@ -238,11 +212,15 @@ class TestDPA4Interop:
             },
             "fitting_net": {"type": "ener", "neuron": [8]},
             "spin": {"use_spin": [True], "virtual_scale": [0.2]},
+            "pair_exclude_types": [[0, 1]],
         }
         original = copy.deepcopy(config)
-        model = pt_get_model(config)
+        model = get_model(config)
         expected = 0.03 if child_protection is None else child_protection
-        assert model.get_descriptor().get_env_protection() == expected
+        hybrid = model.get_descriptor()
+        assert hybrid.get_env_protection() == expected
+        assert hybrid.get_sel() == [4, 4]
+        assert set(map(tuple, hybrid.descrpt_list[0].exclude_types)) == {(0, 1)}
         assert config == original
 
     @pytest.mark.parametrize("basis_type", ["bessel", "gaussian"])
@@ -252,7 +230,7 @@ class TestDPA4Interop:
         config["descriptor"].update(env_exp=5, basis_type=basis_type)
         model_params = _normalize_model(config)
         assert model_params["descriptor"]["env_exp"] == 5
-        model = pt_expt_get_model(model_params).to(env.DEVICE).eval()
+        model = get_model(model_params).to(env.DEVICE).eval()
         generator = torch.Generator(device=env.DEVICE).manual_seed(29)
         with torch.no_grad():
             for parameter in model.parameters():
@@ -278,107 +256,3 @@ class TestDPA4Interop:
             torch.testing.assert_close(
                 actual[key], expected[key], rtol=1e-12, atol=1e-12
             )
-
-    def test_serialize_layout(self, pt_dpa4_model) -> None:
-        """The pt serialize layout matches the interop override's expectations."""
-        ser = pt_dpa4_model.serialize()
-        # wrapper: recognised model type + @version 2
-        assert ser["type"].lower() in ("sezm", "dpa4")
-        assert ser["@version"] == 2
-        # nested atomic: sezm_atomic @version 3 carrying the pt-only dens state
-        atomic = ser["atomic_model"]
-        assert atomic["type"] == "sezm_atomic"
-        assert atomic["@version"] == 3
-        assert "dens_force_rmsd" in atomic["@variables"]
-        assert "active_mode" in atomic
-
-    def test_happy_path_deserialize_and_forward(self, pt_dpa4_model) -> None:
-        """A real pt checkpoint deserializes to a working pt_expt EnergyModel."""
-        ser = pt_dpa4_model.serialize()
-        model = BaseModel.deserialize(ser)
-        assert isinstance(model, EnergyModel)
-        ret = _forward_smoke(model)
-        assert ret["energy"].shape == (1, 1)
-        assert ret["force"].shape == (1, 5, 3)
-
-    def test_variables_filtered_to_out_bias_out_std(self, pt_dpa4_model) -> None:
-        """The pt-only ``dens_force_rmsd`` @variable is dropped on normalize."""
-        atomic = pt_dpa4_model.serialize()["atomic_model"]
-        assert set(atomic["@variables"]) >= {"out_bias", "out_std", "dens_force_rmsd"}
-        normalized = normalize_sezm_atomic(atomic)
-        assert set(normalized["@variables"]) == {"out_bias", "out_std"}
-        # version coerced to the standard atomic schema, type rewritten
-        assert normalized["@version"] == 2
-        assert normalized["type"] == "standard"
-
-    # mutator(ser) edits the full pt wrapper serialize in place to trip one
-    # guard; (exc_type, match) is the expected raise.  The wrapper @version
-    # check runs before everything in _unwrap; the atomic @version check runs
-    # first in _normalize -- both reject out-of-range versions loudly.
-    @pytest.mark.parametrize(
-        "mutator, exc_type, match",
-        [
-            # bridging_method != none -> NotImplementedError
-            (
-                lambda s: s.__setitem__("bridging_method", "ZBL"),
-                NotImplementedError,
-                "bridging_method",
-            ),
-            # lora not None -> NotImplementedError
-            (
-                lambda s: s.__setitem__("lora", {"rank": 4}),
-                NotImplementedError,
-                "lora",
-            ),
-            # populated dens fitting head -> NotImplementedError
-            (
-                lambda s: s["atomic_model"].__setitem__("dens_fitting", {"foo": 1}),
-                NotImplementedError,
-                "dens",
-            ),
-            # non-energy active_mode -> NotImplementedError
-            (
-                lambda s: s["atomic_model"].__setitem__("active_mode", "dens"),
-                NotImplementedError,
-                "active_mode",
-            ),
-            # missing atomic_model entry -> ValueError
-            (
-                lambda s: s.pop("atomic_model"),
-                ValueError,
-                "atomic_model",
-            ),
-            # unsupported atomic @version (Fix 1 guard) -> ValueError
-            (
-                lambda s: s["atomic_model"].__setitem__("@version", 4),
-                ValueError,
-                "not compatible",
-            ),
-            # unsupported wrapper @version (Fix 1 guard) -> ValueError
-            (
-                lambda s: s.__setitem__("@version", 3),
-                ValueError,
-                "not compatible",
-            ),
-        ],
-    )
-    def test_guard_branches_raise(
-        self, pt_dpa4_model, mutator, exc_type, match
-    ) -> None:
-        """Each unsupported/invalid pt feature fails fast with a clear error."""
-        ser = pt_dpa4_model.serialize()
-        mutator(ser)
-        with pytest.raises(exc_type, match=match):
-            BaseModel.deserialize(ser)
-
-    @pytest.mark.parametrize("version", [2, 3])  # known-compatible atomic versions
-    def test_atomic_version_in_range_accepted(self, pt_dpa4_model, version) -> None:
-        """Both in-range atomic @versions {2, 3} normalize without raising."""
-        atomic = pt_dpa4_model.serialize()["atomic_model"]
-        atomic["@version"] = version
-        normalized = normalize_sezm_atomic(atomic)
-        assert normalized["@version"] == 2
-
-
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))

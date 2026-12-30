@@ -31,10 +31,6 @@ action() {
 }
 
 if (test $1 = 1); then
-	if (test ! -e ../pppm.cpp); then
-		echo "Must install KSPACE package with USER-DEEPMD package"
-		exit 1
-	fi
 	if ((lmp_version >= 20210831)) && (test ! -e ../fix_ttm.cpp); then
 		echo "Must install EXTRA-FIX package with USER-DEEPMD package"
 		exit 1

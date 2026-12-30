@@ -41,6 +41,8 @@ class TestSystemFingerprint:
         fp1 = _system_fingerprint(s)
         fp2 = _system_fingerprint(s)
         assert fp1 == fp2
+        s.data["nopbc"] = True
+        assert _system_fingerprint(s) != fp1
 
     def test_different_data_different_fp(self, tmp_path):
         s1 = _make_system(tmp_path, "s1", nframes=3)
@@ -204,8 +206,6 @@ class TestEnsurePerSystemCache:
 
             def _extract_features(self, systems):
                 return np.zeros((2, 8))
-
-            _device = None
 
         monkeypatch.setattr(
             "dpa_adapt.finetuner.DPAFineTuner",

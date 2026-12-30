@@ -7,9 +7,9 @@
 #define MM 4
 #define KK 4
 #define TPB 256
-#if GOOGLE_CUDA
+#if DEEPMD_USE_CUDA
 #define WARP_SIZE 32
-#elif TENSORFLOW_USE_ROCM
+#elif DEEPMD_USE_ROCM
 // See https://github.com/pytorch/pytorch/pull/64302
 #define WARP_SIZE warpSize  // = 64 or 32 (Defined in hip_runtime.h)
 #else
@@ -17,9 +17,9 @@
 #endif
 #define FULL_MASK 0xffffffff
 
-#if GOOGLE_CUDA
+#if DEEPMD_USE_CUDA
 #define GPU_DYNAMIC_SHARED_MEM_DECL(TYPE, NAME) extern __shared__ TYPE NAME[]
-#elif TENSORFLOW_USE_ROCM
+#elif DEEPMD_USE_ROCM
 #define GPU_DYNAMIC_SHARED_MEM_DECL(TYPE, NAME) HIP_DYNAMIC_SHARED(TYPE, NAME)
 #else
 #error "should not touch here"
@@ -30,9 +30,9 @@
 template <typename T>
 __device__ T
 GpuShuffleSync(unsigned mask, T value, int src_lane, int width = warpSize) {
-#if GOOGLE_CUDA
+#if DEEPMD_USE_CUDA
   return __shfl_sync(mask, value, src_lane, width);
-#elif TENSORFLOW_USE_ROCM
+#elif DEEPMD_USE_ROCM
   return __shfl(value, src_lane, width);
 #else
 #error "should not touch here"
@@ -40,9 +40,9 @@ GpuShuffleSync(unsigned mask, T value, int src_lane, int width = warpSize) {
 }
 
 __device__ void GpuSyncThreads() {
-#if GOOGLE_CUDA
+#if DEEPMD_USE_CUDA
   __syncwarp();
-#elif TENSORFLOW_USE_ROCM
+#elif DEEPMD_USE_ROCM
   //__syncwarp();->syncwrap
   __syncthreads();
 #else
@@ -276,9 +276,9 @@ __forceinline__ __device__ FPTYPE dot(FPTYPE ll[4], FPTYPE rr[4]) {
 template <typename FPTYPE>
 __forceinline__ __device__ void warp_reduce(FPTYPE& val) {
   for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-#if GOOGLE_CUDA
+#if DEEPMD_USE_CUDA
     val += __shfl_down_sync(FULL_MASK, val, offset);
-#elif TENSORFLOW_USE_ROCM
+#elif DEEPMD_USE_ROCM
     val += __shfl_down(val, offset);  // ########????
 #else
 #error "should not touch here"
@@ -302,7 +302,7 @@ __global__ void tabulate_fusion_se_a_fifth_order_polynomial(
     const int last_layer_size,
     const bool is_sorted) {
   bool enable_se_atten = two_embed != nullptr;
-#if TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_ROCM
   GPU_DYNAMIC_SHARED_MEM_DECL(int, _data)
 #endif
   const int_64 block_idx = blockIdx.x;  // nloc
@@ -313,9 +313,9 @@ __global__ void tabulate_fusion_se_a_fifth_order_polynomial(
   FPTYPE ago = GpuShuffleSync(0xffffffff, em_x[block_idx * nnei + nnei - 1], 0);
   bool unloop = false;
   int breakpoint = nnei - 1;
-#if GOOGLE_CUDA
+#if DEEPMD_USE_CUDA
   FPTYPE sum[MTILE] = {(FPTYPE)0.};
-#elif TENSORFLOW_USE_ROCM
+#elif DEEPMD_USE_ROCM
   FPTYPE* iteratorC = (FPTYPE*)&_data[0];
   for (int kk = 0; kk < MTILE; kk++) {
     iteratorC[kk * last_layer_size + thread_idx] = (FPTYPE)0.;
@@ -350,9 +350,9 @@ __global__ void tabulate_fusion_se_a_fifth_order_polynomial(
     }
 
     for (int kk = 0; kk < MTILE; kk++) {
-#if GOOGLE_CUDA
+#if DEEPMD_USE_CUDA
       sum[kk]
-#elif TENSORFLOW_USE_ROCM
+#elif DEEPMD_USE_ROCM
       iteratorC[kk * last_layer_size + thread_idx]
 #else
 #error "should not touch here"
@@ -367,9 +367,9 @@ __global__ void tabulate_fusion_se_a_fifth_order_polynomial(
   for (int ii = 0; ii < MTILE; ii++) {
     out[block_idx * MTILE * last_layer_size + ii * last_layer_size +
         thread_idx] =
-#if GOOGLE_CUDA
+#if DEEPMD_USE_CUDA
         sum[ii];
-#elif TENSORFLOW_USE_ROCM
+#elif DEEPMD_USE_ROCM
         iteratorC[ii * last_layer_size + thread_idx];
 #else
 #error "should not touch here"
@@ -532,9 +532,9 @@ __global__ void tabulate_fusion_se_a_grad_grad_fifth_order_polynomial(
   FPTYPE ago = GpuShuffleSync(0xffffffff, em_x[block_idx * nnei + nnei - 1], 0);
   bool unloop = false;
   int breakpoint = nnei - 1;
-#if GOOGLE_CUDA
+#if DEEPMD_USE_CUDA
   FPTYPE sum[MTILE] = {(FPTYPE)0.};
-#elif TENSORFLOW_USE_ROCM
+#elif DEEPMD_USE_ROCM
   FPTYPE* iteratorC = (FPTYPE*)&_data[0];
   for (int kk = 0; kk < MTILE; kk++) {
     iteratorC[kk * last_layer_size + thread_idx] = (FPTYPE)0.;
@@ -602,9 +602,9 @@ __global__ void tabulate_fusion_se_a_grad_grad_fifth_order_polynomial(
      */
     for (int kk = 0; kk < MTILE; kk++) {
       int em_index = block_idx * nnei * MTILE + ii * MTILE + kk;
-#if GOOGLE_CUDA
+#if DEEPMD_USE_CUDA
       sum[kk] +=
-#elif TENSORFLOW_USE_ROCM
+#elif DEEPMD_USE_ROCM
       iteratorC[kk * last_layer_size + thread_idx] +=
 #else
 #error "should not touch here"
@@ -620,9 +620,9 @@ __global__ void tabulate_fusion_se_a_grad_grad_fifth_order_polynomial(
   for (int ii = 0; ii < MTILE; ii++) {
     dz_dy[block_idx * MTILE * last_layer_size + ii * last_layer_size +
           thread_idx] =
-#if GOOGLE_CUDA
+#if DEEPMD_USE_CUDA
         sum[ii];
-#elif TENSORFLOW_USE_ROCM
+#elif DEEPMD_USE_ROCM
         iteratorC[ii * last_layer_size + thread_idx];
 #else
 #error "should not touch here"
@@ -1061,7 +1061,7 @@ __global__ void tabulate_fusion_se_r_grad_grad_fifth_order_polynomial(
   const int_64 block_idx = blockIdx.x;  // nloc
   const int thread_idx = threadIdx.x;   // last_layer_size
 
-#if TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_ROCM
   __syncthreads();
 #endif
 
@@ -1093,12 +1093,12 @@ namespace {
 // registers, so one block per row can exceed the register file for a wide
 // table. ROCm shares the full row and requires every lane at its barrier.
 struct SeAColumnLaunch {
-#if GOOGLE_CUDA
+#if DEEPMD_USE_CUDA
   SeAColumnLaunch(int nloc, int width, size_t)
       : grid(nloc, (width + TPB - 1) / TPB),
         threads(width < TPB ? width : TPB),
         shared_bytes(0) {}
-#elif TENSORFLOW_USE_ROCM
+#elif DEEPMD_USE_ROCM
   SeAColumnLaunch(int nloc, int width, size_t column_bytes)
       : grid(nloc), threads(width), shared_bytes(width * column_bytes) {}
 #endif
@@ -1121,7 +1121,7 @@ void TabulateSeAGpu<FPTYPE>::launch_forward(FPTYPE* out) const {
           is_sorted);
 }
 
-#if GOOGLE_CUDA
+#if DEEPMD_USE_CUDA
 namespace {
 
 // The static breakpoint also consumes shared memory. The compiler controls its
@@ -1159,7 +1159,7 @@ void TabulateSeAGpu<FPTYPE>::launch_grad(FPTYPE* dy_dem_x,
                                          FPTYPE* dy_dtwo,
                                          const FPTYPE* dy) const {
   const size_t shared_memory = sizeof(FPTYPE) * MTILE * last_layer_size;
-#if GOOGLE_CUDA
+#if DEEPMD_USE_CUDA
   auto kernel =
       tabulate_fusion_se_a_grad_fifth_order_polynomial<FPTYPE, MTILE, KK, true>;
   if (!can_cache_gradient(kernel, shared_memory)) {

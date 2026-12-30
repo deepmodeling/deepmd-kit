@@ -87,18 +87,18 @@ def test_single_lmdb_groups_retain_internal_auto_prob() -> None:
 
 
 def test_numpy_groups_follow_the_training_seed() -> None:
-    system = str(Path(__file__).resolve().parents[1] / "pt" / "property" / "double")
+    system = str(Path(__file__).resolve().parents[1] / "data" / "property" / "double")
     config = [{"systems": system, "batch_size": size} for size in (1, 2)]
     sequences = []
     for _ in range(2):
         dp_random.seed(123)
-        data = get_data(config, 0, None, None)
+        data = get_data(config, None)
         sequences.append([data.get_batch()["coord"].shape[0] for _ in range(24)])
     assert sequences[0] == sequences[1]
     assert set(sequences[0]) == {1, 2}
 
 
-def test_numpy_backend_parent_discovery_preserves_format_scope(tmp_path: Path) -> None:
+def test_numpy_parent_discovery_preserves_format_scope(tmp_path: Path) -> None:
     numpy = tmp_path / "numpy"
     numpy.mkdir()
     (numpy / "type.raw").touch()

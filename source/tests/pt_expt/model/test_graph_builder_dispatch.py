@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""neighbor_graph_method dispatch: 'vesin' routes to the vesin builder and is a
-perf-only equivalent of 'dense' (same energy + force); dpmodel/jax fail-fast.
-"""
+"""Graph builders agree on energy and forces and reject unsupported methods."""
 
 import sys
 from types import (
@@ -355,7 +353,7 @@ def test_nv_single_frame_preserves_periodic_cutoff() -> None:
 
 
 def test_dpmodel_backend_rejects_vesin():
-    """dpmodel/jax fail-fast names vesin/nv as pt_expt-only."""
+    """NumPy rejects graph builders that require Torch."""
     from deepmd.dpmodel.descriptor.dpa1 import DescrptDPA1 as DPDescrptDPA1
     from deepmd.dpmodel.fitting.invar_fitting import InvarFitting as DPInvarFitting
     from deepmd.dpmodel.model.ener_model import EnergyModel as DPEnergyModel

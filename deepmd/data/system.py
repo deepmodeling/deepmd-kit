@@ -2,7 +2,6 @@
 import logging
 import warnings
 from collections.abc import (
-    Callable,
     Iterator,
 )
 from functools import (
@@ -52,6 +51,12 @@ from deepmd.env import (
 )
 
 if TYPE_CHECKING:
+    from deepmd.data.group import (
+        GroupedDataSystem,
+    )
+    from deepmd.data.lmdb.system import (
+        LmdbDataSystem,
+    )
     from deepmd.utils.path import (
         DPPath,
     )
@@ -75,7 +80,7 @@ class DeepmdDataSystem:
         shuffle_test: bool = True,
         type_map: list[str] | None = None,
         optional_type_map: bool = True,
-        modifier: Any | None = None,
+        *,
         trn_all_set: bool = False,
         sys_probs: list[float] | None = None,
         auto_prob_style: str = "prob_sys_size",
@@ -101,10 +106,8 @@ class DeepmdDataSystem:
             Gives the name of different atom types
         optional_type_map
             If the type_map.raw in each system is optional
-        modifier
-            Data modifier that has the method `modify_data`
         trn_all_set
-            Use all sets as training dataset. Otherwise, if the number of sets is more than 1, the last set is left for test.
+            All sets participate in training and testing regardless of this value.
         sys_probs : list of float
             The probabilitis of systems to get the batch.
             Summation of positive elements of this list should be no greater than 1.
@@ -138,7 +141,6 @@ class DeepmdDataSystem:
                     shuffle_test=shuffle_test,
                     type_map=type_map,
                     optional_type_map=optional_type_map,
-                    modifier=modifier,
                     trn_all_set=trn_all_set,
                     sort_atoms=sort_atoms,
                 )
@@ -228,8 +230,7 @@ class DeepmdDataSystem:
             elif words[0] == "mix":
                 raise RuntimeError(
                     "the 'mix' batch_size rule packs frames of unequal atom "
-                    "count into one batch and is only available for LMDB "
-                    "datasets on the pt and pt_expt backends"
+                    "count into one batch and is only available for LMDB datasets"
                 )
             else:
                 raise RuntimeError("unknown batch_size rule " + words[0])
@@ -870,49 +871,42 @@ def print_summary(
 
 def get_data(
     jdata: DataConfig,
-    rcut: float,
     type_map: list[str] | None,
-    modifier: Any | None,
-    multi_task_mode: bool = False,
     *,
-    lmdb_factory: Callable[[str, int | str, str | None], Any] | None = None,
     seed: int | None = None,
-) -> Any:
-    """Build native data readers and compose independently configured groups.
+    rank: int = 0,
+    world_size: int = 1,
+) -> "DeepmdDataSystem | LmdbDataSystem | GroupedDataSystem":
+    """Build training or validation data from NPY, HDF5 and LMDB sources.
 
     Parameters
     ----------
     jdata
         A data dictionary or a nonempty list of group dictionaries.
-    rcut
-        The cut-off radius, not used
     type_map
-        The type map
-    modifier
-        The data modifier
-    multi_task_mode
-        If in multi task mode
-    lmdb_factory
-        Optional backend adapter accepting an LMDB path, batch size, and
-        internal auto-probability rule. Without it, only NPY/HDF5 sources
-        are discovered.
+        Model element names in type order.
     seed
-        Seed for group selection. If omitted, draws from the shared training
-        random generator seed the group-selection streams.
+        Seed for group selection and LMDB sampling. Distributed readers
+        share a default seed so that each rank partitions the same draws.
+    rank
+        Index of the current process in the LMDB sampler.
+    world_size
+        Number of processes sharing LMDB draws. Directory and HDF5 readers
+        use the process-local data random generator.
 
     Returns
     -------
-    object
-        A native data system for a single source, or a grouped data system
-        with the same batch, statistics, and sampling-metadata interface.
+    DeepmdDataSystem or LmdbDataSystem or GroupedDataSystem
+        A single data system or a group with the same batch, statistics,
+        and sampling interfaces.
     """
     from deepmd.data.group import (
         GroupedDataSystem,
     )
 
-    groups = resolve_data_groups(
-        jdata, formats=("deepmd", "lmdb") if lmdb_factory is not None else ("deepmd",)
-    )
+    if seed is None and world_size > 1:
+        seed = 0
+    groups = resolve_data_groups(jdata)
     needs_composition = len(groups) > 1 or any(
         len(group.systems) > 1 and any(is_lmdb(path) for path in group.systems)
         for group in groups
@@ -931,19 +925,23 @@ def get_data(
                     systems=list(source.systems),
                     batch_size=source.batch_size,
                     test_size=1,
-                    shuffle_test=True,
-                    rcut=rcut,
                     type_map=type_map,
-                    optional_type_map=not multi_task_mode,
-                    modifier=modifier,
-                    trn_all_set=True,
                     sys_probs=group.sys_probs if not has_lmdb else None,
                     auto_prob_style=group.auto_prob or "prob_sys_size",
                 )
             else:
-                assert lmdb_factory is not None
-                child = lmdb_factory(
-                    source.systems[0], source.batch_size, group.auto_prob
+                from deepmd.data.lmdb.system import (
+                    LmdbDataSystem,
+                )
+
+                child = LmdbDataSystem(
+                    source.systems[0],
+                    type_map,
+                    batch_size=source.batch_size,
+                    auto_prob_style=group.auto_prob,
+                    seed=seed,
+                    rank=rank,
+                    world_size=world_size,
                 )
             children.append(child)
         group_sources.append(children)
@@ -983,7 +981,7 @@ def get_data(
 
 
 def get_neighbor_stat_data(jdata: DataConfig, type_map: list[str] | None) -> Any:
-    """Expose every discovered source to backend neighbor-statistic kernels."""
+    """Expose every discovered source to neighbor-statistic kernels."""
     sources = []
     for group in resolve_data_groups(jdata):
         for source in resolve_data_sources(group):
@@ -994,7 +992,6 @@ def get_neighbor_stat_data(jdata: DataConfig, type_map: list[str] | None) -> Any
                         source.batch_size,
                         1,
                         type_map=type_map,
-                        trn_all_set=True,
                     )
                 )
             else:

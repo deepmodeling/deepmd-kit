@@ -51,6 +51,7 @@ from deepmd.data.lmdb.system import (
     LmdbDataSystem,
 )
 from deepmd.data.system import (
+    get_data,
     get_neighbor_stat_data,
 )
 from deepmd.dpmodel.batch import (
@@ -64,7 +65,6 @@ from deepmd.dpmodel.stats.samples import (
     make_stat_input,
 )
 from deepmd.pt_expt.entrypoints.main import (
-    _build_data_system,
     get_trainer,
 )
 from deepmd.pt_expt.runtime.env import (
@@ -708,7 +708,7 @@ class TestLmdbDataSystemGetBatch(unittest.TestCase):
                 txn.put(f"{index:012d}".encode(), msgpack.packb(frame))
 
         config = {"systems": path, "batch_size": "filter:3"}
-        data = _build_data_system(config, ["O", "H"])
+        data = get_data(config, ["O", "H"])
         self.addCleanup(data.close)
         data.add_data_requirements(
             [DataRequirementItem("hessian", 1, must=True, special_shape="hessian")]
@@ -791,7 +791,7 @@ class TestLmdbDatasetGroups(unittest.TestCase):
         sequences = []
         for rank in range(2):
             dp_random.seed(17 + rank)
-            data = _build_data_system(
+            data = get_data(
                 {
                     "systems": [self.first, self.second],
                     "batch_size": 1,
@@ -808,7 +808,7 @@ class TestLmdbDatasetGroups(unittest.TestCase):
     def test_multiple_paths_and_recursive_parent_use_flat_sampling(self) -> None:
         for systems in ([self.first, self.parent], self.directory):
             with self.subTest(systems=systems):
-                data = _build_data_system(
+                data = get_data(
                     {"systems": systems, "batch_size": 1, "auto_prob": "prob_sys_size"},
                     ["O", "H"],
                     seed=0,
@@ -827,16 +827,14 @@ class TestLmdbDatasetGroups(unittest.TestCase):
         trainer = Trainer.__new__(Trainer)
         trainer.world_size = 1
         trainer.training_data_by_task = {
-            "group": _build_data_system(
+            "group": get_data(
                 [
                     {"systems": self.first, "batch_size": 1, "prob": 0.5},
                     {"systems": self.second, "batch_size": 2, "prob": 0.5},
                 ],
                 ["O", "H"],
             ),
-            "single": _build_data_system(
-                {"systems": self.first, "batch_size": 1}, ["O", "H"]
-            ),
+            "single": get_data({"systems": self.first, "batch_size": 1}, ["O", "H"]),
         }
         for data in trainer.training_data_by_task.values():
             self.addCleanup(data.close)
@@ -850,7 +848,7 @@ class TestLmdbDatasetGroups(unittest.TestCase):
         np.testing.assert_allclose(schedule.model_prob, [0.8, 0.2])
 
     def test_group_probability_and_statistics_keep_sources_separate(self) -> None:
-        data = _build_data_system(
+        data = get_data(
             [
                 {"systems": self.first, "batch_size": 1, "prob": 0.6},
                 {"systems": self.parent, "batch_size": 2, "prob": 0.4},
@@ -866,7 +864,7 @@ class TestLmdbDatasetGroups(unittest.TestCase):
         self.assertEqual([sample["coord"].shape[0] for sample in samples], [1, 2])
 
     def test_full_validation_caches_each_lmdb_separately(self) -> None:
-        data = _build_data_system(
+        data = get_data(
             {"systems": [self.first, self.second], "batch_size": 1}, ["O", "H"]
         )
         self.addCleanup(data.close)
@@ -887,7 +885,7 @@ class TestLmdbDatasetGroups(unittest.TestCase):
         for path in paths:
             _create_test_lmdb(path, nframes=1, natoms=6)
         for rank in (0, 1):
-            data = _build_data_system(
+            data = get_data(
                 {"systems": paths, "batch_size": 1},
                 ["O", "H"],
                 seed=0,

@@ -203,7 +203,8 @@ def transfer_finetune_weights(
 ) -> list[torch.nn.Module]:
     """Copy compatible weights and return owners of new long-range modules.
 
-    For a new task the branch-local parameters start from their initialization.
+    A new task initializes its branch-local parameters unless the rule
+    retains the selected descriptor's task increments and router embedding.
     An MoE fitting shares its network across tasks and retains the pretrained
     network. A conventional fitting starts from its own initialization.
     """
@@ -216,6 +217,7 @@ def transfer_finetune_weights(
             name
             for name, parameter in target.named_parameters()
             if id(parameter) in owned
+            and (rule.reset_descriptor_task or ".descriptor." not in name)
         }
     state = target.state_dict()
     if rule.convert_to_native_spin:

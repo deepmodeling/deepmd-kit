@@ -76,15 +76,13 @@ def serialize_from_file(model_file: str) -> dict:
     """
     if model_file.endswith(".pt"):
         from deepmd.pt_expt.checkpoint import (
-            CheckpointPath,
+            load_model_state,
         )
         from deepmd.pt_expt.model.checkpoint import (
             restore_checkpoint,
         )
 
-        selected = restore_checkpoint(
-            CheckpointPath.load(model_file), require_head=True
-        )
+        selected = restore_checkpoint(load_model_state(model_file), require_head=True)
         return serialize_model(selected.model.eval(), selected.params)
     if not model_file.endswith((".pt2", ".pte")):
         raise ValueError(f"Expected a .pt, .pt2 or .pte model, got {model_file!r}.")
@@ -139,7 +137,7 @@ def deserialize_to_file(
 ) -> list[str]:
     """Deserialize a dictionary to a .pte or .pt2 model file.
 
-    Builds a pt_expt model from the dict, traces it via make_fx,
+    Builds a PyTorch model from the dict, traces it via make_fx,
     exports with dynamic shapes, and saves.
 
     Parameters
@@ -174,9 +172,8 @@ def deserialize_to_file(
         For an undeclared neighborhood, ``"auto"`` prefers a graph when
         exporting a graph-capable model to ``.pt2``. An automatically selected
         graph can use the compact canonical schema on an eligible target.
-        Backend conversion passes the source artifact's concrete lower kind;
-        compatible source ABIs are mapped to the target's native schema while
-        preserving their execution semantics. A graph lower preserves the
+        A source artifact can specify its concrete lower kind, which binds
+        the equivalent input schema on the target. A graph lower preserves the
         selected inference operators and always includes the per-atom virial.
         The selected schema is recorded as ``lower_input_kind`` in
         ``metadata.json``.

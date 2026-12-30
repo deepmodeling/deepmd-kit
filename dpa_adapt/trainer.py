@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-# dpa_adapt/trainer.py
-"""
-DPATrainer: drives ``dp --pt train`` for Scratch / FT / LP adaptation modes,
-mirroring the comparison setup of arXiv:2601.08486 (Table 3 / Fig 2).
+"""Train a property head from scratch or adapt a pretrained descriptor.
 
 Mode is selected by constructor arguments:
 
@@ -22,23 +19,52 @@ from __future__ import (
 )
 
 import copy
-import glob as _glob
 import json
 import logging
 import os
-import re
-import subprocess
+from dataclasses import (
+    replace,
+)
+from pathlib import (
+    Path,
+)
 from typing import (
-    ClassVar,
+    TYPE_CHECKING,
 )
 
-from dpa_adapt._backend import (
-    resolve_dp_command,
-    resolve_pretrained_path,
+from deepmd.config.branches import (
+    resolve_checkpoint_head,
+)
+from deepmd.config.bridging import (
+    BRIDGING_OPTIONS,
+    resolve_bridging_options,
+    route_canonical_learned_options,
+)
+from deepmd.config.model import (
+    FITTING_FIELD_ALIASES,
+    canonical_fields,
+)
+from deepmd.config.type_map import (
+    get_index_between_two_maps,
+    map_pair_exclude_types,
+)
+from deepmd.pretrained.registry import (
+    resolve_model_source,
 )
 from dpa_adapt._validation import (
     validate_fparam_dim,
 )
+from dpa_adapt.evaluation import (
+    evaluate_checkpoint,
+    expand_systems,
+    latest_checkpoint,
+    training_checkpoint,
+)
+
+if TYPE_CHECKING:
+    from deepmd.pt_expt.train.checkpoint import (
+        TrainingSource,
+    )
 
 _LOG = logging.getLogger("dpa_adapt.trainer")
 
@@ -48,7 +74,6 @@ _LOG = logging.getLogger("dpa_adapt.trainer")
 # ---------------------------------------------------------------------------
 
 # Fallback descriptor config used when pretrained=None (Scratch mode).
-# Must match DPA-3.1-3M exactly. Source: ckpt _extra_state.model_params.shared_dict.
 DPA3_DESCRIPTOR_DEFAULT = {
     "type": "dpa3",
     "repflow": {
@@ -79,8 +104,6 @@ DPA3_DESCRIPTOR_DEFAULT = {
         "use_exp_switch": True,
         "fix_stat_std": 0.3,
     },
-    # Paper qm9_gap input.json uses "silut:3.0" (alias of "custom_silu:3.0";
-    # verified identical output in deepmd-kit 3.1.3).
     "activation_function": "silut:3.0",
     "precision": "float32",
     "use_tebd_bias": False,
@@ -102,25 +125,135 @@ DEFAULT_FITTING_NET = {
 _VALID_LOSSES = ("mse", "smooth_mae")
 
 
-# ---------------------------------------------------------------------------
-# DPATrainer
-# ---------------------------------------------------------------------------
+def _adaptation_model(params: dict) -> dict:
+    """Express a supported bridge in the same form as a single DPA task.
+
+    A shared descriptor requires a single learned component. Child-specific
+    exclusions cannot be transferred to the whole model without changing
+    the interactions of the other component.
+    """
+    if params.get("type") != "linear_ener":
+        if "descriptor" not in params:
+            raise ValueError("Adaptation requires a DPA descriptor.")
+        return params
+
+    children = params["models"]
+    learned = [child for child in children if "descriptor" in child]
+    inner = [child for child in children if child.get("type") == "inner_potential"]
+    if (
+        len(children) != 2
+        or len(learned) != 1
+        or len(inner) != 1
+        or params.get("weights") != "sum"
+    ):
+        raise ValueError(
+            "Adapting a linear_ener model requires the sum of one DPA model "
+            "and one inner_potential."
+        )
+    if any(
+        child.get("type_map", params["type_map"]) != params["type_map"]
+        or child.get("pair_exclude_types")
+        or child.get("atom_exclude_types")
+        for child in children
+    ):
+        raise ValueError(
+            "Adapting a bridged model requires a common type_map and "
+            "model-level exclusions on the composition."
+        )
+    model = dict(learned[0])
+    route_canonical_learned_options(params, model)
+    for key in ("type_map", "pair_exclude_types", "atom_exclude_types", "spin"):
+        if key in params:
+            model[key] = params[key]
+    model["bridging_method"] = inner[0].get("mode", "zbl")
+    options = resolve_bridging_options(inner[0])
+    model.update({f"bridging_{key}": value for key, value in options.items()})
+    return model
 
 
-def _count_record(label: str) -> re.Pattern:
-    return re.compile(
-        r"^[ \t]*(?:\[[^\]\n]+\][ \t]*)?"
-        r"(?:DEEPMD[ \t]+(?:rank:\d+[ \t]+)?INFO[ \t]+"
-        r"(?:(?:deepmd\.[\w.]+|\[rank=\d+\])[ \t]+)?)?"
-        + label
-        + r"[ \t]*[:=]?[ \t]*(\d+)[ \t]*$",
-        re.IGNORECASE | re.MULTILINE,
+def load_pretrained(path: str, branch: str | None) -> tuple[TrainingSource, dict, str]:
+    """Select the source descriptor for both transfer and fresh property heads."""
+    from deepmd.pt_expt.train.checkpoint import (
+        TrainingSource,
     )
+
+    source = TrainingSource.load(finetune_model=path)
+    assert source is not None
+    tasks = source.model_params.get("model_dict")
+    name = resolve_checkpoint_head(tasks, branch)
+    if name is None:
+        return source, _adaptation_model(source.model_params), "Default"
+
+    # RANDOM initializes a new fitting net with the first source descriptor.
+    # Limit the source choices to the selected task, preserving its weight keys.
+    params = tasks[name]
+    script = {**source.model_params, "model_dict": {name: params}}
+    return replace(source, model_params=script), _adaptation_model(params), name
+
+
+def adaptation_inputs(params: dict, type_map: list[str]) -> tuple[dict, list[int]]:
+    """Project the shared geometry and return the source index of each target type."""
+    indices, _ = get_index_between_two_maps(params["type_map"], type_map)
+
+    def pairs(values: list) -> list[list[int]]:
+        return [list(pair) for pair in map_pair_exclude_types(values, indices)]
+
+    descriptor = copy.deepcopy(params["descriptor"])
+    if descriptor.get("exclude_types"):
+        descriptor["exclude_types"] = pairs(descriptor["exclude_types"])
+    shared = {"descriptor": descriptor}
+    if params.get("pair_exclude_types"):
+        shared["pair_exclude_types"] = pairs(params["pair_exclude_types"])
+    shared.update({key: params[key] for key in BRIDGING_OPTIONS if key in params})
+    return shared, indices
+
+
+def train_model(config: dict, input_path: Path, source: TrainingSource | None) -> None:
+    """Record the input and run property or joint training on the selected source."""
+    from deepmd.config.compat import (
+        update_deepmd_input,
+    )
+    from deepmd.dpmodel.train import (
+        DEFAULT_TASK_KEY,
+    )
+    from deepmd.pt_expt.entrypoints.main import (
+        get_trainer,
+    )
+    from deepmd.pt_expt.train.finetune import (
+        get_finetune_rules,
+    )
+    from deepmd.pt_expt.train.multi_task import (
+        preprocess_shared_params,
+    )
+    from deepmd.utils.argcheck import (
+        normalize,
+    )
+
+    config["training"]["disp_file"] = str(input_path.parent / "lcurve.out")
+    input_path.write_text(json.dumps(config, indent=2))
+    multi_task = "model_dict" in config["model"]
+    shared_links = finetune_links = None
+    if multi_task:
+        config["model"], shared_links = preprocess_shared_params(config["model"])
+    if source is not None:
+        config["model"], finetune_links = get_finetune_rules(
+            source, config["model"], change_model_params=False
+        )
+        if not multi_task and not config["model"]["descriptor"]["trainable"]:
+            # A frozen feature extractor includes the selected task's contribution.
+            finetune_links[DEFAULT_TASK_KEY].reset_descriptor_task = False
+    trainer = get_trainer(
+        normalize(update_deepmd_input(config), multi_task=multi_task),
+        source=source,
+        shared_links=shared_links,
+        finetune_links=finetune_links,
+    )
+    trainer.run()
 
 
 class DPATrainer:
     """
-    Drive ``dp --pt train`` for Scratch / FT / LP downstream adaptation.
+    Train a downstream property head with a frozen or trainable descriptor.
 
     Parameters
     ----------
@@ -141,8 +274,9 @@ class DPATrainer:
     train_systems, valid_systems : str or list[str]
         Globs (or list of globs) resolving to deepmd/npy system directories.
         Both required.
-    type_map : list[str]
-        Element symbols. Required; no auto-inference.
+    type_map : list[str], optional
+        Element symbols, inferred from the selected pretrained task when omitted.
+        Required when training from scratch.
     fitting_net_params : dict, optional
         Overrides for the property head config (shallow-merged onto the
         defaults). The defaults are ``DEFAULT_FITTING_NET`` plus
@@ -171,7 +305,7 @@ class DPATrainer:
         self,
         # ---- pretraining / freezing ----
         pretrained: str | None = None,
-        init_branch: str = "SPICE2",
+        init_branch: str | None = None,
         freeze_backbone: bool = False,
         # ---- downstream task ----
         property_name: str = "homo",
@@ -203,14 +337,11 @@ class DPATrainer:
             raise ValueError("train_systems is required (got None).")
         if valid_systems is None:
             raise ValueError("valid_systems is required (got None).")
-        if type_map is None:
-            raise ValueError(
-                "type_map is required. Pass an explicit list of element "
-                "symbols (e.g. the SPICE2 full periodic table). "
-                "Auto-inference is intentionally not supported."
-            )
-        if not isinstance(type_map, list) or not all(
-            isinstance(x, str) for x in type_map
+        if type_map is None and pretrained is None:
+            raise ValueError("type_map is required when training from scratch.")
+        if type_map is not None and (
+            not isinstance(type_map, list)
+            or not all(isinstance(name, str) for name in type_map)
         ):
             raise ValueError("type_map must be a list of element symbol strings.")
         if freeze_backbone and pretrained is None:
@@ -219,7 +350,7 @@ class DPATrainer:
                 "Set freeze_backbone=False for Scratch, or pass a pretrained ckpt."
             )
         if pretrained is not None:
-            pretrained = resolve_pretrained_path(pretrained)
+            pretrained = resolve_model_source(os.fspath(pretrained))
             if not os.path.isfile(pretrained):
                 raise ValueError(f"pretrained checkpoint not found: {pretrained!r}.")
         if not isinstance(property_name, str) or not property_name.isidentifier():
@@ -263,75 +394,6 @@ class DPATrainer:
     def mode(self) -> str:
         return "LP" if self.freeze_backbone else "FT"
 
-    # ----- descriptor sourcing -----
-    def _read_descriptor_from_ckpt(self) -> dict:
-        import torch
-
-        sd = torch.load(self.pretrained, map_location="cpu", weights_only=False)
-        try:
-            descriptor = sd["model"]["_extra_state"]["model_params"]["shared_dict"][
-                "dpa3_descriptor"
-            ]
-        except (KeyError, TypeError) as e:
-            raise RuntimeError(
-                f"Could not locate dpa3_descriptor in checkpoint {self.pretrained}: "
-                f"missing key {e!r}. Expected path sd['model']['_extra_state']"
-                "['model_params']['shared_dict']['dpa3_descriptor']."
-            ) from e
-        return copy.deepcopy(descriptor)
-
-    def _get_descriptor(self) -> dict:
-        if self.pretrained is not None:
-            descriptor = self._read_descriptor_from_ckpt()
-        else:
-            descriptor = copy.deepcopy(DPA3_DESCRIPTOR_DEFAULT)
-        # Paper alignment (qm9_gap input.json): silut:3.0 activation (alias of
-        # the ckpt's custom_silu:3.0) + explicit fix_stat_std=0.3.
-        descriptor["activation_function"] = "silut:3.0"
-        descriptor["repflow"]["fix_stat_std"] = 0.3
-        # LP: freeze the descriptor by setting trainable=False on the descriptor
-        # block. DeePMD-kit 3.1.3 honors this field in the `--finetune` code path
-        # (verified by reading deepmd.pt.train.training; the descriptor's
-        # `requires_grad_` is set from this flag at init). If a future deepmd-kit
-        # version changes this, switch to passing `--freeze-descriptor` to the
-        # CLI or use `dp --pt freeze` as a post-processing step.
-        descriptor["trainable"] = not self.freeze_backbone
-        return descriptor
-
-    # ----- glob expansion -----
-    @staticmethod
-    def _expand_systems(spec: str | list[str], label: str) -> list:
-        if isinstance(spec, str):
-            patterns = [spec]
-        else:
-            patterns = list(spec)
-        resolved: list = []
-        for pat in patterns:
-            matches = sorted(_glob.glob(pat))
-            resolved.extend(matches)
-        # de-duplicate while preserving order
-        seen = set()
-        unique = []
-        for p in resolved:
-            if p not in seen:
-                seen.add(p)
-                unique.append(p)
-        if not unique:
-            raise ValueError(
-                f"{label} resolved to 0 systems from patterns={patterns!r}. "
-                f"Check the glob and that the directories exist."
-            )
-        if len(unique) < 50:
-            _LOG.warning(
-                "%s resolved to only %d systems (patterns=%r). "
-                "MFT-paper BOOM splits typically yield 500/300 for train/valid.",
-                label,
-                len(unique),
-                patterns,
-            )
-        return unique
-
-    # ----- config build -----
     def _build_fitting_net(self) -> dict:
         fn = copy.deepcopy(DEFAULT_FITTING_NET)
         fn.update(
@@ -339,45 +401,30 @@ class DPATrainer:
                 "property_name": self.property_name,
                 "task_dim": self.task_dim,
                 "intensive": self.intensive,
-                # verified: deepmd.utils.argcheck.fitting_property() accepts seed
-                # (inspect.getsource shows Argument("seed", [int, None], optional=True))
                 "seed": self.seed,
             }
         )
-        # NB: dim_case_embd is intentionally NOT injected for FT/LP. The paper
-        # qm9_gap input.json omits it: single-task `--finetune` (without
-        # --model-branch) copies only the backbone and random-inits the
-        # property head at [128, 240], so there is no [159, 240] checkpoint
-        # head to size-match against. An explicit user value still wins.
         if self.fparam_dim > 0:
             fn["numb_fparam"] = self.fparam_dim
         if self.fitting_net_params:
-            fn.update(self.fitting_net_params)
+            aliases = FITTING_FIELD_ALIASES["property"]
+            fn.update(canonical_fields(self.fitting_net_params, aliases))
         return fn
 
-    def _build_config(self) -> dict:
-        # Seed propagation in DeePMD-kit v3.1.3 (deepmd/utils/argcheck.py):
-        #   - model.descriptor.seed   verified: descrpt_dpa3_args() L1428
-        #   - model.fitting_net.seed  verified: fitting_property() L1966
-        #   - training.seed           verified: training_args() L3856
-        # A top-level "seed" was previously added as a "v0/v1 compat default"
-        # but deepmd 3.1.3 dargs is strict-mode and rejects unknown root keys
-        # (ArgumentKeyError at root location). Do NOT re-add it.
-        train_sys = self._expand_systems(self.train_systems, "train_systems")
-        valid_sys = self._expand_systems(self.valid_systems, "valid_systems")
-        self._resolved_train_systems = train_sys
-        self._resolved_valid_systems = valid_sys
-
-        descriptor = self._get_descriptor()
-        descriptor["seed"] = self.seed  # verified: descrpt_dpa3_args (deepmd v3.1.3)
-        fitting_net = self._build_fitting_net()
+    def _build_config(self, params: dict | None = None) -> dict:
+        train_sys = expand_systems(self.train_systems, "train_systems")
+        valid_sys = expand_systems(self.valid_systems, "valid_systems")
+        if params is None:
+            model = {"descriptor": copy.deepcopy(DPA3_DESCRIPTOR_DEFAULT)}
+        else:
+            model, _ = adaptation_inputs(params, self.type_map)
+            model["finetune_head"] = "RANDOM"
+        model["type_map"] = self.type_map
+        model["descriptor"].update(trainable=not self.freeze_backbone, seed=self.seed)
+        model["fitting_net"] = self._build_fitting_net()
 
         return {
-            "model": {
-                "type_map": self.type_map,
-                "descriptor": descriptor,
-                "fitting_net": fitting_net,
-            },
+            "model": model,
             "loss": {
                 "type": "property",
                 "loss_func": self.loss_function,
@@ -402,55 +449,14 @@ class DPATrainer:
                     "batch_size": self.batch_size,
                 },
                 "numb_steps": self.max_steps,
-                "seed": self.seed,  # verified: training_args (deepmd v3.1.3)
+                "seed": self.seed,
                 # Paper qm9_gap: gradient_max_norm=5.0 (gradient clipping).
                 "gradient_max_norm": 5.0,
                 "disp_freq": self.disp_freq,
                 "save_freq": self.save_freq,
-                # Absolute path so checkpoints land in output_dir without
-                # depending on the caller's cwd (we no longer pass --output).
                 "save_ckpt": os.path.join(self.output_dir, "model.ckpt"),
             },
         }
-
-    # ----- CLI build -----
-    def _build_cmd(self, input_json: str) -> list:
-        # Paper qm9_gap uses `dp --pt train <json> --finetune <ckpt>` with NO
-        # --model-branch: single-task fine-tune copies the backbone and
-        # random-inits the property head. Passing --model-branch would try to
-        # copy a branch's [159, 240] property head and fail with a size
-        # mismatch. `--skip-neighbor-stat` is kept (paper omits it, but our
-        # data-stat pass is too slow); deepmd honors `training.save_ckpt` from
-        # the JSON so no `--output` flag is needed.
-        cmd = [resolve_dp_command(), "--pt", "train", str(input_json)]
-        cmd += ["--skip-neighbor-stat"]
-        if self.pretrained is not None:
-            cmd += ["--finetune", str(self.pretrained)]
-        return cmd
-
-    # ----- checkpoint discovery -----
-    def _find_latest_checkpoint(self) -> tuple:
-        """
-        Return ``(Path | None, int)`` for the checkpoint with the largest
-        step in ``output_dir``, or ``(None, 0)`` if none exist.
-        """
-        from pathlib import (
-            Path,
-        )
-
-        ckpts = list(Path(self.output_dir).glob("model.ckpt-*.pt"))
-        if not ckpts:
-            return None, 0
-
-        def step_of(p: Path) -> int:
-            return int(p.stem.split("-")[-1])
-
-        latest = max(ckpts, key=step_of)
-        return latest, step_of(latest)
-
-    def _final_ckpt_path(self) -> str | None:
-        latest, _ = self._find_latest_checkpoint()
-        return str(latest) if latest is not None else None
 
     # ----- fparam validation -----
     @staticmethod
@@ -478,22 +484,7 @@ class DPATrainer:
             DPADataError,
         )
 
-        # Expand globs to system directories (same logic as _expand_systems
-        # but without logging warnings — this is pure validation).
-        if isinstance(systems_spec, str):
-            patterns = [systems_spec]
-        else:
-            patterns = list(systems_spec)
-
-        system_dirs: list = []
-        for pat in patterns:
-            matches = sorted(glob.glob(pat))
-            system_dirs.extend(matches)
-
-        # De-duplicate while preserving order.
-        seen = set()
-        system_dirs = [d for d in system_dirs if not (d in seen or seen.add(d))]
-
+        system_dirs = expand_systems(systems_spec, "fparam systems")
         for sys_dir in system_dirs:
             set_dirs = sorted(glob.glob(os.path.join(sys_dir, "set.*")))
             for sd in set_dirs:
@@ -530,7 +521,7 @@ class DPATrainer:
     # ----- fit -----
     def fit(self) -> str:
         """
-        Run ``dp --pt train``.
+        Train a downstream property model.
 
         Returns
         -------
@@ -547,14 +538,9 @@ class DPATrainer:
         """
         os.makedirs(self.output_dir, exist_ok=True)
 
-        latest, step = self._find_latest_checkpoint()
+        latest, step = latest_checkpoint(self.output_dir)
         if latest is not None and step >= self.max_steps:
-            _LOG.info(
-                "Skipping training: found %s (step %d) >= max_steps=%d",
-                latest,
-                step,
-                self.max_steps,
-            )
+            _LOG.info("Using existing training checkpoint %s", latest)
             return str(latest)
 
         if self.fparam_dim > 0:
@@ -562,226 +548,24 @@ class DPATrainer:
             if self.valid_systems is not None:
                 self._validate_fparam(self.valid_systems, self.fparam_dim)
 
-        config = self._build_config()
-        input_json = os.path.join(self.output_dir, "input.json")
-        with open(input_json, "w") as f:
-            json.dump(config, f, indent=2)
+        source = params = None
+        if self.pretrained is not None:
+            source, params, _ = load_pretrained(self.pretrained, self.init_branch)
+            if self.type_map is None:
+                self.type_map = list(params["type_map"])
+        config = self._build_config(params)
+        output = Path(self.output_dir)
+        for label, group in (("train", "training_data"), ("valid", "validation_data")):
+            systems = config["training"][group]["systems"]
+            (output / f"manifest_{label}.txt").write_text("\n".join(systems) + "\n")
 
-        manifest_train = os.path.join(self.output_dir, "manifest_train.txt")
-        with open(manifest_train, "w") as f:
-            f.write("\n".join(self._resolved_train_systems) + "\n")
-        manifest_valid = os.path.join(self.output_dir, "manifest_valid.txt")
-        with open(manifest_valid, "w") as f:
-            f.write("\n".join(self._resolved_valid_systems) + "\n")
+        train_model(config, output / "input.json", source)
+        return training_checkpoint(self.output_dir)
 
-        cmd = self._build_cmd(input_json)
-        # fit() deliberately echoes the CLI so the user can rerun it manually.
-        _LOG.info("Running: %s", " ".join(cmd))
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"dp --pt train failed (return code {result.returncode}).\n"
-                f"cmd: {' '.join(cmd)}\n"
-                f"stdout:\n{result.stdout}\n"
-                f"stderr:\n{result.stderr}"
-            )
-
-        ckpt = self._final_ckpt_path()
-        if ckpt is None:
-            raise RuntimeError(
-                f"Training finished but no model.ckpt-*.pt was found in "
-                f"{self.output_dir}."
-            )
-        return ckpt
-
-    # ----- evaluate -----
-    def evaluate(self, test_systems: str | list) -> dict:
-        """
-        Run ``dp --pt test`` on the trained checkpoint.
-
-        Parameters
-        ----------
-        test_systems : str or list[str]
-            Glob (or list of globs) resolving to deepmd/npy system dirs.
-
-        Returns
-        -------
-        dict
-            ``{'rmse': float, 'mae': float, 'n_frames': int, 'n_systems': int,
-            '_raw_stdout': str, '_parser_pattern_used': str}``.
-            Raises ``RuntimeError`` if neither RMSE nor MAE can be parsed.
-
-        Notes
-        -----
-        Uses ``dp --pt test -f <datafile>`` (single-value flag taking a path
-        to a file listing one system per line). Previously used multiple
-        ``-s`` flags, but argparse honored only the last one and the parser
-        silently succeeded with a single-system result.
-        """
-        ckpt = self._final_ckpt_path()
-        if ckpt is None:
-            raise RuntimeError(
-                f"No checkpoint found in {self.output_dir}; call fit() first."
-            )
-        systems = self._expand_systems(test_systems, "test_systems")
-
-        # Write the resolved system paths to a datafile and pass via -f.
-        # This is dp --pt test's native multi-system input mode (see
-        # `dp --pt test --help`).
-        os.makedirs(self.output_dir, exist_ok=True)
-        datafile = os.path.join(self.output_dir, "test_systems.txt")
-        with open(datafile, "w") as f:
-            f.write("\n".join(systems) + "\n")
-
-        cmd = [
-            resolve_dp_command(),
-            "--pt",
-            "test",
-            "-m",
-            ckpt,
-            "-f",
-            datafile,
-            "-n",
-            "999999",
-        ]
-        _LOG.info(
-            "Running: %s  (with %d systems listed in %s)",
-            " ".join(cmd),
-            len(systems),
-            datafile,
+    def evaluate(self, test_systems: str | list[str]) -> dict:
+        """Return MAE, RMSE and the counts of frames and systems across the test set."""
+        result = evaluate_checkpoint(
+            training_checkpoint(self.output_dir),
+            expand_systems(test_systems, "test_systems"),
         )
-
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"dp --pt test failed (return code {result.returncode}).\n"
-                f"cmd: {' '.join(cmd)}\n"
-                f"stdout:\n{result.stdout}\n"
-                f"stderr:\n{result.stderr}"
-            )
-        # DeePMD-kit logs PROPERTY MAE/RMSE to stderr (Python logging default).
-        # Feed both streams to the parser.
-        combined = result.stdout + "\n" + result.stderr
-
-        parsed = self._parse_test_output(combined)
-
-        # Sanity check: extract the "# number of systems : N" line and verify
-        # it matches our resolved list.
-        n_sys_match = self._N_SYSTEMS_RE.search(combined)
-        if n_sys_match:
-            n_found = int(n_sys_match.group(1))
-            parsed["n_systems"] = n_found
-            if n_found != len(systems):
-                _LOG.warning(
-                    "dp test reports %d systems but %d were resolved; "
-                    "some systems may have been skipped (missing labels?)",
-                    n_found,
-                    len(systems),
-                )
-        else:
-            parsed["n_systems"] = 0
-            _LOG.warning(
-                "Could not extract 'number of systems' from dp test output; "
-                "inspect _raw_stdout."
-            )
-
-        return parsed
-
-    # ----- test-output parsing -----
-    # Calibrated against real deepmd-kit 3.1.3 `dp --pt test` stderr (property
-    # task). Sample line: "PROPERTY RMSE           : 6.065579e-02 units"
-    # The output appears twice — once per system, once in "weighted average of
-    # errors" — so the parser uses findall and takes the LAST match (Fix 3).
-    #
-    # Refactored: replaced fragile multi-pattern regex fallback chain with a
-    # single well-anchored regex per metric type, auto-detected from the output.
-    # Generic \brmse\b / \bmae\b fallback patterns removed; unparseable output
-    # now raises RuntimeError with the last 50 lines of stdout+stderr.
-    _PROPERTY_RMSE_RE = re.compile(
-        r"PROPERTY\s+RMSE\s+:\s*([0-9eE.+-]+)", re.IGNORECASE
-    )
-    _PROPERTY_MAE_RE = re.compile(r"PROPERTY\s+MAE\s+:\s*([0-9eE.+-]+)", re.IGNORECASE)
-    _ENERGY_RMSE_RE = re.compile(
-        r"Energy\s+RMSE\s+:\s*([0-9eE.+-]+)\s*\S+", re.IGNORECASE
-    )
-    _ENERGY_MAE_RE = re.compile(
-        r"Energy\s+MAE\s+:\s*([0-9eE.+-]+)\s*\S+", re.IGNORECASE
-    )
-    _N_SYSTEMS_RE = _count_record(r"(?:#[ \t]*)?number of systems")
-    _N_FRAMES_PATTERNS: ClassVar[list] = [
-        _count_record(label)
-        for label in (
-            r"(?:#[ \t]*)?number of test data",
-            r"#[ \t]*of test data",
-            "n_frames",
-        )
-    ]
-
-    @classmethod
-    def _parse_test_output(cls, stdout: str) -> dict:
-        """
-        Extract ``rmse``, ``mae``, ``n_frames`` from ``dp --pt test`` stdout.
-
-        Auto-detects output format — ``PROPERTY MAE`` / ``PROPERTY RMSE`` for
-        property tasks, ``Energy MAE`` / ``Energy RMSE`` for ener tasks —
-        and applies a single well-anchored regex per metric type.  No generic
-        fallback patterns are used; if parsing fails a ``RuntimeError`` is
-        raised with the last 50 lines of the combined output.
-
-        Refactored: replaced fragile multi-pattern regex fallback chain with
-        format-aware, single-pattern-per-metric parsing.
-        """
-        # Auto-detect output format from the presence of known metric labels.
-        if "PROPERTY MAE" in stdout or "PROPERTY RMSE" in stdout:
-            mae_re = cls._PROPERTY_MAE_RE
-            rmse_re = cls._PROPERTY_RMSE_RE
-            tag = "PROPERTY"
-        elif "Energy MAE" in stdout or "Energy RMSE" in stdout:
-            mae_re = cls._ENERGY_MAE_RE
-            rmse_re = cls._ENERGY_RMSE_RE
-            tag = "Energy"
-        else:
-            tail = "\n".join(stdout.splitlines()[-50:])
-            raise RuntimeError(
-                "Could not parse MAE or RMSE from `dp --pt test` output. "
-                "No PROPERTY MAE/RMSE or Energy MAE/RMSE lines found.\n"
-                "----- last 50 lines of combined stdout+stderr -----\n"
-                f"{tail}\n"
-                "----------------------"
-            )
-
-        # Take the LAST match. dp --pt test prints per-system errors followed by
-        # a "weighted average of errors" block; the weighted average is what we
-        # want when multiple systems are evaluated together. For a single-system
-        # test, the per-system and weighted lines have the same value.
-        mae_matches = mae_re.findall(stdout)
-        rmse_matches = rmse_re.findall(stdout)
-
-        if not mae_matches and not rmse_matches:
-            tail = "\n".join(stdout.splitlines()[-50:])
-            raise RuntimeError(
-                f"Detected {tag} output format but could not extract numeric "
-                "MAE or RMSE values.\n"
-                "----- last 50 lines of combined stdout+stderr -----\n"
-                f"{tail}\n"
-                "----------------------"
-            )
-
-        mae = float(mae_matches[-1]) if mae_matches else float("nan")
-        rmse = float(rmse_matches[-1]) if rmse_matches else float("nan")
-
-        n_frames = 0
-        for pat in cls._N_FRAMES_PATTERNS:
-            matches = pat.findall(stdout)
-            if matches:
-                n_frames = sum(map(int, matches))
-                break
-
-        pattern_used = f"{tag} MAE (last); {tag} RMSE (last)"
-        return {
-            "rmse": rmse,
-            "mae": mae,
-            "n_frames": n_frames,
-            "_raw_stdout": stdout,
-            "_parser_pattern_used": pattern_used,
-        }
+        return {key: result[key] for key in ("mae", "rmse", "n_frames", "n_systems")}

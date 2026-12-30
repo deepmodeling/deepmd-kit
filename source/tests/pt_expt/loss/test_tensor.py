@@ -1,17 +1,15 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Unit tests for the pt_expt TensorLoss wrapper."""
+"""Weighted tensor objectives and their prediction gradients."""
 
 import numpy as np
 import pytest
 import torch
 
-from deepmd.dpmodel.loss.tensor import TensorLoss
-from deepmd.dpmodel.loss.tensor import TensorLoss as TensorLossDP
-from deepmd.pt_expt.runtime import (
-    env,
+from deepmd.dpmodel.loss.tensor import (
+    TensorLoss,
 )
 from deepmd.pt_expt.runtime.env import (
-    PRECISION_DICT,
+    DEVICE,
 )
 
 from ...common.test_mixins import (
@@ -22,93 +20,65 @@ from ...seed import (
 )
 
 
-def _make_data(
-    rng: np.random.Generator,
-    nframes: int,
-    natoms: int,
-    tensor_name: str,
-    label_name: str,
-    tensor_size: int,
-    dtype: torch.dtype,
-    device: torch.device,
-) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
-    """Build model prediction and label dicts as torch tensors."""
-    model_pred = {
-        tensor_name: torch.tensor(
-            rng.random((nframes, natoms, tensor_size)), dtype=dtype, device=device
-        ),
-        "global_" + tensor_name: torch.tensor(
-            rng.random((nframes, tensor_size)), dtype=dtype, device=device
-        ),
-    }
-    label = {
-        "atom_" + label_name: torch.tensor(
-            rng.random((nframes, natoms, tensor_size)), dtype=dtype, device=device
-        ),
-        label_name: torch.tensor(
-            rng.random((nframes, tensor_size)), dtype=dtype, device=device
-        ),
-        "find_atom_" + label_name: torch.tensor(1.0, dtype=dtype, device=device),
-        "find_" + label_name: torch.tensor(1.0, dtype=dtype, device=device),
-    }
-    return model_pred, label
-
-
 class TestTensorLoss:
-    def setup_method(self) -> None:
-        self.device = env.DEVICE
-
-    @pytest.mark.parametrize("prec", ["float64", "float32"])  # precision
-    def test_with_atomic_weight(self, prec) -> None:
-        """Test with atomic weight enabled."""
+    @pytest.mark.parametrize("prec", ["float64", "float32"])
+    def test_with_atomic_weight(self, prec: str) -> None:
+        """Atomic weights scale local residuals before squaring."""
         rng = np.random.default_rng(GLOBAL_SEED + 1)
         nframes, natoms = 2, 6
-        tensor_name = "dipole"
-        label_name = "dipole"
-        tensor_size = 3
-        dtype = PRECISION_DICT[prec]
-        rtol, atol = get_tols(prec)
-        learning_rate = 1e-3
-
-        loss0 = TensorLoss(
-            tensor_name=tensor_name,
-            tensor_size=tensor_size,
-            label_name=label_name,
-            pref_atomic=1.0,
-            pref=1.0,
+        pred = {
+            "dipole": rng.random((nframes, natoms, 3)).astype(prec),
+            "global_dipole": rng.random((nframes, 3)).astype(prec),
+        }
+        labels = {
+            "atom_dipole": rng.random((nframes, natoms, 3)).astype(prec),
+            "dipole": rng.random((nframes, 3)).astype(prec),
+            "find_atom_dipole": np.array(1.0, dtype=prec),
+            "find_dipole": np.array(1.0, dtype=prec),
+            "atom_weight": rng.random((nframes, natoms)).astype(prec),
+        }
+        labels["atom_weight"][0, :2] = [0.0, 2.0]
+        pref_atomic, pref = 1.5, 0.25
+        objective = TensorLoss(
+            tensor_name="dipole",
+            tensor_size=3,
+            label_name="dipole",
+            pref_atomic=pref_atomic,
+            pref=pref,
             enable_atomic_weight=True,
         )
 
-        model_pred, label = _make_data(
-            rng,
-            nframes,
-            natoms,
-            tensor_name,
-            label_name,
-            tensor_size,
-            dtype,
-            self.device,
-        )
-        label["atom_weight"] = torch.tensor(
-            rng.random((nframes, natoms)), dtype=dtype, device=self.device
-        )
+        # Zero-weight sites still count in the local component mean.
+        local = pred["dipole"] - labels["atom_dipole"]
+        total = pred["global_dipole"] - labels["dipole"]
+        weight_sq = labels["atom_weight"][..., None] ** 2
+        local_mse = np.mean(weight_sq * local**2)
+        global_mse = np.mean(total**2)
+        expected = pref_atomic * local_mse + pref * global_mse
+        rtol, atol = get_tols(prec)
+        value, _ = objective(1e-3, natoms, pred, labels)
+        np.testing.assert_allclose(value, expected, rtol=rtol, atol=atol)
 
-        l0, _more0 = loss0(learning_rate, natoms, model_pred, label)
-        assert l0.shape == ()
-
-        # Compare with dpmodel
-        dp_loss = TensorLossDP.deserialize(loss0.serialize())
-        model_pred_np = {k: v.detach().cpu().numpy() for k, v in model_pred.items()}
-        label_np = {
-            k: v.detach().cpu().numpy() if isinstance(v, torch.Tensor) else v
-            for k, v in label.items()
+        model = {
+            k: torch.tensor(v, device=DEVICE, requires_grad=True)
+            for k, v in pred.items()
         }
-        l_dp, _ = dp_loss(learning_rate, natoms, model_pred_np, label_np)
-
-        np.testing.assert_allclose(
-            l0.detach().cpu().numpy(),
-            np.array(l_dp),
-            rtol=rtol,
-            atol=atol,
-            err_msg="pt_expt vs dpmodel (atomic weight)",
+        targets = {k: torch.tensor(v, device=DEVICE) for k, v in labels.items()}
+        restored = TensorLoss.deserialize(objective.serialize())
+        loss, metrics = restored(1e-3, natoms, model, targets)
+        assert loss.shape == ()
+        grad_local, grad_total = torch.autograd.grad(
+            loss, (model["dipole"], model["global_dipole"])
         )
+
+        # Only the global display metric is normalized per atom.
+        for actual, reference in (
+            (loss, expected),
+            (metrics["rmse_local_dipole"], np.sqrt(local_mse)),
+            (metrics["rmse_global_dipole"], np.sqrt(global_mse) / natoms),
+            (grad_local, 2 * pref_atomic * weight_sq * local / local.size),
+            (grad_total, 2 * pref * total / total.size),
+        ):
+            np.testing.assert_allclose(
+                actual.detach().cpu().numpy(), reference, rtol=rtol, atol=atol
+            )

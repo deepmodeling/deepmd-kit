@@ -14,10 +14,8 @@ DESCRIPTOR_TYPE_ALIASES = {
     "dpa4c": ("DPA4C",),
     "dpa4": ("DPA4", "SeZM", "sezm"),
     "se_e3": ("se_at", "se_a_3be", "se_t"),
-    "se_a_tpe": ("se_a_ebd",),
     "se_e2_r": ("se_r",),
     "se_atten": ("dpa1",),
-    "se_a_ebd_v2": ("se_a_tpe_v2",),
 }
 FITTING_TYPE_ALIASES = {"dpa4_ener": ("sezm_ener",)}
 
@@ -26,9 +24,6 @@ FITTING_TYPE_ALIASES = {"dpa4_ener": ("sezm_ener",)}
 _AXIS_ALIASES = {"axis_neuron": "n_axis_neuron"}
 DESCRIPTOR_FIELD_ALIASES = {
     "se_e2_a": _AXIS_ALIASES,
-    "se_a_tpe": _AXIS_ALIASES,
-    "se_a_ebd_v2": _AXIS_ALIASES,
-    "se_a_mask": _AXIS_ALIASES,
     "se_atten": {**_AXIS_ALIASES, "smooth_type_embedding": "smooth_type_embdding"},
     "se_atten_v2": _AXIS_ALIASES,
     "dpa2": {"add_tebd_to_repinit_out": "repformer_add_type_ebd_to_seq"},
@@ -45,9 +40,24 @@ FITTING_FIELD_ALIASES = {
     "dpa4_ener": _NEURON_ALIASES,
     "population": _NEURON_ALIASES,
     "property": _NEURON_ALIASES,
-    "polar": {**_NEURON_ALIASES, "sel_type": "pol_type"},
-    "dipole": {**_NEURON_ALIASES, "sel_type": "dipole_type"},
+    "polar": _NEURON_ALIASES,
+    "dipole": _NEURON_ALIASES,
 }
+
+
+def canonical_fields(
+    options: dict[str, Any], aliases: dict[str, str]
+) -> dict[str, Any]:
+    """Resolve aliases before merging explicit fields into a component definition.
+
+    If both spellings are supplied the duplicate remains visible to strict
+    argument checking.
+    """
+    result = options.copy()
+    for field, alias in aliases.items():
+        if field not in result and alias in result:
+            result[field] = result.pop(alias)
+    return result
 
 
 def learned_model_defaults() -> dict[str, Any]:
@@ -59,13 +69,9 @@ def learned_model_defaults() -> dict[str, Any]:
     return {
         "data_stat_nbatch": 10,
         "data_stat_protect": 1e-2,
-        "data_stat_full": False,
         "data_bias_nsample": 10,
         "preset_out_bias": None,
-        "srtab_add_bias": True,
         "task": None,
         "model_branch_alias": [],
         "info": {},
-        "use_compile": False,
-        "enable_tf32": True,
     }

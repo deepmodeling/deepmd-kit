@@ -12,9 +12,9 @@
 namespace deepmd::ptexpt {
 
 template <class Evaluate>
-void translate_error(Evaluate&& evaluate) {
+auto translate_error(Evaluate&& evaluate) {
   try {
-    evaluate();
+    return evaluate();
   } catch (const deepmd_exception&) {
     throw;
   } catch (const std::exception& error) {
@@ -136,7 +136,7 @@ inline void check_atomic_virial(bool requested, bool available) {
     throw deepmd_exception(
         "Atomic virial was requested but the .pt2 model was exported without "
         "it (do_atomic_virial=False). Regenerate with "
-        "dp convert-backend --atomic-virial INPUT.pth OUTPUT.pt2");
+        "dp freeze -c model.pt -o model.pt2 --atomic-virial");
   }
 }
 
@@ -226,19 +226,17 @@ class ModelPackage {
   const JsonValue metadata;
   const ProgramMetadata program;
 
-  ModelPackage(const std::string& model,
-               int rank,
-               const std::string& file_content)
-      : path_(file_path(model, file_content)),
+  ModelPackage(const std::string& model, int rank)
+      : path_(model),
         archive_(path_),
         metadata(read_metadata(archive_)),
         program(metadata) {
     // AOTInductor resolves custom operators when loading the program.
-    load_op_library(DPBackend::PyTorchExportable);
+    load_op_library();
     if (package_runs_on_cuda(model)) {
       const int count = static_cast<int>(torch::cuda::device_count());
       const int index = rank % count;
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if defined(DEEPMD_USE_CUDA) || defined(DEEPMD_USE_ROCM)
       DPErrcheck(DPSetDevice(index));
 #endif
       device_ = torch::Device(torch::kCUDA, index);
@@ -247,13 +245,6 @@ class ModelPackage {
     } else {
       std::cout << "load model from: " << model << " to cpu" << std::endl;
     }
-  }
-
-  template <class Backend>
-  std::unique_ptr<Backend> make_spin_backend() {
-    auto model = std::make_unique<Backend>();
-    model->load_package(*this);
-    return model;
   }
 
   template <class Backend>
@@ -383,7 +374,6 @@ class ModelPackage {
   template <class Backend>
   static void set_condition(Backend& model,
                             const std::vector<double>& condition) {
-    assert(model.inited);
     validate_condition(condition, model.settable_chgspin,
                        model.chg_spin_table_ranges_);
     const std::lock_guard<std::recursive_mutex> lock(model.evaluation_mutex_);
@@ -435,16 +425,6 @@ class ModelPackage {
   }
 
  private:
-  static std::string file_path(const std::string& model,
-                               const std::string& file_content) {
-    if (!file_content.empty()) {
-      throw deepmd_exception(
-          "In-memory file_content loading is not supported for .pt2 models. "
-          "Please provide a file path instead.");
-    }
-    return model;
-  }
-
   static void configure_threads() {
     int intra, inter;
     get_env_nthreads(intra, inter);

@@ -5,19 +5,12 @@ from typing import (
 )
 
 import numpy as np
-from dargs import (
-    Argument,
-)
 
 from deepmd.dpmodel.descriptor.se_atten_v2 import DescrptSeAttenV2 as DescrptSeAttenV2DP
 
 from ..common import (
     INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_JAX,
-    INSTALLED_PD,
-    INSTALLED_PT,
     INSTALLED_PT_EXPT,
-    INSTALLED_TF2,
     parameterized_cases,
 )
 from .common import (
@@ -25,18 +18,6 @@ from .common import (
     DescriptorTest,
 )
 
-if INSTALLED_PT:
-    from deepmd.pt.model.descriptor.se_atten_v2 import (
-        DescrptSeAttenV2 as DescrptSeAttenV2PT,
-    )
-else:
-    DescrptSeAttenV2PT = None
-if INSTALLED_JAX:
-    from deepmd.jax.descriptor.se_atten_v2 import (
-        DescrptSeAttenV2 as DescrptSeAttenV2JAX,
-    )
-else:
-    DescrptSeAttenV2JAX = None
 if INSTALLED_ARRAY_API_STRICT:
     from ...array_api_strict.descriptor.se_atten_v2 import (
         DescrptSeAttenV2 as DescrptSeAttenV2Strict,
@@ -49,22 +30,6 @@ if INSTALLED_PT_EXPT:
     )
 else:
     DescrptSeAttenV2PTExpt = None
-if INSTALLED_PD:
-    from deepmd.pd.model.descriptor.se_atten_v2 import (
-        DescrptSeAttenV2 as DescrptSeAttenV2PD,
-    )
-else:
-    DescrptSeAttenV2PD = None
-DescrptSeAttenV2TF = None
-if INSTALLED_TF2:
-    from deepmd.tf2.descriptor.se_atten_v2 import (
-        DescrptSeAttenV2 as DescrptSeAttenV2TF2,
-    )
-else:
-    DescrptSeAttenV2TF2 = None
-from deepmd.utils.argcheck import (
-    descrpt_se_atten_args,
-)
 
 SE_ATTEN_V2_CASE_FIELDS = (
     "tebd_dim",
@@ -137,19 +102,9 @@ SE_ATTEN_V2_CURATED_CASES = (
 @parameterized_cases(*SE_ATTEN_V2_CURATED_CASES)
 class TestSeAttenV2(DescriptorAPITest, DescriptorTest, unittest.TestCase):
     mixed_types = True
-    skip_pd = not INSTALLED_PD
-    skip_jax = not INSTALLED_JAX
-    skip_array_api_strict = not INSTALLED_ARRAY_API_STRICT
-    skip_tf = True
-    tf_class = DescrptSeAttenV2TF
-    tf2_class = DescrptSeAttenV2TF2
     dp_class = DescrptSeAttenV2DP
-    pt_class = DescrptSeAttenV2PT
     pt_expt_class = DescrptSeAttenV2PTExpt
-    jax_class = DescrptSeAttenV2JAX
     array_api_strict_class = DescrptSeAttenV2Strict
-    pd_class = DescrptSeAttenV2PD
-    args = descrpt_se_atten_args().append(Argument("ntypes", int, optional=False))
 
     @property
     def data(self) -> dict:
@@ -202,5 +157,5 @@ class TestSeAttenV2(DescriptorAPITest, DescriptorTest, unittest.TestCase):
             "activation_function": "relu",
         }
 
-    def extract_ret(self, ret: Any, backend) -> tuple[np.ndarray, ...]:
+    def extract_ret(self, ret: Any) -> tuple[np.ndarray, ...]:
         return (ret[0], ret[1])

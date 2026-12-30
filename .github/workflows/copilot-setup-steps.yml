@@ -49,10 +49,13 @@ jobs:
         run: echo "VIRTUAL_ENV=$PWD/venv" >> $GITHUB_ENV && echo "$PWD/venv/bin" >> $GITHUB_PATH
 
       - name: Install base dependencies
-        run: uv pip install --group pin_tensorflow_cpu --group pin_pytorch_cpu --torch-backend cpu
+        run: uv pip install --group pin_pytorch_cpu --torch-backend cpu
 
       - name: Build Python package
-        run: uv pip install -e .[cpu,test,torch]
+        run: |
+          export PYTORCH_ROOT=$(python -c 'import torch;print(torch.__path__[0])')
+          . source/install/build_parallel.sh
+          uv pip install -e '.[test,torch]' --group pin_pytorch_cpu --torch-backend cpu
 
       - name: Install prek tools
         run: uv tool install prek
@@ -63,4 +66,4 @@ jobs:
       - name: Verify installation
         run: |
           dp --version
-          python -c "import deepmd; import deepmd.tf; print('DeePMD-kit installation verified')"
+          python -c 'from deepmd.pt_expt.runtime.cxx_op import has_op; assert has_op("border_op", namespace="deepmd_export")'

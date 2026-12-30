@@ -229,7 +229,6 @@ def compile_lower(
     # Dynamo and Inductor configuration reads.
     apply_global_compile_patches()
 
-    # Keep pt_expt training on the same compiler contract as the PT SeZM path.
     inductor_options = build_inductor_compile_options(inference=False)
     if direction_arg is not None and "triton.persistent_reductions" in inductor_options:
         # Reductions over the direction axis gather through atom indices.

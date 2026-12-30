@@ -4,9 +4,6 @@ Embedding layers for the DPA4/SeZM descriptor.
 
 This module defines the type embedding, geometric initial embedding, and
 environment-seed embedding used to initialize SeZM node features.
-
-This module is the dpmodel (array-API) port of
-``deepmd.pt.model.descriptor.sezm_nn.embedding``.
 """
 
 from __future__ import (
@@ -567,7 +564,7 @@ class GeometricInitialEmbedding(NativeOP):
         )  # (E, D-1, C)
 
         # === Step 4. Scatter to nodes and normalize ===
-        # Destination scatter-add over ``edge_cache.dst`` (pt ``index_add_``),
+        # Destination scatter-add over ``edge_cache.dst``,
         # applied after the validity masking below. This reduction is
         # layout-agnostic: it is correct both for the padded ``call`` (row-major
         # ``dst`` makes the accumulation order identical to a sum over the
@@ -1043,7 +1040,7 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
         outer_flat = xp.reshape(
             outer, (n_edge, self.coord_dim * self.embed_dim)
         )  # (E, coord_dim*embed_dim)
-        # Destination scatter-add over ``dst`` (pt ``index_add_``), applied after
+        # Destination scatter-add over ``dst``, applied after
         # the validity masking below. Layout-agnostic: correct for the padded
         # ``call`` (row-major ``dst`` keeps the accumulation order identical to a
         # sum over the ``nnei`` axis, hence bit-exact) and for the graph-native
@@ -1099,7 +1096,7 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
         return logits
 
     def _variables(self) -> dict[str, np.ndarray]:
-        """Variables keyed by the pt ``state_dict`` key names."""
+        """Variables keyed by PyTorch state-dict names."""
         variables = {
             "rbf_proj_layer1.matrix": to_numpy_array(self.rbf_proj_layer1.w),
             "rbf_proj_layer2.matrix": to_numpy_array(self.rbf_proj_layer2.w),
@@ -1130,7 +1127,7 @@ class EnvironmentInitialEmbedding(SharesLearnedLayers, NativeOP):
         return variables
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
-        """Load variables keyed by the pt ``state_dict`` key names."""
+        """Load variables keyed by PyTorch state-dict names."""
         prec = PRECISION_DICT[self.precision.lower()]
         self.rbf_proj_layer1.w = np.asarray(
             variables["rbf_proj_layer1.matrix"], dtype=prec
@@ -1295,7 +1292,7 @@ class ChargeSpinEmbedding(NativeOP):
         return self.mix_layer(xp.concat((charge_embed, spin_embed), axis=-1))
 
     def _variables(self) -> dict[str, np.ndarray]:
-        """Variables keyed by the pt ``state_dict`` key names."""
+        """Variables keyed by PyTorch state-dict names."""
         return {
             "charge_embedding.adam_type_embedding": to_numpy_array(
                 self.charge_embedding.adam_type_embedding
@@ -1308,7 +1305,7 @@ class ChargeSpinEmbedding(NativeOP):
         }
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
-        """Load variables keyed by the pt ``state_dict`` key names."""
+        """Load variables keyed by PyTorch state-dict names."""
         prec = PRECISION_DICT[self.precision.lower()]
         self.charge_embedding.adam_type_embedding = np.asarray(
             variables["charge_embedding.adam_type_embedding"], dtype=prec

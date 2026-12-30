@@ -16,8 +16,6 @@ import zipfile
 
 import numpy as np
 
-# Ensure the source tree is on the path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 # Ensure source/tests is on the path for dpa4_fixtures (this script runs
 # standalone, outside pytest's package machinery).
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -88,7 +86,7 @@ def main():
         DeepPot,
     )
     from deepmd.pt_expt.export.serialization import (
-        deserialize_to_file as pt_expt_deserialize_to_file,
+        deserialize_to_file,
     )
 
     base_dir = os.path.dirname(__file__)
@@ -102,16 +100,11 @@ def main():
     data = {
         "model": model_dict,
         "model_def_script": ZBL_CONFIG,
-        "backend": "dpmodel",
-        "software": "deepmd-kit",
-        "version": "3.0.0",
     }
 
     # ---- 2. Freeze to graph-kind .pt2 ----
     print(f"Exporting to {pt2_path} (lower_kind='graph') ...")  # noqa: T201
-    pt_expt_deserialize_to_file(
-        pt2_path, data, do_atomic_virial=True, lower_kind="graph"
-    )
+    deserialize_to_file(pt2_path, data, do_atomic_virial=True, lower_kind="graph")
     print("Export done.")  # noqa: T201
 
     # ---- 3. Check metadata ----

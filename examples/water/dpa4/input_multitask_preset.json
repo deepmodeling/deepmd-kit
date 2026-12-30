@@ -19,8 +19,6 @@
     },
     "model_dict": {
       "water_1": {
-        "use_compile": false,
-        "enable_tf32": true,
         "type_map": "type_map",
         "descriptor": "descriptor",
         "fitting_net": "shared_fit_with_id",
@@ -33,8 +31,6 @@
         }
       },
       "water_2": {
-        "use_compile": false,
-        "enable_tf32": true,
         "type_map": "type_map",
         "descriptor": "descriptor",
         "fitting_net": "shared_fit_with_id",

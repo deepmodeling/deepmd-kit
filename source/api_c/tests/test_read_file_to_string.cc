@@ -16,14 +16,11 @@
 #include "c_api.h"
 #include "deepmd.hpp"
 TEST(TestReadFileToString, readfiletostring) {
-#ifndef BUILD_TENSORFLOW
-  GTEST_SKIP() << "Skip because TensorFlow support is not enabled.";
-#endif
   std::string file_content;
-  deepmd::hpp::read_file_to_string("../../tests/infer/deeppot.txt",
+  deepmd::hpp::read_file_to_string("../../tests/infer/deeppot_sea.yaml",
                                    file_content);
 
-  std::string file_name_2 = "../../tests/infer/deeppot.txt";
+  std::string file_name_2 = "../../tests/infer/deeppot_sea.yaml";
   std::stringstream buffer;
   std::ifstream file_txt(file_name_2);
   buffer << file_txt.rdbuf();
@@ -32,9 +29,6 @@ TEST(TestReadFileToString, readfiletostring) {
 }
 
 TEST(TestReadFileToString, readfiletostringerr) {
-#ifndef BUILD_TENSORFLOW
-  GTEST_SKIP() << "Skip because TensorFlow support is not enabled.";
-#endif
   std::string file_content;
   EXPECT_THROW(
       {

@@ -22,15 +22,10 @@ class AmpSchedule:
     ratio: Fraction = Fraction(1)
 
     @classmethod
-    def parse(cls, spec: str | None, *, backend: str | None = None) -> AmpSchedule:
+    def parse(cls, spec: str | None) -> AmpSchedule:
         """Validate an optional precision and fractional cutoff before training."""
         if spec is None:
             return cls()
-        if backend not in (None, "pt_expt"):
-            raise ValueError(
-                f"training.enable_amp is not supported by the {backend} backend. "
-                "Use dp --pt-expt train or omit this option."
-            )
         match = (
             re.fullmatch(
                 r"(bf16|fp16)(?::([0-9]+(?:\.[0-9]*)?|\.[0-9]+))?", spec.lower()

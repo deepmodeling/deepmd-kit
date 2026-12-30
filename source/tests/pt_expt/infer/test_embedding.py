@@ -27,20 +27,15 @@ from deepmd.dpmodel.model.base_model import BaseModel as DPBaseModel
 from deepmd.dpmodel.neighbor.graph import (
     build_neighbor_graph,
 )
-from deepmd.entrypoints.embedding import (
-    embedding,
-)
-from deepmd.entrypoints.eval_desc import (
-    eval_desc,
-)
 from deepmd.infer import (
     DeepPot,
 )
 from deepmd.infer.deep_eval import (
     DeepEval,
 )
-from deepmd.pt.model.model import get_model as pt_get_model
-from deepmd.pt.train.wrapper import ModelWrapper as PtModelWrapper
+from deepmd.main import (
+    main,
+)
 from deepmd.pt_expt.export.serialization import (
     deserialize_to_file,
     serialize_model,
@@ -54,9 +49,6 @@ from deepmd.pt_expt.kernels.dpa4c import (
 )
 from deepmd.pt_expt.model.get_model import (
     get_model,
-)
-from deepmd.pt_expt.model.model import (
-    BaseModel,
 )
 from deepmd.pt_expt.model.state import (
     ModelState,
@@ -380,30 +372,13 @@ def test_dpa4_command_reads_the_conditions_of_the_system(
             np.save(set_dir / f"{key}.npy", value)
     output = tmp_path / "embedding.hdf5"
     path = dpa4_models["pt_expt"]
-    with (
-        mock.patch(
-            "deepmd.pretrained.download.resolve_model_path", return_value=path
-        ) as resolve,
-        mock.patch.object(torch, "load", wraps=torch.load) as load,
-    ):
-        embedding(
-            model="dpa-3.2-5m",
-            system=str(systems),
-            datafile=None,
-            output=str(output),
-            dtype="fp64",
-        )
-    resolve.assert_called_once_with("DPA-3.2-5M")
+    options = ["-m", path, "--dtype", "fp64"]
+    with mock.patch.object(torch, "load", wraps=torch.load) as load:
+        main(["embed", *options, "-s", str(systems), "-o", str(output)])
     load.assert_called_once()
     datafile = tmp_path / "systems.txt"
     datafile.write_text("".join(f"{systems / name / 'sample'}\n" for name in stored))
-    eval_desc(
-        model=path,
-        system=".",
-        datafile=str(datafile),
-        output=str(tmp_path / "desc"),
-        dtype="fp64",
-    )
+    main(["eval-desc", *options, "-f", str(datafile), "-o", str(tmp_path / "desc")])
 
     written = {}
     with DeepPot(path) as dp, h5py.File(output, "r") as stream:
@@ -525,13 +500,14 @@ def test_bounded_embedding_round_trip(descriptor: dict, tmp_path: Path) -> None:
         pytest.param(_DPA1_DESCRIPTOR, "polar", id="dpa1-polar"),
     ],
 )
-def test_graph_descriptors_and_tensor_fittings_match_pt_backend(
-    descriptor: dict, fitting_type: str, tmp_path: "os.PathLike[str]"
+def test_graph_descriptors_and_tensor_fittings(
+    descriptor: dict, fitting_type: str, tmp_path: Path
 ) -> None:
-    """Other graph descriptors and the tensor fittings reproduce the pt backend.
+    """Compare real atoms and structural sums with independent CPU predictions.
 
-    The pt backend leaves the rows of a virtual atom of these models
-    unmasked, so the per-atom comparison covers the real atoms.
+    The reference evaluator at ff78ea256 reads these perturbed weights via
+    the portable model record and evaluates the two frames in double precision.
+    Dipole and polarizability share the same hidden layers and input features.
     """
     model_params = _normalize_model(
         {
@@ -545,30 +521,24 @@ def test_graph_descriptors_and_tensor_fittings_match_pt_backend(
             },
         }
     )
-    pt_model = pt_get_model(copy.deepcopy(model_params)).to(torch.float64)
-    _perturb(pt_model, seed=3)
-    pt_model.eval()
-    pt_path = os.path.join(tmp_path, "pt.pt")
-    wrapper = PtModelWrapper(pt_model, model_params=copy.deepcopy(model_params))
-    torch.save({"model": wrapper.state_dict()}, pt_path)
-    pt_expt_path = _save_checkpoint(
-        BaseModel.deserialize(pt_model.serialize()),
-        model_params,
-        os.path.join(tmp_path, "pt_expt.pt"),
+    model = get_model(copy.deepcopy(model_params)).to(torch.float64)
+    _perturb(model, seed=3)
+    path = _save_checkpoint(model.eval(), model_params, str(tmp_path / "model.pt"))
+    actual = DeepEval(path).eval_embedding(
+        _COORDS, _CELLS, _ATYPES, mixed_type=True, dtype="fp64"
     )
-    kwargs = {"mixed_type": True, "dtype": "fp64"}
-    expected = DeepEval(pt_path).eval_embedding(_COORDS, _CELLS, _ATYPES, **kwargs)
-    actual = DeepEval(pt_expt_path).eval_embedding(_COORDS, _CELLS, _ATYPES, **kwargs)
     assert all(value.dtype == np.float64 for value in actual)
     real = _ATYPES >= 0
-    for name, aa, ee in zip(
-        ("descriptor", "atomic_feature"), actual[:2], expected[:2], strict=True
-    ):
-        np.testing.assert_allclose(
-            aa[real], ee[real], rtol=1e-10, atol=1e-12, err_msg=name
+    np.testing.assert_array_equal(actual[0][~real], 0.0)
+    np.testing.assert_array_equal(actual[1][~real], 0.0)
+    with np.load(Path(__file__).with_name("embedding_reference.npz")) as reference:
+        expected = tuple(
+            reference[f"{descriptor['type']}_{name}"]
+            for name in ("descriptor", "atomic_feature", "structural_feature")
         )
-        np.testing.assert_array_equal(aa[~real], 0.0, err_msg=name)
-    np.testing.assert_allclose(actual[2], expected[2], rtol=1e-10, atol=1e-12)
+    _assert_embeddings_close(
+        (actual[0][real], actual[1][real], actual[2]), expected, rtol=1e-10, atol=1e-12
+    )
     np.testing.assert_allclose(actual[2], actual[1].sum(axis=1), rtol=1e-12, atol=1e-12)
 
 

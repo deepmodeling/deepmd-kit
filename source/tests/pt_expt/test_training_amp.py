@@ -24,7 +24,6 @@ import torch
 from deepmd.config.compat import (
     update_deepmd_input,
 )
-from deepmd.pt.train.training import Trainer as PTTrainer
 from deepmd.pt_expt.entrypoints.main import (
     get_trainer,
 )
@@ -44,8 +43,8 @@ from deepmd.utils.argcheck import (
     normalize,
 )
 
-from .test_multitask import (
-    _PT_DATA,
+from .data_files import (
+    WATER_DATA,
 )
 from .test_training import (
     _make_config,
@@ -62,8 +61,6 @@ _CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA AMP train
 def test_trainer_amp_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
     """Direct construction rejects unsupported precision before model statistics."""
     cfg = {"model": {}, "training": {"enable_amp": "bf16"}}
-    with pytest.raises(ValueError, match=r"training\.enable_amp.*pt backend"):
-        PTTrainer(cfg, training_data=None)
 
     monkeypatch.setattr(env, "DEVICE", torch.device("cuda"))
     monkeypatch.setattr(
@@ -172,7 +169,7 @@ def test_fp16_skip_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         pytest.skip("FP16 requires compute capability 7.0")
     monkeypatch.chdir(tmp_path)
     cfg = _make_config(str(tmp_path), 4)
-    cfg["training"]["training_data"]["systems"] = [_PT_DATA]
+    cfg["training"]["training_data"]["systems"] = [WATER_DATA]
     cfg["training"].pop("validation_data")
     for name in ("descriptor", "fitting_net"):
         cfg["model"][name]["precision"] = "float32"

@@ -4,8 +4,12 @@ import textwrap
 from collections import (
     OrderedDict,
 )
+from dataclasses import (
+    dataclass,
+)
 from typing import (
     Any,
+    TypeAlias,
 )
 
 log = logging.getLogger(__name__)
@@ -44,19 +48,56 @@ def get_model_dict(model_dict: dict[str, Any]) -> tuple[dict[str, str], dict[str
     return model_alias_dict, model_branch_dict
 
 
+@dataclass(frozen=True)
+class TaskSelection:
+    """Canonical task identity and the name or alias used to select it."""
+
+    name: str
+    requested: str | None
+
+
+CheckpointHead: TypeAlias = str | int | TaskSelection | None
+
+
+def resolve_task(branches: dict[str, Any], requested: str | None) -> TaskSelection:
+    """Resolve an explicit name or alias, or the implicit Default branch."""
+    aliases, _ = get_model_dict(branches)
+    if requested is None and "Default" not in aliases:
+        raise ValueError(
+            f"Multi-task model has tasks {list(branches)}. "
+            "Please pass --task to select one."
+        )
+    name = "Default" if requested is None else requested
+    if name not in aliases:
+        name = next((key for key in aliases if key.lower() == name.lower()), name)
+    if name not in aliases:
+        raise ValueError(
+            f"Task '{name}' not found. Pass --task with one of {list(branches)} "
+            f"or an alias. Aliases: {list(aliases)}."
+        )
+    return TaskSelection(aliases[name], requested)
+
+
 def resolve_checkpoint_head(
     branches: dict[str, Any] | None,
-    head: str | int | None,
+    head: CheckpointHead,
     *,
     require_head: bool = False,
 ) -> str | None:
     """Resolve a task name or alias, returning None for a single-task model.
 
+    A task selected from another definition constrains the identity of a
+    multi-task branch. A single-task model has no branch to select.
     Inspection uses the integer zero to load the first branch even when
     the checkpoint has no Default. Task selection by index is unsupported.
     When ``require_head`` is set, multi-task models require an explicit
     selection even if a Default alias exists.
     """
+    expected = None
+    if isinstance(head, TaskSelection):
+        if branches is None:
+            return None
+        expected, head = head.name, head.requested
     if require_head and branches is not None and head is None:
         raise ValueError(
             "Multi-task model requires --task to select a branch. "
@@ -72,23 +113,16 @@ def resolve_checkpoint_head(
                 f"Task '{head}' not found. A single-task model only provides 'Default'."
             )
         return None
-    aliases, _ = get_model_dict(branches)
-    if head is None:
-        if "Default" not in aliases:
-            raise ValueError(
-                f"Multi-task checkpoint has tasks {list(branches)}. "
-                "Please pass --task to select one."
-            )
-        log.info("Using default head %s for multitask model.", aliases["Default"])
-        return aliases["Default"]
-    if head not in aliases:
-        head = next((name for name in aliases if name.lower() == head.lower()), head)
-    if head not in aliases:
+    name = resolve_task(branches, head).name
+    if expected is not None and name != expected:
+        alias = "Default" if head is None else head
         raise ValueError(
-            f"Task '{head}' not found. Pass --task with one of {list(branches)} "
-            f"or an alias. Aliases: {list(aliases)}."
+            f"Task {alias!r} selects {name!r} in the checkpoint and {expected!r} "
+            "in the configuration. Pass --task with a shared branch name."
         )
-    return aliases[head]
+    if head is None:
+        log.info("Using default head %s for multitask model.", name)
+    return name
 
 
 def select_model_branch(

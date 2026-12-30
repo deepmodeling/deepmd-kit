@@ -1,8 +1,8 @@
-#if GOOGLE_CUDA
+#if DEEPMD_USE_CUDA
 #include <cub/block/block_load.cuh>
 #include <cub/block/block_radix_sort.cuh>
 #include <cub/block/block_store.cuh>
-#elif TENSORFLOW_USE_ROCM
+#elif DEEPMD_USE_ROCM
 #include <hipcub/hipcub.hpp>
 namespace cub = hipcub;
 #else
@@ -90,9 +90,9 @@ __device__ inline uint_64 encoding_nbor_info(const int type,
   // the index of nbor atom(including ghost region) must be smaller than
   // 16777216(1 << 24)
   if (type >= 128 || dist >= (FPTYPE)128.0 || index >= (1 << 24)) {
-#if GOOGLE_CUDA
+#if DEEPMD_USE_CUDA
     asm("trap;");
-#elif TENSORFLOW_USE_ROCM
+#elif DEEPMD_USE_ROCM
     __builtin_trap();
 #else
 #error "should not touch here"

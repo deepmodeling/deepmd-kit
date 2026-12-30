@@ -9,57 +9,19 @@ from dargs import (
     Argument,
 )
 
-from .common import (
-    supported_backends,
-)
 from .data import (
     training_data_args,
     validation_data_args,
 )
 
 
-def mixed_precision_args() -> Argument:
-    doc_output_prec = "Precision of trainable variables. Only float32 is supported."
-    doc_compute_prec = "Compute precision, either float16 or bfloat16."
-
-    args = [
-        Argument(
-            "output_prec",
-            str,
-            optional=True,
-            default="float32",
-            doc=supported_backends("tf") + doc_output_prec,
-        ),
-        Argument(
-            "compute_prec",
-            str,
-            optional=False,
-            default="float16",
-            doc=supported_backends("tf") + doc_compute_prec,
-        ),
-    ]
-
-    doc_mixed_precision = (
-        "Configure TensorFlow mixed precision. For PyTorch Exportable, "
-        "use training.enable_amp."
-    )
-    return Argument(
-        "mixed_precision",
-        dict,
-        optional=True,
-        sub_fields=args,
-        sub_variants=[],
-        doc=supported_backends("tf") + doc_mixed_precision,
-    )
-
-
-def _check_enable_amp(spec: str | None, *, backend: str | None = None) -> bool:
+def _check_enable_amp(spec: str | None) -> bool:
     if spec is not None:
         from deepmd.dpmodel.train.amp import (
             AmpSchedule,
         )
 
-        AmpSchedule.parse(spec, backend=backend)
+        AmpSchedule.parse(spec)
     return True
 
 
@@ -160,18 +122,18 @@ def training_args(multi_task: bool = False) -> Argument:
         "steps in an interval display NaN. Validation metrics are evaluated "
         "at the display step, not averaged over training steps."
     )
-    doc_profiling = (
-        "Enable performance profiling. TensorFlow and PyTorch can export a Chrome "
-        "JSON trace; PaddlePaddle starts its Nsight Systems profiling flow."
+    capture_window = (
+        " Record steps 17 to 19, or the last three available steps for shorter runs."
     )
-    capture_window = " PT Exportable records steps 17 to 19, or the last three available steps for shorter runs."
-    doc_profiling += capture_window
+    doc_profiling = "Export a Chrome JSON trace." + capture_window
     doc_profiling_file = "Output file for the Chrome JSON trace."
     doc_enable_profiler = (
-        "Enable the backend profiler. TensorFlow and PyTorch write profiler data "
-        "under `tensorboard_log_dir`; PaddlePaddle starts Nsight Systems profiling."
-    ) + capture_window
-    doc_tensorboard = "Enable TensorBoard. PT Exportable training scalars are per-task arithmetic means of the metrics from participating ranks."
+        "Write profiler data under `tensorboard_log_dir`." + capture_window
+    )
+    doc_tensorboard = (
+        "Enable TensorBoard. Training scalars are per-task arithmetic means "
+        "of the metrics from participating ranks."
+    )
     doc_tensorboard_log_dir = "The log directory of tensorboard outputs"
     doc_tensorboard_freq = "The frequency of writing tensorboard events."
     doc_gradient_max_norm = (
@@ -187,8 +149,7 @@ def training_args(multi_task: bool = False) -> Argument:
         "otherwise, a directory containing NumPy binary files are used."
     )
     doc_stat_file_mode = (
-        supported_backends("pt", "jax", "pt_expt", "tf2")
-        + "The access mode for `stat_file`. "
+        "The access mode for `stat_file`. "
         "`update` creates the cache when needed and writes any missing statistics; "
         "this is the behavior used when the option is omitted. "
         "`read` requires a complete existing cache and opens it read-only, allowing "
@@ -198,16 +159,11 @@ def training_args(multi_task: bool = False) -> Argument:
         "The visiting probability of each model for each training step in the "
         "multi-task mode. Only used when num_epoch_dict is not set. If not set "
         "or an empty dict, defaults to each task's native data size: the number "
-        "of NPY/HDF5 systems, or retained LMDB frames on the PyTorch and "
-        "PyTorch Exportable backends. Grouped inputs sum their native sizes "
+        "of NPY/HDF5 systems, or retained LMDB frames. Grouped inputs sum their native sizes "
         "without applying group probabilities. Batch size and nominal epoch "
         "length do not affect these default weights."
     )
     doc_data_dict = "The multiple definition of the data, used in the multi-task mode."
-    doc_acc_freq = (
-        "Number of batches accumulated per optimizer step. "
-        "Backends other than PaddlePaddle require the default value of 1."
-    )
     doc_zero_stage = (
         "ZeRO optimization stage for distributed training memory reduction. "
         "0: standard DDP, lowest communication overhead but highest memory usage "
@@ -224,15 +180,13 @@ def training_args(multi_task: bool = False) -> Argument:
         "50% more communication (3x model size) due to parameter all-gather in "
         "both forward and backward passes. "
         "Default is 0. Requires distributed launch via torchrun. "
-        "Does not support LKF or change_bias_after_training. "
-        "The PyTorch backend supports single-task training only; the PyTorch "
-        "Exportable backend also supports multi-task training at stage 1. "
-        "In the PyTorch Exportable backend, stages 2 and 3 additionally exclude "
+        "Does not support change_bias_after_training. Stage 1 supports "
+        "multi-task training. Stages 2 and 3 exclude multi-task training and "
         "`enable_compile`, whose traced graph cannot carry sharded parameters."
     )
     doc_neighbor_graph_method = (
-        "Select the carry-all neighbor-graph builder for graph-eligible PyTorch "
-        "Experimental energy models. `auto` uses the NV builder on CUDA when "
+        "Select the carry-all neighbor-graph builder for graph-eligible "
+        "energy models. `auto` uses the NV builder on CUDA when "
         "nvalchemiops is available and otherwise uses the in-tree dense builder. "
         "`nv` requires CUDA and nvalchemiops; `dense` always uses the in-tree "
         "all-pairs implementation. The selection is resolved once at training "
@@ -242,7 +196,6 @@ def training_args(multi_task: bool = False) -> Argument:
 
     arg_training_data = training_data_args()
     arg_validation_data = validation_data_args()
-    mixed_precision_data = mixed_precision_args()
 
     data_args = [
         arg_training_data,
@@ -251,8 +204,7 @@ def training_args(multi_task: bool = False) -> Argument:
             "stat_file",
             str,
             optional=True,
-            doc=supported_backends("tf", "pt", "pd", "jax", "pt_expt", "tf2")
-            + doc_stat_file,
+            doc=doc_stat_file,
         ),
         Argument(
             "stat_file_mode",
@@ -273,8 +225,7 @@ def training_args(multi_task: bool = False) -> Argument:
                 str,
                 optional=True,
                 extra_check=lambda x: x in ("synchronized", "independent"),
-                doc=supported_backends("pt_expt")
-                + "Multitask selection across ranks: synchronized or independent. "
+                doc="Multitask selection across ranks: synchronized or independent. "
                 "Requires at least two tasks; omission uses synchronized sampling.",
             ),
             Argument(
@@ -282,8 +233,7 @@ def training_args(multi_task: bool = False) -> Argument:
                 str,
                 optional=True,
                 extra_check=lambda x: x in ("native_size", "epoch_length"),
-                doc=supported_backends("pt", "pt_expt")
-                + "Default task weights for fixed-step multi-task training: native_size (default) or epoch_length, proportional to nominal batches per task. Explicit model_prob takes precedence.",
+                doc="Default task weights for fixed-step multi-task training: native_size (default) or epoch_length, proportional to nominal batches per task. Explicit model_prob takes precedence.",
             ),
             Argument("model_prob", dict, optional=True, default={}, doc=doc_model_prob),
             Argument(
@@ -291,14 +241,13 @@ def training_args(multi_task: bool = False) -> Argument:
                 dict,
                 optional=True,
                 default={},
-                doc=supported_backends("pt", "pd") + doc_num_epoch_dict,
+                doc=doc_num_epoch_dict,
             ),
             Argument("data_dict", dict, data_args, repeat=True, doc=doc_data_dict),
         ]
     )
 
     args += [
-        mixed_precision_data,
         Argument(
             "numb_steps",
             int,
@@ -315,7 +264,7 @@ def training_args(multi_task: bool = False) -> Argument:
             "numb_epoch",
             [int, float],
             optional=True,
-            doc=supported_backends("tf", "pt", "pd") + doc_num_epoch,
+            doc=doc_num_epoch,
             alias=["num_epochs", "num_epoch", "numb_epochs"],
         ),
         Argument("seed", [int, None], optional=True, doc=doc_seed),
@@ -329,7 +278,7 @@ def training_args(multi_task: bool = False) -> Argument:
             [str, None],
             optional=True,
             default=None,
-            doc=supported_backends("pt", "pt_expt") + doc_save_dir,
+            doc=doc_save_dir,
         ),
         Argument(
             "save_ckpt", str, optional=True, default="model.ckpt", doc=doc_save_ckpt
@@ -339,7 +288,7 @@ def training_args(multi_task: bool = False) -> Argument:
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("jax", "pt_expt") + doc_reset_data_progress,
+            doc=doc_reset_data_progress,
         ),
         Argument("max_ckpt_keep", int, optional=True, default=5, doc=doc_max_ckpt_keep),
         Argument(
@@ -347,7 +296,7 @@ def training_args(multi_task: bool = False) -> Argument:
             [float, None],
             optional=True,
             default=None,
-            doc=supported_backends("pt", "pt_expt") + doc_ckpt_keep_ratio,
+            doc=doc_ckpt_keep_ratio,
             extra_check=lambda x: x is None or 0.0 < x < 1.0,
             extra_check_errmsg="must be a fraction in the open interval (0, 1)",
         ),
@@ -356,14 +305,14 @@ def training_args(multi_task: bool = False) -> Argument:
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("jax", "pt", "pt_expt") + doc_enable_ema,
+            doc=doc_enable_ema,
         ),
         Argument(
             "ema_decay",
             float,
             optional=True,
             default=0.999,
-            doc=supported_backends("jax", "pt", "pt_expt") + doc_ema_decay,
+            doc=doc_ema_decay,
             extra_check=lambda x: 0.0 <= x < 1.0,
             extra_check_errmsg="must be greater than or equal to 0 and less than 1",
         ),
@@ -372,7 +321,7 @@ def training_args(multi_task: bool = False) -> Argument:
             [int, None],
             optional=True,
             default=None,
-            doc=supported_backends("pt", "pt_expt") + doc_ema_ckpt_keep,
+            doc=doc_ema_ckpt_keep,
             extra_check=lambda x: x is None or x > 0,
             extra_check_errmsg="must be greater than 0",
         ),
@@ -394,73 +343,62 @@ def training_args(multi_task: bool = False) -> Argument:
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt", "pt_expt") + doc_disp_avg,
+            doc=doc_disp_avg,
         ),
         Argument(
             "profiling",
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("tf", "pt", "pt_expt", "pd") + doc_profiling,
+            doc=doc_profiling,
         ),
         Argument(
             "profiling_file",
             str,
             optional=True,
             default="timeline.json",
-            doc=supported_backends("tf", "pt", "pt_expt") + doc_profiling_file,
+            doc=doc_profiling_file,
         ),
         Argument(
             "enable_profiler",
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("tf", "pt", "pt_expt", "pd") + doc_enable_profiler,
+            doc=doc_enable_profiler,
         ),
         Argument(
             "tensorboard",
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("tf", "pt", "pt_expt", "pd", "tf2")
-            + doc_tensorboard,
+            doc=doc_tensorboard,
         ),
         Argument(
             "tensorboard_log_dir",
             str,
             optional=True,
             default="log",
-            doc=supported_backends("tf", "pt", "pt_expt", "pd", "tf2")
-            + doc_tensorboard_log_dir,
+            doc=doc_tensorboard_log_dir,
         ),
         Argument(
             "tensorboard_freq",
             int,
             optional=True,
             default=1,
-            doc=supported_backends("tf", "pt", "pt_expt", "pd", "tf2")
-            + doc_tensorboard_freq,
+            doc=doc_tensorboard_freq,
         ),
         Argument(
             "gradient_max_norm",
             float,
             optional=True,
-            doc=supported_backends("jax", "pt", "pd", "pt_expt", "tf2")
-            + doc_gradient_max_norm,
-        ),
-        Argument(
-            "acc_freq",
-            int,
-            optional=True,
-            default=1,
-            doc=supported_backends("pd") + doc_acc_freq,
+            doc=doc_gradient_max_norm,
         ),
         Argument(
             "zero_stage",
             int,
             optional=True,
             default=0,
-            doc=supported_backends("jax", "pt", "pt_expt") + doc_zero_stage,
+            doc=doc_zero_stage,
         ),
         Argument(
             "neighbor_graph_method",
@@ -469,19 +407,14 @@ def training_args(multi_task: bool = False) -> Argument:
             default="auto",
             extra_check=lambda x: x in {"auto", "dense", "nv"},
             extra_check_errmsg="must be one of 'auto', 'dense', or 'nv'",
-            doc=supported_backends("pt_expt") + doc_neighbor_graph_method,
+            doc=doc_neighbor_graph_method,
         ),
         Argument(
             "enable_compile",
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt_expt", "tf2")
-            + "Enable backend compiler acceleration during training. "
-            "PyTorch Exportable uses make_fx to decompose autograd into "
-            "primitive ops, then compiles with torch.compile/Inductor for "
-            "kernel fusion. TensorFlow 2 enables XLA jit_compile for the "
-            "formatted lower-forward path. "
+            doc="Enable torch.compile and Inductor kernel fusion during training. "
             "The first training step will be slower due to one-time compilation.",
         ),
         Argument(
@@ -490,8 +423,7 @@ def training_args(multi_task: bool = False) -> Argument:
             optional=True,
             default=None,
             extra_check=_check_enable_amp,
-            doc=supported_backends("pt_expt")
-            + "Use 'bf16' or 'fp16' for mixed-precision training on NVIDIA GPUs. "
+            doc="Use 'bf16' or 'fp16' for mixed-precision training on NVIDIA GPUs. "
             "Append a fraction in [0, 1], such as 'bf16:0.9', to disable AMP and TF32 "
             "for the remaining steps. The default fraction is 1. "
             "A null value preserves the descriptor's use_amp setting.",
@@ -501,13 +433,8 @@ def training_args(multi_task: bool = False) -> Argument:
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("jax", "pt_expt")
-            + "Enable TF32 matmul precision for CUDA training forwards. "
-            "Independent of `enable_compile`; eval-time TF32 is controlled "
-            "separately by `validating.tf32_infer` or `DP_TF32_INFER`. The "
-            "PyTorch backend takes the same switch as `model.enable_tf32`, "
-            "because there only the SeZM model implements the compile and "
-            "precision path, while here it applies to every model.",
+            doc="Enable TF32 matmul precision for CUDA training forwards. "
+            "Eval-time TF32 is controlled separately by `validating.tf32_infer` or `DP_TF32_INFER`.",
         ),
     ]
 

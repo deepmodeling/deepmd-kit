@@ -31,9 +31,7 @@ from deepmd.data.sampling import (
 
 if TYPE_CHECKING:
     from collections.abc import (
-        Callable,
         Iterator,
-        Mapping,
         Sequence,
     )
 
@@ -60,13 +58,6 @@ def epoch_batch_counts(data: Any, world_size: int) -> np.ndarray:
     if get_counts is not None:
         return get_counts(world_size)
     return np.asarray(data.nbatches, dtype=np.float64) / world_size
-
-
-def epoch_pass_length(data: Any) -> int:
-    """Count nominal batches for a single controller, rounding at each group."""
-    if isinstance(data, GroupedDataSystem):
-        return data._reader_pass_length(nominal=True)
-    return compute_total_numb_batch(epoch_batch_counts(data, 1), data.sys_probs)
 
 
 class GroupedDataSystem:
@@ -282,12 +273,9 @@ class GroupedDataSystem:
         if self._cdf is not None:
             self._cdf[-1] = 1.0
 
-    def _reader_pass_length(self, *, nominal: bool = False) -> int:
+    def _reader_pass_length(self) -> int:
         return compute_total_numb_batch(
-            [
-                epoch_pass_length(child) if nominal else child.get_batch_pass_length()
-                for child in self.children
-            ],
+            [child.get_batch_pass_length() for child in self.children],
             self.component_probabilities,
         )
 
@@ -362,18 +350,6 @@ class GroupedDataSystem:
     def get_batch_size(self) -> list[int]:
         return [size for child in self.children for size in child.get_batch_size()]
 
-    def get_sys(self, index: int) -> Any:
-        child, local = self._locate(
-            index, [source.get_nsystems() for source in self.children]
-        )
-        return self.children[child].get_sys(local)
-
-    def get_data_dict(self, ii: int = 0) -> dict[str, Any]:
-        child, local = self._locate(
-            ii, [source.get_nsystems() for source in self.children]
-        )
-        return self.children[child].get_data_dict(local)
-
     @property
     def data_systems(self) -> list[Any]:
         return [system for child in self.children for system in child.data_systems]
@@ -382,19 +358,7 @@ class GroupedDataSystem:
     def system_dirs(self) -> list[str]:
         return [path for child in self.children for path in child.system_dirs]
 
-    def add_dict(self, requirements: dict[str, dict[str, Any]]) -> None:
-        for child in self.children:
-            child.add_dict(requirements)
-
-    def add(self, *args: Any, **kwargs: Any) -> None:
-        for child in self.children:
-            child.add(*args, **kwargs)
-
-    def reduce(self, key_out: str, key_in: str) -> None:
-        for child in self.children:
-            child.reduce(key_out, key_in)
-
-    def print_summary(self, name: str, prob: Any = None) -> None:
+    def print_summary(self, name: str) -> None:
         for index, (child, probability) in enumerate(
             zip(self.children, self.component_probabilities, strict=True)
         ):
@@ -403,257 +367,12 @@ class GroupedDataSystem:
             child.print_summary(label)
 
 
-class GroupedDataset:
-    """Own native loader datasets and expose their combined statistics view."""
-
-    def __init__(
-        self,
-        children: Sequence[Any],
-        configs: Sequence[Mapping[str, Any]],
-        probabilities: Sequence[float | None],
-        *,
-        uniform: bool = False,
-    ) -> None:
-        if not children or not len(children) == len(configs) == len(probabilities):
-            raise ValueError(
-                "A dataset group requires matching datasets, configs, and probabilities."
-            )
-        self.children = tuple(children)
-        self.configs = tuple(configs)
-        self.probability_specs = tuple(probabilities)
-        self.uniform = uniform
-        self.filter_enabled: tuple[bool, ...] | None = None
-
-    def __len__(self) -> int:
-        """Preserve native dataset sizes for default multi-task probabilities."""
-        return sum(len(child) for child in self.children)
-
-    def set_filter_enabled(self, enabled: Sequence[bool]) -> None:
-        """Bind the configured frame-filter policy to each child stream."""
-        if len(enabled) != len(self.children):
-            raise ValueError("Each data group requires one frame-filter policy.")
-        self.filter_enabled = tuple(enabled)
-
-    @property
-    def stat_filter_enabled(self) -> list[bool] | None:
-        if self.filter_enabled is None:
-            return None
-        return [
-            enabled
-            for child, enabled in zip(self.children, self.filter_enabled, strict=True)
-            for _ in child.systems
-        ]
-
-    @property
-    def systems(self) -> list[Any]:
-        return [system for child in self.children for system in child.systems]
-
-    @property
-    def dataloaders(self) -> list[Any]:
-        return [loader for child in self.children for loader in child.dataloaders]
-
-    @property
-    def sampler_list(self) -> list[Any]:
-        return [sampler for child in self.children for sampler in child.sampler_list]
-
-    @property
-    def index(self) -> list[int]:
-        return [count for child in self.children for count in child.index]
-
-    @property
-    def total_batch(self) -> int:
-        return sum(self.index)
-
-    def add_data_requirement(self, requirements: list[DataRequirementItem]) -> None:
-        for child in self.children:
-            child.add_data_requirement(requirements)
-
-    def close(self) -> None:
-        for child in self.children:
-            close = getattr(child, "close", None)
-            if close is not None:
-                close()
-
-
-class TrainingDataLoader:
-    """Expose native loader iteration, sampling metadata, and resource ownership."""
-
-    def __init__(
-        self,
-        dataset: Any,
-        loader: Any,
-        probabilities: np.ndarray,
-        batch_counts: Callable[[], Sequence[int]],
-        *,
-        sampling_sizes: Callable[[], Sequence[int]] | None = None,
-        uniform_sampling: Any = None,
-    ) -> None:
-        self.dataset = dataset
-        self.loader = loader
-        self.probabilities = np.asarray(probabilities, dtype=np.float64)
-        self._batch_counts = batch_counts
-        self._sampling_sizes = sampling_sizes or batch_counts
-        self._uniform_sampling = uniform_sampling
-
-    @property
-    def uniform_sampling_mass(self) -> float:
-        return self._uniform_sampling.uniform_sampling_mass
-
-    @property
-    def uniform_nominal_mass(self) -> float:
-        return self._uniform_sampling.uniform_nominal_mass
-
-    @property
-    def batch_counts(self) -> np.ndarray:
-        return np.asarray(self._batch_counts(), dtype=np.float64)
-
-    @property
-    def sampling_sizes(self) -> np.ndarray:
-        """Return natural source masses, independently of per-rank padding."""
-        return np.asarray(self._sampling_sizes(), dtype=np.float64)
-
-    @property
-    def system_probabilities(self) -> np.ndarray:
-        return self.probabilities
-
-    @property
-    def epoch_length(self) -> int:
-        return compute_total_numb_batch(self.batch_counts, self.system_probabilities)
-
-    def __iter__(self) -> Iterator[dict[str, Any]]:
-        return iter(self.loader)
-
-    def __len__(self) -> int:
-        return len(self.loader)
-
-    def print_summary(self, name: str) -> None:
-        self.dataset.print_summary(name, self.probabilities)
-
-    def close(self) -> None:
-        close_loader = getattr(self.loader, "close", None)
-        if close_loader is not None:
-            close_loader()
-        close_dataset = getattr(self.dataset, "close", None)
-        if close_dataset is not None:
-            close_dataset()
-
-
-class GroupedTrainingDataLoader:
-    """Interleave native batch streams without moving decoding into a wrapper worker."""
-
-    def __init__(
-        self,
-        dataset: GroupedDataset,
-        children: Sequence[TrainingDataLoader | GroupedTrainingDataLoader],
-        seed: int | None,
-    ) -> None:
-        self.dataset = dataset
-        self.children = tuple(children)
-        self._rng = np.random.default_rng(seed)
-        self._iterators: dict[int, Iterator[dict[str, Any]]] = {}
-
-    @property
-    def probabilities(self) -> np.ndarray:
-        return group_probabilities(
-            [
-                child.uniform_nominal_mass
-                if self.dataset.uniform
-                else float(child.sampling_sizes.sum())
-                for child in self.children
-            ],
-            self.dataset.probability_specs,
-        )
-
-    @property
-    def batch_counts(self) -> np.ndarray:
-        return np.concatenate([child.batch_counts for child in self.children])
-
-    @property
-    def sampling_sizes(self) -> np.ndarray:
-        return np.concatenate([child.sampling_sizes for child in self.children])
-
-    @property
-    def system_probabilities(self) -> np.ndarray:
-        return np.concatenate(
-            [
-                probability * child.system_probabilities
-                for child, probability in zip(
-                    self.children, self.probabilities, strict=True
-                )
-            ]
-        )
-
-    @property
-    def epoch_length(self) -> int:
-        return compute_total_numb_batch(self.batch_counts, self.system_probabilities)
-
-    def __len__(self) -> int:
-        return compute_total_numb_batch(
-            [len(child) for child in self.children], self.probabilities
-        )
-
-    def __iter__(self) -> Iterator[dict[str, Any]]:
-        probabilities = self.probabilities
-        cdf = np.cumsum(probabilities)
-        cdf[-1] = 1.0
-        count = compute_total_numb_batch(
-            [len(child) for child in self.children], probabilities
-        )
-        offsets = np.cumsum([0, *(len(child.batch_counts) for child in self.children)])
-        for _ in range(count):
-            if self.dataset.uniform:
-                probabilities = group_probabilities(
-                    [child.uniform_sampling_mass for child in self.children],
-                    self.dataset.probability_specs,
-                )
-                cdf = np.cumsum(probabilities)
-                cdf[-1] = 1.0
-            index = int(np.searchsorted(cdf, self._rng.random(), side="right"))
-            if index not in self._iterators:
-                self._iterators[index] = iter(self.children[index])
-            batch = next(self._iterators[index], None)
-            if batch is None:
-                self._iterators[index] = iter(self.children[index])
-                batch = next(self._iterators[index])
-            result = {**batch, "sid": batch["sid"] + int(offsets[index])}
-            if self.dataset.filter_enabled is not None:
-                result = DataBatch(result, self.dataset.filter_enabled[index])
-            elif isinstance(batch, DataBatch):
-                result = DataBatch(result, batch.pair_filter_enabled)
-            yield result
-
-    def print_summary(self, name: str) -> None:
-        for index, (child, probability) in enumerate(
-            zip(self.children, self.probabilities, strict=True)
-        ):
-            label = f"{name}/group_{index}"
-            log.info("%s: batch probability %.6g", label, probability)
-            child.print_summary(label)
-
-    def close(self) -> None:
-        for iterator in self._iterators.values():
-            close = getattr(iterator, "close", None)
-            if close is not None:
-                close()
-        self._iterators.clear()
-        for child in self.children:
-            child.close()
-
-
 def _get_stat_nsystems(data: Any) -> int:
     """Return the number of shape-compatible systems used for statistics."""
     get_stat_nsystems = getattr(data, "get_stat_nsystems", None)
     if get_stat_nsystems is not None:
         return int(get_stat_nsystems())
     return int(data.get_nsystems())
-
-
-def _get_stat_numb_batches(data: Any, sys_idx: int, nbatches: int) -> int:
-    """Limit sampling to the available batches of one statistical system."""
-    get_stat_numb_batches = getattr(data, "get_stat_numb_batches", None)
-    if get_stat_numb_batches is None:
-        return nbatches
-    return min(nbatches, int(get_stat_numb_batches(sys_idx)))
 
 
 def _get_stat_batch(data: Any, sys_idx: int) -> dict[str, Any]:

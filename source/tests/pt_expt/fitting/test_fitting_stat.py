@@ -6,9 +6,6 @@ import unittest
 from copy import (
     deepcopy,
 )
-from pathlib import (
-    Path,
-)
 
 import numpy as np
 import torch
@@ -36,6 +33,12 @@ from deepmd.pt_expt.train.multi_task import (
 )
 from deepmd.utils.argcheck import (
     normalize,
+)
+
+from ..data_files import (
+    WATER_DATA,
+    WATER_SINGLE,
+    WATER_WITHOUT_FPARAM,
 )
 
 
@@ -101,7 +104,7 @@ def _brute_aparam_pt(data, ndim):
 def _get_weighted_fitting_stat(
     model_prob: list, *stat_arrays, protection: float
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute probability-weighted fparam avg and std (matching PT)."""
+    """Compute probability-weighted fparam mean and standard deviation."""
     n_arrays = len(stat_arrays)
     assert len(model_prob) == n_arrays
     nframes = [stat.shape[0] for stat in stat_arrays]
@@ -116,15 +119,6 @@ def _get_weighted_fitting_stat(
     weighted_std = np.where(weighted_std < protection, protection, weighted_std)
     return weighted_avg, weighted_std
 
-
-# Paths to the water data used by PT tests
-_PT_DATA = str(Path(__file__).parent.parent.parent / "pt" / "water" / "data" / "data_0")
-_PT_DATA_NO_FPARAM = str(
-    Path(__file__).parent.parent.parent / "pt" / "water" / "data" / "data_1"
-)
-_PT_DATA_SINGLE = str(
-    Path(__file__).parent.parent.parent / "pt" / "water" / "data" / "single"
-)
 
 _descriptor_se_e2_a = {
     "type": "se_e2_a",
@@ -143,11 +137,6 @@ _fitting_net = {
     "resnet_dt": True,
     "seed": 1,
 }
-
-
-def _skip_if_no_data() -> None:
-    if not os.path.isdir(_PT_DATA):
-        raise unittest.SkipTest(f"Test data not found: {_PT_DATA}")
 
 
 class TestEnerFittingStat(unittest.TestCase):
@@ -206,19 +195,12 @@ class TestEnerFittingStat(unittest.TestCase):
 class TestMultiTaskFittingStat(unittest.TestCase):
     """Test shared fitting stat (fparam_avg/fparam_inv_std) in multi-task.
 
-    Corresponds to PT's TestMultiTaskFittingStat in test_fitting_stat.py.
     Verifies:
     1. fparam stats are shared between models (same tensor values)
     2. stat file contents match raw data (number, sum, squared_sum)
     3. weighted stat computation matches model values
     4. case_embd with default_fparam works correctly
     """
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        _skip_if_no_data()
-        if not os.path.isdir(_PT_DATA_SINGLE):
-            raise unittest.SkipTest(f"Test data not found: {_PT_DATA_SINGLE}")
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="pt_expt_fitstat_")
@@ -246,7 +228,7 @@ class TestMultiTaskFittingStat(unittest.TestCase):
         if model_keys is None:
             model_keys = ["model_1", "model_2"]
         if data_dirs is None:
-            data_dirs = dict.fromkeys(model_keys, _PT_DATA)
+            data_dirs = dict.fromkeys(model_keys, WATER_DATA)
         if model_probs is None:
             model_probs = {mk: 1.0 / len(model_keys) for mk in model_keys}
 
@@ -326,7 +308,7 @@ class TestMultiTaskFittingStat(unittest.TestCase):
         config = self._make_sharefit_config(
             numb_fparam=2,
             default_fparam=[1.0, 0.0],
-            data_dirs={"model_1": _PT_DATA, "model_2": _PT_DATA_SINGLE},
+            data_dirs={"model_1": WATER_DATA, "model_2": WATER_SINGLE},
             model_probs={"model_1": model_prob[0], "model_2": model_prob[1]},
         )
         # data_0 has 80 frames; use data_stat_nbatch=100 to cover all frames
@@ -351,8 +333,8 @@ class TestMultiTaskFittingStat(unittest.TestCase):
         # check fitting stat in stat_file is correct
         fparam_stat_model1 = np.load(f"{self.stat_files}/model_1/O H/fparam")
         fparam_stat_model2 = np.load(f"{self.stat_files}/model_2/O H/fparam")
-        fparam_data1 = np.load(os.path.join(_PT_DATA, "set.000", "fparam.npy"))
-        fparam_data2 = np.load(os.path.join(_PT_DATA_SINGLE, "set.000", "fparam.npy"))
+        fparam_data1 = np.load(os.path.join(WATER_DATA, "set.000", "fparam.npy"))
+        fparam_data2 = np.load(os.path.join(WATER_SINGLE, "set.000", "fparam.npy"))
         np.testing.assert_almost_equal(
             fparam_stat_model1[:, 0], [fparam_data1.shape[0]] * 2
         )
@@ -400,9 +382,9 @@ class TestMultiTaskFittingStat(unittest.TestCase):
             dim_case_embd=3,
             model_keys=["model_1", "model_2", "model_3"],
             data_dirs={
-                "model_1": _PT_DATA_NO_FPARAM,
-                "model_2": _PT_DATA_SINGLE,
-                "model_3": _PT_DATA,
+                "model_1": WATER_WITHOUT_FPARAM,
+                "model_2": WATER_SINGLE,
+                "model_3": WATER_DATA,
             },
             model_probs={
                 "model_1": model_prob[0],
@@ -452,8 +434,8 @@ class TestMultiTaskFittingStat(unittest.TestCase):
         fparam_stat_model2 = np.load(f"{self.stat_files}/model_2/O H/fparam")
         fparam_stat_model3 = np.load(f"{self.stat_files}/model_3/O H/fparam")
         fparam_data1 = np.array([default_fparam]).repeat(3, axis=0)
-        fparam_data2 = np.load(os.path.join(_PT_DATA_SINGLE, "set.000", "fparam.npy"))
-        fparam_data3 = np.load(os.path.join(_PT_DATA, "set.000", "fparam.npy"))
+        fparam_data2 = np.load(os.path.join(WATER_SINGLE, "set.000", "fparam.npy"))
+        fparam_data3 = np.load(os.path.join(WATER_DATA, "set.000", "fparam.npy"))
         np.testing.assert_almost_equal(
             fparam_stat_model1[:, 0], [fparam_data1.shape[0]] * 2
         )

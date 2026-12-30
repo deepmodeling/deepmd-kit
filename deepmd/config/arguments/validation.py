@@ -17,10 +17,6 @@ from deepmd.evaluation.metrics import (
     normalize_full_validation_metric,
 )
 
-from .common import (
-    supported_backends,
-)
-
 
 def _full_validation_profile_for_loss(loss_type: str) -> FullValidationMetricProfile:
     """Return the full validation metric profile for a loss type."""
@@ -69,7 +65,6 @@ def validating_args() -> Argument:
             }
         )
     )
-    doc_full_validation_supported = supported_backends("pt", "jax", "pt_expt", "tf2")
     doc_full_validation = (
         "Whether to run an additional full validation pass over the entire "
         "validation dataset during training. This flow is independent from the "
@@ -87,7 +82,7 @@ def validating_args() -> Argument:
         "`best_ema.ckpt` prefix when EMA full validation is enabled). It is "
         "created recursively if it does not exist. If not set, the best "
         "checkpoints are written to the directory determined by "
-        "`training.save_ckpt`. When a separate `training.save_dir` is used, PyTorch Exportable stores best files in a `<checkpoint basename>.best` subdirectory. To resume an older run with existing best records, set `validating.save_best_dir` to the original best directory."
+        "`training.save_ckpt`. When a separate `training.save_dir` is used, best files are stored in a `<checkpoint basename>.best` subdirectory. To resume an older run with existing best records, set `validating.save_best_dir` to the original best directory."
     )
     doc_ema_full_validation = (
         "Whether to run the full validation flow on the EMA-smoothed model. "
@@ -128,9 +123,7 @@ def validating_args() -> Argument:
         "through `torch.compile` instead of eager. When `true`, this flag is "
         "translated into `DP_COMPILE_INFER=1` at trainer startup before any "
         "model is constructed. A manually exported `DP_COMPILE_INFER` takes "
-        "precedence over this option. In the PyTorch backend it applies when "
-        "`model.use_compile=true`; in the PyTorch Exportable backend it applies "
-        "when `training.enable_compile=true`."
+        "precedence over this option. Requires `training.enable_compile=true`."
     )
     doc_tf32_infer = (
         "Whether to enable TF32 `high` matmul precision for eval-time forwards "
@@ -138,8 +131,7 @@ def validating_args() -> Argument:
         "flag is translated into `DP_TF32_INFER=1` at trainer startup before any "
         "model is constructed. A manually exported `DP_TF32_INFER` takes "
         "precedence over this option. This does not affect training forwards, "
-        "which are controlled by `model.enable_tf32` (PyTorch) or "
-        "`training.enable_tf32` (PyTorch Exportable)."
+        "which are controlled by `training.enable_tf32`."
     )
     doc_amp_infer = (
         "Whether to enable bf16 automatic mixed precision for eval-time forwards "
@@ -155,21 +147,21 @@ def validating_args() -> Argument:
             bool,
             optional=True,
             default=False,
-            doc=doc_full_validation_supported + doc_full_validation,
+            doc=doc_full_validation,
         ),
         Argument(
             "ema_full_validation",
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_ema_full_validation,
+            doc=doc_ema_full_validation,
         ),
         Argument(
             "validation_freq",
             int,
             optional=True,
             default=5000,
-            doc=doc_full_validation_supported + doc_validation_freq,
+            doc=doc_validation_freq,
             extra_check=lambda x: x > 0,
             extra_check_errmsg="must be greater than 0",
         ),
@@ -178,21 +170,21 @@ def validating_args() -> Argument:
             bool,
             optional=True,
             default=True,
-            doc=doc_full_validation_supported + doc_save_best,
+            doc=doc_save_best,
         ),
         Argument(
             "save_best_dir",
             [str, None],
             optional=True,
             default=None,
-            doc=doc_full_validation_supported + doc_save_best_dir,
+            doc=doc_save_best_dir,
         ),
         Argument(
             "max_best_ckpt",
             int,
             optional=True,
             default=1,
-            doc=doc_full_validation_supported + doc_max_best_ckpt,
+            doc=doc_max_best_ckpt,
             extra_check=lambda x: x > 0,
             extra_check_errmsg="must be greater than 0",
         ),
@@ -201,7 +193,7 @@ def validating_args() -> Argument:
             str,
             optional=True,
             default="E:MAE",
-            doc=doc_full_validation_supported + doc_validation_metric,
+            doc=doc_validation_metric,
             extra_check=is_valid_full_validation_metric,
             extra_check_errmsg="must be one of " + valid_metrics,
         ),
@@ -210,14 +202,14 @@ def validating_args() -> Argument:
             str,
             optional=True,
             default="val.log",
-            doc=doc_full_validation_supported + doc_full_val_file,
+            doc=doc_full_val_file,
         ),
         Argument(
             "full_val_start",
             [int, float],
             optional=True,
             default=0.5,
-            doc=doc_full_validation_supported + doc_full_val_start,
+            doc=doc_full_val_start,
             extra_check=lambda x: x >= 0,
             extra_check_errmsg="must be greater than or equal to 0",
         ),
@@ -226,21 +218,21 @@ def validating_args() -> Argument:
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt", "pt_expt") + doc_compiled_infer,
+            doc=doc_compiled_infer,
         ),
         Argument(
             "tf32_infer",
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("jax", "pt", "pt_expt") + doc_tf32_infer,
+            doc=doc_tf32_infer,
         ),
         Argument(
             "amp_infer",
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("jax", "pt", "pt_expt") + doc_amp_infer,
+            doc=doc_amp_infer,
         ),
     ]
     return Argument(
@@ -250,8 +242,7 @@ def validating_args() -> Argument:
         sub_variants=[],
         optional=True,
         default={},
-        doc=doc_full_validation_supported
-        + "Independent full validation options for single-task energy or "
+        doc="Independent full validation options for single-task energy or "
         + "spin-energy training.",
     )
 

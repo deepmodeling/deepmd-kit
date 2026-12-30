@@ -51,8 +51,6 @@
     },
     "model_dict": {
       "water_1": {
-        "use_compile": false,
-        "enable_tf32": true,
         "type": "dpa4",
         "type_map": "type_map",
         "descriptor": "descriptor",
@@ -72,8 +70,6 @@
         }
       },
       "water_2": {
-        "use_compile": false,
-        "enable_tf32": true,
         "type": "dpa4",
         "type_map": "type_map",
         "descriptor": "descriptor",

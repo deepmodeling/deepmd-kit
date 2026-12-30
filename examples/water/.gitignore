@@ -4,7 +4,7 @@ tab.xvg
 
 # for training dirs
 *.out
-*.pb
+*.pt2
 out.json
 model.ckpt*
 checkpoint

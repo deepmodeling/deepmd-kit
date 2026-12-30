@@ -3,6 +3,7 @@
 units           metal
 boundary        p p p
 atom_style      atomic
+atom_modify     map yes
 
 neighbor        2.0 bin
 neigh_modify    every 10 delay 0 check no
@@ -12,7 +13,7 @@ mass 		1 16
 mass		2 2
 
 # See https://deepmd.rtfd.io/lammps/ for usage
-pair_style	deepmd frozen_model.pb
+pair_style	deepmd frozen_model.pt2
 # If atom names (O H in this example) are not set in the pair_coeff command, the type_map defined by the training parameter will be used by default.
 pair_coeff  * *	O H
 

@@ -399,7 +399,7 @@ def build_neighbor_graph_for_method(
     canonicalize: bool = False,
     search: "VesinNeighborSearch | None" = None,
 ) -> "NeighborGraph":
-    """Build a carry-all graph with one concrete pt_expt backend."""
+    """Build a carry-all graph with the selected neighbor search."""
     if method == "vesin":
         from deepmd.pt_expt.neighbor.vesin_graph_builder import (
             build_neighbor_graph_vesin,

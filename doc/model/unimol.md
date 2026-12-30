@@ -1,7 +1,4 @@
-# Descriptor Uni-Mol {{ pytorch_icon }} {{ dpmodel_icon }}
-
-> [!NOTE]
-> **Supported backends**: PyTorch-Exportable {{ pytorch_icon }}, DP {{ dpmodel_icon }}
+# Descriptor Uni-Mol
 
 Uni-Mol is a molecular representation model: a transformer over all atom pairs,
 in which geometry enters only through pairwise distances. It was pretrained on
@@ -60,12 +57,7 @@ each coordinate component. Five terms are minimized:
 | node norm       | 0.01   | keeps node norms near $\sqrt{512}$              |
 | pair-delta norm | 0.01   | keeps pair-delta norms near $\sqrt{64}$         |
 
-Corruption happens in the data pipeline rather than inside the loss, which is
-both what upstream does and what the PyTorch-Exportable backend requires, since
-it runs the model before the loss sees a frame. The objective owns the settings
-and hands the trainer the transform it needs, so a training run installs it
-automatically; the masking rate, the 90/5/5 split, the noise and the seed are
-all configurable under `loss`.
+Configure the masking rate, the 90/5/5 split, the noise and the seed under `loss`. The trainer corrupts the inputs before evaluating the model.
 
 A masked atom is carried as a `[MASK]` pseudo-element, so the model's
 `type_map` has to declare it alongside the elements.
@@ -78,12 +70,10 @@ step-to-step the way a fixed validation set would be; read it as a trend.
 ## Training
 
 ```sh
-dp --pt-expt train examples/unimol/pretrain/input.json
+dp train examples/unimol/pretrain/input.json
 ```
 
-The dataset has to be an LMDB one, because the corruption happens as frames are
-read; `deepmd.utils.unimol_data` below produces it. Give its path as a string
-under `systems`, not as a list, which is how LMDB datasets are addressed.
+Use [LMDB datasets](../data/system.md#lmdb-datasets) for pretraining. Set `training_data.systems` and `validation_data.systems` to the paths created by [the data converter](#converting-the-pretraining-data).
 
 ## Using the released weights
 
@@ -147,9 +137,7 @@ floor at about 1e-7 relative on the whole objective:
 - `log_softmax` and both norm regularisers are evaluated in fp32, which is
   reproduced.
 
-The example trains in single precision, which is the default DPA models train
-in. This backbone is a transformer rather than a potential energy surface, so
-double precision buys nothing and costs several times the training time.
+The example trains in single precision.
 
 Training trajectories cannot be reproduced exactly in any case: upstream
 pretrained a pure fp16 model with fused kernels and its own Adam variant, which

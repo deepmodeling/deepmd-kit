@@ -4,9 +4,6 @@ Attention utilities for DPA4/SeZM message passing.
 
 This module implements the destination-wise envelope-gated softmax used by the
 SO(2) attention path in the SeZM descriptor.
-
-This module is the dpmodel (array-API) port of
-``deepmd.pt.model.descriptor.sezm_nn.attention``.
 """
 
 from __future__ import (
@@ -145,7 +142,7 @@ def segment_envelope_gated_softmax(
 
     # === Step 2. Destination-wise max including the physical null mass ===
     # The null initialization keeps empty and all-masked segments finite.
-    # Destination segment max over ``dst`` (pt ``scatter_reduce`` amax) is
+    # Destination segment max over ``dst`` is
     # layout-agnostic and order-independent, so the padded ``call`` stays
     # bit-exact while the graph-native ``call_graph`` route shares this path.
     group_max = xp_maximum_at(

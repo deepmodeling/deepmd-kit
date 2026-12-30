@@ -1,7 +1,4 @@
-# Descriptor DPA4C {{ pytorch_icon }}
-
-> [!NOTE]
-> **Supported backends**: PyTorch Exportable {{ pytorch_icon }} (`dp --pt-expt`)
+# Descriptor DPA4C
 
 DPA4C is the compact and compressible degree-wise descriptor of the DPA4
 family. Where DPA4/SeZM targets the accuracy frontier through equivariant
@@ -23,7 +20,7 @@ the standard energy fitting network. There is no separate `model.type` scaffold.
 
 ```bash
 cd examples/water/dpa4c
-dp --pt-expt train input.json
+dp train input.json
 ```
 
 `examples/water/dpa4c/input.json` is a complete energy-training input you can
@@ -312,7 +309,7 @@ other way round. Add the bridging keys above to the input, keep the
 architecture, and start from the earlier checkpoint:
 
 ```bash
-dp --pt-expt train input-zbl.json --finetune model.ckpt.pt
+dp train input-zbl.json --finetune model.ckpt.pt
 ```
 
 The descriptor and fitting weights carry over. Fine-tune them because the
@@ -326,8 +323,8 @@ model, which makes inference much faster on a GPU or a CPU host. Freeze and
 compress a checkpoint in one operation:
 
 ```bash
-dp --pt-expt train input.json
-dp --pt-expt freeze -c model.ckpt.pt -o compressed_model --compress
+dp train input.json
+dp freeze -c model.ckpt.pt -o compressed_model --compress
 ```
 
 This writes `compressed_model.pt2` with the default compression settings. Set
@@ -336,7 +333,7 @@ the [inference settings](#inference-settings) before running it.
 A branch of a multi-task model is frozen by naming it with `--task` (aliases: `--head`, `--model-branch`):
 
 ```bash
-dp --pt-expt freeze -c model.ckpt.pt -o compressed_branch --task CHOSEN_BRANCH --compress
+dp freeze -c model.ckpt.pt -o compressed_branch --task CHOSEN_BRANCH --compress
 ```
 
 A branch whose fitting network is shared with the other branches compresses
@@ -354,7 +351,7 @@ To compress an existing frozen archive or choose the spline spacing, use the
 compression command:
 
 ```bash
-dp --pt-expt compress -i frozen_model.pt2 -o compressed_model.pt2 --step 0.01
+dp compress -i frozen_model.pt2 -o compressed_model.pt2 --step 0.01
 ```
 
 `-s, --step` sets the uniform spline spacing in Å; a smaller value means a
@@ -368,14 +365,13 @@ supported, ASE warns and retains the ordinary freeze path. See the
 
 Compression requires:
 
-- the PyTorch Exportable backend;
 - `precision: "float32"`;
 - a supported [descriptor shape](#options-that-matter);
 - `default_chg_spin` if `add_chg_spin_ebd` is enabled;
 - an empty
   {ref}`exclude_types <model[standard]/descriptor[dpa4c]/exclude_types>`.
 
-`dp --pt-expt compress` and `freeze --compress` report an explicit error when
+`dp compress` and `freeze --compress` report an explicit error when
 any of these is not met. A model with excluded type pairs still trains and
 runs; deploy it as an uncompressed archive.
 
@@ -514,8 +510,8 @@ accelerate compressed models. CUDA export automatically selects level `2`,
 even with `DP_CUDA_INFER=0` or `1`. A CPU host needs no such setting.
 
 > [!IMPORTANT]
-> Set `DP_AMP_INFER` and `DP_TF32_INFER` before running `dp --pt-expt freeze`
-> or `dp --pt-expt compress`. For molecular dynamics, keep both at `0` when
+> Set `DP_AMP_INFER` and `DP_TF32_INFER` before running `dp freeze`
+> or `dp compress`. For molecular dynamics, keep both at `0` when
 > force smoothness matters. The `.pt2` file retains the settings used during
 > export. `DP_CPU_MALLOC_RETAIN` is read when the model runs.
 
@@ -701,7 +697,6 @@ downstream `pair_coeff` mapping.
 
 ## Limitations
 
-- DPA4C is implemented for the PyTorch Exportable backend (`dp --pt-expt`).
 - Freezing defaults to `.pt2` on CPU and CUDA. Keep `--lower-kind auto`.
   DPA4C requires the full neighbor graph and rejects
   `--lower-kind nlist`.

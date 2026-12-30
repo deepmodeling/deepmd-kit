@@ -10,7 +10,7 @@ get_filename_component(DEEPMD_RUNTIME_PREFIX "${BACKEND_LIBRARY_PATH}"
 
 deepmd_lammps_version("${LAMMPS_SOURCE_DIR}/version.h" LAMMPS_VERSION_NUMBER)
 deepmd_lammps_sources(lammps "${LAMMPS_SOURCE_DIR}" "${LAMMPS_VERSION_NUMBER}"
-                      "${PKG_KOKKOS}" "${PKG_KSPACE}" "${PKG_EXTRA-FIX}")
+                      "${PKG_KOKKOS}" "${PKG_EXTRA-FIX}")
 target_link_libraries(lammps PRIVATE DeePMD::deepmd_c)
 if(PKG_KOKKOS
    AND TARGET DeePMD::deepmd

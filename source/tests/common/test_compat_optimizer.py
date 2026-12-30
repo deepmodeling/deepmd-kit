@@ -25,25 +25,6 @@ class TestConvertOptimizerV31ToV32(unittest.TestCase):
         self.assertEqual(result["optimizer"]["adam_beta2"], 0.99)
         self.assertNotIn("opt_type", result["training"])
 
-    def test_kf_optimizer_parameters(self) -> None:
-        """Test extraction of KF optimizer parameters."""
-        jdata = {
-            "training": {
-                "opt_type": "KF",
-                "kf_blocksize": 5120,
-                "kf_start_pref_e": 1.0,
-                "kf_limit_pref_e": 2.0,
-                "kf_start_pref_f": 1.0,
-                "kf_limit_pref_f": 1.0,
-            }
-        }
-        result = convert_optimizer_v31_to_v32(jdata, warning=False)
-        self.assertEqual(result["optimizer"]["type"], "KF")
-        self.assertEqual(result["optimizer"]["kf_blocksize"], 5120)
-        self.assertEqual(result["optimizer"]["kf_start_pref_e"], 1.0)
-        self.assertEqual(result["optimizer"]["kf_limit_pref_e"], 2.0)
-        self.assertNotIn("kf_blocksize", result["training"])
-
     def test_default_values_adam(self) -> None:
         """Test default values are filled for Adam optimizer."""
         jdata = {"training": {}}

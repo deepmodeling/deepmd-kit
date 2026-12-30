@@ -1,12 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import unittest
 
-from deepmd.dpmodel.fitting import (
-    DipoleFitting,
-    DOSFittingNet,
-    EnergyFittingNet,
-    PolarFitting,
-    PropertyFittingNet,
+from deepmd.dpmodel import (
+    fitting,
 )
 
 from ....consistent.common import (
@@ -17,28 +13,15 @@ from ....utils import (
     TEST_DEVICE,
 )
 from ...common.cases.fitting.fitting import (
-    FittingParamDipole,
-    FittingParamDos,
-    FittingParamEnergy,
-    FittingParamPolar,
-    FittingParamProperty,
     FittingTest,
+    fitting_cases,
 )
-from ..backend import (
-    DPTestCase,
+from ...common.module import (
+    ModuleTest,
 )
 
 
-@parameterized(
-    (
-        (FittingParamEnergy, EnergyFittingNet),
-        (FittingParamDos, DOSFittingNet),
-        (FittingParamDipole, DipoleFitting),
-        (FittingParamPolar, PolarFitting),
-        (FittingParamProperty, PropertyFittingNet),
-    ),  # class_param & class
-    (True, False),  # mixed_types
-)
+@parameterized(fitting_cases(fitting), (True, False))
 @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
-class TestFittingDP(FittingTest, DPTestCase, unittest.TestCase):
+class TestFittingDP(FittingTest, ModuleTest, unittest.TestCase):
     pass

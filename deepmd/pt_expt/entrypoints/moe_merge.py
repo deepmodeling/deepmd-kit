@@ -71,7 +71,7 @@ def moe_merge(
         ExpertScenario,
     )
     from deepmd.pt_expt.checkpoint import (
-        CheckpointPath,
+        load_model_state,
     )
     from deepmd.pt_expt.export.serialization import (
         deserialize_model,
@@ -91,7 +91,7 @@ def moe_merge(
     )
 
     # === Step 1. Load the MoE model ===
-    state_dict = CheckpointPath.load(input_file)
+    state_dict = load_model_state(input_file)
     extra_state = state_dict.get("_extra_state")
     if not isinstance(extra_state, dict) or "model_params" not in extra_state:
         raise ValueError(

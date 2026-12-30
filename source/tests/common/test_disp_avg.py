@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""End-to-end display-window contracts shared by PT and PT-expt."""
+"""End-to-end training metric windows and checkpoint restarts."""
 
 import math
 from contextlib import (
@@ -30,9 +30,8 @@ from deepmd.utils.argcheck import (
 torch = pytest.importorskip("torch")
 
 
-def _training_metrics(backend: str, result: tuple[Any, ...]) -> dict[str, float]:
-    """Read metrics from PT's prediction/loss/metrics or PT-expt's loss/metrics/mask."""
-    metrics = result[2] if backend == "pt" else result[1]
+def _training_metrics(metrics: dict[str, Any]) -> dict[str, float]:
+    """Snapshot the display metrics for a single optimizer step."""
     return {
         key: float(value.detach()) if torch.is_tensor(value) else float(value)
         for key, value in metrics.items()
@@ -58,7 +57,7 @@ def _config(multi_task: bool, validation: bool, disp_avg: bool) -> dict[str, Any
     }
     data = {
         "training_data": {
-            "systems": [str(Path(__file__).parents[1] / "pt/water/data/data_0")],
+            "systems": [str(Path(__file__).parents[1] / "data/water/data_0")],
             "batch_size": 1,
         }
     }
@@ -100,7 +99,6 @@ def _config(multi_task: bool, validation: bool, disp_avg: bool) -> dict[str, Any
     return normalize(update_deepmd_input(config, warning=False), multi_task=multi_task)
 
 
-@pytest.mark.parametrize("backend", ["pt", "pt_expt"])
 @pytest.mark.parametrize(
     "multi_task,disp_avg,validation",
     [
@@ -113,20 +111,14 @@ def _config(multi_task: bool, validation: bool, disp_avg: bool) -> dict[str, Any
 def test_display_matches_optimization_metrics(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    backend: str,
     multi_task: bool,
     disp_avg: bool,
     validation: bool,
 ) -> None:
     """Unequal task counts, unseen tasks and window resets preserve batch order."""
-    if backend == "pt":
-        from deepmd.pt.entrypoints.main import (
-            get_trainer,
-        )
-    else:
-        from deepmd.pt_expt.entrypoints.main import (
-            get_trainer,
-        )
+    from deepmd.pt_expt.entrypoints.main import (
+        get_trainer,
+    )
 
     monkeypatch.chdir(tmp_path)
     trainer = get_trainer(_config(multi_task, validation, disp_avg))
@@ -137,24 +129,18 @@ def test_display_matches_optimization_metrics(
         result = forward(*args, **kwargs)
         if trainer.wrapper.training:
             observations.append(
-                (kwargs.get("task_key", "Default"), _training_metrics(backend, result))
+                (kwargs.get("task_key", "Default"), _training_metrics(result[1]))
             )
         return result
 
     task_order = ["a", "a", "a", "b", "b", "a"]
     sampling = nullcontext()
     if multi_task:
-        if backend == "pt":
-            sampling = patch(
-                "deepmd.pt.train.training.dp_random.choice",
-                side_effect=[0, 0, 0, 1, 1, 0],
-            )
-        else:
-            sampling = patch.object(
-                trainer,
-                "select_task",
-                side_effect=[trainer.training_tasks[key] for key in task_order],
-            )
+        sampling = patch.object(
+            trainer,
+            "select_task",
+            side_effect=[trainer.training_tasks[key] for key in task_order],
+        )
     with (
         sampling,
         patch.object(trainer.wrapper, "forward", side_effect=record_forward),
@@ -199,33 +185,20 @@ def test_display_matches_optimization_metrics(
         previous_step = step
 
 
-@pytest.mark.parametrize("backend", ["pt", "pt_expt"])
 def test_restart_starts_a_fresh_metric_window(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    backend: str,
 ) -> None:
     """An unfinished pre-checkpoint window does not affect resumed averages."""
-    if backend == "pt":
-        from deepmd.pt.entrypoints.main import (
-            get_trainer,
-        )
-    else:
-        from deepmd.pt_expt.entrypoints.main import (
-            get_trainer,
-        )
+    from deepmd.pt_expt.entrypoints.main import (
+        get_trainer,
+    )
 
     monkeypatch.chdir(tmp_path)
     config = _config(multi_task=True, validation=False, disp_avg=True)
     config["training"].update(numb_steps=2, save_freq=2)
     initial = get_trainer(deepcopy(config))
-    if backend == "pt":
-        sampling = patch("deepmd.pt.train.training.dp_random.choice", return_value=0)
-    else:
-        sampling = patch.object(
-            initial, "select_task", return_value=initial.training_tasks["a"]
-        )
-    with sampling:
+    with patch.object(initial, "select_task", return_value=initial.training_tasks["a"]):
         initial.run()
 
     config["training"]["numb_steps"] = 3
@@ -237,16 +210,13 @@ def test_restart_starts_a_fresh_metric_window(
     def record_forward(*args: Any, **kwargs: Any) -> Any:
         result = forward(*args, **kwargs)
         if resumed.wrapper.training:
-            observed.append(_training_metrics(backend, result))
+            observed.append(_training_metrics(result[1]))
         return result
 
-    if backend == "pt":
-        sampling = patch("deepmd.pt.train.training.dp_random.choice", return_value=1)
-    else:
-        sampling = patch.object(
-            resumed, "select_task", return_value=resumed.training_tasks["b"]
-        )
-    with sampling, patch.object(resumed.wrapper, "forward", side_effect=record_forward):
+    with (
+        patch.object(resumed, "select_task", return_value=resumed.training_tasks["b"]),
+        patch.object(resumed.wrapper, "forward", side_effect=record_forward),
+    ):
         resumed.run()
     assert len(observed) == config["training"]["numb_steps"] - resumed.start_step
 

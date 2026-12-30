@@ -1,28 +1,47 @@
-## Linear model {{ tensorflow_icon }} {{ pytorch_icon }} {{ dpmodel_icon }}
+# Linear energy model
 
-> [!NOTE]
-> **Supported backends**: TensorFlow {{ tensorflow_icon }}, PyTorch-TorchScript and
-> PyTorch-Exportable {{ pytorch_icon }}, DP {{ dpmodel_icon }}
+Set `model.type` to `"linear_ener"` to combine atomic energy contributions. The {ref}`weights <model[linear_ener]/weights>` follow the order of `models`. Use one number per component, `"mean"` for the arithmetic mean or `"sum"` for the sum.
 
-One can linearly combine existing models with arbitrary coefficients:
+Each component must support mixed atom types. For example, the following model averages two learned contributions for water with different cutoff radii.
 
 ```json
-"model": {
+{
+  "model": {
     "type": "linear_ener",
-    "models": [
-    {
-        "type": "frozen",
-        "model_file": "model0.pb"
-    },
-    {
-        "type": "frozen",
-        "model_file": "model1.pb"
-    }
+    "type_map": [
+      "O",
+      "H"
     ],
-    "weights": [0.5, 0.5]
-},
+    "models": [
+      {
+        "descriptor": {
+          "type": "se_atten",
+          "sel": 120,
+          "rcut": 6.0,
+          "attn_layer": 0
+        },
+        "fitting_net": {
+          "type": "ener"
+        }
+      },
+      {
+        "descriptor": {
+          "type": "se_atten",
+          "sel": 48,
+          "rcut": 4.0,
+          "attn_layer": 0
+        },
+        "fitting_net": {
+          "type": "ener"
+        }
+      }
+    ],
+    "weights": [
+      0.5,
+      0.5
+    ]
+  }
+}
 ```
 
-{ref}`weights <model[linear_ener]/weights>` can be a list of floats, `mean`, or `sum`.
-
-To obtain the model, one needs to execute `dp train` to do a zero-step training with {ref}`numb_steps <training/numb_steps>` set to `0`, and then freeze the model with `dp freeze`.
+See the [complete training input](../../examples/water/linear/input.json) for a sum of two learned models. A component can also supply a [tabulated pair potential](pairtab.md#combination-with-a-pairwise-potential).

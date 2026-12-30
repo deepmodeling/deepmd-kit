@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Backend-independent discovery of on-disk data systems."""
+"""Discovery of on-disk data systems."""
 
 from pathlib import (
     Path,

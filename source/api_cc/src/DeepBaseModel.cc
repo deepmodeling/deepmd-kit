@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "DeepBaseModel.h"
 
+#include <cmath>
 #include <memory>
 #include <stdexcept>
 
@@ -41,8 +42,7 @@ void DeepBaseModel::get_type_map(std::string& type_map) {
 
 const std::vector<std::string>& DeepBaseModel::get_citation_keys() const {
   static const std::vector<std::string> empty;
-  const auto* metadata = dynamic_cast<const ModelCitations*>(dpbase.get());
-  return metadata ? metadata->get_citation_keys() : empty;
+  return dpbase ? dpbase->get_citation_keys() : empty;
 }
 
 bool DeepBaseModel::is_aparam_nall() const { return dpbase->is_aparam_nall(); }
@@ -53,36 +53,7 @@ bool DeepBaseModel::has_default_fparam() const {
 
 DeepBaseModelDevi::DeepBaseModelDevi() : inited(false), numb_models(0) {}
 
-// DeepBaseModelDevi::DeepBaseModelDevi(
-//     const std::vector<std::string>& models,
-//     const int& gpu_rank,
-//     const std::vector<std::string>& file_contents)
-//     : inited(false), numb_models(0) {
-//   init(models, gpu_rank, file_contents);
-// }
-
 DeepBaseModelDevi::~DeepBaseModelDevi() {}
-
-// void DeepBaseModelDevi::init(const std::vector<std::string>& models,
-//                             const int& gpu_rank,
-//                             const std::vector<std::string>& file_contents) {
-//   if (inited) {
-//     std::cerr << "WARNING: deepmd-kit should not be initialized twice, do "
-//                  "nothing at the second call of initializer"
-//               << std::endl;
-//     return;
-//   }
-//   numb_models = models.size();
-//   if (numb_models == 0) {
-//     throw deepmd::deepmd_exception("no model is specified");
-//   }
-//   dps.resize(numb_models);
-//   for (unsigned int ii = 0; ii < numb_models; ++ii) {
-//     dps[ii].init(models[ii], gpu_rank,
-//                  file_contents.size() > ii ? file_contents[ii] : "");
-//   }
-//   inited = true;
-// }
 
 template <typename VALUETYPE>
 void DeepBaseModelDevi::compute_avg(VALUETYPE& dener,

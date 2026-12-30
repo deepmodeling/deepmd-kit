@@ -87,15 +87,10 @@ class TestDescrptDPA1(unittest.TestCase, TestCaseSingleFrameWithNlist):
             np.testing.assert_allclose(actual[index], expected[index])
 
     def test_tebd_compression_slots_declared(self) -> None:
-        """Tebd-compression slots are class properties, not runtime accidents.
+        """Only descriptors with type embeddings declare compression slots.
 
-        ``type_embd_data``/``tebd_compress`` must be declared (defaulted)
-        in ``__init__`` of tebd-family descriptors so their presence does
-        not depend on whether compression was ever enabled. The jax
-        restore walker (``deepmd/jax/utils/serialization.py``) relies on
-        ``hasattr(obj, "tebd_compress")`` as a family-membership test, so
-        a non-tebd descriptor (e.g. ``DescrptSeA``) must never carry
-        either attribute (see issue #5897).
+        The descriptor and its attention block expose the same defaults
+        before compression is enabled.
         """
         em0 = DescrptDPA1(self.rcut, self.rcut_smth, self.sel, ntypes=2)
         self.assertIsNone(em0.type_embd_data)

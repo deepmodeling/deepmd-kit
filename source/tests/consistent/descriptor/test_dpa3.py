@@ -8,43 +8,24 @@ from typing import (
 )
 
 import numpy as np
-from dargs import (
-    Argument,
-)
 
 from deepmd.dpmodel.descriptor.dpa3 import DescrptDPA3 as DescrptDPA3DP
+from deepmd.dpmodel.descriptor.dpa3 import (
+    RepFlowArgs,
+)
 from deepmd.env import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
 
 from ..common import (
     INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_JAX,
-    INSTALLED_PD,
-    INSTALLED_PT,
     INSTALLED_PT_EXPT,
-    INSTALLED_TF2,
     parameterized_cases,
 )
 from .common import (
     DescriptorAPITest,
     DescriptorTest,
 )
-
-if INSTALLED_PT:
-    from deepmd.pt.model.descriptor.dpa3 import DescrptDPA3 as DescrptDPA3PT
-else:
-    DescrptDPA3PT = None
-
-if INSTALLED_JAX:
-    from deepmd.jax.descriptor.dpa3 import DescrptDPA3 as DescrptDPA3JAX
-else:
-    DescrptDPA3JAX = None
-
-if INSTALLED_PD:
-    from deepmd.pd.model.descriptor.dpa3 import DescrptDPA3 as DescrptDPA3PD
-else:
-    DescrptDPA3PD = None
 
 if INSTALLED_PT_EXPT:
     from deepmd.pt_expt.descriptor.dpa3 import DescrptDPA3 as DescrptDPA3PTExpt
@@ -55,19 +36,6 @@ if INSTALLED_ARRAY_API_STRICT:
 else:
     DescrptDPA3Strict = None
 
-# not implemented
-DescrptDPA3TF = None
-if INSTALLED_TF2:
-    from deepmd.tf2.descriptor.dpa3 import DescrptDPA3 as DescrptDPA3TF2
-else:
-    DescrptDPA3TF2 = None
-
-from deepmd.dpmodel.descriptor.dpa3 import (
-    RepFlowArgs,
-)
-from deepmd.utils.argcheck import (
-    descrpt_dpa3_args,
-)
 
 DPA3_CASE_FIELDS = (
     "update_residual_init",
@@ -157,20 +125,9 @@ DPA3_CURATED_CASES = (
 class TestDPA3(DescriptorAPITest, DescriptorTest, unittest.TestCase):
     mixed_types = True
     atol = 1e-6
-    skip_tf = True
-    skip_jax = not INSTALLED_JAX
-    skip_array_api_strict = not INSTALLED_ARRAY_API_STRICT
-    skip_pt_expt = not INSTALLED_PT_EXPT
-    skip_tf2 = not INSTALLED_TF2
-    tf_class = DescrptDPA3TF
-    tf2_class = DescrptDPA3TF2
     dp_class = DescrptDPA3DP
-    pt_class = DescrptDPA3PT
     pt_expt_class = DescrptDPA3PTExpt
-    pd_class = DescrptDPA3PD
-    jax_class = DescrptDPA3JAX
     array_api_strict_class = DescrptDPA3Strict
-    args = descrpt_dpa3_args().append(Argument("ntypes", int, optional=False))
 
     @property
     def data(self) -> dict:

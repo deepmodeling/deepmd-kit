@@ -104,7 +104,7 @@ def _make_env_mat(
     # nf x nloc x nnei x 3
     diff = coord_r - coord_l
     # nf x nloc x nnei
-    # the grad of JAX vector_norm is NaN at x=0
+    # A padded neighbor can coincide with its center. Its gradient must be zero.
     length = safe_for_vector_norm(diff, axis=-1, keepdims=True)
     # for index 0 nloc atom
     length = length + xp.astype(~xp.expand_dims(mask, axis=-1), length.dtype)

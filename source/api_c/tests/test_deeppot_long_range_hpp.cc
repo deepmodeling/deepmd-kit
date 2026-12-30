@@ -7,7 +7,6 @@
 #include <string>
 #include <vector>
 
-#include "DeepPotPTExpt.h"
 #include "deepmd.hpp"
 #include "expected_ref.h"
 #include "test_utils.h"
@@ -18,7 +17,7 @@ constexpr const char* kModelPath =
 constexpr const char* kRefPath =
     "../../tests/infer/deeppot_dpa4c_long_range.expected";
 constexpr const char* kShortRangeModelPath =
-    "../../tests/infer/deeppot_sea.pth";
+    "../../tests/infer/deeppot_sea.pt2";
 }  // namespace
 
 template <class VALUETYPE>
@@ -33,9 +32,6 @@ class TestInferDeepPotLongRangeHPP : public ::testing::Test {
   deepmd::hpp::DeepPot dp;
 
   void SetUp() override {
-#if !defined(BUILD_PYTORCH) || !BUILD_PT_EXPT
-    GTEST_SKIP() << "Skip because PyTorch support is not enabled.";
-#endif
     dp.init(kModelPath);
     deepmd_test::ExpectedRef ref;
     ref.load(kRefPath);
@@ -53,9 +49,6 @@ TYPED_TEST(TestInferDeepPotLongRangeHPP, has_long_range) {
 }
 
 TEST(TestInferDeepPotModelDeviLongRangeHPP, has_long_range) {
-#if !defined(BUILD_PYTORCH) || !BUILD_PT_EXPT
-  GTEST_SKIP() << "Skip because PyTorch support is not enabled.";
-#endif
   // A long-range model anywhere in the ensemble confines all of them.
   deepmd::hpp::DeepPotModelDevi mixed;
   mixed.init(std::vector<std::string>{kShortRangeModelPath, kModelPath});

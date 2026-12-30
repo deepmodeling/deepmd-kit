@@ -128,10 +128,9 @@ class MatmulPrecisionPolicy:
     """
     The fp32 matmul precision that each forward mode runs at.
 
-    Training and evaluation are controlled separately, mirroring the split the
-    pt backend applies inside ``SeZMModel``: training follows
-    ``training.enable_tf32``, while evaluation follows ``DP_TF32_INFER``, so a
-    run may train on TF32 yet validate at full precision.
+    Training follows ``training.enable_tf32`` and evaluation follows
+    ``DP_TF32_INFER``. This allows training with TF32 and validation at
+    full precision in the same run.
 
     The eval level is sampled at construction, which must therefore happen
     while the ``validating`` section's environment defaults are in scope; see

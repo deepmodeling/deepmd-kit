@@ -4,19 +4,11 @@ from typing import (
     Any,
 )
 
-from dargs import (
-    Argument,
-)
-
 from deepmd.dpmodel.descriptor.se_t_tebd import DescrptSeTTebd as DescrptSeTTebdDP
 
 from ..common import (
     INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_JAX,
-    INSTALLED_PD,
-    INSTALLED_PT,
     INSTALLED_PT_EXPT,
-    INSTALLED_TF2,
     parameterized_cases,
 )
 from .common import (
@@ -24,38 +16,18 @@ from .common import (
     DescriptorTest,
 )
 
-if INSTALLED_PT:
-    from deepmd.pt.model.descriptor.se_t_tebd import DescrptSeTTebd as DescrptSeTTebdPT
-else:
-    DescrptSeTTebdPT = None
 if INSTALLED_PT_EXPT:
     from deepmd.pt_expt.descriptor.se_t_tebd import (
         DescrptSeTTebd as DescrptSeTTebdPTExpt,
     )
 else:
     DescrptSeTTebdPTExpt = None
-DescrptSeTTebdTF = None
-if INSTALLED_TF2:
-    from deepmd.tf2.descriptor.se_t_tebd import DescrptSeTTebd as DescrptSeTTebdTF2
-else:
-    DescrptSeTTebdTF2 = None
-if INSTALLED_JAX:
-    from deepmd.jax.descriptor.se_t_tebd import DescrptSeTTebd as DescrptSeTTebdJAX
-else:
-    DescrptSeTTebdJAX = None
-if INSTALLED_PD:
-    from deepmd.pd.model.descriptor.se_t_tebd import DescrptSeTTebd as DescrptSeTTebdPD
-else:
-    DescrptSeTTebdPD = None
 if INSTALLED_ARRAY_API_STRICT:
     from ...array_api_strict.descriptor.se_t_tebd import (
         DescrptSeTTebd as DescrptSeTTebdStrict,
     )
 else:
     DescrptSeTTebdStrict = None
-from deepmd.utils.argcheck import (
-    descrpt_se_e3_tebd_args,
-)
 
 SE_T_TEBD_CASE_FIELDS = (
     "tebd_dim",
@@ -111,20 +83,9 @@ SE_T_TEBD_CURATED_CASES = (
 @parameterized_cases(*SE_T_TEBD_CURATED_CASES)
 class TestSeTTebd(DescriptorAPITest, DescriptorTest, unittest.TestCase):
     mixed_types = True
-    skip_tf = True
-    skip_pd = not INSTALLED_PD
-    skip_jax = not INSTALLED_JAX
-    skip_array_api_strict = not INSTALLED_ARRAY_API_STRICT
-    skip_tf2 = not INSTALLED_TF2
-    tf_class = DescrptSeTTebdTF
-    tf2_class = DescrptSeTTebdTF2
     dp_class = DescrptSeTTebdDP
-    pt_class = DescrptSeTTebdPT
     pt_expt_class = DescrptSeTTebdPTExpt
-    pd_class = DescrptSeTTebdPD
-    jax_class = DescrptSeTTebdJAX
     array_api_strict_class = DescrptSeTTebdStrict
-    args = descrpt_se_e3_tebd_args().append(Argument("ntypes", int, optional=False))
 
     @property
     def data(self) -> dict:

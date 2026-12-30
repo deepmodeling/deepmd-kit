@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "NativeSpinPTExpt.h"
 
-#if defined(BUILD_PYTORCH) && BUILD_PT_EXPT_NATIVE_SPIN
 #include <c10/core/DeviceGuard.h>
 #include <torch/csrc/inductor/aoti_package/model_package_loader.h>
 
@@ -58,36 +57,7 @@ void reject_unsupported_parametric_inputs(const std::vector<VALUETYPE>& fparam,
 
 }  // namespace
 
-NativeSpinPTExpt::NativeSpinPTExpt() : inited(false) {}
-
-NativeSpinPTExpt::NativeSpinPTExpt(const std::string& model,
-                                   const int& gpu_rank,
-                                   const std::string& file_content)
-    : inited(false) {
-  translate_error([&] { init(model, gpu_rank, file_content); });
-}
-
-NativeSpinPTExpt::~NativeSpinPTExpt() {}
-
-void NativeSpinPTExpt::init(const std::string& model,
-                            const int& gpu_rank,
-                            const std::string& file_content) {
-  if (inited) {
-    std::cerr << "WARNING: deepmd-kit should not be initialized twice, do "
-                 "nothing at the second call of initializer"
-              << std::endl;
-    return;
-  }
-
-  ptexpt::ModelPackage package(model, gpu_rank, file_content);
-  load_package(package);
-}
-
-void NativeSpinPTExpt::load_package(ptexpt::ModelPackage& package) {
-  if (package.program.spin_scheme != ptexpt::SpinScheme::Native) {
-    throw deepmd_exception(
-        "NativeSpinPTExpt requires a model with spin_scheme 'native'.");
-  }
+NativeSpinPTExpt::NativeSpinPTExpt(ptexpt::ModelPackage& package) {
   canonical_abi_ = package.program.kind == ptexpt::kCanonicalLowerKind;
   if (!canonical_abi_ && package.program.kind != "graph") {
     throw deepmd_exception(
@@ -112,8 +82,9 @@ void NativeSpinPTExpt::load_package(ptexpt::ModelPackage& package) {
   }
   package.load_spin(*this);
   package.load_graph(*this);
-  inited = true;
 }
+
+NativeSpinPTExpt::~NativeSpinPTExpt() = default;
 
 bool NativeSpinPTExpt::requires_global_natoms() const {
   const std::lock_guard<std::recursive_mutex> evaluation(evaluation_mutex_);
@@ -480,82 +451,6 @@ void NativeSpinPTExpt::computew(std::vector<double>& ener,
                                 const std::vector<double>& box,
                                 const std::vector<double>& fparam,
                                 const std::vector<double>& aparam,
-                                const bool atomic) {
-  computew(ener, force, force_mag, virial, atom_energy, atom_virial, coord,
-           spin, atype, box, fparam, aparam, std::vector<double>(), atomic);
-}
-
-void NativeSpinPTExpt::computew(std::vector<double>& ener,
-                                std::vector<float>& force,
-                                std::vector<float>& force_mag,
-                                std::vector<float>& virial,
-                                std::vector<float>& atom_energy,
-                                std::vector<float>& atom_virial,
-                                const std::vector<float>& coord,
-                                const std::vector<float>& spin,
-                                const std::vector<int>& atype,
-                                const std::vector<float>& box,
-                                const std::vector<float>& fparam,
-                                const std::vector<float>& aparam,
-                                const bool atomic) {
-  computew(ener, force, force_mag, virial, atom_energy, atom_virial, coord,
-           spin, atype, box, fparam, aparam, std::vector<double>(), atomic);
-}
-
-void NativeSpinPTExpt::computew(std::vector<double>& ener,
-                                std::vector<double>& force,
-                                std::vector<double>& force_mag,
-                                std::vector<double>& virial,
-                                std::vector<double>& atom_energy,
-                                std::vector<double>& atom_virial,
-                                const std::vector<double>& coord,
-                                const std::vector<double>& spin,
-                                const std::vector<int>& atype,
-                                const std::vector<double>& box,
-                                const int nghost,
-                                const InputNlist& inlist,
-                                const int& ago,
-                                const std::vector<double>& fparam,
-                                const std::vector<double>& aparam,
-                                const bool atomic) {
-  computew(ener, force, force_mag, virial, atom_energy, atom_virial, coord,
-           spin, atype, box, nghost, inlist, ago, fparam, aparam,
-           std::vector<double>(), atomic);
-}
-
-void NativeSpinPTExpt::computew(std::vector<double>& ener,
-                                std::vector<float>& force,
-                                std::vector<float>& force_mag,
-                                std::vector<float>& virial,
-                                std::vector<float>& atom_energy,
-                                std::vector<float>& atom_virial,
-                                const std::vector<float>& coord,
-                                const std::vector<float>& spin,
-                                const std::vector<int>& atype,
-                                const std::vector<float>& box,
-                                const int nghost,
-                                const InputNlist& inlist,
-                                const int& ago,
-                                const std::vector<float>& fparam,
-                                const std::vector<float>& aparam,
-                                const bool atomic) {
-  computew(ener, force, force_mag, virial, atom_energy, atom_virial, coord,
-           spin, atype, box, nghost, inlist, ago, fparam, aparam,
-           std::vector<double>(), atomic);
-}
-
-void NativeSpinPTExpt::computew(std::vector<double>& ener,
-                                std::vector<double>& force,
-                                std::vector<double>& force_mag,
-                                std::vector<double>& virial,
-                                std::vector<double>& atom_energy,
-                                std::vector<double>& atom_virial,
-                                const std::vector<double>& coord,
-                                const std::vector<double>& spin,
-                                const std::vector<int>& atype,
-                                const std::vector<double>& box,
-                                const std::vector<double>& fparam,
-                                const std::vector<double>& aparam,
                                 const std::vector<double>& charge_spin,
                                 const bool atomic) {
   translate_error([&] {
@@ -716,5 +611,3 @@ bool NativeSpinPTExpt::canonical_graph_requires_halo() const {
 // admits nothing but ``spin_scheme == "native"``; both schemas served here
 // belong to that scheme.
 bool NativeSpinPTExpt::uses_native_spin_scheme() const { return true; }
-
-#endif

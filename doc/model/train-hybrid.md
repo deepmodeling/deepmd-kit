@@ -1,13 +1,4 @@
-# Descriptor `"hybrid"` {{ tensorflow_icon }} {{ pytorch_icon }} {{ jax_icon }} {{ dpmodel_icon }}
-
-> [!NOTE]
-> **Supported backends**: TensorFlow and TensorFlow 2
-> {{ tensorflow_icon }}, PyTorch-TorchScript and PyTorch-Exportable {{ pytorch_icon }}, JAX
-> {{ jax_icon }}, DP {{ dpmodel_icon }}
-
-This descriptor hybridizes multiple descriptors to form a new descriptor. For example, we have a list of descriptors denoted by $\mathcal D_1$, $\mathcal D_2$, ..., $\mathcal D_N$, the hybrid descriptor this the concatenation of the list, i.e. $\mathcal D = (\mathcal D_1, \mathcal D_2, \cdots, \mathcal D_N)$.
-
-## Theory
+# Descriptor `"hybrid"`
 
 A hybrid descriptor $\mathcal{D}^i_\text{hyb}$ concatenates multiple kinds of descriptors into one descriptor:
 
@@ -50,9 +41,7 @@ $deepmd_source_dir/examples/water/hybrid/input.json
 
 ## Type embedding
 
-Type embedding is different between the TensorFlow backend and other backends.
-In the TensorFlow backend, all descriptors share the same descriptor that defined in the model level.
-In other backends, each descriptor has its own type embedding and their parameters may be different.
+Each component defines its own type embedding, where supported. Components can use different embedding parameters.
 
 ## Model compression
 

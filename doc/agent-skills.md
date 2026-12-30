@@ -14,20 +14,18 @@ in the DeePMD-kit repository under `skills/`.
 
 ## List of skills
 
-- `deepmd-install`: Select a pip, conda, `dp1s`, offline, Docker, or source
-  installation path, load the official documentation matching the requested
-  version, and verify the requested Python, C/C++, or LAMMPS interface. A
-  compact failure-mode reference covers issues not resolved by the install
-  pages.
+- `deepmd-install`: Choose a Python package or source build, read the matching
+  installation guide and verify the requested Python, C/C++ or LAMMPS
+  interface. A troubleshooting reference covers common installation errors.
 - `deepmd-train`: Choose a DeePMD-kit model family, then train from scratch.
   The skill uses progressive disclosure: the top-level workflow handles common
   training steps and model selection, while model-specific configuration lives
   under `skills/deepmd-train/models/` and is read only after a model is chosen.
   Current references include DPA3, DPA4/SeZM, DPA4C, and se_e2_a.
-- `deepmd-finetune-dpa3`: Fine-tune DPA3 models from self-trained checkpoints,
-  multi-task pretrained models, or built-in models downloaded by `dp pretrained download`.
-- `deepmd-finetune-dpa4`: Fine-tune DPA4/SeZM checkpoints with the PyTorch
-  backend using standard or LoRA fine-tuning, then validate and export to `.pt2`.
+- `deepmd-finetune-dpa3`: Adapt a compatible single-task or multi-task DPA3
+  checkpoint to your dataset.
+- `deepmd-finetune-dpa4`: Fine-tune DPA4/SeZM checkpoints, validate the results
+  and export to `.pt2`.
 - `deepmd-python-inference`: Run Python and CLI inference with trained or
   frozen DeePMD-kit models, including DPA4/SeZM `.pt2` archives and energy,
   force, virial, descriptor, embedding, and model-deviation workflows.
@@ -58,8 +56,8 @@ dp skills read deepmd-train
 
 `dp skills read <name> [relative-path]` reads the named guide's `SKILL.md`
 by default, or a referenced text file when a relative path is supplied.
-These commands only display documentation; they do not load model backends,
-execute examples, or register skills with an AI agent. To install the skills
+These commands display documentation without loading models, executing
+examples or registering skills with an AI agent. To install the skills
 into an agent, follow the instructions below.
 
 ## Install skills
@@ -117,7 +115,7 @@ without launching an expensive calculation. For example:
 - “Use the `deepmd-train` skill to choose between DPA3 and se_e2_a for a small
   water dataset and draft a training input, but do not start training.”
 - “Use the `deepmd-finetune-dpa4` skill to inspect a DPA4 checkpoint and draft
-  a LoRA fine-tuning input, but do not start training.”
+  a fine-tuning input, but do not start training.”
 - “Use the `lammps-deepmd` skill to prepare an NVT LAMMPS input file for a
   DeePMD-kit model, and explain each command.”
 - “Use the `deepmd-install` skill to install the current stable release with

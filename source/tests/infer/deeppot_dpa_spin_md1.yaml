@@ -1,4 +1,3 @@
-backend: dpmodel
 model:
   backbone_model:
     "@class": Model

@@ -46,23 +46,13 @@ _NUMPY_CPU_PERIODIC_CELL_LIST_THRESHOLD = 32
 _NUMPY_CPU_NONPERIODIC_CELL_LIST_THRESHOLD = 256
 _TORCH_CPU_PERIODIC_CELL_LIST_THRESHOLD = 32
 _TORCH_CPU_NONPERIODIC_CELL_LIST_THRESHOLD = 2048
-_JAX_CPU_PERIODIC_CELL_LIST_THRESHOLD = 32
-_JAX_CPU_NONPERIODIC_CELL_LIST_THRESHOLD = 256
-_TF_CPU_PERIODIC_CELL_LIST_THRESHOLD = 512
-_TF_CPU_NONPERIODIC_CELL_LIST_THRESHOLD = 4096
 _TORCH_CUDA_PERIODIC_CELL_LIST_THRESHOLD = 1024
 _TORCH_CUDA_NONPERIODIC_CELL_LIST_THRESHOLD = 8192
-_JAX_CUDA_PERIODIC_CELL_LIST_THRESHOLD = 2048
-_JAX_CUDA_NONPERIODIC_CELL_LIST_THRESHOLD = 12288
-_TF_CUDA_PERIODIC_CELL_LIST_THRESHOLD = 1024
-_TF_CUDA_NONPERIODIC_CELL_LIST_THRESHOLD = 8192
 
 # Conservative measured points where compacting the extended periodic shell
 # becomes cheaper than sorting every image on each CPU backend.
 _NUMPY_CPU_PERIODIC_COMPACTION_THRESHOLD = 64
 _TORCH_CPU_PERIODIC_COMPACTION_THRESHOLD = 256
-_JAX_CPU_PERIODIC_COMPACTION_THRESHOLD = 1024
-_TF_CPU_PERIODIC_COMPACTION_THRESHOLD = 512
 
 # At rcut=6 and density 0.05 on RTX 5090, periodic compaction crosses over
 # between 131072 and 262144 atoms.  Use the later point conservatively: below it
@@ -83,115 +73,36 @@ _INT32_MAX = 2**31 - 1
 
 
 def _supports_cell_list(coord: Array, nloc: Any, *, periodic: bool) -> bool:
-    """Whether automatic dispatch should use a backend-safe cell-list path.
+    """Use a cell list only for a concrete size with a measured crossover.
 
-    All supported namespaces use the compact dynamic-candidate implementation.
-    JAX neighbor-list construction runs eagerly outside the compiled model step,
-    so its data-dependent ``repeat`` and ``nonzero`` result lengths are valid.  A
-    symbolic ``nloc`` keeps the dense path because the threshold decision itself
-    must remain a Python-level, shape-only choice while tracing.
+    A symbolic local atom count stays on the dense path to avoid specializing
+    the shape during tracing. Other devices and Array API namespaces also use
+    dense search until their cell-list primitives have been validated.
     """
     if not isinstance(nloc, int):
         return False
-    xp = array_api_compat.array_namespace(coord)
-    is_numpy = array_api_compat.is_numpy_array(coord)
-    is_jax = array_api_compat.is_jax_array(coord)
-    is_torch = array_api_compat.is_torch_array(coord)
-    if is_jax:
-        import jax
-
-        # The compact candidate axis is deliberately eager.  Preserve the dense
-        # fallback for callers that do trace the entire builder, where JAX/XLA
-        # requires ``repeat`` and ``nonzero`` result lengths to be static.
-        if isinstance(coord, jax.core.Tracer):
-            return False
-    is_ndtensorflow = getattr(xp, "__name__", "") == "deepmd._vendors.ndtensorflow"
-    if not (is_numpy or is_jax or is_torch or is_ndtensorflow):
-        return False
-    device = array_api_compat.device(coord)
-    if is_torch and getattr(device, "type", None) not in ("cpu", "cuda"):
-        # Cell-list primitives are only validated on PyTorch CPU/CUDA.  Treat
-        # MPS, XPU, and future device types conservatively instead of assuming
-        # that searchsorted/repeat/nonzero have complete backend coverage.
-        return False
-    if is_jax and getattr(device, "platform", None) not in ("cpu", "gpu"):
-        # TPU and future JAX platforms need their own measurements and operation
-        # coverage before inheriting either the CPU or CUDA crossover.
-        return False
-    device_name = str(device).upper()
-    tf_cpu = is_ndtensorflow and (
-        device_name.startswith("CPU") or "/DEVICE:CPU:" in device_name
-    )
-    tf_gpu = is_ndtensorflow and (
-        device_name.startswith("GPU") or "/DEVICE:GPU:" in device_name
-    )
-    tf_unplaced = is_ndtensorflow and not device_name
-    if is_ndtensorflow and not (tf_cpu or tf_gpu or tf_unplaced):
-        # TensorFlow eager arrays identify CPU/GPU placement directly, while
-        # symbolic tensors may remain unplaced until graph execution.  Reject
-        # named accelerators that have not been validated by this path.
-        return False
-    is_cuda = (
-        getattr(device, "type", None) == "cuda"
-        or getattr(device, "platform", None) == "gpu"
-        or tf_gpu
-    )
-    if is_cuda:
-        if is_jax:
-            threshold = (
-                _JAX_CUDA_PERIODIC_CELL_LIST_THRESHOLD
-                if periodic
-                else _JAX_CUDA_NONPERIODIC_CELL_LIST_THRESHOLD
-            )
-        elif is_ndtensorflow:
-            threshold = (
-                _TF_CUDA_PERIODIC_CELL_LIST_THRESHOLD
-                if periodic
-                else _TF_CUDA_NONPERIODIC_CELL_LIST_THRESHOLD
-            )
-        else:
-            threshold = (
-                _TORCH_CUDA_PERIODIC_CELL_LIST_THRESHOLD
-                if periodic
-                else _TORCH_CUDA_NONPERIODIC_CELL_LIST_THRESHOLD
-            )
-    elif is_jax:
-        threshold = (
-            _JAX_CPU_PERIODIC_CELL_LIST_THRESHOLD
-            if periodic
-            else _JAX_CPU_NONPERIODIC_CELL_LIST_THRESHOLD
-        )
-    elif tf_unplaced:
-        # An unplaced TensorFlow graph may execute on either CPU or GPU.  The
-        # later measured crossover avoids selecting the cell list too early on
-        # whichever validated device the runtime eventually chooses.
-        threshold = max(
-            _TF_CPU_PERIODIC_CELL_LIST_THRESHOLD
-            if periodic
-            else _TF_CPU_NONPERIODIC_CELL_LIST_THRESHOLD,
-            _TF_CUDA_PERIODIC_CELL_LIST_THRESHOLD
-            if periodic
-            else _TF_CUDA_NONPERIODIC_CELL_LIST_THRESHOLD,
-        )
-    elif is_ndtensorflow:
-        threshold = (
-            _TF_CPU_PERIODIC_CELL_LIST_THRESHOLD
-            if periodic
-            else _TF_CPU_NONPERIODIC_CELL_LIST_THRESHOLD
-        )
-    elif is_torch:
-        threshold = (
-            _TORCH_CPU_PERIODIC_CELL_LIST_THRESHOLD
-            if periodic
-            else _TORCH_CPU_NONPERIODIC_CELL_LIST_THRESHOLD
-        )
-    else:
-        threshold = (
+    if array_api_compat.is_numpy_array(coord):
+        return nloc >= (
             _NUMPY_CPU_PERIODIC_CELL_LIST_THRESHOLD
             if periodic
             else _NUMPY_CPU_NONPERIODIC_CELL_LIST_THRESHOLD
         )
-    return nloc >= threshold
+    if not array_api_compat.is_torch_array(coord):
+        return False
+    device = array_api_compat.device(coord)
+    if device.type == "cpu":
+        return nloc >= (
+            _TORCH_CPU_PERIODIC_CELL_LIST_THRESHOLD
+            if periodic
+            else _TORCH_CPU_NONPERIODIC_CELL_LIST_THRESHOLD
+        )
+    if device.type == "cuda":
+        return nloc >= (
+            _TORCH_CUDA_PERIODIC_CELL_LIST_THRESHOLD
+            if periodic
+            else _TORCH_CUDA_NONPERIODIC_CELL_LIST_THRESHOLD
+        )
+    return False
 
 
 def _select_nearest_padded(
@@ -306,15 +217,6 @@ def _supports_padded_selection(coord: Array) -> bool:
             and is_compiling is not None
             and not is_compiling()
         )
-    if array_api_compat.is_jax_array(coord):
-        import jax
-
-        # Neighbor-list construction normally runs eagerly before the compiled
-        # model step; a tracer still needs the static compact fallback.  On JAX
-        # accelerators, materializing the row width on the host costs more than
-        # the saved sort work, so retain compact device sorting.
-        device = array_api_compat.device(coord)
-        return not isinstance(coord, jax.core.Tracer) and device.platform == "cpu"
     return False
 
 
@@ -355,54 +257,30 @@ def _neighbor_cell_pairs(
     device = array_api_compat.device(coord)
     nframes, nall = atype.shape
     real_mask = atype >= 0
-    # NumPy and eager PyTorch gain from halving the candidate-index traffic.
-    # JAX and TensorFlow retain int64 internals because their measured compact
-    # selection/graph paths did not recover the added conversion cost.
+    # Narrow candidate indices only if the full flattened axis fits.
+    is_numpy = array_api_compat.is_numpy_array(coord)
+    is_torch = array_api_compat.is_torch_array(coord)
     use_int32_internal_indices = (
-        (
-            array_api_compat.is_numpy_array(coord)
-            or array_api_compat.is_torch_array(coord)
-        )
+        (is_numpy or is_torch)
         and isinstance(nframes, int)
         and isinstance(nall, int)
         and nframes * nall <= _INT32_MAX
     )
     internal_index_dtype = xp.int32 if use_int32_internal_indices else xp.int64
-    is_unplaced_tensorflow = getattr(
-        xp, "__name__", ""
-    ) == "deepmd._vendors.ndtensorflow" and not str(device)
-    is_accelerator = (
-        getattr(device, "type", None) == "cuda"
-        or getattr(device, "platform", None) == "gpu"
-        or "GPU" in str(device).upper()
-        # A traced TensorFlow tensor is commonly unplaced even when the graph
-        # later executes on GPU, where small/medium compaction regresses.
-        or is_unplaced_tensorflow
-    )
-    compact_large_torch_cuda = (
-        array_api_compat.is_torch_array(coord)
-        and getattr(device, "type", None) == "cuda"
-        and rcut <= 6.0
-        and nloc >= _TORCH_CUDA_PERIODIC_COMPACTION_THRESHOLD
-    )
-    compact_cpu = False
-    if not is_accelerator:
-        if array_api_compat.is_numpy_array(coord):
-            compact_cpu = nloc >= _NUMPY_CPU_PERIODIC_COMPACTION_THRESHOLD
-        elif array_api_compat.is_torch_array(coord):
-            compact_cpu = nloc >= _TORCH_CPU_PERIODIC_COMPACTION_THRESHOLD
-        elif array_api_compat.is_jax_array(coord):
-            compact_cpu = nloc >= _JAX_CPU_PERIODIC_COMPACTION_THRESHOLD
-        elif getattr(xp, "__name__", "") == "deepmd._vendors.ndtensorflow":
-            compact_cpu = nloc >= _TF_CPU_PERIODIC_COMPACTION_THRESHOLD
-    # The extra mask/nonzero/gather launches outweigh the smaller key sort on
-    # JAX/TF accelerators and smaller PyTorch CUDA systems.  CPU backends benefit
-    # immediately; eager PyTorch CUDA crosses over only at much larger sizes.
-    compact_periodic_images = (
-        isinstance(nall, int)
-        and nall > 2 * nloc
-        and (compact_cpu or compact_large_torch_cuda)
-    )
+    # On CUDA the extra mask, nonzero and gather launches outweigh a
+    # shorter sort until the periodic shell contains many more atoms.
+    if is_numpy:
+        compact = nloc >= _NUMPY_CPU_PERIODIC_COMPACTION_THRESHOLD
+    elif is_torch and device.type == "cpu":
+        compact = nloc >= _TORCH_CPU_PERIODIC_COMPACTION_THRESHOLD
+    else:
+        compact = (
+            is_torch
+            and device.type == "cuda"
+            and rcut <= 6.0
+            and nloc >= _TORCH_CUDA_PERIODIC_COMPACTION_THRESHOLD
+        )
+    compact_periodic_images = isinstance(nall, int) and nall > 2 * nloc and compact
 
     if compact_periodic_images:
         coord_flat = xp.reshape(coord, (nframes * nall, 3))
@@ -509,9 +387,7 @@ def _neighbor_cell_pairs(
 
     # Query the 27 cells surrounding every local center.  Out-of-grid queries and
     # virtual centers get key -1; searchsorted then returns an empty interval.
-    # Keep this fixed 27x3 constant graph-local.  Caching backend arrays would
-    # retain device storage and, for TensorFlow, could reuse a tensor from the
-    # wrong graph; the small materialization cost is included in the thresholds.
+    # Materialize offsets on the input device without retaining device storage.
     offsets = xp.asarray(_NEIGHBOR_CELL_OFFSETS, dtype=xp.int64, device=device)
     query_cell = center_cell[:, :, None, :] + offsets[None, None, :, :]
     in_bounds = xp.all(
@@ -614,9 +490,9 @@ def _build_neighbor_list_cell(
 ) -> Array:
     """Select by center, distance and extended index before applying exclusions.
 
-    Eager NumPy, eager PyTorch on CPU/CUDA and eager JAX on CPU use bounded
-    row-wise sorts. Other backends retain compact global sorting to avoid a
-    host-dependent shape. Excluded entries leave holes without backfilling.
+    NumPy and eager PyTorch on CPU/CUDA use bounded row-wise sorts when
+    padding is economical. Tracing uses a compact global sort to avoid a
+    host-dependent shape. Exclusions leave holes without backfilling.
     """
     xp = array_api_compat.array_namespace(coord, atype)
     device = array_api_compat.device(coord)
@@ -686,8 +562,7 @@ class DefaultNeighborList(NeighborList):
     :func:`~deepmd.dpmodel.neighbor.nlist.extend_coord_with_ghosts`.  Small systems
     retain the historical all-pairs distance matrix for its lower constant
     overhead.  Larger supported arrays use a Cartesian cell list whose candidate
-    count is linear at constant density.  JAX builds this data-dependent list
-    eagerly before the fixed-shape model computation enters ``jit``.
+    count is linear at constant density.
     """
 
     def build(

@@ -1,7 +1,4 @@
-# Change the model output bias for trained model {{ tensorflow_icon }} {{ pytorch_icon }}
-
-> [!NOTE]
-> **Supported backends**: TensorFlow {{ tensorflow_icon }}, PyTorch-TorchScript {{ pytorch_icon }}, PyTorch-Exportable {{ pytorch_icon }}
+# Change the output bias of a trained model
 
 The output bias of a trained model typically originates from the statistical results of the training dataset.
 
@@ -9,7 +6,7 @@ There are several scenarios where one might want to adjust the output bias after
 such as zero-shot testing (similar to the procedure before the first step in fine-tuning)
 or manually setting the output bias.
 
-## The two statistic modes, precisely
+## Choose a bias mode
 
 The model energy decomposes as `E = E_model + E_bias`, where `E_model` is
 whatever the model computes (a learned network, an analytical term such as
@@ -44,66 +41,23 @@ includes that reference, so `change` keeps the isolated atom at the adjusted
 bias; `set` assigns the bias from the raw labels alone and loses that
 meaning. Use `change` for such a model.
 
-The `dp change-bias` command supports the following methods for adjusting the bias:
+## Update a checkpoint
 
-::::{tab-set}
-
-:::{tab-item} TensorFlow Backend {{ tensorflow_icon }}
-
-**Changing bias using provided systems for trained checkpoint:**
+Supply the original `.pt` training checkpoint. For a deployed model, freeze the adjusted checkpoint again to create a new `.pt2` or `.pte` file.
 
 ```sh
-dp --tf change-bias model.ckpt -s data_dir -o model_updated.pb
+dp change-bias model.pt -s data_dir --mode change -o model_updated.pt
+dp freeze -c model_updated.pt -o model_updated.pt2
 ```
 
-**Changing bias using user input for energy model:**
+To set the energy bias directly, provide one value per atom type in model order.
 
 ```sh
-dp --tf change-bias model.ckpt -b -92.523 -187.66 -o model_updated.pb
+dp change-bias model.pt -b -92.523 -187.66 -o model_updated.pt
 ```
-:::
 
-:::{tab-item} PyTorch-TorchScript Backend {{ pytorch_icon }}
-
-**Changing bias using provided systems for trained `.pt`/`.pth` models:**
+For a multi-task checkpoint, select the task with `--task`.
 
 ```sh
-dp --pt change-bias model.pt -s data_dir -o model_updated.pt
+dp change-bias multi_model.pt -s data_dir --mode change -o model_updated.pt --task model_1
 ```
-
-**Changing bias using user input for energy model:**
-
-```sh
-dp --pt change-bias model.pt -b -92.523 -187.66 -o model_updated.pt
-```
-
-For multitask models, select the task with `--task` (aliases: `--head`, `--model-branch`):
-
-```sh
-dp --pt change-bias multi_model.pt -s data_dir -o model_updated.pt --task model_1
-```
-:::
-
-:::{tab-item} PyTorch-Exportable Backend {{ pytorch_icon }}
-
-The PyTorch-Exportable backend accepts a training checkpoint (`.pt`) as input. To update a frozen `.pte` or `.pt2` model, change the bias on its original checkpoint and freeze the updated checkpoint.
-
-```sh
-dp --pt-expt change-bias model.pt -s data_dir -o model_updated.pt
-dp --pt-expt freeze -c model_updated.pt -o model_updated.pte
-```
-
-**Changing bias using user input for energy model:**
-
-```sh
-dp --pt-expt change-bias model.pt -b -92.523 -187.66 -o model_updated.pt
-```
-
-For multitask models, select the task with `--task` (aliases: `--head`, `--model-branch`):
-
-```sh
-dp --pt-expt change-bias multi_model.pt -s data_dir -o model_updated.pt --task model_1
-```
-:::
-
-::::

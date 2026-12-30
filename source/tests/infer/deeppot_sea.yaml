@@ -1,5 +1,4 @@
 "@variables": {}
-backend: PyTorch
 model:
   "@class": Model
   "@variables":
@@ -3960,7 +3959,6 @@ model_def_script:
   type_map:
     - O
     - H
-pt_version: 2.5.0+cu124
 software: deepmd-kit
 time: "2024-11-12 20:54:08.623904+00:00"
 version: 3.0.0b5.dev48+gd46d5f0b7.d20241025

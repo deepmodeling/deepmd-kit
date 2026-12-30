@@ -88,7 +88,7 @@ class TestDPA4NativeSpinModel:
         "legacy_type",
         [
             "dpa4_native_spin",  # descriptor-specific pre-rename wire type
-            "sezm_native_spin",  # pt backend's own wire type (pt payload layout differs)
+            "sezm_native_spin",
         ],
     )
     def test_legacy_wire_types_fail_fast(self, legacy_type):
@@ -128,8 +128,7 @@ class TestDPA4NativeSpinModel:
             )
 
     def test_add_chg_spin_ebd_combined_builds_and_conditions(self):
-        # Combined public configuration (review 3638047227): charge-spin
-        # FiLM together with native spin, as in pt's SeZMNativeSpinModel.
+        """Frame charge and spin condition a model with local magnetic moments."""
         cfg = copy.deepcopy(NATIVE_SPIN_CONFIG)
         cfg["descriptor"]["add_chg_spin_ebd"] = True
         model = get_model(cfg)

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import logging
+import sys
 import weakref
 from abc import (
     ABC,
@@ -14,6 +15,10 @@ from contextlib import (
 from functools import (
     cached_property,
     partial,
+)
+from os import (
+    PathLike,
+    fspath,
 )
 from pathlib import (
     Path,
@@ -37,11 +42,7 @@ from typing_extensions import (
     Self,
 )
 
-from deepmd.backend.backend import (
-    Backend,
-)
 from deepmd.dpmodel.output_def import (
-    FittingOutputDef,
     ModelOutputDef,
     OutputVariableCategory,
     OutputVariableDef,
@@ -52,6 +53,9 @@ from deepmd.env import (
 from deepmd.infer.batch_size import (
     AutoBatchSize,
 )
+from deepmd.infer.reader import (
+    is_portable_model,
+)
 from deepmd.pretrained.registry import (
     resolve_model_source,
 )
@@ -61,6 +65,18 @@ from deepmd.utils.bibliography import (
 
 if TYPE_CHECKING:
     import ase.neighborlist
+    import torch
+
+    from deepmd.dpmodel.model.base_model import (
+        BaseModel,
+    )
+    from deepmd.dpmodel.model.spin_model import (
+        SpinModel,
+    )
+
+    _ModelSource = (
+        str | PathLike[str] | BaseModel | SpinModel | torch.nn.Module | dict[str, Any]
+    )
 
 _LoadedT = TypeVar("_LoadedT")
 
@@ -187,7 +203,7 @@ def _standardize_fparam_aparam(
         Number of atomic-parameter components.
     copy_shared : bool, default: True
         Materialize shared inputs as writable arrays. If False, return
-        read-only broadcast views so compatible backends can slice batches
+        read-only broadcast views so the evaluator can slice batches
         without allocating the shared parameters for the whole trajectory.
 
     Returns
@@ -197,7 +213,7 @@ def _standardize_fparam_aparam(
     normalized_aparam : np.ndarray or None
         Atomic parameters with shape ``(nframes, natoms, dim_aparam)`` when
         provided. The public wrapper may subsequently flatten the last two
-        axes to preserve its historical backend ABI.
+        axes for evaluators accepting flattened atomic parameters.
     """
     if fparam is not None:
         fparam = np.asarray(fparam)
@@ -240,7 +256,7 @@ def _standardize_fparam_aparam(
 
 
 class _InputLayout:
-    """Share the frame and site axes of public and backend inputs."""
+    """Share the frame and site axes of public and model inputs."""
 
     @staticmethod
     def _get_natoms_and_nframes(
@@ -271,33 +287,12 @@ class _InputLayout:
         return row if nframes == 1 else np.tile(row, (nframes, 1))
 
 
-class DeepEvalBackend(_InputLayout, ABC):
-    """Low-level Deep Evaluator interface.
+class ModelEvaluator(_InputLayout, ABC):
+    """Evaluate a loaded model with frame-major inputs and named outputs."""
 
-    Each backend implements the operations used by the high-level evaluator.
-
-    Parameters
-    ----------
-    model_file : Path
-        The name of the frozen model file.
-    *args : list
-        Positional arguments.
-    auto_batch_size : bool or int or AutoBatchSize, default: True
-        If True, automatic batch size will be used. If int, it will be used
-        as the initial batch size.
-    neighbor_list : ase.neighborlist.NewPrimitiveNeighborList, optional
-        The ASE neighbor list class to produce the neighbor list. If None, the
-        neighbor list will be built natively in the model.
-    **kwargs : dict
-        Keyword arguments.
-    """
-
-    # A backend that binds output tensors during construction must receive
-    # the concrete wrapper's schema in its constructor.
-    _supports_late_output_def: ClassVar[bool] = False
-    _checkpoint_path: str | None = None
-
-    _OUTDEF_DP2BACKEND: ClassVar[dict] = {
+    model_path: str | None
+    output_def: ModelOutputDef
+    _OUTPUT_KEYS: ClassVar[dict] = {
         "energy": "atom_energy",
         "energy_redu": "energy",
         "population": "population",
@@ -321,9 +316,6 @@ class DeepEvalBackend(_InputLayout, ABC):
         "dos_redu": "dos",
         "mask_mag": "mask_mag",
         "mask": "mask",
-        # old models in v1
-        "global_polar": "global_polar",
-        "wfc": "wfc",
         "energy_derv_r_derv_r": "hessian",
     }
 
@@ -480,55 +472,14 @@ class DeepEvalBackend(_InputLayout, ABC):
             outputs = (outputs,)
         return {d.name: v for d, v in zip(request_defs, outputs, strict=True)}
 
-    @abstractmethod
-    def __init__(
-        self,
-        model_file: str,
-        output_def: ModelOutputDef,
-        *args: Any,
-        auto_batch_size: bool | int | AutoBatchSize = True,
-        neighbor_list: Optional["ase.neighborlist.NewPrimitiveNeighborList"] = None,
-        **kwargs: Any,
-    ) -> None:
-        pass
-
     def close(self) -> None:
-        """Release resources held by the backend.
-
-        The base implementation does nothing. Backends that hold persistent
-        resources (such as a TensorFlow session) should override it.
-        """
+        """Release resources owned by the evaluator."""
 
     def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
         self.close()
-
-    def __new__(cls, model_file: str, *args: object, **kwargs: object) -> Self:
-        if cls is DeepEvalBackend:
-            checkpoint = None
-            if str(model_file).endswith(".pt"):
-                from deepmd.pt_expt.checkpoint import (
-                    CheckpointPath,
-                )
-
-                checkpoint = CheckpointPath(model_file)
-            backend = Backend.detect_backend_by_model(checkpoint or model_file)
-            evaluator = super().__new__(backend().deep_eval)
-            evaluator._checkpoint_path = checkpoint
-            return evaluator
-        return super().__new__(cls)
-
-    def _take_checkpoint(self, model_file: str) -> dict[str, Any]:
-        """Transfer the probed model state to a PyTorch evaluator exactly once."""
-        from deepmd.pt_expt.checkpoint import (
-            CheckpointPath,
-        )
-
-        source = self._checkpoint_path or model_file
-        self._checkpoint_path = None
-        return CheckpointPath.load(source)
 
     @abstractmethod
     def eval(
@@ -610,186 +561,6 @@ class DeepEvalBackend(_InputLayout, ABC):
     def get_dim_aparam(self) -> int:
         """Get the number (dimension) of atomic parameters of this DP."""
 
-    def eval_descriptor(
-        self,
-        coords: np.ndarray,
-        cells: np.ndarray | None,
-        atom_types: np.ndarray,
-        fparam: np.ndarray | None = None,
-        aparam: np.ndarray | None = None,
-        efield: np.ndarray | None = None,
-        mixed_type: bool = False,
-        **kwargs: Any,
-    ) -> np.ndarray:
-        """Evaluate descriptors by using this DP.
-
-        Parameters
-        ----------
-        coords
-            The coordinates of atoms.
-            The array should be of size nframes x natoms x 3
-        cells
-            The cell of the region.
-            If None then non-PBC is assumed, otherwise using PBC.
-            The array should be of size nframes x 9
-        atom_types
-            The atom types
-            The list should contain natoms ints
-        fparam
-            The frame parameter.
-            The array can be of size :
-            - nframes x dim_fparam.
-            - dim_fparam. Then all frames are assumed to be provided with the same fparam.
-        aparam
-            The atomic parameter
-            The array can be of size :
-            - nframes x natoms x dim_aparam.
-            - natoms x dim_aparam. Then all frames are assumed to be provided with the same aparam.
-            - dim_aparam. Then all frames and atoms are provided with the same aparam.
-        efield
-            The external field on atoms.
-            The array should be of size nframes x natoms x 3
-        mixed_type
-            Whether to perform the mixed_type mode.
-            If True, the input data has the mixed_type format (see doc/model/train_se_atten.md),
-            in which frames in a system may have different natoms_vec(s), with the same nloc.
-
-        Returns
-        -------
-        descriptor
-            Descriptors.
-        """
-        raise NotImplementedError
-
-    def eval_fitting_last_layer(
-        self,
-        coords: np.ndarray,
-        cells: np.ndarray | None,
-        atom_types: np.ndarray,
-        fparam: np.ndarray | None = None,
-        aparam: np.ndarray | None = None,
-        **kwargs: Any,
-    ) -> np.ndarray:
-        """Evaluate fitting before last layer by using this DP.
-
-        Parameters
-        ----------
-        coords
-            The coordinates of atoms.
-            The array should be of size nframes x natoms x 3
-        cells
-            The cell of the region.
-            If None then non-PBC is assumed, otherwise using PBC.
-            The array should be of size nframes x 9
-        atom_types
-            The atom types
-            The list should contain natoms ints
-        fparam
-            The frame parameter.
-            The array can be of size :
-            - nframes x dim_fparam.
-            - dim_fparam. Then all frames are assumed to be provided with the same fparam.
-        aparam
-            The atomic parameter
-            The array can be of size :
-            - nframes x natoms x dim_aparam.
-            - natoms x dim_aparam. Then all frames are assumed to be provided with the same aparam.
-            - dim_aparam. Then all frames and atoms are provided with the same aparam.
-
-        Returns
-        -------
-        fitting
-            Fitting output before last layer.
-        """
-        raise NotImplementedError
-
-    def eval_embedding(
-        self,
-        coords: np.ndarray,
-        cells: np.ndarray | None,
-        atom_types: np.ndarray,
-        fparam: np.ndarray | None = None,
-        aparam: np.ndarray | None = None,
-        dtype: str = "fp32",
-        **kwargs: Any,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Evaluate the descriptor, atomic feature, and structural feature.
-
-        A single forward pass produces all three embeddings without force or
-        virial autograd.
-
-        Parameters
-        ----------
-        coords
-            The coordinates of atoms.
-            The array should be of size nframes x natoms x 3
-        cells
-            The cell of the region.
-            If None then non-PBC is assumed, otherwise using PBC.
-            The array should be of size nframes x 9
-        atom_types
-            The atom types
-            The list should contain natoms ints
-        fparam
-            The frame parameter.
-            The array can be of size :
-            - nframes x dim_fparam.
-            - dim_fparam. Then all frames are assumed to be provided with the same fparam.
-        aparam
-            The atomic parameter
-            The array can be of size :
-            - nframes x natoms x dim_aparam.
-            - natoms x dim_aparam. Then all frames are assumed to be provided with the same aparam.
-            - dim_aparam. Then all frames and atoms are provided with the same aparam.
-        dtype
-            Output dtype: ``"fp32"``, ``"fp64"``, or ``"native"``.
-
-        Returns
-        -------
-        descriptor
-            The per-atom descriptor, of size nframes x natoms x dim_descriptor.
-        atomic_feature
-            The per-atom last hidden activation, of size
-            nframes x natoms x dim_hidden.
-        structural_feature
-            The per-structure pooled feature, of size nframes x dim_hidden.
-        """
-        raise NotImplementedError
-
-    def eval_typeebd(self) -> np.ndarray:
-        """Evaluate output of type embedding network by using this model.
-
-        Returns
-        -------
-        np.ndarray
-            The output of type embedding network. The shape is [ntypes, o_size],
-            where ntypes is the number of types, and o_size is the number of nodes
-            in the output layer.
-
-        Raises
-        ------
-        KeyError
-            If the model does not enable type embedding.
-        """
-        raise NotImplementedError
-
-    def _check_mixed_types(self, atom_types: np.ndarray) -> bool:
-        """Check if atom types of all frames are the same.
-
-        Traditional descriptors like se_e2_a requires all the frames to
-        have the same atom types.
-
-        Parameters
-        ----------
-        atom_types : np.ndarray
-            The atom types of all frames, in shape nframes * natoms.
-        """
-        if np.count_nonzero(atom_types[0] == -1) > 0:
-            # assume mixed_types if there are virtual types, even when
-            # the atom types of all frames are the same
-            return False
-        return np.all(np.equal(atom_types, atom_types[0])).item()
-
     @property
     @abstractmethod
     def model_type(self) -> type["DeepEval"]:
@@ -807,10 +578,6 @@ class DeepEvalBackend(_InputLayout, ABC):
     def get_numb_dos(self) -> int:
         """Get the number of DOS."""
         raise NotImplementedError
-
-    def get_has_efield(self) -> bool:
-        """Check if the model has efield."""
-        return False
 
     def get_has_spin(self) -> bool:
         """Check if the model has spin atom types."""
@@ -838,7 +605,6 @@ class DeepEvalBackend(_InputLayout, ABC):
     def get_var_name(self) -> str:
         """Get the name of the fitting property (property models only)."""
         model = self.get_model()
-        # artifact boundary: get_model() may return a loaded SavedModel
         if hasattr(model, "get_var_name"):
             return model.get_var_name()
         raise NotImplementedError
@@ -846,7 +612,6 @@ class DeepEvalBackend(_InputLayout, ABC):
     def get_task_dim(self) -> int:
         """Get the output dimension of the property (property models only)."""
         model = self.get_model()
-        # artifact boundary: get_model() may return a loaded SavedModel
         if hasattr(model, "get_task_dim"):
             return model.get_task_dim()
         raise NotImplementedError
@@ -854,40 +619,32 @@ class DeepEvalBackend(_InputLayout, ABC):
     def get_intensive(self) -> bool:
         """Whether the property is intensive (property models only)."""
         model = self.get_model()
-        # artifact boundary: get_model() may return a loaded SavedModel
         if hasattr(model, "get_intensive"):
             return model.get_intensive()
         raise NotImplementedError
 
-    @abstractmethod
     def get_ntypes_spin(self) -> int:
-        """Get the number of spin atom types of this model. Only used in old implement."""
+        """Spin vectors belong to atoms and require no separate input types."""
+        return 0
 
     def get_model_def_script(self) -> dict:
         """Get model definition script."""
-        raise NotImplementedError("Not implemented in this backend.")
+        raise NotImplementedError
 
     def get_model_size(self) -> dict:
         """Get model parameter count."""
-        raise NotImplementedError("Not implemented in this backend.")
+        raise NotImplementedError(
+            "NumPy reference models do not provide parameter counts. "
+            "Use a .pt checkpoint or a .pt2 or .pte archive with model weights."
+        )
 
     def get_observed_types(self) -> dict:
         """Get observed types (elements) of the model during data statistics."""
-        raise NotImplementedError("Not implemented in this backend.")
+        raise NotImplementedError
 
     @abstractmethod
     def get_model(self) -> Any:
-        """Get the model module implemented by the deep learning framework.
-
-        For PyTorch, this returns the nn.Module. For Paddle, this returns
-        the paddle.nn.Layer. For TensorFlow, this returns the graph.
-        For dpmodel, this returns the BaseModel.
-
-        Returns
-        -------
-        model
-            The model module implemented by the deep learning framework.
-        """
+        """Return the model object used for evaluation."""
 
     def graph_freezer(
         self, freeze_requested: bool
@@ -899,30 +656,13 @@ class DeepEvalBackend(_InputLayout, ABC):
         """
         return None
 
+    @abstractmethod
     def serialize(self) -> dict[str, Any]:
-        """Serialize the loaded model as a model tree.
-
-        Most in-tree backends return the lossless, weight-bearing ``model``
-        subtree from the serialized file payload. Backends that cannot recover a
-        lossless tree may override this method to document and implement their
-        narrower behavior.
-
-        Returns
-        -------
-        dict
-            Serialized model tree that can be consumed by ``Node.deserialize``.
-        """
-        model = self.get_model()
-        if hasattr(model, "serialize"):
-            return model.serialize()
-        raise NotImplementedError(
-            f"{type(self).__name__} does not implement serialize(), and its "
-            "model object has no serialize() method."
-        )
+        """Return the selected model tree and its trained weights."""
 
 
-class FeatureEvaluator(DeepEvalBackend):
-    """Evaluate descriptor and fitting features on backends with embedding support."""
+class FeatureEvaluator(ModelEvaluator):
+    """Evaluate descriptor and fitting features for models with embedding support."""
 
     def eval_descriptor(
         self,
@@ -991,6 +731,10 @@ class FeatureEvaluator(DeepEvalBackend):
         )
 
     @abstractmethod
+    def eval_typeebd(self) -> np.ndarray:
+        """Return the learned embedding of each element type."""
+
+    @abstractmethod
     def _prepare_embedding(
         self, nframes: int, charge_spin: np.ndarray | None
     ) -> np.ndarray | None:
@@ -1025,25 +769,7 @@ class FeatureEvaluator(DeepEvalBackend):
 
 
 def _cast_output_dtype(array: np.ndarray, dtype: str) -> np.ndarray:
-    """Cast a backend evaluation output to the requested output dtype.
-
-    The cast is performed in this backend-agnostic wrapper so every backend
-    shares identical ``--dtype`` behavior: the backend always returns its
-    native precision, and this high-level API decides the emitted dtype.
-
-    Parameters
-    ----------
-    array
-        The array returned by a backend evaluation.
-    dtype
-        Output dtype: ``"fp32"``, ``"fp64"``, or ``"native"``. ``"native"``
-        leaves the backend precision unchanged.
-
-    Returns
-    -------
-    np.ndarray
-        The array cast to the requested precision.
-    """
+    """Convert a native-precision prediction to the requested output dtype."""
     if dtype == "native":
         return array
     if dtype == "fp32":
@@ -1053,17 +779,44 @@ def _cast_output_dtype(array: np.ndarray, dtype: str) -> np.ndarray:
     raise ValueError(f"Unknown dtype {dtype!r}; expected 'fp32', 'fp64', or 'native'.")
 
 
-class DeepEval(_InputLayout, ABC):
-    """High-level Deep Evaluator interface.
+def _is_numpy_model(source: "_ModelSource") -> bool:
+    """Identify NumPy models without importing Torch for reference evaluation."""
+    if isinstance(source, str):
+        return is_portable_model(source)
+    if isinstance(source, dict):
+        return False
 
-    The specific DeepEval, such as DeepPot and DeepTensor, should inherit
-    from this class. This class provides a high-level interface on the top
-    of the low-level interface.
+    # Torch modules can inherit from the NumPy model class. A live module
+    # necessarily has Torch loaded, even when the caller imports it indirectly.
+    torch = sys.modules.get("torch")
+    if torch is not None and isinstance(source, torch.nn.Module):
+        return False
+
+    from deepmd.dpmodel.model.base_model import (
+        BaseModel,
+    )
+    from deepmd.dpmodel.model.spin_model import (
+        SpinModel,
+    )
+
+    if isinstance(source, (BaseModel, SpinModel)):
+        return True
+    raise TypeError(
+        "Expected a model path, live model or serialized model record, "
+        f"got {type(source).__name__}."
+    )
+
+
+class DeepEval(_InputLayout, ABC):
+    """Load a model and select the evaluator for its predicted quantity.
 
     Parameters
     ----------
-    model_file : Path
-        The name of the frozen model file.
+    model_file : str, path-like, model or dict
+        A portable file (``.dp``, ``.yaml`` or ``.yml``) or a live NumPy model runs
+        the reference calculation. A checkpoint (``.pt``), frozen program
+        (``.pt2`` or ``.pte``), live module or serialized model record uses
+        PyTorch. A registered model name resolves to its local file.
     *args : list
         Positional arguments.
     auto_batch_size : bool or int or AutoBatchSize, default: True
@@ -1076,59 +829,49 @@ class DeepEval(_InputLayout, ABC):
         Keyword arguments.
     """
 
-    _detected_backend: DeepEvalBackend | None = None
-
-    def __new__(cls, model_file: str, *args: object, **kwargs: object) -> Self:
-        source = resolve_model_source(str(model_file))
-        if cls is DeepEval:
-            deep_eval = DeepEvalBackend(
-                source,
-                ModelOutputDef(FittingOutputDef([])),
-                *args,
-                **kwargs,
-            )
-            wrapper = super().__new__(deep_eval.model_type)
-            if deep_eval._supports_late_output_def:
-                wrapper._detected_backend = deep_eval
-            else:
-                deep_eval.close()
-        else:
-            wrapper = super().__new__(cls)
-        wrapper.model_file = source
-        return wrapper
-
-    def __init__(
-        self,
-        model_file: str,
+    def __new__(
+        cls,
+        model_file: "_ModelSource",
         *args: Any,
         auto_batch_size: bool | int | AutoBatchSize = True,
         neighbor_list: Optional["ase.neighborlist.NewPrimitiveNeighborList"] = None,
         **kwargs: Any,
-    ) -> None:
-        if self._detected_backend is None:
-            self.deep_eval = DeepEvalBackend(
-                self.model_file,
-                self.output_def,
-                *args,
-                auto_batch_size=auto_batch_size,
-                neighbor_list=neighbor_list,
-                **kwargs,
-            )
+    ) -> Self:
+        source = (
+            resolve_model_source(fspath(model_file))
+            if isinstance(model_file, (str, PathLike))
+            else model_file
+        )
+        if _is_numpy_model(source):
+            from deepmd.dpmodel.infer.deep_eval import DeepEval as Evaluator
         else:
-            self.deep_eval = self._detected_backend
-            self._detected_backend = None
-            self.deep_eval.output_def = self.output_def
-        if self.deep_eval.get_has_spin():
-            self.deep_eval.output_def = getattr(
-                self, "output_def_mag", self.deep_eval.output_def
+            from deepmd.pt_expt.infer.deep_eval import DeepEval as Evaluator
+
+        evaluator = Evaluator(
+            source,
+            None,
+            *args,
+            auto_batch_size=auto_batch_size,
+            neighbor_list=neighbor_list,
+            **kwargs,
+        )
+        # Only the loaded head determines the quantity, property dimensions
+        # and derivatives requested by its public interface.
+        model_type = evaluator.model_type
+        if cls is not DeepEval and not issubclass(cls, model_type):
+            evaluator.close()
+            raise ValueError(
+                f"{cls.__name__} cannot evaluate the selected model. "
+                f"Use {model_type.__name__} for this output type."
             )
-        elif self.deep_eval.get_has_hessian():
-            self.deep_eval.output_def = getattr(
-                self, "output_def_hessian", self.deep_eval.output_def
-            )
+        wrapper = super().__new__(model_type if cls is DeepEval else cls)
+        wrapper.model_file = evaluator.model_path
+        wrapper.deep_eval = evaluator
+        evaluator.output_def = wrapper.output_def
+        return wrapper
 
     def close(self) -> None:
-        """Close the underlying backend evaluator, releasing its resources."""
+        """Release resources held by the model evaluator."""
         self.deep_eval.close()
 
     def __enter__(self) -> Self:
@@ -1143,13 +886,7 @@ class DeepEval(_InputLayout, ABC):
         """Returns the output variable definitions."""
 
     def serialize(self) -> dict[str, Any]:
-        """Serialize the loaded model as a model tree.
-
-        Most backends return the lossless, weight-bearing ``model`` subtree from
-        the serialized file payload. JAX ``.savedmodel`` inputs are the known
-        exception: they are reconstructed from the model definition script and
-        therefore do not preserve trained weights.
-        """
+        """Return the selected model tree and its trained weights."""
         return self.deep_eval.serialize()
 
     def get_rcut(self) -> float:
@@ -1183,6 +920,16 @@ class DeepEval(_InputLayout, ABC):
     def get_dim_aparam(self) -> int:
         """Get the number (dimension) of atomic parameters of this DP."""
         return self.deep_eval.get_dim_aparam()
+
+    @property
+    def _features(self) -> FeatureEvaluator:
+        """Require an evaluator with access to the internal model features."""
+        if not isinstance(self.deep_eval, FeatureEvaluator):
+            raise NotImplementedError(
+                "NumPy reference models do not provide feature extraction. "
+                "Use a .pt checkpoint or a .pt2 or .pte archive with model weights."
+            )
+        return self.deep_eval
 
     def eval_descriptor(
         self,
@@ -1220,9 +967,6 @@ class DeepEval(_InputLayout, ABC):
             - nframes x natoms x dim_aparam.
             - natoms x dim_aparam. Then all frames are assumed to be provided with the same aparam.
             - dim_aparam. Then all frames and atoms are provided with the same aparam.
-        efield
-            The external field on atoms.
-            The array should be of size nframes x natoms x 3
         mixed_type
             Whether to perform the mixed_type mode.
             If True, the input data has the mixed_type format (see doc/model/train_se_atten.md),
@@ -1244,7 +988,7 @@ class DeepEval(_InputLayout, ABC):
             nframes,
             natoms,
         ) = self._standard_input(coords, cells, atom_types, fparam, aparam, mixed_type)
-        descriptor = self.deep_eval.eval_descriptor(
+        descriptor = self._features.eval_descriptor(
             coords, cells, atom_types, fparam=fparam, aparam=aparam, **kwargs
         )
         return _cast_output_dtype(descriptor, dtype)
@@ -1285,9 +1029,6 @@ class DeepEval(_InputLayout, ABC):
             - nframes x natoms x dim_aparam.
             - natoms x dim_aparam. Then all frames are assumed to be provided with the same aparam.
             - dim_aparam. Then all frames and atoms are provided with the same aparam.
-        efield
-            The external field on atoms.
-            The array should be of size nframes x natoms x 3
         mixed_type
             Whether to perform the mixed_type mode.
             If True, the input data has the mixed_type format (see doc/model/train_se_atten.md),
@@ -1309,7 +1050,7 @@ class DeepEval(_InputLayout, ABC):
             nframes,
             natoms,
         ) = self._standard_input(coords, cells, atom_types, fparam, aparam, mixed_type)
-        fitting = self.deep_eval.eval_fitting_last_layer(
+        fitting = self._features.eval_fitting_last_layer(
             coords, cells, atom_types, fparam=fparam, aparam=aparam, **kwargs
         )
         return _cast_output_dtype(fitting, dtype)
@@ -1366,7 +1107,7 @@ class DeepEval(_InputLayout, ABC):
         dtype
             Output dtype: ``"fp32"``, ``"fp64"``, or ``"native"``.
         **kwargs
-            Keyword arguments of the backend, such as ``charge_spin``, the
+            Additional model inputs, such as ``charge_spin``, the
             frame-level charge and spin multiplicity of a charge-conditioned
             model, of size nframes x 2.
 
@@ -1394,7 +1135,7 @@ class DeepEval(_InputLayout, ABC):
             nframes,
             natoms,
         ) = self._standard_input(coords, cells, atom_types, fparam, aparam, mixed_type)
-        return self.deep_eval.eval_embedding(
+        return self._features.eval_embedding(
             coords,
             cells,
             atom_types,
@@ -1419,19 +1160,13 @@ class DeepEval(_InputLayout, ABC):
         KeyError
             If the model does not enable type embedding.
 
-        See Also
-        --------
-        deepmd.tf.utils.type_embed.TypeEmbedNet : The type embedding network.
-
         Examples
         --------
-        Get the output of type embedding network of `graph.pb`:
-
         >>> from deepmd.infer import DeepPotential
-        >>> dp = DeepPotential("graph.pb")
+        >>> dp = DeepPotential("model.pt")
         >>> dp.eval_typeebd()
         """
-        return self.deep_eval.eval_typeebd()
+        return self._features.eval_typeebd()
 
     def _standard_input(
         self,
@@ -1470,8 +1205,7 @@ class DeepEval(_InputLayout, ABC):
             self.get_dim_aparam(),
         )
         if aparam is not None:
-            # Preserve the historical flattened backend ABI used by the public
-            # wrapper; backend adapters normalize it back to frame-major 3-D.
+            # The public wrapper passes one flattened parameter vector per frame.
             aparam = aparam.reshape(nframes, natoms * self.get_dim_aparam())
         return coords, cells, atom_types, fparam, aparam, nframes, natoms
 
@@ -1486,11 +1220,6 @@ class DeepEval(_InputLayout, ABC):
 
     def _get_sel_natoms(self, atype: np.ndarray) -> int:
         return np.sum(np.isin(atype, self.get_sel_type()).astype(int))
-
-    @property
-    def has_efield(self) -> bool:
-        """Check if the model has efield."""
-        return self.deep_eval.get_has_efield()
 
     @property
     def has_spin(self) -> bool:
@@ -1520,7 +1249,7 @@ class DeepEval(_InputLayout, ABC):
         return self.deep_eval.get_supports_hessian()
 
     def get_ntypes_spin(self) -> int:
-        """Get the number of spin atom types of this model. Only used in old implement."""
+        """Return the number of separate spin types in the input type map."""
         return self.deep_eval.get_ntypes_spin()
 
     def get_model_def_script(self) -> dict:
@@ -1536,15 +1265,5 @@ class DeepEval(_InputLayout, ABC):
         return self.deep_eval.get_observed_types()
 
     def get_model(self) -> Any:
-        """Get the model module implemented by the deep learning framework.
-
-        For PyTorch, this returns the nn.Module. For Paddle, this returns
-        the paddle.nn.Layer. For TensorFlow, this returns the graph.
-        For dpmodel, this returns the BaseModel.
-
-        Returns
-        -------
-        model
-            The model module implemented by the deep learning framework.
-        """
+        """Return the model object used for evaluation."""
         return self.deep_eval.get_model()

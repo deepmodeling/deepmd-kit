@@ -64,37 +64,6 @@ def pair_exclusion_stat_path(
     return path / get_hash({"pair_exclude_types": excluded})
 
 
-def merge_descriptor_stats(
-    base_class: Union["Descriptor", "DescriptorBlock"],
-    link_class: Union["Descriptor", "DescriptorBlock"],
-    model_prob: float,
-) -> None:
-    """Merge the statistics of every environment block in a shared descriptor."""
-    merge_env_stat(base_class, link_class, model_prob)
-    for attr in (
-        "se_atten",
-        "seat",
-        "se_ttebd",
-        "repinit",
-        "repinit_three_body",
-        "repformers",
-        "repflows",
-    ):
-        if hasattr(base_class, attr) and hasattr(link_class, attr):
-            merge_descriptor_stats(
-                getattr(base_class, attr),
-                getattr(link_class, attr),
-                model_prob,
-            )
-    if hasattr(base_class, "descrpt_list") and hasattr(link_class, "descrpt_list"):
-        for base_item, link_item in zip(
-            base_class.descrpt_list,
-            link_class.descrpt_list,
-            strict=True,
-        ):
-            merge_descriptor_stats(base_item, link_item, model_prob)
-
-
 def merge_env_stat(
     base_obj: Union["Descriptor", "DescriptorBlock"],
     link_obj: Union["Descriptor", "DescriptorBlock"],

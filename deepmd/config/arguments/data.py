@@ -19,7 +19,6 @@ from deepmd.data.config import (
 
 from .common import (
     make_link,
-    supported_backends,
 )
 
 
@@ -55,8 +54,7 @@ def _system_fields(
             [list[str]],
             optional=True,
             default=None,
-            doc=supported_backends("tf", "pt", "jax", "pd", "pt_expt", "tf2")
-            + patterns,
+            doc=patterns,
         ),
         Argument(
             "batch_size",
@@ -91,7 +89,7 @@ def training_data_args() -> Argument:
         "This key can be a list or a str. "
         "When provided as a string, it can be a system directory path (containing 'type.raw') or a parent directory path to recursively search for all system subdirectories. "
         "When provided as a list, each string item is expanded recursively in input order. "
-        "The JAX, PyTorch and PyTorch Exportable backends also recognize LMDB datasets, "
+        "LMDB datasets are also supported, "
         "either directly or beneath a parent directory."
     )
     doc_patterns = (
@@ -102,10 +100,9 @@ def training_data_args() -> Argument:
 - int: all {link_sys} use the same batch size.\n\n\
 - string "auto": automatically determines the batch size so that the batch_size times the number of atoms in the system is no less than 32.\n\n\
 - string "auto:N": automatically determines the batch size so that the batch_size times the number of atoms in the system is no less than N.\n\n\
-- string "mixed:N": the batch data will be sampled from all systems and merged into a mixed system with the batch size N. Only support the se_atten descriptor for TensorFlow backend.\n\n\
 - string "max:N": automatically determines the batch size so that `batch_size * natoms` is at most `N`. `natoms` is the per-system atom count for npy data and the per-frame nloc for LMDB data. When a single system/frame already has more than `N` atoms, the batch size clamps to 1 and that batch will exceed `N`.\n\n\
 - string "filter:N": the same as `"max:N"` but additionally drops data whose atom count exceeds `N`. For npy data this removes whole systems with natoms > `N`; for LMDB data this removes individual frames with nloc > `N`.\n\n\
-- string "mix:N": LMDB data only. Frames of different atom counts share a batch, filled until the next frame would push the atom axis of the batch past `N`. How that axis is laid out follows from the model and needs no configuration of its own: a descriptor reading a flat node axis (the graph route of the PyTorch Exportable backend) takes the frames of a batch concatenated, so `N` counts real atoms and nothing is padded; every other descriptor takes them padded to the widest frame of the batch, so `N` counts the padded slots `nframes * max_nloc` and the shorter frames carry phantom atoms with `atype = -1` that the neighbor list, the model and the loss all skip. Unlike `"max:N"`, which leaves an under-filled batch whenever an nloc group is small, this keeps every batch close to `N` atoms. A lone frame with nloc > `N` still forms a batch of its own.\n\n\
+- string "mix:N": LMDB data only. Frames of different atom counts share a batch, filled until the next frame would push the atom axis of the batch past `N`. How that axis is laid out follows from the model and needs no configuration of its own: a descriptor reading a flat node axis takes the frames of a batch concatenated, so `N` counts real atoms and nothing is padded; every other descriptor takes them padded to the widest frame of the batch, so `N` counts the padded slots `nframes * max_nloc` and the shorter frames carry phantom atoms with `atype = -1` that the neighbor list, the model and the loss all skip. Unlike `"max:N"`, which leaves an under-filled batch whenever an nloc group is small, this keeps every batch close to `N` atoms. A lone frame with nloc > `N` still forms a batch of its own.\n\n\
 If MPI is used, the value should be considered as the batch size per task.'
     doc_auto_prob_style = 'Determine the probability of systems automatically. The method is assigned by this key and can be\n\n\
 - "prob_uniform" : each retained system supplies the same long-run share of sampled frames. This includes internal LMDB systems and corrects for differing batch frame counts.\n\n\
@@ -122,9 +119,7 @@ If MPI is used, the value should be considered as the batch size per task.'
         "Frames containing any atom pair closer than this distance are excluded "
         "from loss computation, as DFT labels for near-collision configurations "
         "are often unreliable. Set to 0 to disable (default). "
-        "A batch left without a valid frame is never trained on: under "
-        "distributed training the pt backend skips that step on every rank, and "
-        "the pt_expt backend draws the next batch on the rank concerned. "
+        "If filtering removes every frame in a batch, the affected rank draws the next batch. "
         "Note: enabling this adds a geometric check per frame on the CPU side "
         "of the data pipeline, which may slow down training for large systems. "
         "To avoid the overhead, consider pre-cleaning the dataset instead."
@@ -145,7 +140,7 @@ If MPI is used, the value should be considered as the batch size per task.'
             float,
             optional=True,
             default=0.0,
-            doc=supported_backends("pt", "pt_expt") + doc_min_pair_dist,
+            doc=doc_min_pair_dist,
         ),
         Argument(
             "prob",
@@ -184,7 +179,7 @@ def validation_data_args() -> Argument:
         "This key can be a list or a str. "
         "When provided as a string, it can be a system directory path (containing 'type.raw') or a parent directory path to recursively search for all system subdirectories. "
         "When provided as a list, each string item in the list is processed the same way as individual string inputs, i.e., each path can be a system directory or a parent directory to recursively search for all system subdirectories. "
-        "The JAX, PyTorch and PyTorch Exportable backends also recognize LMDB datasets, "
+        "LMDB datasets are also supported, "
         "including multiple LMDB paths and parent directories containing LMDB datasets."
     )
     doc_patterns = (

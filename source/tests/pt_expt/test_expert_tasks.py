@@ -46,8 +46,10 @@ from deepmd.utils.argcheck import (
 from .compile_utils import (
     REQUIRES_SUPPORTED_COMPILE,
 )
+from .data_files import (
+    WATER_DATA,
+)
 
-_PT_DATA = str(Path(__file__).parent.parent / "pt" / "water" / "data" / "data_0")
 # Every frame uses the weights of its elements, so that two steps train them.
 _MOE = {"n_experts": 2, "mat_prob": 0.0}
 _DESCRIPTOR = {
@@ -62,7 +64,7 @@ _FITTING = {"seed": 1, "moe": _MOE}
 # A fitting network without MoE, which every branch owns.
 _PLAIN_FITTING = {"seed": 1}
 _LOSS = {"type": "ener", "start_pref_e": 1, "limit_pref_e": 1, "start_pref_f": 1}
-_DATA = {"training_data": {"systems": [_PT_DATA], "batch_size": 1}}
+_DATA = {"training_data": {"systems": [WATER_DATA], "batch_size": 1}}
 _TRAINING = {"numb_steps": 2, "seed": 10, "disp_freq": 1, "save_freq": 2}
 
 
@@ -172,11 +174,6 @@ def changed_tasks(
 
 
 class TestExpertTasks(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        if not os.path.isdir(_PT_DATA):
-            raise unittest.SkipTest(f"Test data not found: {_PT_DATA}")
-
     def setUp(self) -> None:
         self.cwd = os.getcwd()
         self.tmpdir = tempfile.mkdtemp(prefix="expert_tasks_")

@@ -5,7 +5,6 @@ from dataclasses import (
     dataclass,
 )
 from typing import (
-    TYPE_CHECKING,
     Any,
     ClassVar,
     NamedTuple,
@@ -36,11 +35,6 @@ from deepmd.infer.model_test.base import (
     ModelTester,
 )
 
-if TYPE_CHECKING:
-    from deepmd.infer.deep_pot import (
-        DeepPot,
-    )
-
 __all__ = ["EnerTester", "SpinEnerTester"]
 
 
@@ -49,18 +43,8 @@ def _reshape_force_by_atom(force_array: np.ndarray, natoms: int) -> np.ndarray:
     return np.reshape(force_array, [-1, natoms, 3])
 
 
-def _concat_force_rows(
-    force_blocks: list[np.ndarray], dtype: np.dtype | type[np.generic]
-) -> np.ndarray:
-    """Concatenate per-frame force rows into one 2D array."""
-    if not force_blocks:
-        return np.empty((0, 3), dtype=dtype)
-    return np.concatenate(force_blocks, axis=0)
-
-
 def _align_spin_force_arrays(
     *,
-    dp: "DeepPot",
     atype: np.ndarray,
     natoms: int,
     prediction_force: np.ndarray,
@@ -70,62 +54,9 @@ def _align_spin_force_arrays(
     mask_mag: np.ndarray | None,
     exclude_padding: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
-    """Align spin forces, optionally omitting type -1 rows for metrics.
-
-    The default preserves the detail-file layout. Legacy spin partner types
-    are magnetic degrees of freedom, not padding, and remain selected.
-    """
+    """Keep padded rows for detail files and omit them for metrics."""
     prediction_force_by_atom = _reshape_force_by_atom(prediction_force, natoms)
     reference_force_by_atom = _reshape_force_by_atom(reference_force, natoms)
-    if dp.get_ntypes_spin() != 0:  # old tf support for spin
-        ntypes_real = dp.get_ntypes() - dp.get_ntypes_spin()
-        atype_by_frame = np.reshape(atype, [-1, natoms])
-        if atype_by_frame.shape[0] == 1 and prediction_force_by_atom.shape[0] != 1:
-            atype_by_frame = np.broadcast_to(
-                atype_by_frame,
-                (prediction_force_by_atom.shape[0], natoms),
-            )
-        if atype_by_frame.shape[0] != prediction_force_by_atom.shape[0]:
-            raise ValueError(
-                "Spin atom types and force arrays must have matching frames."
-            )
-        force_real_prediction_chunks = []
-        force_real_reference_chunks = []
-        force_magnetic_prediction_chunks = []
-        force_magnetic_reference_chunks = []
-        for frame_atype, frame_prediction, frame_reference in zip(
-            atype_by_frame,
-            prediction_force_by_atom,
-            reference_force_by_atom,
-            strict=False,
-        ):
-            real_mask = frame_atype < ntypes_real
-            magnetic_mask = frame_atype >= ntypes_real
-            if exclude_padding:
-                real_mask &= frame_atype >= 0
-            force_real_prediction_chunks.append(frame_prediction[real_mask])
-            force_real_reference_chunks.append(frame_reference[real_mask])
-            force_magnetic_prediction_chunks.append(frame_prediction[magnetic_mask])
-            force_magnetic_reference_chunks.append(frame_reference[magnetic_mask])
-        return (
-            _concat_force_rows(
-                force_real_prediction_chunks,
-                prediction_force_by_atom.dtype,
-            ),
-            _concat_force_rows(
-                force_real_reference_chunks,
-                reference_force_by_atom.dtype,
-            ),
-            _concat_force_rows(
-                force_magnetic_prediction_chunks,
-                prediction_force_by_atom.dtype,
-            ),
-            _concat_force_rows(
-                force_magnetic_reference_chunks,
-                reference_force_by_atom.dtype,
-            ),
-        )
-
     force_real_prediction = prediction_force_by_atom.reshape(-1, 3)
     force_real_reference = reference_force_by_atom.reshape(-1, 3)
     if exclude_padding:
@@ -396,8 +327,6 @@ class EnerTester(ModelTester):
         data.add("force", 3, atomic=True, must=False, high_prec=False)
         data.add("atom_pref", 1, atomic=True, must=False, high_prec=False, repeat=3)
         data.add("virial", 9, atomic=False, must=False, high_prec=False)
-        if dp.has_efield:
-            data.add("efield", 3, atomic=True, must=True, high_prec=False)
         if self.atomic:
             data.add("atom_ener", 1, atomic=True, must=True, high_prec=False)
         if dp.has_spin:
@@ -422,7 +351,6 @@ class EnerTester(ModelTester):
         atype = test_data["type"]
         nframes, natoms = atype.shape
         box = test_data["box"] if data.pbc else None
-        efield = test_data["efield"].reshape([nframes, -1]) if dp.has_efield else None
         spin = test_data["spin"].reshape([nframes, -1]) if dp.has_spin else None
         has_hessian = (
             "hessian" in test_data
@@ -436,7 +364,6 @@ class EnerTester(ModelTester):
             data,
             test_data,
             atomic=self.atomic,
-            efield=efield,
             spin=spin,
             hessian=has_hessian,
             _request_virial=request_virial,
@@ -550,22 +477,12 @@ class EnerTester(ModelTester):
                 ).as_weighted_average_errors(*DP_TEST_HESSIAN_METRIC_KEYS)
             )
         if self.atomic and has_real_atoms:
-            if not self.reports_plain_force and dp.get_ntypes_spin():
-                # Legacy spin models return compact energies without the
-                # magnetic partner sites present in the force layout.
-                ntypes_real = dp.get_ntypes() - dp.get_ntypes_spin()
-                energy_sites = real_atoms & (atype < ntypes_real)
-                atom_energy = optional_outputs.atom_energy.ravel()
-            else:
-                energy_sites = real_atoms
-                atom_energy = optional_outputs.atom_energy[energy_sites]
-            if atom_energy.size:
-                reference = test_data["atom_ener"].reshape(nframes, natoms)
-                errors.update(
-                    compute_error_stat(
-                        atom_energy, reference[energy_sites]
-                    ).as_weighted_average_errors(*self.per_system_only)
-                )
+            reference = test_data["atom_ener"].reshape(nframes, natoms)
+            errors.update(
+                compute_error_stat(
+                    optional_outputs.atom_energy[real_atoms], reference[real_atoms]
+                ).as_weighted_average_errors(*self.per_system_only)
+            )
 
         if context.detail_path is not None:
             _write_energy_test_details(
@@ -679,7 +596,6 @@ class SpinEnerTester(EnerTester):
         """Add the real and magnetic force errors of a chunk."""
         find_force_mag = test_data.get("find_force_mag")
         force_real, reference_real, force_mag, reference_mag = _align_spin_force_arrays(
-            dp=self.dp,
             atype=atype,
             natoms=natoms,
             prediction_force=prediction_force,
@@ -692,7 +608,6 @@ class SpinEnerTester(EnerTester):
         # arrays above that retain padding positions for detail output.
         metric_real, metric_reference_real, metric_mag, metric_reference_mag = (
             _align_spin_force_arrays(
-                dp=self.dp,
                 atype=atype,
                 natoms=natoms,
                 prediction_force=prediction_force,

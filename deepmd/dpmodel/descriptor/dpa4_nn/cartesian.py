@@ -61,9 +61,6 @@ edge component ``G`` to its packed right-multiply operator is
 ``W[p, d, k, j] = sum_i B[p, i, j] B[d, i, k]``. The per-degree overall scale of
 ``B`` is arbitrary (absorbed by the learnable layers), so it is chosen
 orthonormal for an exact, transpose-free round trip.
-
-This module is the dpmodel (array-API) port of
-``deepmd.pt.model.descriptor.sezm_nn.cartesian``.
 """
 
 from __future__ import (
@@ -366,11 +363,11 @@ class _CartesianTensorProduct(NativeOP):
     _VARIABLE_LISTS = ("linears", "activations")
 
     def _variables(self) -> dict[str, Any]:
-        """Variables keyed by the pt ``state_dict`` key names."""
+        """Variables keyed by PyTorch state-dict names."""
         return collect_module_variables(self, (), self._VARIABLE_LISTS)
 
     def _load_variables(self, variables: dict[str, Any]) -> None:
-        """Load variables keyed by the pt ``state_dict`` key names."""
+        """Load variables keyed by PyTorch state-dict names."""
         restore_module_variables(self, variables, (), self._VARIABLE_LISTS)
 
 

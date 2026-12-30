@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import json
 import subprocess
 import sys
 import tempfile
@@ -106,7 +105,7 @@ def test_shuffled_test_labels_follow_source_frames(
     assert dense["find_fparam"] == 1.0
     np.testing.assert_array_equal(dense["fparam"][~labelled], [[3, 4], [3, 4]])
     for source, values in ((0, [1, 0]), (2, [1, 1])):
-        frame = data.get_item_torch(source)
+        frame = data.get_single_frame(source)
         np.testing.assert_array_equal(
             frame["atom_pref"], np.repeat(values, 3).reshape(2, 3)
         )
@@ -232,7 +231,7 @@ class TestDeepmdDataTypeMap(unittest.TestCase):
             pair_half_thresholds(0.5, 3),
             screened=True,
         )
-        for loaded in (data.get_single_frame(0, num_worker=1), data.get_batch(1)):
+        for loaded in (data.get_single_frame(0), data.get_batch(1)):
             self.assertEqual(float(loaded["find_pair_margin"]), 1.0)
             np.testing.assert_allclose(loaded["pair_margin"], expected)
         np.testing.assert_allclose(expected, 0.4 / 0.5)
@@ -258,7 +257,7 @@ class TestDeepmdDataTypeMap(unittest.TestCase):
         data = DeepmdData(str(self.root), type_map=["O", "H", "Si"])
         data.add("pair_margin", 1, default=0.5)
         self.assertEqual(data.get_ntypes(), 3)
-        for loaded in (data.get_single_frame(0, num_worker=1), data.get_batch(1)):
+        for loaded in (data.get_single_frame(0), data.get_batch(1)):
             np.testing.assert_allclose(loaded["pair_margin"], 2.0 / 0.5)
             np.testing.assert_array_equal(
                 loaded["real_natoms_vec"].reshape(-1), [4, 4, 1, 1, 1]
@@ -273,7 +272,7 @@ class TestDeepmdDataTypeMap(unittest.TestCase):
         )
         data = DeepmdData(str(self.root), type_map=["O", "H", "Si"])
         with self.assertRaisesRegex(ValueError, "Mixed atom types"):
-            data.get_single_frame(0, num_worker=1)
+            data.get_single_frame(0)
         with self.assertRaisesRegex(ValueError, "Mixed atom types"):
             data.get_batch(1)
 
@@ -281,7 +280,7 @@ class TestDeepmdDataTypeMap(unittest.TestCase):
         np.savetxt(self.root / "type.raw", np.zeros(4, dtype=np.int32), fmt="%d")
         np.save(self.set_dir / "real_atom_types.npy", [[2.0, -1.0, 0.0, 1.0]])
         data = DeepmdData(str(self.root), type_map=["H", "O", "Si"])
-        for loaded in (data.get_single_frame(0, num_worker=1), data.get_batch(1)):
+        for loaded in (data.get_single_frame(0), data.get_batch(1)):
             self.assertEqual(loaded["type"].dtype, np.int32)
             np.testing.assert_array_equal(loaded["type"].reshape(-1), [2, -1, 1, 0])
             np.testing.assert_array_equal(
@@ -306,7 +305,7 @@ class TestDeepmdDataTypeMap(unittest.TestCase):
         np.testing.assert_array_equal(batch["compact"], expanded)
         np.testing.assert_array_equal(batch["expanded"], compact)
         np.testing.assert_array_equal(
-            data.get_item_torch(1)["compact"][:, 0], expanded[1]
+            data.get_single_frame(1)["compact"][:, 0], expanded[1]
         )
         np.testing.assert_array_equal(data.avg("expanded"), [2.5])
 
@@ -317,7 +316,7 @@ class TestDeepmdDataTypeMap(unittest.TestCase):
                 np.save(self.set_dir / "real_atom_types.npy", [[value, -1.0, 0.0, 1.0]])
                 data = DeepmdData(str(self.root), type_map=["H", "O", "Si"])
                 with self.assertRaisesRegex(ValueError, "Mixed atom types"):
-                    data.get_single_frame(0, num_worker=1)
+                    data.get_single_frame(0)
                 with self.assertRaisesRegex(ValueError, "Mixed atom types"):
                     data.get_batch(1)
 
@@ -327,23 +326,15 @@ class TestDeepmdDataTypeMap(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "must have type_map.raw"):
             DeepmdData(str(self.root), type_map=["O", "H"], optional_type_map=False)
 
-    def test_model_map_preserves_virtual_spin_type_counts(self) -> None:
-        """Unnamed virtual types remain part of the reader's numeric type domain."""
-        fixture_dir = Path(__file__).parent.parent / "tf"
-        model = json.loads((fixture_dir / "test_model_spin.json").read_text())["model"]
-        system = fixture_dir / "model_spin"
-        self.assertFalse((system / "type_map.raw").exists())
-        stored_types = np.loadtxt(system / "type.raw", dtype=np.int32)
-        counts = np.bincount(stored_types)
-        self.assertGreater(len(counts), len(model["type_map"]))
+    def test_model_map_preserves_unnamed_type_counts(self) -> None:
+        """A model type map cannot truncate the numeric types stored on disk."""
+        (self.root / "type_map.raw").unlink()
+        np.savetxt(self.root / "type.raw", [0, 2, 1, 2], fmt="%d")
         data = DeepmdDataSystem(
-            [str(system)], batch_size=1, test_size=1, type_map=model["type_map"]
+            [str(self.root)], batch_size=1, test_size=1, type_map=["Ni", "O"]
         )
-        self.assertEqual(data.get_ntypes(), len(counts))
-        np.testing.assert_array_equal(
-            data.get_batch()["natoms_vec"],
-            np.concatenate(([stored_types.size, stored_types.size], counts)),
-        )
+        self.assertEqual(data.get_ntypes(), 3)
+        np.testing.assert_array_equal(data.get_batch()["natoms_vec"], [4, 4, 1, 1, 2])
 
     def test_data_system_imports_without_preloading_dpmodel(self) -> None:
         """The generic reader imports independently of backend initialization."""
@@ -358,41 +349,3 @@ class TestDeepmdDataTypeMap(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-
-
-class _RaisingModifier:
-    """A modifier whose ``modify_data`` always fails."""
-
-    use_cache = True
-
-    def modify_data(self, data: dict, data_sys: DeepmdData) -> None:
-        raise ValueError("modifier failure")
-
-
-class TestDeepmdDataModifierError(unittest.TestCase):
-    def setUp(self) -> None:
-        self.tmpdir = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmpdir.name)
-        set_dir = self.root / "set.000"
-        set_dir.mkdir()
-        atom_types = np.array([0, 1], dtype=np.int32)
-        np.savetxt(self.root / "type.raw", atom_types, fmt="%d")
-        np.save(
-            set_dir / "coord.npy",
-            np.zeros((3, atom_types.size * 3), dtype=np.float32),
-        )
-        np.save(
-            set_dir / "box.npy",
-            np.tile(np.eye(3, dtype=np.float32).reshape(9), (3, 1)),
-        )
-
-    def tearDown(self) -> None:
-        self.tmpdir.cleanup()
-
-    def test_get_single_frame_propagates_modifier_error(self) -> None:
-        data = DeepmdData(str(self.root), modifier=_RaisingModifier())
-        # a failing modifier must surface its error, not be swallowed
-        with self.assertRaises(ValueError):
-            data.get_single_frame(0, num_worker=1)
-        # and the unmodified frame must not be cached
-        self.assertNotIn(0, data._modified_frame_cache)

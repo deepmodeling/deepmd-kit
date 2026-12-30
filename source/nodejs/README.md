@@ -15,6 +15,14 @@ npm i deepmd-kit
 npm i -g deepmd-kit
 ```
 
+Model inference requires the matching LibTorch runtime. For a local npm installation on Linux, run the packaged download helper once and load the environment in each shell that runs Node.js.
+
+```sh
+sdk="$(npm root)/deepmd-kit/libdeepmd_c"
+"$sdk/download_libtorch.sh"
+. "$sdk/libtorch_env.sh"
+```
+
 ### Build from source
 
 Install [Node.js](https://nodejs.org/), [SWIG](https://www.swig.org) with support for your Node.js version, and [node-gyp](https://github.com/nodejs/node-gyp). Set `NODEJS_INCLUDE_DIRS` to the directory containing `node.h`. Set `CMAKE_CXX_STANDARD` if the Node.js headers require a newer C++ standard than the configured build.
@@ -45,4 +53,8 @@ In your application directory, run `npm link deepmd-kit` and load the package.
 const deepmd = require("deepmd-kit");
 ```
 
-The example in `source/nodejs/tests/test_deeppot.js` uses the TensorFlow backend to evaluate a water molecule.
+To evaluate a water molecule, use a frozen `.pt2` model with type map `O H`. Run the example from the repository root.
+
+```sh
+node source/nodejs/tests/test_deeppot.js /path/to/model.pt2
+```

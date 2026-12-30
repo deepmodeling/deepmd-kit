@@ -13,6 +13,9 @@ from typing import (
 import numpy as np
 import pytest
 
+from deepmd.dpmodel.neighbor.default import (
+    DefaultNeighborList,
+)
 from deepmd.dpmodel.neighbor.nlist import (
     extend_input_and_build_neighbor_list,
 )
@@ -54,8 +57,8 @@ class ModelTestCase:
     """Expected whether having message passing."""
     forward_wrapper: Callable[[Any], Any]
     """Class wrapper for forward method."""
-    forward_wrapper_cpu_ref: Callable[[Any], Any]
-    """Convert model to CPU method."""
+    lower_wrapper: Callable[[Any], Any]
+    """Evaluate the model with an explicit neighbor list."""
     aprec_dict: dict[str, float | None]
     """Dictionary of absolute precision in each test."""
     rprec_dict: dict[str, float | None]
@@ -65,7 +68,7 @@ class ModelTestCase:
 
     @pytest.mark.cpu_ci
     def test_metadata(self) -> None:
-        """Model metadata survives serialization and supported JIT conversion."""
+        """Model metadata survives serialization."""
         for module in self.modules_to_test:
             self.assertEqual(module.get_type_map(), self.expected_type_map)
             self.assertAlmostEqual(module.get_rcut(), self.expected_rcut)
@@ -89,8 +92,6 @@ class ModelTestCase:
         assert isinstance(self.module.has_chg_spin_ebd(), bool)
         assert isinstance(self.module.get_dim_chg_spin(), int)
         dcs = self.module.get_default_chg_spin()
-        # Backend-agnostic: dpmodel returns a list, frozen pt returns a
-        # torch.Tensor -- pin the shape contract, not the container type.
         assert dcs is None or len(dcs) == self.module.get_dim_chg_spin()
 
         vn = self.module.get_var_name()
@@ -102,238 +103,98 @@ class ModelTestCase:
         else:
             assert isinstance(self.module.get_task_dim(), int)
 
+    def _batch(
+        self, rng: np.random.Generator, nframes: int, *, empty: bool = False
+    ) -> dict[str, np.ndarray]:
+        """Repeat a periodic frame with matching atomic and frame parameters."""
+        atype = np.array([[0, 0, 0, 1, 1]], dtype=int)
+        if empty:
+            atype = atype[:, :0]
+        natoms = atype.shape[1]
+        coord = 4.0 * rng.random((1, natoms, 3))
+        spin = 0.5 * rng.random((1, natoms * 3))
+        inputs = {
+            "coord": coord if empty else coord.reshape(1, -1),
+            "atype": atype,
+            "box": 6.0 * np.eye(3).reshape(1, 9),
+        }
+        if getattr(self, "test_spin", False):
+            inputs["spin"] = spin
+        if self.expected_dim_aparam:
+            inputs["aparam"] = rng.random((1, natoms, self.expected_dim_aparam))
+        if self.expected_dim_fparam:
+            inputs["fparam"] = rng.random((1, self.expected_dim_fparam))
+        return {key: value.repeat(nframes, axis=0) for key, value in inputs.items()}
+
     def test_forward(self) -> None:
-        """Test forward and forward_lower."""
-        test_spin = getattr(self, "test_spin", False)
-        nf = 2
-        natoms = 5
-        aprec = (
-            0
-            if self.aprec_dict.get("test_forward", None) is None
-            else self.aprec_dict["test_forward"]
-        )
-        rng = np.random.default_rng(GLOBAL_SEED)
-        coord = 4.0 * rng.random([1, natoms, 3]).repeat(nf, 0).reshape([nf, -1])
-        atype = np.array([[0, 0, 0, 1, 1] * nf], dtype=int).reshape([nf, -1])
-        spin = 0.5 * rng.random([1, natoms, 3]).repeat(nf, 0).reshape([nf, -1])
-        cell = 6.0 * np.repeat(np.eye(3)[None, ...], nf, axis=0).reshape([nf, 9])
-        coord_ext, atype_ext, mapping, nlist = extend_input_and_build_neighbor_list(
-            coord,
-            atype,
-            self.expected_rcut + 1.0 if test_spin else self.expected_rcut,
-            self.expected_sel,
-            mixed_types=self.module.mixed_types(),
-            box=cell,
-        )
-        spin_ext = np.take_along_axis(
-            spin.reshape(nf, -1, 3),
-            np.repeat(np.expand_dims(mapping, axis=-1), 3, axis=-1),
-            axis=1,
-        )
-        aparam = None
-        fparam = None
-        if self.module.get_dim_aparam() > 0:
-            aparam = rng.random([1, natoms, self.module.get_dim_aparam()]).repeat(nf, 0)
-        if self.module.get_dim_fparam() > 0:
-            fparam = rng.random([1, self.module.get_dim_fparam()]).repeat(nf, 0)
-        ret = []
-        ret_lower = []
-        for module in self.modules_to_test:
-            module = self.forward_wrapper(module)
-            input_dict = {
-                "coord": coord,
-                "atype": atype,
-                "box": cell,
-                "aparam": aparam,
-                "fparam": fparam,
-            }
-            if test_spin:
-                input_dict["spin"] = spin
-            ret.append(module(**input_dict))
-
-            input_dict_lower = {
-                "extended_coord": coord_ext,
-                "extended_atype": atype_ext,
-                "nlist": nlist,
-                "mapping": mapping,
-                "aparam": aparam,
-                "fparam": fparam,
-            }
-            if test_spin:
-                input_dict_lower["extended_spin"] = spin_ext
-
-            ret_lower.append(module.forward_lower(**input_dict_lower))
-
-            # use shuffled nlist, simulating the lammps interface
-            rng.shuffle(input_dict_lower["nlist"], axis=-1)
-            ret_lower.append(module.forward_lower(**input_dict_lower))
-
-        for kk in ret[0]:
-            # ensure the first frame and the second frame are the same
-            if ret[0][kk] is not None:
-                np.testing.assert_allclose(
-                    ret[0][kk][0],
-                    ret[0][kk][1],
-                    err_msg=f"compare {kk} between frame 0 and 1",
-                    atol=aprec,
-                )
-
-            subret = []
-            for rr in ret:
-                if rr is not None:
-                    subret.append(rr[kk])
-            if len(subret):
-                for ii, rr in enumerate(subret[1:]):
-                    if subret[0] is None:
-                        assert rr is None
-                    else:
-                        np.testing.assert_allclose(
-                            subret[0],
-                            rr,
-                            err_msg=f"compare {kk} between 0 and {ii}",
-                            atol=aprec,
-                        )
-        for kk in ret_lower[0].keys():
-            subret = []
-            for rr in ret_lower:
-                if rr is not None:
-                    subret.append(rr[kk])
-            if len(subret):
-                for ii, rr in enumerate(subret[1:]):
-                    if subret[0] is None:
-                        assert rr is None
-                    else:
-                        np.testing.assert_allclose(
-                            subret[0],
-                            rr,
-                            err_msg=f"compare {kk} between 0 and {ii}",
-                            atol=aprec,
-                        )
-        same_keys = set(ret[0].keys()) & set(ret_lower[0].keys())
-        self.assertTrue(same_keys)
-        for key in same_keys:
-            for rr in ret:
-                if rr[key] is not None:
-                    rr1 = rr[key]
-                    break
-            else:
-                continue
-            for rr in ret_lower:
-                if rr[key] is not None:
-                    rr2 = rr[key]
-                    break
-            else:
-                continue
-            np.testing.assert_allclose(rr1, rr2, atol=aprec)
+        """Compare repeated frames, restored weights and shuffled neighbor slots."""
+        self._check_forward(nframes=2, empty=False)
 
     def test_zero_forward(self) -> None:
-        test_spin = getattr(self, "test_spin", False)
-        nf = 1
-        natoms = 0
-        aprec = (
-            0
-            if self.aprec_dict.get("test_forward", None) is None
-            else self.aprec_dict["test_forward"]
-        )
+        """Preserve the frame axis when there are no local or extended atoms."""
+        self._check_forward(nframes=1, empty=True)
+
+    def _check_forward(self, *, nframes: int, empty: bool) -> None:
         rng = np.random.default_rng(GLOBAL_SEED)
-        coord = np.zeros((nf, 0, 3), dtype=np.float64)
-        atype = np.zeros([nf, 0], dtype=int)
-        spin = np.zeros([nf, 0], dtype=np.float64)
-        cell = 6.0 * np.eye(3, dtype=np.float64).reshape([nf, 9])
-        coord_ext, atype_ext, mapping, nlist = extend_input_and_build_neighbor_list(
-            coord,
-            atype,
-            self.expected_rcut + 1.0 if test_spin else self.expected_rcut,
+        inputs: dict[str, Any] = self._batch(rng, nframes, empty=empty)
+        spin = inputs.get("spin")
+        coord, atype, mapping, nlist = extend_input_and_build_neighbor_list(
+            inputs["coord"],
+            inputs["atype"],
+            self.expected_rcut + 1.0 if spin is not None else self.expected_rcut,
             self.expected_sel,
             mixed_types=self.module.mixed_types(),
-            box=cell,
+            box=inputs["box"],
         )
-        spin_ext = np.take_along_axis(
-            spin.reshape(nf, -1, 3),
-            np.repeat(np.expand_dims(mapping, axis=-1), 3, axis=-1),
-            axis=1,
+        extended = {
+            "extended_coord": coord,
+            "extended_atype": atype,
+            "mapping": mapping,
+            "aparam": inputs.get("aparam"),
+            "fparam": inputs.get("fparam"),
+        }
+        if spin is not None:
+            extended["extended_spin"] = np.take_along_axis(
+                spin.reshape(nframes, -1, 3), mapping[..., None], axis=1
+            )
+        else:
+            # Both interfaces must use the same bounded neighborhood. Attention
+            # over padded slots can differ from attention on a compact graph.
+            inputs["neighbor_list"] = DefaultNeighborList()
+
+        atol = self.aprec_dict.get("test_forward", 0.0)
+        predictions = []
+        lower_predictions = []
+        for model in self.modules_to_test:
+            predictions.append(self.forward_wrapper(model)(**inputs))
+            lower = self.lower_wrapper(model)
+            lower_predictions.append(lower(**extended, nlist=nlist))
+            if not empty:
+                shuffled = rng.permutation(nlist, axis=-1)
+                lower_predictions.append(lower(**extended, nlist=shuffled))
+
+        for key, value in predictions[0].items():
+            if value is None:
+                continue
+            leading = (nframes,)
+            if self.output_def[key].atomic:
+                leading += (inputs["atype"].shape[1],)
+            self.assertEqual(value.shape[: len(leading)], leading, key)
+            if nframes == 2:
+                np.testing.assert_allclose(
+                    value[0], value[1], atol=atol, err_msg=f"repeated frames: {key}"
+                )
+        self._assert_predictions(predictions[0], predictions[1], atol)
+        for result in lower_predictions[1:]:
+            self._assert_predictions(lower_predictions[0], result, atol)
+        # Derivatives on extended coordinates have distinct names and shapes.
+        shared = predictions[0].keys() & lower_predictions[0].keys()
+        self.assertTrue(shared)
+        self._assert_predictions(
+            {key: predictions[0][key] for key in shared},
+            {key: lower_predictions[0][key] for key in shared},
+            atol,
         )
-        aparam = None
-        fparam = None
-        if self.module.get_dim_aparam() > 0:
-            aparam = rng.random([nf, natoms, self.module.get_dim_aparam()])
-        if self.module.get_dim_fparam() > 0:
-            fparam = rng.random([nf, self.module.get_dim_fparam()])
-        ret = []
-        ret_lower = []
-        for module in self.modules_to_test:
-            module = self.forward_wrapper(module)
-            input_dict = {
-                "coord": coord,
-                "atype": atype,
-                "box": cell,
-                "aparam": aparam,
-                "fparam": fparam,
-            }
-            if test_spin:
-                input_dict["spin"] = spin
-            ret.append(module(**input_dict))
-
-            input_dict_lower = {
-                "extended_coord": coord_ext,
-                "extended_atype": atype_ext,
-                "nlist": nlist,
-                "mapping": mapping,
-                "aparam": aparam,
-                "fparam": fparam,
-            }
-            if test_spin:
-                input_dict_lower["extended_spin"] = spin_ext
-
-            ret_lower.append(module.forward_lower(**input_dict_lower))
-        for kk in ret[0]:
-            subret = []
-            for rr in ret:
-                if rr is not None:
-                    subret.append(rr[kk])
-            if len(subret):
-                for ii, rr in enumerate(subret[1:]):
-                    if subret[0] is None:
-                        assert rr is None
-                    else:
-                        np.testing.assert_allclose(
-                            subret[0],
-                            rr,
-                            err_msg=f"compare {kk} between 0 and {ii}",
-                            atol=aprec,
-                        )
-        for kk in ret_lower[0]:
-            subret = []
-            for rr in ret_lower:
-                if rr is not None:
-                    subret.append(rr[kk])
-            if len(subret):
-                for ii, rr in enumerate(subret[1:]):
-                    if subret[0] is None:
-                        assert rr is None
-                    else:
-                        np.testing.assert_allclose(
-                            subret[0],
-                            rr,
-                            err_msg=f"compare {kk} between 0 and {ii}",
-                            atol=aprec,
-                        )
-        same_keys = set(ret[0].keys()) & set(ret_lower[0].keys())
-        self.assertTrue(same_keys)
-        for key in same_keys:
-            for rr in ret:
-                if rr[key] is not None:
-                    rr1 = rr[key]
-                    break
-            else:
-                continue
-            for rr in ret_lower:
-                if rr[key] is not None:
-                    rr2 = rr[key]
-                    break
-            else:
-                continue
-            np.testing.assert_allclose(rr1, rr2, atol=aprec)
 
     def _frame(
         self, rng: np.random.Generator, *, isolated: bool = False
@@ -619,56 +480,3 @@ class AutodiffTest:
         np.testing.assert_almost_equal(
             virial.reshape(1, 9), result["virial"], decimal=5
         )
-
-
-class DeviceTest:
-    """Compare GPU and CPU inference."""
-
-    @unittest.skipIf(TEST_DEVICE == "cpu", "Requires a second device.")
-    def test_device_consistence(self) -> None:
-        """Test forward consistency between devices."""
-        test_spin = getattr(self, "test_spin", False)
-        nf = 1
-        natoms = 5
-        rng = np.random.default_rng(GLOBAL_SEED)
-        coord = 4.0 * rng.random([natoms, 3]).reshape([nf, -1])
-        atype = np.array([0, 0, 0, 1, 1], dtype=int).reshape([nf, -1])
-        spin = 0.5 * rng.random([natoms, 3]).reshape([nf, -1])
-        cell = 6.0 * np.eye(3).reshape([nf, 9])
-        aparam = None
-        fparam = None
-        if self.module.get_dim_aparam() > 0:
-            aparam = rng.random([nf, natoms, self.module.get_dim_aparam()])
-        if self.module.get_dim_fparam() > 0:
-            fparam = rng.random([nf, self.module.get_dim_fparam()])
-        ret = []
-        device_module = self.forward_wrapper(self.module)
-        ref_module = self.forward_wrapper_cpu_ref(deepcopy(self.module))
-
-        for module in [device_module, ref_module]:
-            input_dict = {
-                "coord": coord,
-                "atype": atype,
-                "box": cell,
-                "aparam": aparam,
-                "fparam": fparam,
-            }
-            if test_spin:
-                input_dict["spin"] = spin
-            ret.append(module(**input_dict))
-        for kk in ret[0]:
-            subret = []
-            for rr in ret:
-                if rr is not None:
-                    subret.append(rr[kk])
-            if len(subret):
-                for ii, rr in enumerate(subret[1:]):
-                    if subret[0] is None:
-                        assert rr is None
-                    else:
-                        np.testing.assert_allclose(
-                            subret[0],
-                            rr,
-                            err_msg=f"compare {kk} between 0 and {ii}",
-                            atol=1e-10,
-                        )

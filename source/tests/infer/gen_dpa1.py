@@ -1,47 +1,28 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Generate deeppot_dpa1.pth, deeppot_dpa1.pt2, and deeppot_dpa1_graph.pt2 test models.
+"""Export DPA1 native fixtures with dense and graph neighbor inputs.
 
-Creates two DPA1 models from dpmodel configs:
-  - deeppot_dpa1.pt2 / deeppot_dpa1.pth  (attn_layer=2, dense nlist-form export)
-  - deeppot_dpa1_graph.pt2                (attn_layer=0, graph-form export via
-                                            lower_kind="graph"; the graph forward
-                                            is eligible only when attn_layer==0)
-
-Both are serialized and exported to their respective formats from the same weights.
-Reference sidecar files (.expected) consumed by C++ gtests are also written:
-  - deeppot_dpa1.expected   — from the nlist .pt2 eval (existing)
-  - deeppot_dpa1_graph.expected — from an independent NLIST .pt2 eval (NOT the
-      graph .pt2; dpmodel se_atten has no analytical force, so the dense nlist
-      path is the independent ground truth). At non-binding sel the graph and
-      nlist paths see the same neighbor set, so the graph .pt2 is sanity-checked
-      against this reference at ≤1e-5.
+The dense model has two attention layers. The graph model has none.
+A separate dense export of the graph model supplies atomic energies,
+forces and virials for the native graph tests at non-binding selection.
 """
 
 import copy
 import os
-import sys
 
 import numpy as np
-
-# Ensure the source tree is on the path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-
 from gen_common import (
+    model_record,
     prepare_runtime,
+    six_atom_inputs,
+    write_dpa_reference,
     write_expected_ref,
 )
 
 
-def main():
-    prepare_runtime()
-
-    from deepmd.dpmodel.model.model import (
-        get_model,
-    )
-
-    # ---- 1. DPA1 model config with type_one_side=True ----
-    config = {
+def dpa1_config(*, attn_layer: int) -> dict:
+    """Return the shared native DPA1 configuration for a given attention depth."""
+    return {
         "type_map": ["O", "H"],
         "descriptor": {
             "type": "se_atten",
@@ -51,7 +32,7 @@ def main():
             "neuron": [2, 4, 8],
             "axis_neuron": 4,
             "attn": 5,
-            "attn_layer": 2,
+            "attn_layer": attn_layer,
             "attn_dotr": True,
             "attn_mask": False,
             "activation_function": "tanh",
@@ -68,164 +49,40 @@ def main():
         },
     }
 
-    # ---- 2. Build dpmodel and serialize ----
-    model = get_model(copy.deepcopy(config))
-    model_dict = model.serialize()
 
-    data = {
-        "model": model_dict,
-        "model_def_script": config,
-        "backend": "dpmodel",
-        "software": "deepmd-kit",
-        "version": "3.0.0",
-    }
+def main() -> None:
+    prepare_runtime()
 
-    # ---- 3. Export to .pt2 and .pth ----
-    from deepmd.pt.utils.serialization import (
-        deserialize_to_file as pt_deserialize_to_file,
-    )
     from deepmd.pt_expt.export.serialization import (
-        deserialize_to_file as pt_expt_deserialize_to_file,
+        deserialize_to_file,
     )
 
     base_dir = os.path.dirname(__file__)
+    config = dpa1_config(attn_layer=2)
 
     pt2_path = os.path.join(base_dir, "deeppot_dpa1.pt2")
     print(f"Exporting to {pt2_path} ...")  # noqa: T201
-    pt_expt_deserialize_to_file(pt2_path, copy.deepcopy(data), do_atomic_virial=True)
+    deserialize_to_file(
+        pt2_path, model_record(config), do_atomic_virial=True, lower_kind="nlist"
+    )
 
-    pth_path = os.path.join(base_dir, "deeppot_dpa1.pth")
-    print(f"Exporting to {pth_path} ...")  # noqa: T201
-    try:
-        pt_deserialize_to_file(pth_path, copy.deepcopy(data))
-    except RuntimeError as e:
-        # Custom ops (e.g. tabulate_fusion_se_t_tebd) may not be available
-        # in all build environments; .pth generation is not critical.
-        print(f"WARNING: .pth export failed ({e}), skipping.")  # noqa: T201
-
-    print("Export done.")  # noqa: T201
-
-    # ---- 4. Run inference for PBC test ----
     from deepmd.infer import (
         DeepPot,
     )
 
-    dp = DeepPot(pt2_path)
-
-    coord = np.array(
-        [
-            12.83,
-            2.56,
-            2.18,
-            12.09,
-            2.87,
-            2.74,
-            0.25,
-            3.32,
-            1.68,
-            3.36,
-            3.00,
-            1.81,
-            3.51,
-            2.51,
-            2.60,
-            4.27,
-            3.22,
-            1.56,
-        ],
-        dtype=np.float64,
-    )
-    atype = [0, 1, 1, 0, 1, 1]
-    box = np.array([13.0, 0.0, 0.0, 0.0, 13.0, 0.0, 0.0, 0.0, 13.0], dtype=np.float64)
-
-    e1, f1, v1, ae1, av1 = dp.eval(coord, box, atype, atomic=True)
-    print(f"\n// PBC total energy: {e1[0, 0]:.18e}")  # noqa: T201
-
-    # ---- 5. Run inference for NoPbc test ----
-    e_np, f_np, v_np, ae_np, av_np = dp.eval(coord, None, atype, atomic=True)
-    print(f"\n// NoPbc total energy: {e_np[0, 0]:.18e}")  # noqa: T201
-
-    # ---- 5b. Write sidecar reference file consumed by C++ tests ----
-    ref_path = os.path.join(base_dir, "deeppot_dpa1.expected")
-    write_expected_ref(
-        ref_path,
-        sections={
-            "pbc": {
-                "expected_e": ae1[0, :, 0],
-                "expected_f": f1[0],
-                "expected_v": av1[0],
-            },
-            "nopbc": {
-                "expected_e": ae_np[0, :, 0],
-                "expected_f": f_np[0],
-                "expected_v": av_np[0],
-            },
-        },
-        source_script="source/tests/infer/gen_dpa1.py",
-    )
-    print(f"Wrote {ref_path}")  # noqa: T201
-
-    # ---- 6. Verify .pth gives same results ----
-    dp_pth = DeepPot(pth_path)
-    e_pth, f_pth, v_pth, ae_pth, av_pth = dp_pth.eval(coord, box, atype, atomic=True)
-    print(f"\n// .pth PBC total energy: {e_pth[0, 0]:.18e}")  # noqa: T201
-    print(f"// .pth vs .pt2 energy diff: {abs(e1[0, 0] - e_pth[0, 0]):.2e}")  # noqa: T201
-    print(f"// .pth vs .pt2 force max diff: {np.max(np.abs(f1 - f_pth)):.2e}")  # noqa: T201
-
-    e_pth_np, f_pth_np, _, ae_pth_np, av_pth_np = dp_pth.eval(
-        coord, None, atype, atomic=True
-    )
-    print(f"// .pth NoPbc total energy: {e_pth_np[0, 0]:.18e}")  # noqa: T201
-    print(f"// .pth vs .pt2 NoPbc energy diff: {abs(e_np[0, 0] - e_pth_np[0, 0]):.2e}")  # noqa: T201
+    write_dpa_reference(pt2_path, "dpa1")
+    coord, box, atype = six_atom_inputs()
 
     # ============================================================
     # Section B: graph-eligible DPA1 (attn_layer=0) model
     # ============================================================
-    # attn_layer=0 disables the attention layers, making the descriptor
-    # a plain two-body embedding (se_e2_a-like) that is eligible for the
-    # ordinary graph export.
-    # Config mirrors DPA1_CONFIG in
-    # source/tests/pt_expt/export/test_graph_pt2_metadata.py
-    graph_config = {
-        "type_map": ["O", "H"],
-        "descriptor": {
-            "type": "se_atten",
-            "sel": 30,
-            "rcut_smth": 2.0,
-            "rcut": 6.0,
-            "neuron": [2, 4, 8],
-            "axis_neuron": 4,
-            "attn": 5,
-            "attn_layer": 0,
-            "attn_dotr": True,
-            "attn_mask": False,
-            "activation_function": "tanh",
-            "scaling_factor": 1.0,
-            "normalize": True,
-            "temperature": 1.0,
-            "type_one_side": True,
-            "seed": 1,
-        },
-        "fitting_net": {
-            "neuron": [5, 5, 5],
-            "resnet_dt": True,
-            "seed": 1,
-        },
-    }
+    # Dense smooth attention includes the vacant slots in its normalization.
+    # With attention disabled, both paths sum exactly the same physical pairs.
+    graph_config = dpa1_config(attn_layer=0)
 
     print("\n---- Building graph-eligible DPA1 (attn_layer=0) ----")  # noqa: T201
 
-    # ---- B.1  Build dpmodel, serialize ----
-    model_g = get_model(copy.deepcopy(graph_config))
-    model_dict_g = model_g.serialize()
-
-    data_g = {
-        "model": copy.deepcopy(model_dict_g),
-        "model_def_script": graph_config,
-        "backend": "dpmodel",
-        "software": "deepmd-kit",
-        "version": "3.0.0",
-    }
+    data_g = model_record(graph_config)
 
     # ---- B.2  Compute reference via nlist .pt2 (independent of graph path) ----
     # The reference for deeppot_dpa1_graph.expected comes from the NLIST .pt2
@@ -240,7 +97,7 @@ def main():
     # graph model, so at non-binding sel the two paths must agree.
     nlist_ref_pt2 = os.path.join(base_dir, "deeppot_dpa1_graph_nlist_ref.pt2")
     print(f"Exporting reference nlist .pt2 to {nlist_ref_pt2} ...")  # noqa: T201
-    pt_expt_deserialize_to_file(
+    deserialize_to_file(
         nlist_ref_pt2,
         copy.deepcopy(data_g),
         do_atomic_virial=True,
@@ -290,7 +147,7 @@ def main():
     # ---- B.4  Export graph-form .pt2 ----
     graph_pt2_path = os.path.join(base_dir, "deeppot_dpa1_graph.pt2")
     print(f"Exporting to {graph_pt2_path} (lower_kind='graph') ...")  # noqa: T201
-    pt_expt_deserialize_to_file(
+    deserialize_to_file(
         graph_pt2_path,
         copy.deepcopy(data_g),
         do_atomic_virial=True,
@@ -349,14 +206,7 @@ def main():
     print(  # noqa: T201
         "\n---- Building graph-eligible DPA1 (attn_layer=0, numb_aparam=2) ----"
     )
-    model_a = get_model(copy.deepcopy(aparam_config))
-    data_a = {
-        "model": model_a.serialize(),
-        "model_def_script": aparam_config,
-        "backend": "dpmodel",
-        "software": "deepmd-kit",
-        "version": "3.0.0",
-    }
+    data_a = model_record(aparam_config)
 
     # Distinct per-atom, per-component values -- MUST match the C++ gtest.
     aparam_vals = (np.arange(1, 13, dtype=np.float64) * 0.1).reshape(1, 6, 2)
@@ -369,7 +219,7 @@ def main():
         base_dir, "deeppot_dpa1_graph_aparam_nlist_ref.pte"
     )
     print(f"Exporting reference nlist .pte to {aparam_nlist_ref_pt2} ...")  # noqa: T201
-    pt_expt_deserialize_to_file(
+    deserialize_to_file(
         aparam_nlist_ref_pt2,
         copy.deepcopy(data_a),
         do_atomic_virial=True,
@@ -420,7 +270,7 @@ def main():
     # ---- C.3  Export graph-form .pt2 and sanity-check vs nlist ref ----
     aparam_graph_pt2 = os.path.join(base_dir, "deeppot_dpa1_graph_aparam.pt2")
     print(f"Exporting to {aparam_graph_pt2} (lower_kind='graph') ...")  # noqa: T201
-    pt_expt_deserialize_to_file(
+    deserialize_to_file(
         aparam_graph_pt2,
         copy.deepcopy(data_a),
         do_atomic_virial=True,

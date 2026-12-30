@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Backend-neutral helpers for multi-task shared-parameter wiring."""
+"""Shared parameters and task-specific settings for multi-task models."""
 
 from collections.abc import (
     Callable,
@@ -39,9 +39,6 @@ def cascade_top_level_defaults(model_config: dict[str, Any]) -> None:
 def preprocess_shared_params(
     model_config: dict[str, Any],
     get_class_name: Callable[[str, dict[str, Any]], type],
-    *,
-    require_shared_type_map: bool = True,
-    cascade_defaults: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Expand ``shared_dict`` references and generate runtime sharing links.
 
@@ -51,18 +48,10 @@ def preprocess_shared_params(
         Multi-task model configuration containing ``model_dict`` and an optional
         ``shared_dict``. String references to shared descriptors, fitting
         networks, type maps, spin settings and preset output biases are
-        replaced in-place by their configurations.
+        replaced in-place by their configurations. Top-level defaults apply to
+        every branch without an explicit value.
     get_class_name : Callable[[str, dict[str, Any]], type]
-        Backend-specific callback that resolves the class for a shared
-        descriptor or fitting-network configuration.
-    require_shared_type_map : bool, default=True
-        Whether every branch must define the same ordered type map after
-        resolving shared references. If false, branch-specific or missing
-        inline type maps are allowed, with at most one shared type-map reference.
-    cascade_defaults : bool, default=False
-        Whether to copy non-reserved top-level model options into each model
-        branch that does not define them, then remove those options from the top
-        level.
+        Resolve the class of a shared descriptor or fitting network.
 
     Returns
     -------
@@ -76,16 +65,13 @@ def preprocess_shared_params(
     Raises
     ------
     ValueError
-        If ``require_shared_type_map`` is true and branches do not all define
-        the same type map, including element order.
+        If branches do not all define the same type map in the same order.
     """
     assert "model_dict" in model_config, "only multi-task model can use this method!"
-    if cascade_defaults:
-        cascade_top_level_defaults(model_config)
+    cascade_top_level_defaults(model_config)
 
     shared_dict = model_config.get("shared_dict", {})
     shared_links: dict[str, Any] = {}
-    type_map_keys: list[str] = []
 
     def replace_one_item(
         params_dict: dict[str, Any] | list[Any],
@@ -110,10 +96,7 @@ def preprocess_shared_params(
             params_dict[shared_type] = deepcopy(shared_dict[shared_key])
         else:
             params_dict[index] = deepcopy(shared_dict[shared_key])
-        if shared_type == "type_map":
-            if key_in_dict not in type_map_keys:
-                type_map_keys.append(key_in_dict)
-        elif shared_type in SHARED_COMPONENTS:
+        if shared_type in SHARED_COMPONENTS:
             if shared_key not in shared_links:
                 shared_links[shared_key] = {
                     "type": get_class_name(shared_type, shared_dict[shared_key]),
@@ -160,20 +143,17 @@ def preprocess_shared_params(
                 - ("spin" in model_config["model_dict"][x["model_key"]]) * 100
             ),
         )
-    if require_shared_type_map:
-        type_maps = [
-            params.get("type_map") for params in model_config["model_dict"].values()
-        ]
-        if (
-            not type_maps
-            or type_maps[0] is None
-            or any(type_map != type_maps[0] for type_map in type_maps[1:])
-        ):
-            raise ValueError(
-                "Multitask models must define the same type_map, including element order."
-            )
-    else:
-        assert len(type_map_keys) <= 1, "Shared params must have at most one type_map!"
+    type_maps = [
+        params.get("type_map") for params in model_config["model_dict"].values()
+    ]
+    if (
+        not type_maps
+        or type_maps[0] is None
+        or any(type_map != type_maps[0] for type_map in type_maps[1:])
+    ):
+        raise ValueError(
+            "Multitask models must define the same type_map, including element order."
+        )
     return model_config, shared_links
 
 

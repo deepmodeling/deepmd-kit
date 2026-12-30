@@ -30,12 +30,10 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
-#include <fstream>
 #include <string>
 #include <vector>
 
 #include "DeepSpin.h"
-#include "NativeSpinPTExpt.h"
 #include "expected_ref.h"
 #include "neighbor_list.h"
 #include "test_utils.h"
@@ -81,15 +79,6 @@ class TestInferDeepSpinDpa4PairExclPtExpt : public ::testing::Test {
   deepmd::DeepSpin dp_base;
 
   void SetUp() override {
-#if !defined(BUILD_PYTORCH) || !BUILD_PT_EXPT_NATIVE_SPIN
-    GTEST_SKIP() << "Skip because PyTorch support is not enabled.";
-#endif
-    std::ifstream excl_file(kExclModel);
-    std::ifstream base_file(kBaseModel);
-    if (!excl_file.good() || !base_file.good()) {
-      GTEST_SKIP() << "Skip because the native-spin DPA4 fixtures were not "
-                      "generated (run source/tests/infer/gen_dpa4_spin.py).";
-    }
     dp_excl.init(kExclModel);
     dp_base.init(kBaseModel);
     deepmd_test::ExpectedRef ref;

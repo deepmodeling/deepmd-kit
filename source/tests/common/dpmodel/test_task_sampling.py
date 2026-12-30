@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Task-stream parity and checkpoint layout without a backend or collectives."""
+"""Task-stream parity and checkpoint layout without distributed collectives."""
 
 from copy import (
     deepcopy,
@@ -19,25 +19,7 @@ from deepmd.dpmodel.train.task_sampling import (
     task_rng_rank_state,
     task_sampling_mode,
     validate_task_rng_checkpoint,
-    validate_task_sampling_backend,
 )
-
-
-@pytest.mark.parametrize(
-    "backend,sampling",
-    [
-        ("pt", "synchronized"),
-        ("pd", "independent"),
-        ("tf", "synchronized"),
-        ("tf2", "independent"),
-        ("jax", "synchronized"),
-    ],
-)
-def test_unsupported_backend_rejects_explicit_sampling(backend, sampling) -> None:
-    with pytest.raises(ValueError, match=rf"task_sampling.*{backend} backend"):
-        validate_task_sampling_backend({"task_sampling": sampling}, backend)
-    validate_task_sampling_backend({}, backend)
-    validate_task_sampling_backend({"task_sampling": sampling}, "pt_expt")
 
 
 @pytest.mark.parametrize("sampling", ["synchronized", "independent"])

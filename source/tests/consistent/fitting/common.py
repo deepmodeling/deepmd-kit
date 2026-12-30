@@ -1,87 +1,49 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+"""Shared fitting inputs for NumPy, Torch and Array API conformance tests."""
 
-
-from ..common import (
-    INSTALLED_PD,
-    INSTALLED_PT,
-    INSTALLED_TF,
+from collections.abc import (
+    Callable,
+)
+from typing import (
+    Any,
 )
 
-if INSTALLED_PT:
-    pass
-if INSTALLED_TF:
-    from deepmd.tf.env import (
-        GLOBAL_TF_FLOAT_PRECISION,
-        tf,
-    )
-if INSTALLED_PD:
-    pass
+import numpy as np
+
+from deepmd.dpmodel.common import (
+    to_numpy_array,
+)
+from deepmd.env import (
+    GLOBAL_NP_FLOAT_PRECISION,
+)
 
 
-class FittingTest:
-    """Useful utilities for descriptor tests."""
+class FittingCase:
+    """Feed identical descriptor features and optional conditions to each fitting."""
 
-    def build_tf_fitting(self, obj, inputs, natoms, atype, fparam, aparam, suffix):
-        t_inputs = tf.placeholder(GLOBAL_TF_FLOAT_PRECISION, [None], name="i_inputs")
-        t_natoms = tf.placeholder(tf.int32, natoms.shape, name="i_natoms")
-        t_atype = tf.placeholder(tf.int32, [None], name="i_atype")
-        extras = {}
-        feed_dict = {}
-        if fparam is not None:
-            t_fparam = tf.placeholder(
-                GLOBAL_TF_FLOAT_PRECISION, [None], name="i_fparam"
+    float32_tolerance = 1e-4
+    output_name: str
+
+    def setUp(self) -> None:
+        data = self.data
+        if data["precision"] == "float32":
+            self.rtol = self.atol = self.float32_tolerance
+        self.ntypes = 2
+        self.inputs = np.ones((1, 6, 20), dtype=GLOBAL_NP_FLOAT_PRECISION)
+        self.atype = np.array([[0, 0, 1, 1, 1, 1]], dtype=np.int32)
+        self.conditions = {}
+        if data.get("numb_fparam") and data.get("default_fparam") is None:
+            self.conditions["fparam"] = -np.ones((1,), dtype=GLOBAL_NP_FLOAT_PRECISION)
+        if data.get("numb_aparam"):
+            self.conditions["aparam"] = np.zeros(
+                (6, 1), dtype=GLOBAL_NP_FLOAT_PRECISION
             )
-            extras["fparam"] = t_fparam
-            feed_dict[t_fparam] = fparam
-        if aparam is not None:
-            t_aparam = tf.placeholder(
-                GLOBAL_TF_FLOAT_PRECISION, [None, None], name="i_aparam"
+        if "embedding_width" in self.additional_data:
+            self.conditions["gr"] = np.ones(
+                (1, 6, 30, 3), dtype=GLOBAL_NP_FLOAT_PRECISION
             )
-            extras["aparam"] = t_aparam
-            feed_dict[t_aparam] = aparam
-        t_out = obj.build(
-            t_inputs,
-            t_natoms,
-            {"atype": t_atype, **extras},
-            suffix=suffix,
-        )
-        return [t_out], {
-            t_inputs: inputs,
-            t_natoms: natoms,
-            t_atype: atype,
-            **feed_dict,
-        }
 
-
-class DipoleFittingTest:
-    """Useful utilities for descriptor tests."""
-
-    def build_tf_fitting(self, obj, inputs, rot_mat, natoms, atype, fparam, suffix):
-        t_inputs = tf.placeholder(GLOBAL_TF_FLOAT_PRECISION, [None], name="i_inputs")
-        t_rot_mat = tf.placeholder(
-            GLOBAL_TF_FLOAT_PRECISION, rot_mat.shape, name="i_rot_mat"
-        )
-        t_natoms = tf.placeholder(tf.int32, natoms.shape, name="i_natoms")
-        t_atype = tf.placeholder(tf.int32, [None], name="i_atype")
-        extras = {}
-        feed_dict = {}
-        if fparam is not None:
-            t_fparam = tf.placeholder(
-                GLOBAL_TF_FLOAT_PRECISION, [None], name="i_fparam"
-            )
-            extras["fparam"] = t_fparam
-            feed_dict[t_fparam] = fparam
-        t_out = obj.build(
-            t_inputs,
-            t_rot_mat,
-            t_natoms,
-            {"atype": t_atype, **extras},
-            suffix=suffix,
-        )
-        return [t_out], {
-            t_inputs: inputs,
-            t_rot_mat: rot_mat,
-            t_natoms: natoms,
-            t_atype: atype,
-            **feed_dict,
-        }
+    def evaluate(self, model: Any, asarray: Callable) -> np.ndarray:
+        kwargs = {key: asarray(value) for key, value in self.conditions.items()}
+        output = model(asarray(self.inputs), asarray(self.atype), **kwargs)
+        return to_numpy_array(output[self.output_name])

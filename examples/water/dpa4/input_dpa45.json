@@ -1,5 +1,5 @@
 {
-  "_comment": "DPA4.5-Nano energy-training example for the water dataset with ZBL zone bridging and the optimizer setting recommended for DPA4.5. Train with dp --pt-expt train.",
+  "_comment": "DPA4.5-Nano energy-training example for the water dataset with ZBL zone bridging and the optimizer setting recommended for DPA4.5.",
   "model": {
     "preset": "dpa4.5-nano-v20261111",
     "type_map": [

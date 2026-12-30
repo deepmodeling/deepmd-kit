@@ -233,7 +233,6 @@ class TestAtomicModelStat(unittest.TestCase, TestCaseSingleFrameWithNlist):
         md0.change_out_bias(
             self.merged_output_stat, bias_adjust_mode="change-by-statistic"
         )
-        # use atype_ext from merged_output_stat for inference (matching pt backend test)
         args = [
             self.coord_ext,
             np.array(self.merged_output_stat[0]["atype_ext"], dtype=np.int64),

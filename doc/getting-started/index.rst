@@ -1,7 +1,9 @@
 Getting Started
 ===============
 
-In this text, we will call the deep neural network that is used to represent the interatomic interactions (Deep Potential) the model. The typical procedure of using DeePMD-kit is
+Install the Python interface, then use the quick start to fit a potential
+from reference data. For distillation, start with a trained DPA3 checkpoint
+and use it to label a molecular dynamics trajectory.
 
 .. toctree::
    :maxdepth: 2

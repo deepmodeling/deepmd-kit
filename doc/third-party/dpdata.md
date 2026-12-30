@@ -9,7 +9,7 @@ DeePMD-kit provides a driver for [dpdata](https://github.com/deepmodeling/dpdata
 import dpdata
 
 dsys = dpdata.LabeledSystem("OUTCAR")
-dp_sys = dsys.predict("frozen_model_compressed.pb", driver="dp")
+dp_sys = dsys.predict("model.pt2", driver="dp")
 ```
 
-By inferring with the DP model `frozen_model_compressed.pb`, dpdata will generate a new labeled system `dp_sys` with inferred energies, forces, and virials.
+By inferring with the DP model `model.pt2`, dpdata will generate a new labeled system `dp_sys` with inferred energies, forces, and virials.

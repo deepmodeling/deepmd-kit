@@ -1,43 +1,13 @@
 # Determine `sel`
 
-All descriptors require to set `sel`, which means the expected maximum number of type-i neighbors of an atom. DeePMD-kit will allocate memory according to `sel`.
+For a fixed-size neighbor list, `sel` sets the number of slots available per atom. A list such as `[46, 92]` reserves slots by neighbor type in `type_map` order. A descriptor that mixes types may instead use a single count. Too few slots truncate neighborhoods and can cause discontinuities as atoms move. Unused slots increase memory and computation.
 
-`sel` should not be too large or too small. If `sel` is too large, the computing will become much slower and cost more memory. If `sel` is not enough, the energy will be not conserved, making the accuracy of the model worse.
+Measure the largest neighbor counts in your data with the same cutoff and type map as the model. The following command uses a cutoff of 6 Å for a water dataset.
 
-To determine a proper `sel`, one can calculate the neighbor stat of the training data before training:
-
-::::{tab-set}
-
-:::{tab-item} TensorFlow {{ tensorflow_icon }}
-
-```sh
-dp --tf neighbor-stat -s data -r 6.0 -t O H
+```bash
+dp neighbor-stat -s data -r 6.0 -t O H
 ```
-:::
 
-:::{tab-item} PyTorch-TorchScript {{ pytorch_icon }}
+For example, `max_nbor_size = [38, 72]` means the largest counts observed are 38 oxygen and 72 hydrogen neighbors. The [water example](../../examples/water/se_e2_a/input.json) uses `[46, 92]` to allow for denser configurations during a simulation.
 
-```sh
-dp --pt neighbor-stat -s data -r 6.0 -t O H
-```
-:::
-
-:::{tab-item} JAX {{ jax_icon }}
-
-```sh
-dp --jax neighbor-stat -s data -r 6.0 -t O H
-```
-:::
-
-:::{tab-item} Paddle {{ paddle_icon }}
-
-```sh
-dp --pd neighbor-stat -s data -r 6.0 -t O H
-```
-:::
-
-::::
-
-where `data` is the directory of data, `6.0` is the cutoff radius, and `O` and `H` is the type map. The program will give the `max_nbor_size`. For example, `max_nbor_size` of the water example is `[38, 72]`, meaning an atom may have 38 O neighbors and 72 H neighbors in the training data.
-
-The `sel` should be set to a higher value than that of the training data, considering there may be some extreme geometries during MD simulations. As a result, we set `sel` to `[46, 92]` in the water example.
+For descriptors that retain every neighbor inside the cutoff, `sel` can have a different meaning. See [DPA-1](train-se-atten.md#neighbor-selection), [DPA-2](dpa2.md#neighbor-selection) and [DPA4](dpa4.md).

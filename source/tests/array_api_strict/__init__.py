@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Synchronize with deepmd.jax for test purpose only."""
+"""Check dpmodel against the 2024.12 Python Array API standard."""
 
 import array_api_strict
 

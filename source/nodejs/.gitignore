@@ -1,6 +1,5 @@
 binding.gyp
 deepmdJAVASCRIPT_wrap.cxx
-*.pb
 
 # Logs
 logs

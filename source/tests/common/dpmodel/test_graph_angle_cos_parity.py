@@ -375,48 +375,24 @@ def test_graph_angle_cos_torch_matches_numpy():
 # ---------------------------------------------------------------------------
 
 
-def test_graph_angle_cos_zero_edge_grad_is_finite():
-    """A zero-length edge_vec must back-prop a finite gradient, not NaN.
+def test_graph_angle_cos_zero_edge_grad_is_finite() -> None:
+    """First and second derivatives stay finite at a zero-length edge."""
+    import torch
 
-    ``graph_angle_cos`` normalizes with ``safe_for_vector_norm`` (mirroring
-    dpa3 ``cosine_ij``, repflows.py:642-643), whose gradient is 0 at
-    ``||v|| == 0``. Plain ``xp.linalg.vector_norm`` back-props ``NaN`` there
-    under jax (see the jax FAQ the safe_gradient module cites). ``edge_vec`` is
-    the sole autograd leaf, so we pin that a zero-length edge -- which a padding
-    angle can point at -- keeps the geometry-path gradient finite.
-
-    jax (not torch) is the discriminating backend: torch's ``vector_norm``
-    already defines a 0 subgradient at zero, but jax's does not, so the same
-    construction with plain ``vector_norm`` under jax DOES produce a NaN
-    gradient -- confirming this test actually exercises the safe path.
-    """
-    jax = pytest.importorskip("jax")
-    # deepmd.jax.env enables float64 (x64) so this matches the fp64 value path.
-    from deepmd.jax.env import (
-        jnp,
-    )
-
-    # angle 0 pairs edge 0 (zero-length) with edge 1 (unit x); the zero edge is
-    # exactly the ||v||==0 case that plain vector_norm cannot differentiate.
-    angle_index = jnp.asarray([[0], [1]], dtype=jnp.int64)
-
-    def loss_safe(edge_vec):
-        return jnp.sum(graph_angle_cos(angle_index, edge_vec))
-
-    edge_vec = jnp.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=jnp.float64)
-    grad_safe = jax.grad(loss_safe)(edge_vec)
-    assert bool(jnp.all(jnp.isfinite(grad_safe))), grad_safe
-
-    # discrimination: plain vector_norm on the same leaf yields a NaN gradient
-    # under jax, confirming the assertion above actually exercises the safe path.
     eps = 1e-6
+    angle_index = torch.tensor([[0], [1]])
+    edge_vec = torch.tensor(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=torch.float64, requires_grad=True
+    )
+    cosine = graph_angle_cos(angle_index, edge_vec, eps=eps)
+    (gradient,) = torch.autograd.grad(cosine.sum(), edge_vec, create_graph=True)
+    # Only the numerator contributes at a zero dot product.
+    expected = torch.zeros_like(edge_vec)
+    expected[0, 0] = (1.0 - eps) / (eps * (1.0 + eps))
+    torch.testing.assert_close(gradient, expected)
 
-    def loss_unsafe(edge_vec):
-        va = jnp.take(edge_vec, angle_index[0, :], axis=0)
-        vb = jnp.take(edge_vec, angle_index[1, :], axis=0)
-        na = va / (jnp.linalg.vector_norm(va, axis=-1, keepdims=True) + eps)
-        nb = vb / (jnp.linalg.vector_norm(vb, axis=-1, keepdims=True) + eps)
-        return jnp.sum(jnp.sum(na * nb, axis=-1) * (1.0 - eps))
-
-    grad_unsafe = jax.grad(loss_unsafe)(edge_vec)
-    assert not bool(jnp.all(jnp.isfinite(grad_unsafe)))
+    # At zero the ordinary norm has a finite first derivative in Torch,
+    # but differentiating it again yields NaNs.
+    (second,) = torch.autograd.grad(gradient[0, 0], edge_vec)
+    assert torch.isfinite(second).all()
+    assert second[1, 0].item() == pytest.approx((1.0 - eps) / (1.0 + eps) ** 2)

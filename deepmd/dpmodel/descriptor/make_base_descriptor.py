@@ -248,12 +248,8 @@ def make_base_descriptor(
             pair_style does. This question gates whether the pt_expt backend
             compiles a second "with-comm" AOTI artifact for multi-rank deployment.
 
-            Concrete default ``False`` (non-GNN behavior) so pt and pd backend
-            descriptors that subclass ``BaseDescriptor`` directly do not have
-            to implement this method until they grow a multi-rank GNN path of
-            their own. GNN descriptors that need MPI ghost-feature exchange
-            (DPA2, DPA3 with ``use_loc_mapping=False``, hybrids wrapping such
-            children) override to return ``True``.
+            Descriptors that exchange ghost features, such as DPA2 and DPA3
+            with ``use_loc_mapping=False``, override this method.
             """
             return False
 
@@ -276,11 +272,6 @@ def make_base_descriptor(
             forwards the keyword to descriptors that declare the capability,
             since an unconditional ``spin=`` kwarg would be a ``TypeError``
             on a ``call_graph`` signature that does not declare it.
-
-            Concrete default ``False`` so descriptors across all backends
-            (pt/pd/tf subclass this same base) need no change until they grow
-            a native spin mechanism of their own; such descriptors override
-            this method to return ``True``.
             """
             return False
 

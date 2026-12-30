@@ -164,7 +164,7 @@ class TestDescrptDPA4:
 
     @pytest.mark.parametrize("enabled", [False, True])
     def test_training_amp_policy_survives_serialization(self, enabled: bool) -> None:
-        """Backend conversion preserves the configured training precision."""
+        """Serialization preserves the configured training precision."""
         descriptor = make_descriptor(use_amp=enabled)
         assert descriptor.use_amp is enabled
         restored = DescrptDPA4.deserialize(descriptor.serialize())

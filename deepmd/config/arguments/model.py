@@ -16,13 +16,6 @@ from deepmd.config.model import (
     learned_model_defaults,
 )
 
-from .common import (
-    ACTIVATION_FN_DICT,
-    PRECISION_DICT,
-    list_to_doc,
-    make_link,
-    supported_backends,
-)
 from .descriptor import (
     descrpt_args_plugin,
     descrpt_variant_type_args,
@@ -40,54 +33,14 @@ from .plugin import (
 )
 
 
-def type_embedding_args() -> list[Argument]:
-    doc_neuron = "Number of neurons in each hidden layer of the embedding net. When two layers are of the same size or one layer is twice as large as the previous layer, a skip connection is built."
-    doc_resnet_dt = 'Whether to use a "Timestep" in the skip connection'
-    doc_seed = "Random seed for parameter initialization"
-    doc_activation_function = f'The activation function in the embedding net. Supported activation functions are {list_to_doc(ACTIVATION_FN_DICT.keys())} Note that "gelu" denotes the custom operator version, and "gelu_tf" denotes the TF standard version. If you set "None" or "none" here, no activation function will be used.'
-    doc_precision = f"The precision of the embedding net parameters, supported options are {list_to_doc(PRECISION_DICT.keys())} Default follows the interface precision."
-    doc_trainable = "Whether the parameters in the embedding net are trainable"
-    doc_use_econf_tebd = (
-        "Whether to use an electronic-configuration-based type embedding."
-    )
-    doc_use_tebd_bias = "Whether to use a bias term in the type-embedding layer."
-
-    return [
-        Argument("neuron", list[int], optional=True, default=[8], doc=doc_neuron),
-        Argument(
-            "activation_function",
-            str,
-            optional=True,
-            default="tanh",
-            doc=doc_activation_function,
-        ),
-        Argument("resnet_dt", bool, optional=True, default=False, doc=doc_resnet_dt),
-        Argument("precision", str, optional=True, default="default", doc=doc_precision),
-        Argument("trainable", bool, optional=True, default=True, doc=doc_trainable),
-        Argument("seed", [int, None], optional=True, default=None, doc=doc_seed),
-        Argument(
-            "use_econf_tebd", bool, optional=True, default=False, doc=doc_use_econf_tebd
-        ),
-        Argument(
-            "use_tebd_bias",
-            bool,
-            optional=True,
-            default=False,
-            doc=doc_use_tebd_bias,
-        ),
-    ]
-
-
 def spin_args() -> list[Argument]:
     doc_use_spin = (
         "Whether to use atomic spin model for each atom type. "
         "List of boolean values with the shape of [ntypes] to specify which types use spin, "
-        f"or {supported_backends('pt', 'pt_expt')}a list of the magnetic types given either as type "
+        "or a list of the magnetic types given either as type "
         'indices or as element symbols (e.g. `["Fe"]`), which is expanded against '
         "`type_map` so that a large type map only needs its magnetic species named."
     )
-    doc_spin_norm = "The magnitude of atomic spin for each atom type with spin"
-    doc_virtual_len = "The distance between virtual atom representing spin and its corresponding real atom for each atom type with spin"
     doc_virtual_scale = (
         "The scaling factor to determine the virtual distance between a virtual atom "
         "representing spin and its corresponding real atom for each atom type with spin. "
@@ -117,99 +70,26 @@ def spin_args() -> list[Argument]:
     return [
         Argument("use_spin", [list[bool], list[int], list[str]], doc=doc_use_spin),
         Argument(
-            "spin_norm",
-            list[float],
-            optional=True,
-            doc=supported_backends("tf") + doc_spin_norm,
-        ),
-        Argument(
-            "virtual_len",
-            list[float],
-            optional=True,
-            doc=supported_backends("tf") + doc_virtual_len,
-        ),
-        Argument(
             "virtual_scale",
             [list[float], float],
             optional=True,
-            doc=supported_backends("pt", "pt_expt") + doc_virtual_scale,
+            doc=doc_virtual_scale,
         ),
         Argument(
             "scheme",
             str,
             optional=True,
             default="deepspin",
-            doc=supported_backends("pt", "pt_expt", "jax") + doc_scheme,
+            doc=doc_scheme,
         ),
         Argument(
             "allow_missing_label",
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt", "pt_expt") + doc_allow_missing_label,
+            doc=doc_allow_missing_label,
         ),
     ]
-
-
-doc_dipole_charge = "Use WFCC to model the electronic structure of the system. Correct the long-range interaction."
-
-
-modifier_args_plugin = ArgsPlugin()
-
-
-@modifier_args_plugin.register("dipole_charge", doc=doc_dipole_charge)
-def modifier_dipole_charge() -> list[Argument]:
-    doc_model_name = "The name of the frozen dipole model file."
-    doc_model_charge_map = f"The charge of the WFCC. The list length should be the same as the {make_link('sel_type', 'model[standard]/fitting_net[dipole]/sel_type')}. "
-    doc_sys_charge_map = f"The charge of real atoms. The list length should be the same as the {make_link('type_map', 'model/type_map')}"
-    doc_ewald_h = "The grid spacing of the FFT grid. Unit is A"
-    doc_ewald_beta = f"The splitting parameter of Ewald sum. Unit is A^{-1}"
-
-    return [
-        Argument("model_name", str, optional=False, doc=doc_model_name),
-        Argument(
-            "model_charge_map", list[float], optional=False, doc=doc_model_charge_map
-        ),
-        Argument("sys_charge_map", list[float], optional=False, doc=doc_sys_charge_map),
-        Argument("ewald_beta", float, optional=True, default=0.4, doc=doc_ewald_beta),
-        Argument("ewald_h", float, optional=True, default=1.0, doc=doc_ewald_h),
-    ]
-
-
-def modifier_variant_type_args() -> Variant:
-    doc_modifier_type = "The type of modifier."
-    return Variant(
-        "type",
-        modifier_args_plugin.get_all_argument(),
-        optional=False,
-        doc=doc_modifier_type,
-    )
-
-
-def model_compression() -> list[Argument]:
-    doc_model_file = "The input model file, which will be compressed by the DeePMD-kit."
-    doc_table_config = "The arguments of model compression, including extrapolate(scale of model extrapolation), stride(uniform stride of tabulation's first and second table), and frequency(frequency of tabulation overflow check)."
-    doc_min_nbor_dist = (
-        "The nearest distance between neighbor atoms saved in the frozen model."
-    )
-
-    return [
-        Argument("model_file", str, optional=False, doc=doc_model_file),
-        Argument("table_config", list[float], optional=False, doc=doc_table_config),
-        Argument("min_nbor_dist", float, optional=False, doc=doc_min_nbor_dist),
-    ]
-
-
-def model_compression_type_args() -> Variant:
-    doc_compress_type = "The type of model compression, which should be consistent with the descriptor type."
-
-    return Variant(
-        "type",
-        [Argument("se_e2_a", dict, model_compression(), alias=["se_a"])],
-        optional=True,
-        default_tag="se_e2_a",
-        doc=doc_compress_type,
-    )
 
 
 model_args_plugin = ArgsPlugin()
@@ -223,27 +103,16 @@ def model_args(
     extra_model_types: list[Argument] | None = None,
 ) -> Argument:
     defaults = learned_model_defaults()
-    doc_type_map = "A list of strings. Give the name to each type of atoms. It is noted that the number of atom type of training system must be less than 128 in a GPU environment. If not given, type.raw in each system should use the same type indexes, and type_map.raw will take no effect."
-    doc_data_stat_nbatch = "Maximum number of batches sampled per system for normalization statistics in PyTorch."
-    doc_data_stat_protect = "Protect parameter for atomic energy regression."
-    doc_data_stat_full = (
-        "Scan every frame of the training data to compute the output statistics "
-        "(bias and standard deviation of the fitting target) exactly, instead of "
-        "estimating them from `data_stat_nbatch` batches per system. Recommended "
-        "for datasets containing rare elements, whose bias is otherwise fitted "
-        "from too few frames. In PyTorch fine-tuning, the per-type bias correction "
-        "uses the residuals of the current model on all eligible frames. "
-        "Input statistics still use `data_stat_nbatch`. PyTorch virtual-atom spin models require sampled statistics."
+    doc_type_map = "Atom names in type-index order. If omitted, all systems must use the same type indices in type.raw."
+    doc_data_stat_nbatch = (
+        "Maximum number of batches sampled per system for normalization statistics."
     )
+    doc_data_stat_protect = "Protect parameter for atomic energy regression."
     doc_data_bias_nsample = "The number of training samples in a system to compute and change the energy bias."
-    doc_type_embedding = "The type embedding. In other backends, the type embedding is already included in the descriptor."
-    doc_modifier = "The modifier of model output."
     doc_use_srtab = "The table for the short-range pairwise interaction added on top of DP. The table is a text data file with (N_t + 1) * N_t / 2 + 1 columes. The first colume is the distance between atoms. The second to the last columes are energies for pairs of certain types. For example we have two atom types, 0 and 1. The columes from 2nd to 4th are for 0-0, 0-1 and 1-1 correspondingly."
     doc_smin_alpha = "The short-range tabulated interaction will be switched according to the distance of the nearest neighbor. This distance is calculated by softmin. This parameter is the decaying parameter in the softmin. It is only required when `use_srtab` is provided."
     doc_sw_rmin = "The lower boundary of the interpolation between short-range tabulated interaction and DP. It is only required when `use_srtab` is provided."
     doc_sw_rmax = "The upper boundary of the interpolation between short-range tabulated interaction and DP. It is only required when `use_srtab` is provided."
-    doc_srtab_add_bias = "Whether add energy bias from the statistics of the data to short-range tabulated atomic energy. It only takes effect when `use_srtab` is provided."
-    doc_compress_config = "Model compression configurations"
     doc_spin = "The settings for systems with spin."
     doc_atom_exclude_types = "Exclude the atomic contribution of the listed atom types"
     doc_pair_exclude_types = (
@@ -311,13 +180,6 @@ def model_args(
                 doc=doc_data_stat_protect,
             ),
             Argument(
-                "data_stat_full",
-                bool,
-                optional=True,
-                default=defaults["data_stat_full"],
-                doc=supported_backends("pt", "pd") + doc_data_stat_full,
-            ),
-            Argument(
                 "data_bias_nsample",
                 int,
                 optional=True,
@@ -342,16 +204,14 @@ def model_args(
                 "pair_exclude_types",
                 list,
                 optional=True,
-                doc=supported_backends("pt", "jax", "pd", "pt_expt", "tf2")
-                + doc_pair_exclude_types,
+                doc=doc_pair_exclude_types,
             ),
             Argument(
                 "atom_exclude_types",
                 list,
                 optional=True,
                 default=[],
-                doc=supported_backends("pt", "jax", "pd", "pt_expt", "tf2")
-                + doc_atom_exclude_types,
+                doc=doc_atom_exclude_types,
             ),
             Argument(
                 "preset_out_bias",
@@ -363,40 +223,7 @@ def model_args(
                 ],
                 optional=True,
                 default=defaults["preset_out_bias"],
-                doc=supported_backends("pt", "pd", "pt_expt", "jax")
-                + doc_preset_out_bias,
-            ),
-            Argument(
-                "srtab_add_bias",
-                bool,
-                optional=True,
-                default=defaults["srtab_add_bias"],
-                doc=supported_backends("tf") + doc_srtab_add_bias,
-            ),
-            Argument(
-                "type_embedding",
-                dict,
-                type_embedding_args(),
-                [],
-                optional=True,
-                doc=supported_backends("tf") + doc_type_embedding,
-            ),
-            Argument(
-                "modifier",
-                dict,
-                [],
-                [modifier_variant_type_args()],
-                optional=True,
-                doc=supported_backends("tf") + doc_modifier,
-            ),
-            Argument(
-                "compress",
-                dict,
-                [],
-                [model_compression_type_args()],
-                optional=True,
-                doc=supported_backends("tf") + doc_compress_config,
-                fold_subdoc=True,
+                doc=doc_preset_out_bias,
             ),
             Argument(
                 "spin",
@@ -404,21 +231,20 @@ def model_args(
                 spin_args(),
                 [],
                 optional=True,
-                doc=supported_backends("tf", "pt", "pt_expt") + doc_spin,
+                doc=doc_spin,
             ),
             Argument(
                 "finetune_head",
                 str,
                 optional=True,
-                doc=supported_backends("pt", "jax", "pd", "pt_expt", "tf2")
-                + doc_finetune_head,
+                doc=doc_finetune_head,
             ),
             Argument(
                 "task",
                 str,
                 optional=True,
                 default=defaults["task"],
-                doc=supported_backends("pt_expt") + doc_task,
+                doc=doc_task,
             ),
         ],
         [
@@ -436,22 +262,31 @@ def model_args(
     )
 
 
+_DOC_INFO = (
+    "Metadata for this model or task. The optional `observed_type` list "
+    "specifies the elements present in the training data. When omitted, "
+    "training records the elements found during statistics collection."
+)
+
+
+def _learned_model_metadata() -> list[Argument]:
+    defaults = learned_model_defaults()
+    return [
+        Argument(
+            "model_branch_alias",
+            list[str],
+            optional=True,
+            default=defaults["model_branch_alias"],
+            doc="Aliases for this branch in a multi-task model.",
+        ),
+        Argument("info", dict, optional=True, default=defaults["info"], doc=_DOC_INFO),
+    ]
+
+
 @model_args_plugin.register("standard")
 def standard_model_args() -> Argument:
-    defaults = learned_model_defaults()
     doc_descrpt = "The descriptor of atomic environment."
     doc_fitting = "The fitting of physical properties."
-    doc_model_branch_alias = (
-        "List of aliases for this model branch. "
-        "Multiple aliases can be defined, and any alias can reference this branch throughout the model usage. "
-        "Used only in multi-task models."
-    )
-    doc_info = (
-        "Dictionary of metadata for this model or model branch. "
-        "Store arbitrary key-value pairs with model- or branch-specific information. "
-        "Used in both single- and multi-task models."
-    )
-
     return Argument(
         "standard",
         dict,
@@ -470,26 +305,11 @@ def standard_model_args() -> Argument:
                 [fitting_variant_type_args()],
                 doc=doc_fitting,
             ),
-            Argument(
-                "model_branch_alias",
-                list[str],
-                optional=True,
-                default=defaults["model_branch_alias"],
-                doc=supported_backends("pt", "jax", "pd", "pt_expt", "tf2")
-                + doc_model_branch_alias,
-            ),
-            Argument(
-                "info",
-                dict,
-                optional=True,
-                default=defaults["info"],
-                doc=supported_backends("pt", "jax", "pd", "pt_expt", "tf2") + doc_info,
-            ),
+            *_learned_model_metadata(),
             long_range_args(),
             *_bridging_method_args(),
         ],
-        doc=supported_backends("tf", "pt", "jax", "pd", "pt_expt", "tf2")
-        + "Standard model, which contains a descriptor and a fitting.",
+        doc="Standard model, which contains a descriptor and a fitting.",
     )
 
 
@@ -540,28 +360,28 @@ def _bridging_method_args() -> list[Argument]:
             str,
             optional=True,
             default="None",
-            doc=supported_backends("pt", "pt_expt") + doc_bridging_method,
+            doc=doc_bridging_method,
         ),
         Argument(
             "bridging_truncation",
             float,
             optional=True,
             default=DEFAULT_TRUNCATION,
-            doc=supported_backends("pt", "pt_expt") + doc_bridging_truncation,
+            doc=doc_bridging_truncation,
         ),
         Argument(
             "bridging_clamp",
             [float, None],
             optional=True,
             default=DEFAULT_CLAMP,
-            doc=supported_backends("pt", "pt_expt") + doc_bridging_clamp,
+            doc=doc_bridging_clamp,
         ),
         Argument(
             "bridging_support",
             int,
             optional=True,
             default=DEFAULT_SUPPORT,
-            doc=supported_backends("pt", "pt_expt") + doc_bridging_support,
+            doc=doc_bridging_support,
         ),
     ]
 
@@ -571,73 +391,8 @@ def _bridging_method_args() -> list[Argument]:
     alias=DESCRIPTOR_TYPE_ALIASES["dpa4"],
 )
 def sezm_model_args() -> Argument:
-    defaults = learned_model_defaults()
-    doc_descrpt = "Descriptor configuration for atomic environments. DPA4/SeZM uses the SeZM descriptor."
-    doc_fitting = (
-        "Fitting network configuration. DPA4/SeZM uses the `dpa4_ener` GLU "
-        "energy fitting by default. The PyTorch backend also supports invariant "
-        "`property` fitting; PyTorch Exportable currently accepts only "
-        "`dpa4_ener`."
-    )
-    doc_model_branch_alias = (
-        "List of aliases for this model branch. "
-        "Multiple aliases can be defined, and any alias can reference this branch throughout the model usage. "
-        "Used only in multitask models."
-    )
-    doc_info = (
-        "Dictionary of metadata for this model branch. "
-        "Store arbitrary key-value pairs with branch-specific information. "
-        "Used only in multitask models."
-    )
-    doc_use_compile = (
-        "Experimental feature. If True, use compact sparse edges together with "
-        "symbolic make_fx and torch.compile in the DPA4/SeZM model. "
-        "This path may still expose PyTorch compiler bugs, but can improve "
-        "training speed by roughly 2-3x on supported workloads. "
-        "Requires a PyTorch release listed in "
-        ":data:`deepmd.pt_expt.execution.compat.SUPPORTED_COMPILE_TORCH` "
-        "(currently 2.11.x, 2.12.x, and 2.13.x). "
-        "NVIDIA GPUs require CUDA >= 12.6. "
-        "Apple Silicon Macs are also supported. Tested with Python 3.13."
-    )
-    doc_enable_tf32 = (
-        "If True, enable TF32 matmul precision for CUDA training forwards. "
-        "This training-time setting is independent of `use_compile`; eval-time "
-        "TF32 is controlled separately by `validating.tf32_infer` or "
-        "`DP_TF32_INFER`."
-    )
-    doc_lora_rank = "LoRA rank; adapters are injected on every SO3Linear and SO2Linear."
-    doc_lora_alpha = (
-        "LoRA scaling numerator; effective scaling is alpha / rank. "
-        "When omitted, alpha defaults to rank (scaling = 1.0)."
-    )
-    doc_lora = (
-        "Low-rank adaptation for fine-tuning. Single-task only; "
-        "setting this in a multi-task input (top-level or per-branch) "
-        "raises an error in `preprocess_shared_params` because "
-        "`share_params` links descriptor modules across branches to "
-        "the same object, which would collapse per-branch LoRA into "
-        "one shared adapter. "
-        "When set, backbone SO3Linear and SO2Linear weights are frozen and "
-        "low-rank A/B adapters are injected alongside them (the adapters share "
-        "the base shape family so HybridMuon's slice route applies identically). "
-        "fitting_net, env_seed_embedding, radial_embedding, and small parameters "
-        "(norm scales, LayerScale, FiLM strength, attention projections, bias terms) "
-        "stay fully trainable; type embeddings, radial frequencies, and "
-        "GatedActivation gate projections are frozen. mid-train latest checkpoints "
-        "include LoRA parameters for resume; best checkpoints from full validation "
-        "are saved with LoRA deltas folded into base weights, producing plain "
-        "DPA4/SeZM checkpoints suitable for deployment."
-    )
-    doc_model = (
-        "DPA4/SeZM model scaffold with the SeZM descriptor. It supports energy "
-        "fitting in PyTorch, PyTorch Exportable and JAX, plus invariant-property "
-        "fitting in PyTorch and JAX."
-    )
-
-    dpa4_property_fitting = fitting_args_plugin.get_argument("property")
-    dpa4_property_fitting.doc = supported_backends("pt", "jax")
-
+    doc_descrpt = "Descriptor configuration for DPA4/SeZM."
+    doc_fitting = "DPA4/SeZM energy fitting network."
     return Argument(
         "dpa4",
         dict,
@@ -655,7 +410,7 @@ def sezm_model_args() -> Argument:
                         doc="The type of the descriptor.",
                     )
                 ],
-                doc=supported_backends("pt", "jax", "pt_expt") + doc_descrpt,
+                doc=doc_descrpt,
             ),
             Argument(
                 "fitting_net",
@@ -664,90 +419,20 @@ def sezm_model_args() -> Argument:
                 [
                     Variant(
                         "type",
-                        [
-                            fitting_args_plugin.get_argument("dpa4_ener"),
-                            dpa4_property_fitting,
-                        ],
+                        [fitting_args_plugin.get_argument("dpa4_ener")],
                         optional=True,
                         default_tag="dpa4_ener",
                         doc="The type of the fitting.",
                     )
                 ],
-                doc=supported_backends("pt", "jax", "pt_expt") + doc_fitting,
+                doc=doc_fitting,
             ),
-            Argument(
-                "use_compile",
-                bool,
-                optional=True,
-                default=defaults["use_compile"],
-                doc=supported_backends("pt") + doc_use_compile,
-            ),
-            Argument(
-                "enable_tf32",
-                bool,
-                optional=True,
-                default=defaults["enable_tf32"],
-                doc=supported_backends("pt") + doc_enable_tf32,
-            ),
-            Argument(
-                "model_branch_alias",
-                list[str],
-                optional=True,
-                default=defaults["model_branch_alias"],
-                doc=supported_backends("pt", "pt_expt") + doc_model_branch_alias,
-            ),
-            Argument(
-                "info",
-                dict,
-                optional=True,
-                default=defaults["info"],
-                doc=supported_backends("pt", "pt_expt") + doc_info,
-            ),
+            *_learned_model_metadata(),
             long_range_args(),
             *_bridging_method_args(),
-            Argument(
-                "lora",
-                dict,
-                [
-                    Argument(
-                        "rank",
-                        int,
-                        doc=supported_backends("jax", "pt") + doc_lora_rank,
-                    ),
-                    Argument(
-                        "alpha",
-                        float,
-                        optional=True,
-                        default=None,
-                        doc=supported_backends("jax", "pt") + doc_lora_alpha,
-                    ),
-                ],
-                optional=True,
-                default=None,
-                doc=supported_backends("jax", "pt") + doc_lora,
-            ),
         ],
         alias=DESCRIPTOR_TYPE_ALIASES["dpa4"],
-        doc=supported_backends("jax", "pt", "pt_expt") + doc_model,
-    )
-
-
-@hybrid_model_args_plugin.register("pairwise_dprc")
-def pairwise_dprc() -> Argument:
-    qm_model_args = model_args(exclude_hybrid=True)
-    qm_model_args.name = "qm_model"
-    qm_model_args.fold_subdoc = True
-    qmmm_model_args = model_args(exclude_hybrid=True)
-    qmmm_model_args.name = "qmmm_model"
-    qmmm_model_args.fold_subdoc = True
-    return Argument(
-        "pairwise_dprc",
-        dict,
-        [
-            qm_model_args,
-            qmmm_model_args,
-        ],
-        doc=supported_backends("tf"),
+        doc="DPA4/SeZM model with a DPA4 descriptor and an energy fitting network.",
     )
 
 
@@ -760,15 +445,14 @@ def frozen_model_args() -> Argument:
         [
             Argument("model_file", str, optional=False, doc=doc_model_file),
         ],
-        doc=supported_backends("tf", "pt", "pd", "pt_expt"),
     )
 
 
-@model_args_plugin.register("pairtab")
 def pairtab_model_args() -> Argument:
+    """Define a pair table used as an additive term in a linear composition."""
     doc_tab_file = "Path to the tabulation file."
     doc_rcut = "The cut-off radius."
-    doc_sel = 'This parameter sets the number of selected neighbors. Note that this parameter is a little different from that in other descriptors. Instead of separating each type of atoms, only the summation matters. And this number is highly related with the efficiency, thus one should not make it too large. Usually 200 or less is enough, far away from the GPU limitation 4096. It can be:\n\n\
+    doc_sel = 'This parameter sets the number of selected neighbors. Note that this parameter is a little different from that in other descriptors. Instead of separating each type of atoms, only the summation matters. And this number is highly related with the efficiency, thus one should not make it too large. Usually 200 or less is enough. It can be:\n\n\
     - `int`. The maximum number of neighbor atoms to be considered. We recommend it to be less than 200. \n\n\
     - `list[int]`. The length of the list should be the same as the number of atom types in the system. `sel[i]` gives the selected number of type-i neighbors. Only the summation of `sel[i]` matters, and it is recommended to be less than 200.\
     - `str`. Can be "auto:factor" or "auto". "factor" is a float number larger than 1. This option will automatically determine the `sel`. In detail it counts the maximal number of neighbors within the cutoff radius for each type of neighbor, then multiply the maximum by the "factor". Finally, the number is rounded up to a multiple of 4. The option "auto" is equivalent to "auto:1.1".'
@@ -780,15 +464,12 @@ def pairtab_model_args() -> Argument:
             Argument("rcut", float, optional=False, doc=doc_rcut),
             Argument("sel", [int, list[int], str], optional=False, doc=doc_sel),
         ],
-        doc=supported_backends("tf") + "Pairwise tabulation energy model.",
+        doc="Pairwise tabulation energy model.",
     )
 
 
 def inner_potential_model_args() -> Argument:
-    """Child-only model type: NOT registered in ``model_args_plugin``, so
-    ``model.type: "inner_potential"`` is rejected at the top level; it is
-    injected only into the ``linear_ener`` ``models`` variant.
-    """
+    """Define an analytical interaction for a linear composition."""
     doc_mode = (
         "The analytical pair-potential formula. Supports 'zbl', the ZBL "
         "universal screened repulsion, and 'nlh', a repulsion refitted to "
@@ -847,8 +528,7 @@ def inner_potential_model_args() -> Argument:
                 doc=doc_support,
             ),
         ],
-        doc=supported_backends("pt", "pt_expt")
-        + "Analytical close-contact pair potential (e.g. ZBL), usable only as a "
+        doc="Analytical close-contact pair potential (e.g. ZBL), usable only as a "
         "sub-model of a `linear_ener` composition over one DPA4 or DPA4C model; "
         "its `clamp` and `support` are derived onto the learned sibling's "
         "descriptor at build time.",
@@ -865,8 +545,7 @@ def linear_ener_model_args() -> Argument:
     doc_shared_dict = "The definition of the shared parameters used in the `models` within linear model."
     models_args = model_args(
         exclude_hybrid=True,
-        # child-only model type: valid inside `models`, rejected at top level
-        extra_model_types=[inner_potential_model_args()],
+        extra_model_types=[pairtab_model_args(), inner_potential_model_args()],
     )
     models_args.name = "models"
     models_args.fold_subdoc = True
@@ -878,6 +557,7 @@ def linear_ener_model_args() -> Argument:
         dict,
         [
             models_args,
+            Argument("info", dict, optional=True, doc=_DOC_INFO),
             Argument(
                 "weights",
                 [list, str],
@@ -888,5 +568,4 @@ def linear_ener_model_args() -> Argument:
                 "shared_dict", dict, optional=True, default={}, doc=doc_shared_dict
             ),
         ],
-        doc=supported_backends("tf", "pt", "pt_expt"),
     )

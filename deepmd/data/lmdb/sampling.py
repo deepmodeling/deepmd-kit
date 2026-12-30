@@ -546,9 +546,8 @@ class _LmdbBatchPlan(Sequence[list[int]]):
     """Indexed batch views without retaining Python objects for every frame.
 
     The integer payload is held by NumPy arrays. A batch becomes a Python list
-    only when accessed or yielded, keeping the decoder and PyTorch sampler
-    contracts while avoiding an epoch-sized cyclic-GC traversal. Slices and
-    distributed selections share the same arrays and only select batch IDs.
+    only when accessed or yielded, avoiding an epoch-sized cyclic-GC traversal.
+    Slices and distributed selections share the arrays and select batch IDs.
     """
 
     def __init__(
@@ -701,9 +700,6 @@ class LmdbBatchSampler:
         Random seed for reproducibility.
     block_targets : list[tuple[list[int], int]] or None
         Per-block resampling targets from compute_block_targets.
-    pad_to_multiple : int, default=1
-        Repeat the first batches after shuffling until the pass length is a
-        multiple of this value. Consecutive groups then stay within one epoch.
     """
 
     def __init__(
@@ -712,10 +708,7 @@ class LmdbBatchSampler:
         shuffle: bool = True,
         seed: int | None = None,
         block_targets: list[tuple[list[int], int]] | None = None,
-        pad_to_multiple: int = 1,
     ) -> None:
-        if pad_to_multiple < 1:
-            raise ValueError("pad_to_multiple must be a positive integer")
         self._reader = reader
         self._shuffle = shuffle
         self._configured_seed = seed
@@ -724,7 +717,6 @@ class LmdbBatchSampler:
         self._seed = int(np.random.SeedSequence().entropy) if seed is None else seed
         self._epoch = 0
         self._block_targets = block_targets
-        self._pad_to_multiple = pad_to_multiple
         self._world_size = 1
         self._rank = 0
         self._global: _LmdbBatchPlan | None = None
@@ -764,13 +756,13 @@ class LmdbBatchSampler:
     def _partition_batches(self, all_batches: _LmdbBatchPlan) -> _LmdbBatchPlan:
         """Pad with the first batches, then take this rank's strided share."""
         count = len(all_batches)
-        multiple = self._world_size * self._pad_to_multiple
-        if not count or multiple == 1:
+        world_size = self._world_size
+        if not count or world_size == 1:
             return all_batches
-        padded = ((count + multiple - 1) // multiple) * multiple
+        padded = ((count + world_size - 1) // world_size) * world_size
         if padded == count:
-            return all_batches[self._rank :: self._world_size]
-        selected = np.arange(self._rank, padded, self._world_size, dtype=np.int64)
+            return all_batches[self._rank :: world_size]
+        selected = np.arange(self._rank, padded, world_size, dtype=np.int64)
         return all_batches.take(selected % count)
 
     def set_seed(self, seed: int) -> None:
@@ -828,8 +820,8 @@ class DistributedLmdbBatchSampler(LmdbBatchSampler):
     ``seed + epoch``). The list is padded deterministically when its length is
     not divisible by the number of ranks, then each rank takes a strided
     subset via :meth:`_partition_batches`. This keeps every rank on the same
-    sampler epoch while duplicating at most ``world_size - 1`` batches when
-    ``pad_to_multiple=1``. Larger multiples pad complete groups on every rank.
+    sampler epoch while duplicating at most ``world_size - 1`` batches from
+    the start of that epoch.
 
     Override :meth:`_partition_batches` for custom load-balancing strategies.
     The default uses strided partitioning which gives good nloc diversity per
@@ -849,9 +841,6 @@ class DistributedLmdbBatchSampler(LmdbBatchSampler):
         Base seed for deterministic RNG. All ranks must use the same seed.
     block_targets : list[tuple[list[int], int]] or None
         Per-block resampling targets from compute_block_targets.
-    pad_to_multiple : int, default=1
-        Ensure each rank has this multiple of batches per pass by repeating
-        batches from the beginning of the shared shuffled order.
     """
 
     def __init__(
@@ -862,12 +851,11 @@ class DistributedLmdbBatchSampler(LmdbBatchSampler):
         shuffle: bool = True,
         seed: int | None = None,
         block_targets: list[tuple[list[int], int]] | None = None,
-        pad_to_multiple: int = 1,
     ) -> None:
         if not 0 <= rank < world_size:
             raise ValueError(f"LMDB rank {rank} is outside [0, {world_size})")
         # Unseeded distributed ranks must still build the same global plan.
-        super().__init__(reader, shuffle, seed or 0, block_targets, pad_to_multiple)
+        super().__init__(reader, shuffle, seed or 0, block_targets)
         self._configured_seed = seed
         self._rank = rank
         self._world_size = world_size

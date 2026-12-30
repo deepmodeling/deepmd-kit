@@ -954,6 +954,6 @@ def make_cuda_so2_conv(conv: Any) -> SO2ConvCuda | None:
         return None
     # A library predating the two-source form cannot add the destination
     # rows, so a two-source block stays on the narrower paths.
-    if getattr(conv, "two_source_message", False) and not dual_op_available():
+    if conv.two_source_message and not dual_op_available():
         return None
     return SO2ConvCuda(conv)

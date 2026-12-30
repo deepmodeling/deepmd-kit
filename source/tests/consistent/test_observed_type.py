@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Observed elements from PyTorch training through frozen and portable models."""
+"""Observed elements from PyTorch training through checkpoint and portable models."""
 
 import json
 from copy import (
@@ -12,86 +12,100 @@ from pathlib import (
 import numpy as np
 import pytest
 
+from deepmd.config.compat import (
+    update_deepmd_input,
+)
 from deepmd.env import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
-
-from .common import (
-    INSTALLED_PT,
+from deepmd.utils.argcheck import (
+    normalize,
 )
 
-if INSTALLED_PT:
+
+@pytest.mark.parametrize("preset", [None, ["O", "Au"]])
+def test_observed_types(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preset: list[str] | None
+) -> None:
+    """Declared elements override model metadata but never bias validation."""
+    pytest.importorskip("torch")
     from deepmd.dpmodel.serialization import (
         save_dp_model,
     )
     from deepmd.infer import (
         DeepPot,
     )
-    from deepmd.pt.entrypoints.main import (
+    from deepmd.pt_expt.entrypoints.main import (
         get_trainer,
     )
-    from deepmd.pt.model.model import (
+    from deepmd.pt_expt.export.serialization import (
+        serialize_from_file,
+    )
+    from deepmd.pt_expt.model import (
         get_model,
     )
-    from deepmd.pt.utils.env import (
+    from deepmd.pt_expt.runtime.env import (
         DEVICE,
-    )
-    from deepmd.pt.utils.serialization import (
-        serialize_from_file,
     )
     from deepmd.utils.path import (
         DPPath,
     )
 
-    from ..pt.common import (
-        run_dp,
-    )
-    from ..pt.model.test_permutation import (
-        model_se_e2_a,
-    )
-    from ..pt.test_stat_file_mode import (
-        _load_pt_training_example,
+    from ..pt_expt.test_training import (
+        _make_config,
     )
 
-
-@pytest.mark.skipif(not INSTALLED_PT, reason="PyTorch is not installed")
-def test_observed_types(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
-    config = _load_pt_training_example()
-    config["training"].update(numb_steps=1, save_freq=1, stat_file="stats")
-    config["model"] = deepcopy(model_se_e2_a)
+    water = Path(__file__).parents[3] / "examples" / "water" / "data"
+    config = _make_config(str(water), numb_steps=1)
+    config["training"]["stat_file"] = "stats"
     config["model"]["type_map"] = ["O", "H", "Au"]
-    # Hydrogen occurs in the water data but has zero bias. Only the metadata
-    # can distinguish it from the unobserved gold type.
+    config["model"]["descriptor"]["sel"] = [6, 12, 2]
+    # Both hydrogen and gold have zero bias. Only hydrogen occurs in the data.
     config["model"]["preset_out_bias"] = {"energy": {"O": -1.0, "H": 0.0}}
 
+    if preset is not None:
+        config["model"]["info"] = {"observed_type": preset}
+    config = normalize(update_deepmd_input(config, warning=False))
+    if preset is not None:
+        incomplete = deepcopy(config)
+        incomplete["training"]["stat_file"] = None
+        incomplete["model"]["info"]["observed_type"] = ["O"]
+        incomplete["model"]["preset_out_bias"] = {"energy": {"O": -1.0}}
+        with pytest.raises(ValueError, match=r"preset_out_bias.*elements \['H'\]"):
+            get_trainer(incomplete)
     trainer = get_trainer(deepcopy(config))
     trainer.run()
-    observed = ["H", "O"]
+    data_types = ["H", "O"]
+    observed = data_types if preset is None else preset
     params = trainer.wrapper.state_dict()["_extra_state"]["model_params"]
     assert params["info"]["observed_type"] == observed
     script = trainer.model.model_def_script
     assert isinstance(script, str)
     assert json.loads(script)["info"]["observed_type"] == observed
 
-    assert np.load("stats/O H Au/observed_type").astype(str).tolist() == observed
+    assert trainer.model.atomic_model.observed_type == observed
+    assert np.load("stats/O H Au/observed_type").astype(str).tolist() == data_types
     cached = get_model(config["model"]).to(DEVICE)
     cached.compute_or_load_stat(
         lambda: pytest.fail("Reading the statistics cache must not sample data"),
         stat_file_path=DPPath("stats", mode="r"),
     )
-    assert cached.atomic_model.observed_type == observed
+    assert cached.atomic_model.observed_type == data_types
 
-    run_dp("dp --pt freeze")
-    save_dp_model("frozen_model.dp", serialize_from_file("frozen_model.pth"))
-    with DeepPot("frozen_model.pth") as pt, DeepPot("frozen_model.dp") as dp:
+    # A separate statistics call can have a different set of elements.
+    with pytest.raises(ValueError, match=r"preset_out_bias.*elements .*Au"):
+        cached.atomic_model.compute_or_load_out_stat([{"atype": np.array([[0, 2]])}])
+
+    save_dp_model("model.dp", serialize_from_file("model.ckpt.pt"))
+    with DeepPot("model.ckpt.pt") as pt, DeepPot("model.dp") as dp:
         for model in (pt, dp):
             assert model.get_type_map() == ["O", "H", "Au"]
             definition = model.get_model_def_script()
             assert isinstance(definition, dict)
             assert definition["info"]["observed_type"] == observed
             assert model.get_observed_types() == {
-                "type_num": 2,
+                "type_num": len(observed),
                 "observed_type": observed,
             }
 
@@ -106,5 +120,5 @@ def test_observed_types(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         np.testing.assert_allclose(dp_energy, pt_energy, rtol=tol, atol=tol)
 
         # Legacy models infer observed types from nonzero output biases.
-        del pt.deep_eval.model_def_script["info"]["observed_type"]
+        del pt.get_model_def_script()["info"]["observed_type"]
         assert pt.get_observed_types() == {"type_num": 1, "observed_type": ["O"]}

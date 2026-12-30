@@ -79,8 +79,8 @@ def test_preset_user_example(validators: dict[bool, Draft202012Validator]) -> No
             "preset": "dpa4-ultra-v20260911",
             "descriptor": {"use_amp": True, "seed": 42},
             "fitting_net": {"seed": 42},
-            "use_compile": True,
-            "enable_tf32": True,
+            "bridging_method": "ZBL",
+            "bridging_clamp": 0.9,
             "_comment": "that's all",
         }
     )
@@ -124,13 +124,14 @@ def test_every_preset_allows_partial_overrides(
         {"fitting_net": {"neuron": "wide"}},
         {"fitting_net": {"type": "unknown"}},
         {
+            "type": "standard",
             "fitting_net": {
                 "type": "property",
                 "property_name": "charge",
                 "task_dim": "four",
-            }
+            },
         },
-        {"use_compile": "true"},
+        {"bridging_clamp": "true"},
         {"type": "unknown"},
         {"type": "frozen"},
         {"spin": {"scheme": "native"}},
@@ -143,24 +144,29 @@ def test_presets_preserve_field_validation(
     assert not validators[False].is_valid(_input(model))
 
 
+@pytest.mark.parametrize(
+    "model_type,fitting",
+    [
+        ("SeZM", {"type": "dpa4_ener", "seed": 4}),
+        ("standard", {"type": "property", "property_name": "charge", "task_dim": 4}),
+    ],
+)
 def test_explicit_types_and_aliases(
     validators: dict[bool, Draft202012Validator],
+    model_type: str,
+    fitting: dict[str, Any],
 ) -> None:
-    _assert_valid(
-        validators[False],
-        _input(
-            {
-                "preset": "dpa4-nano-v20260911",
-                "type": "SeZM",
-                "descriptor": {"type": "SeZM", "so2_layers": 3},
-                "fitting_net": {
-                    "type": "property",
-                    "property_name": "charge",
-                    "task_dim": 4,
-                },
-            }
-        ),
+    data = _input(
+        {
+            "preset": "dpa4-nano-v20260911",
+            "type": model_type,
+            "descriptor": {"type": "SeZM", "so2_layers": 3},
+            "fitting_net": fitting,
+        }
     )
+    _assert_valid(validators[False], data)
+    normalized = normalize(update_deepmd_input(data, warning=False))
+    assert normalized["model"]["fitting_net"]["type"] == fitting["type"]
 
 
 def test_plain_models_keep_required_fields(

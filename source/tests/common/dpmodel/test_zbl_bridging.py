@@ -159,10 +159,7 @@ def test_bridged_preset_belongs_to_output_statistics() -> None:
 
 
 def test_third_child_without_common_route_raises():
-    """[learned, inner_potential, pairtab] has no common execution route
-    (pairtab is dense-only, the bridged pair is graph-only): the builder
-    must reject it at construction like the pt backend does.
-    """
+    """A dense-only tabulated potential cannot join a graph-only bridged pair."""
     cfg = {
         "type": "linear_ener",
         "weights": "sum",
@@ -233,8 +230,6 @@ def test_zbl_serialize_roundtrip_energy_identical(tmp_path: Path) -> None:
     model = get_model(copy.deepcopy(ZBL_CONFIG))
     coord, atype, box = _close_pair_inputs()
     data = model.serialize()
-    # the flat wire type is "linear" -- the SAME string pt/tf write, so a
-    # composition round-trips across backends
     assert data["type"] == "linear"
     m2 = BaseModel.deserialize(data)
     assert type(m2) is LinearEnergyModel
@@ -749,9 +744,7 @@ def test_set_by_statistic_fits_raw_labels_by_definition():
         )
         labels.append(label)
         counts_rows.append(counts)
-    # Seed a nonzero bias: `set` must DISCARD it (an accidental additive
-    # implementation would shift the result by the seed). The dpmodel bias
-    # storage is separate from pt's, so the pin is mirrored here.
+    # A nonzero initial bias distinguishes replacement from an additive update.
     model.atomic_model.out_bias = np.ones_like(model.atomic_model.out_bias)
     model.atomic_model.compute_or_load_out_stat(samples)
     bias = np.asarray(model.atomic_model.out_bias).reshape(-1)[:2]
@@ -931,10 +924,7 @@ class TestCanonicalCompositionGuards:
 
 
 class TestConsumeOrRejectGuards:
-    """Every key this route accepts is either consumed or loudly rejected;
-    the pt backend's consumers (trainer `lora`, linear `shared_dict`) do
-    not exist here, so silence would build a different model than asked.
-    """
+    """Model construction rejects options that dpmodel cannot apply."""
 
     def test_top_level_lora_raises(self) -> None:
         cfg = _canonical_config()
@@ -978,9 +968,7 @@ class TestConsumeOrRejectGuards:
             get_model(cfg)
 
     def test_non_dpa4_learned_sibling_raises_cleanly(self) -> None:
-        """Same family restriction as the pt builder: without it the clamp
-        injection dies on an obscure unknown-kwarg TypeError.
-        """
+        """Reject unsupported descriptors before injecting the contact clamp."""
         cfg = _canonical_config()
         cfg["models"][0]["descriptor"] = {
             "type": "se_e2_a",

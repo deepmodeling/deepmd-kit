@@ -8,7 +8,7 @@
 
 #include "tabulate.h"
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 #include <c10/core/DeviceGuard.h>
 
 #include "tabulate_gpu.cuh"
@@ -33,7 +33,7 @@ static deepmd::GpuStream CurrentTabulateStream(const c10::DeviceGuard& guard) {
   return c10::cuda::getCurrentCUDAStream(guard.current_device().index())
       .stream();
 }
-#elif TENSORFLOW_USE_ROCM && __has_include(<c10/hip/HIPStream.h>)
+#elif DEEPMD_USE_ROCM && __has_include(<c10/hip/HIPStream.h>)
 #define DEEPMD_TABULATE_GPU
 #include <c10/hip/HIPStream.h>
 

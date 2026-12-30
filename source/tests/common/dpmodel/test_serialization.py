@@ -78,7 +78,7 @@ def test_save_dp_model_accepts_hdf5_dataset_without_mutation(tmp_path: Path) -> 
     )
 
 
-@pytest.mark.parametrize("suffix", [".dp", ".hlo", ".yaml"])
+@pytest.mark.parametrize("suffix", [".dp", ".yaml", ".yml"])
 def test_inference_model_omits_portable_training_state(
     tmp_path: Path, suffix: str
 ) -> None:
@@ -102,6 +102,7 @@ def test_inference_model_omits_portable_training_state(
     [
         pytest.param(None, "auto", id="unbound"),
         pytest.param("graph", "graph", id="preserved"),
+        pytest.param("edge_vec", "graph", id="portable-edges"),
     ],
 )
 def test_serialize_from_file_declares_lower_semantics(
@@ -109,7 +110,7 @@ def test_serialize_from_file_declares_lower_semantics(
     stored_lower_kind: str | None,
     expected_lower_kind: str,
 ) -> None:
-    """The conversion hook distinguishes unbound and concrete lower ABIs."""
+    """Portable records distinguish unbound and concrete lower interfaces."""
     data: dict = {"model": {}}
     if stored_lower_kind is not None:
         data["lower_input_kind"] = stored_lower_kind

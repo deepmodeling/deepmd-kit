@@ -49,11 +49,8 @@ def _configure_warp_quiet() -> None:
 _check_dependencies()
 _configure_warp_quiet()
 
-from .adapter import (
-    NValchemiAdapter,
-)
 from .wrapper import (
     DeePMDModelWrapper,
 )
 
-__all__ = ["DeePMDModelWrapper", "NValchemiAdapter"]
+__all__ = ["DeePMDModelWrapper"]

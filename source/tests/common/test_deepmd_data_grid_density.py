@@ -99,7 +99,7 @@ class TestDeepmdDataGridDensity(unittest.TestCase):
 
     def test_single_frame(self) -> None:
         data = self.build_data()
-        frame = data.get_single_frame(0, 0)
+        frame = data.get_single_frame(0)
         self.assertEqual(frame["find_grid"], 1.0)
         self.assertEqual(frame["find_density"], 1.0)
         self.assertEqual(frame["grid"].shape, (NGRID, 3))
@@ -109,7 +109,7 @@ class TestDeepmdDataGridDensity(unittest.TestCase):
         self.set_data("grid", np.zeros((NFRAMES - 1, NGRID, 3), dtype=np.float32))
         loaders = {
             "set": lambda data: data._load_set(self.set_dir),
-            "single frame": lambda data: data.get_single_frame(0, 0),
+            "single frame": lambda data: data.get_single_frame(0),
         }
         for name, load in loaders.items():
             with self.subTest(loader=name):
@@ -122,7 +122,7 @@ class TestDeepmdDataGridDensity(unittest.TestCase):
         self.set_data("grid", np.zeros((NGRID, 3), dtype=np.float32))
         loaders = {
             "set": lambda data: data._load_set(self.set_dir),
-            "single frame": lambda data: data.get_single_frame(0, 0),
+            "single frame": lambda data: data.get_single_frame(0),
         }
         for name, load in loaders.items():
             with self.subTest(loader=name):
@@ -136,7 +136,7 @@ class TestDeepmdDataGridDensity(unittest.TestCase):
         data = self.build_data(must=False)
         loaded = data._load_set(self.set_dir)
         self.assertEqual(loaded["find_density"], 0.0)
-        frame = data.get_single_frame(0, 0)
+        frame = data.get_single_frame(0)
         self.assertEqual(frame["find_density"], 0.0)
 
         labelled = self.root / "set.001"
@@ -162,7 +162,7 @@ class TestDeepmdDataGridDensity(unittest.TestCase):
         )
         loaders = {
             "set": lambda data: data._load_set(self.set_dir),
-            "single frame": lambda data: data.get_single_frame(0, 0),
+            "single frame": lambda data: data.get_single_frame(0),
         }
         for case, shape, message in invalid:
             self.set_data("grid", np.zeros(shape, dtype=np.float32))
@@ -205,14 +205,11 @@ class TestDeepmdDataGridDensity(unittest.TestCase):
             self.build_data()._load_set(self.set_dir)
 
     def test_extent_mismatch_single_frame(self) -> None:
-        # the PT training path (get_item_torch -> get_single_frame) assembles
-        # each frame key by key; the extent cross-check must run there too,
-        # or a 1-point density broadcasts silently against the ngrid-point
-        # prediction in the loss
+        # A single density value would silently broadcast across the entire grid.
         self.set_data("density", np.zeros((NFRAMES, 1, 1), dtype=np.float32))
         data = self.build_data()
         with self.assertRaisesRegex(ValueError, "extents"):
-            data.get_item_torch(0)
+            data.get_single_frame(0)
 
     def test_equivalent_grid_layouts_across_sets(self) -> None:
         other = self.root / "set.001"
@@ -229,7 +226,7 @@ class TestDeepmdDataGridDensity(unittest.TestCase):
             data = self.build_data()
             data.shuffle_test = False
             for index in (0, 1):
-                frame = data.get_item_torch(index * NFRAMES)
+                frame = data.get_single_frame(index * NFRAMES)
                 np.testing.assert_array_equal(frame["grid"], grid[index, 0])
             for size in (NFRAMES, 2 * NFRAMES):
                 with self.subTest(flat=flat, size=size):

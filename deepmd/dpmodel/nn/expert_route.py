@@ -200,30 +200,6 @@ def normalize_moe(
     }
 
 
-def reject_moe(options: dict[str, Any], component: str) -> None:
-    """
-    Refuse the ``moe`` option of a component in a backend without it.
-
-    Parameters
-    ----------
-    options : dict
-        Options of the component.
-    component : str
-        Name of the component in the message.
-
-    Raises
-    ------
-    NotImplementedError
-        If the options configure MoE.
-    """
-    if options.get("moe") is not None:
-        raise NotImplementedError(
-            f"MoE of the {component} (`moe`) is implemented by the PyTorch "
-            "Exportable backend; train with `dp --pt-expt`, or merge the model "
-            "into a plain model with `dp --pt-expt moe-merge` first"
-        )
-
-
 def element_names(
     element: bool | list[str], type_map: list[str] | None
 ) -> list[str] | None:

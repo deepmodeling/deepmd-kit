@@ -32,9 +32,13 @@ from deepmd.pt_expt.fitting import (
 )
 from deepmd.pt_expt.model import (
     EnergyModel,
+    get_model,
 )
 from deepmd.pt_expt.runtime import (
     env,
+)
+from deepmd.pt_expt.runtime.cxx_op import (
+    ENABLE_CUSTOMIZED_OP,
 )
 
 from ...seed import (
@@ -63,10 +67,6 @@ class TestModelCompression(unittest.TestCase):
         return cls._frozen_path
 
     def setUp(self) -> None:
-        from deepmd.pt_expt.runtime.cxx_op import (
-            ENABLE_CUSTOMIZED_OP,
-        )
-
         if not ENABLE_CUSTOMIZED_OP:
             self.skipTest("Custom OP library not built")
 
@@ -137,7 +137,7 @@ class TestModelCompression(unittest.TestCase):
         The frozen (uncompressed) and compressed models must produce
         consistent energy, force, and virial.
         """
-        from deepmd.pt_expt.entrypoints.main import (
+        from deepmd.main import (
             main,
         )
 
@@ -174,12 +174,7 @@ class TestModelCompression(unittest.TestCase):
             os.unlink(compressed_path)
 
     def test_compress_min_nbor_dist_from_variables(self) -> None:
-        """Test that compress recovers min_nbor_dist from @variables and keeps it.
-
-        ``dp convert-backend`` stores the value under ``@variables``. Compress
-        must read it from there — without a training script it would otherwise
-        raise — and carry it into the compressed archive.
-        """
+        """Compress recovers min_nbor_dist from @variables without scanning data."""
         from deepmd.pt_expt.entrypoints.compress import (
             enable_compression,
         )
@@ -283,6 +278,57 @@ class TestModelCompression(unittest.TestCase):
         finally:
             if os.path.exists(compressed_pt2_path):
                 os.unlink(compressed_pt2_path)
+
+
+@pytest.mark.skipif(not ENABLE_CUSTOMIZED_OP, reason="Custom OP library not built")
+@pytest.mark.parametrize(
+    ("kind", "options"),
+    [
+        ("se_e2_a", {"axis_neuron": 2, "type_one_side": True}),
+        ("se_e2_a", {"axis_neuron": 2, "type_one_side": False}),
+        ("se_e2_r", {}),
+        ("dpa1", {"axis_neuron": 2, "attn_layer": 0, "tebd_input_mode": "strip"}),
+    ],
+)
+def test_unsorted_skin_neighbors(kind: str, options: dict) -> None:
+    """Compressed moments retain real neighbors after padding and skin entries."""
+    model = get_model(
+        {
+            "type_map": ["O", "H"],
+            "descriptor": {
+                "type": kind,
+                "rcut": 2.0,
+                "rcut_smth": 0.5,
+                "sel": 4 if kind == "dpa1" else [2, 2],
+                "neuron": [4, 8],
+                "seed": GLOBAL_SEED,
+                **options,
+            },
+            "fitting_net": {"neuron": [4], "seed": GLOBAL_SEED},
+        }
+    )
+    model.to(env.DEVICE).eval()
+    if kind == "dpa1":
+        model.get_descriptor().disable_graph_lower()
+
+    # Atoms 0 and 2 are outside the cutoff and inside the simulator's skin.
+    coord = torch.tensor(
+        [[[0, 0, 0], [1.1, 0, 0], [2.6, 0.1, 0]]],
+        dtype=torch.float64,
+        device=env.DEVICE,
+        requires_grad=True,
+    )
+    atype = torch.tensor([[0, 1, 1]], device=env.DEVICE)
+    mapping = atype.new_tensor([[0, 1, 2]])
+    clean = atype.new_tensor([[[1, -1, -1, -1], [0, 2, -1, -1], [1, -1, -1, -1]]])
+    skin = atype.new_tensor([[[-1, 2, 1, -1], [-1, 2, 0, -1], [-1, 0, 1, -1]]])
+    reference = model.forward_lower(coord, atype, clean, mapping)
+    model.min_nbor_dist = 0.9
+    model.enable_compression()
+    assert model.get_descriptor().compress
+    actual = model.forward_lower(coord, atype, skin, mapping)
+    for key in ("energy", "extended_force"):
+        torch.testing.assert_close(actual[key], reference[key], rtol=1e-10, atol=1e-10)
 
 
 @pytest.mark.parametrize("bounded", [False, True])

@@ -63,7 +63,7 @@ inline void synchronize_current_accelerator_stream(const int device) {
 #if defined(DEEPMD_TORCH_HAS_CUDA)
   c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(device))
       .synchronize();
-#elif defined(GOOGLE_CUDA) || defined(TENSORFLOW_USE_ROCM)
+#elif defined(DEEPMD_USE_CUDA) || defined(DEEPMD_USE_ROCM)
   (void)device;
   DPErrcheck(gpuDeviceSynchronize());
 #else

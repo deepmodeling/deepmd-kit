@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Test legacy ZBL routing in the pt_expt model factory."""
 
-import os
 import unittest
 
 from deepmd.pt_expt.model import (
@@ -12,16 +11,8 @@ from deepmd.pt_expt.model import (
 from ...seed import (
     GLOBAL_SEED,
 )
-
-TESTS_DIR = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
-TAB_FILE = os.path.join(
-    TESTS_DIR,
-    "pt",
-    "model",
-    "water",
-    "data",
-    "zbl_tab_potential",
-    "H2O_tab_potential.txt",
+from ..data_files import (
+    WATER_TABLE,
 )
 
 
@@ -32,7 +23,7 @@ class TestGetModelZBL(unittest.TestCase):
         model = get_model(
             {
                 "type_map": ["O", "H", "B"],
-                "use_srtab": TAB_FILE,
+                "use_srtab": WATER_TABLE,
                 "smin_alpha": 0.37,
                 "sw_rmin": 0.2,
                 "sw_rmax": 4.0,

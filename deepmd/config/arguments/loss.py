@@ -15,9 +15,6 @@ from deepmd.config.loss import (
     check_smooth_l1_beta,
 )
 
-from .common import (
-    supported_backends,
-)
 from .plugin import (
     ArgsPlugin,
 )
@@ -46,7 +43,6 @@ def _check_hvp(options: dict[str, Any]) -> bool:
 @loss_args_plugin.register(
     "ener",
     alias=["ener_hess"],
-    doc=supported_backends("tf", "pt", "jax", "pd", "pt_expt", "tf2"),
 )
 def loss_ener() -> list[Argument]:
     doc_start_pref_e = start_pref("energy", abbr="e")
@@ -55,7 +51,7 @@ def loss_ener() -> list[Argument]:
     doc_limit_pref_f = limit_pref("force")
     doc_start_pref_v = start_pref("virial", abbr="v")
     doc_limit_pref_v = limit_pref("virial")
-    doc_start_pref_h = "Initial Hessian loss weight. Supply a full Cartesian Hessian per frame when either Hessian weight is nonzero. Omit hvp for full-matrix supervision. PyTorch Exportable also accepts hvp for projected supervision."
+    doc_start_pref_h = "Initial Hessian loss weight. Supply a full Cartesian Hessian per frame when either Hessian weight is nonzero. Omit hvp for full-matrix supervision. Set hvp for projected supervision."
     doc_limit_pref_h = limit_pref("hessian")
     doc_start_pref_ae = start_pref("atomic energy", label="atom_ener", abbr="ae")
     doc_limit_pref_ae = limit_pref("atomic energy")
@@ -106,7 +102,7 @@ def loss_ener() -> list[Argument]:
         "The default is false for backward compatibility with models trained using deepmd-kit <= 3.1.3."
     )
     return [
-        symm_virial_argument("pt_expt", "jax", "tf2"),
+        symm_virial_argument(),
         Argument(
             "start_pref_e",
             [float, int],
@@ -154,21 +150,20 @@ def loss_ener() -> list[Argument]:
             [float, int],
             optional=True,
             default=0.00,
-            doc=supported_backends("pt", "jax", "pd", "pt_expt") + doc_start_pref_h,
+            doc=doc_start_pref_h,
         ),
         Argument(
             "limit_pref_h",
             [float, int],
             optional=True,
             default=0.00,
-            doc=supported_backends("pt", "jax", "pd", "pt_expt") + doc_limit_pref_h,
+            doc=doc_limit_pref_h,
         ),
         Argument(
             "hvp",
             dict,
             optional=True,
-            doc=supported_backends("pt_expt")
-            + "Train on Hessian-vector products with full Hessian labels in LMDB. Set start_pref_h or limit_pref_h to a nonzero value.",
+            doc="Train on Hessian-vector products with full Hessian labels in LMDB. Set start_pref_h or limit_pref_h to a nonzero value.",
             extra_check=_check_hvp,
             sub_fields=[
                 Argument(
@@ -226,7 +221,7 @@ def loss_ener() -> list[Argument]:
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt", "jax", "pt_expt", "tf2") + doc_use_default_pf,
+            doc=doc_use_default_pf,
         ),
         Argument("relative_f", [float, None], optional=True, doc=doc_relative_f),
         Argument(
@@ -269,14 +264,14 @@ def loss_ener() -> list[Argument]:
             str,
             optional=True,
             default="mse",
-            doc=supported_backends("pt", "jax", "pd", "pt_expt", "tf2") + doc_loss_func,
+            doc=doc_loss_func,
         ),
         Argument(
             "f_use_norm",
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt", "jax", "pt_expt", "tf2") + doc_f_use_norm,
+            doc=doc_f_use_norm,
         ),
         Argument(
             "huber_delta",
@@ -295,7 +290,7 @@ def loss_ener() -> list[Argument]:
     ]
 
 
-@loss_args_plugin.register("grid_density", doc=supported_backends("pt"))
+@loss_args_plugin.register("grid_density")
 def loss_grid_density() -> list[Argument]:
     doc_start_pref_d = start_pref("density", abbr="d")
     doc_limit_pref_d = limit_pref("density")
@@ -317,7 +312,7 @@ def loss_grid_density() -> list[Argument]:
     ]
 
 
-@loss_args_plugin.register("dens", doc=supported_backends("pt"))
+@loss_args_plugin.register("dens")
 def loss_dens() -> list[Argument]:
     doc_start_pref_e = start_pref("energy", abbr="e")
     doc_limit_pref_e = limit_pref("energy")
@@ -335,15 +330,18 @@ def loss_dens() -> list[Argument]:
         "When not selected, the `dens` head is still trained on clean direct forces."
     )
     doc_dens_fixed_noise_std = (
-        "Whether to use a fixed Gaussian noise standard deviation. "
-        "Only the fixed-noise path is supported in the initial SeZM `dens` integration."
+        "Set to true to use a fixed Gaussian noise standard deviation. "
+        "Variable noise scales are unsupported."
     )
     doc_dens_std = "Standard deviation of the Gaussian coordinate corruption used in the denoising path."
     doc_dens_corrupt_ratio = (
-        "Fraction of atoms corrupted within a denoising batch. "
-        "If omitted, all atoms in the batch are corrupted."
+        "Probability of corrupting each atom in a denoising batch. "
+        "Set to null to corrupt every atom."
     )
-    doc_dens_denoising_pos_coefficient = "Loss multiplier applied to corrupted atoms whose target is the injected noise vector."
+    doc_dens_denoising_pos_coefficient = (
+        "Loss multiplier for corrupted atoms. The target is the injected "
+        "noise vector divided by `dens_std`."
+    )
     return [
         Argument(
             "start_pref_e",
@@ -418,22 +416,20 @@ def loss_dens() -> list[Argument]:
     ]
 
 
-def symm_virial_argument(*backends: str) -> Argument:
+def symm_virial_argument() -> Argument:
     """Declare the shared energy and spin-energy virial comparison option."""
     return Argument(
         "symm_virial",
         bool,
         optional=True,
         default=False,
-        doc=supported_backends(*backends)
-        + "Compare only the symmetric part of predicted and labeled virials. "
+        doc="Compare only the symmetric part of predicted and labeled virials. "
         "Training validation uses the same convention. Model outputs remain "
-        "unchanged. Use --symm-virial for the same comparison in dp test. "
-        "Not supported by the PyTorch, TensorFlow 1 or Paddle training backends.",
+        "unchanged. Use --symm-virial for the same comparison in dp test.",
     )
 
 
-@loss_args_plugin.register("ener_spin", doc=supported_backends("tf", "pt", "pt_expt"))
+@loss_args_plugin.register("ener_spin")
 def loss_ener_spin() -> list[Argument]:
     doc_start_pref_e = start_pref("energy")
     doc_limit_pref_e = limit_pref("energy")
@@ -464,7 +460,7 @@ def loss_ener_spin() -> list[Argument]:
         "The default is false for backward compatibility with models trained using deepmd-kit <= 3.1.3."
     )
     return [
-        symm_virial_argument("pt_expt", "jax"),
+        symm_virial_argument(),
         Argument(
             "start_pref_e",
             [float, int],
@@ -574,7 +570,7 @@ def loss_ener_spin() -> list[Argument]:
     ]
 
 
-@loss_args_plugin.register("dos", doc=supported_backends("tf", "pt", "pt_expt", "tf2"))
+@loss_args_plugin.register("dos")
 def loss_dos() -> list[Argument]:
     doc_start_pref_dos = start_pref("Density of State (DOS)")
     doc_limit_pref_dos = limit_pref("Density of State (DOS)")
@@ -648,7 +644,7 @@ def loss_dos() -> list[Argument]:
     ]
 
 
-@loss_args_plugin.register("population", doc=supported_backends("pt"))
+@loss_args_plugin.register("population")
 def loss_population() -> list[Argument]:
     """Return the argument list for the population loss function."""
     doc_loss_func = "The loss function to minimize, such as 'mae','smooth_mae'."
@@ -763,7 +759,7 @@ def _smooth_l1_beta(terms: str) -> Argument:
     )
 
 
-@loss_args_plugin.register("property", doc=supported_backends("pt", "pt_expt", "tf2"))
+@loss_args_plugin.register("property")
 def loss_property() -> list[Argument]:
     doc_loss_func = "The loss function to minimize, such as 'mae','smooth_mae'."
     doc_metric = "The metric for display. This list can include 'smooth_mae', 'mae', 'mse' and 'rmse'."
@@ -786,15 +782,17 @@ def loss_property() -> list[Argument]:
     ]
 
 
-@loss_args_plugin.register(
-    "tensor", doc=supported_backends("tf", "pt", "pt_expt", "tf2")
-)
+@loss_args_plugin.register("tensor")
 def loss_tensor() -> list[Argument]:
-    # doc_global_weight = "The prefactor of the weight of global loss. It should be larger than or equal to 0. If only `pref` is provided or both are not provided, training will be global mode, i.e. the shape of 'polarizability.npy` or `dipole.npy` should be #frams x [9 or 3]."
-    # doc_local_weight =  "The prefactor of the weight of atomic loss. It should be larger than or equal to 0. If only `pref_atomic` is provided, training will be atomic mode, i.e. the shape of `polarizability.npy` or `dipole.npy` should be #frames x ([9 or 3] x #selected atoms). If both `pref` and `pref_atomic` are provided, training will be combined mode, and atomic label should be provided as well."
-    doc_global_weight = "The prefactor of the weight of global loss. It should be larger than or equal to 0. It controls the weight of loss corresponding to global label, i.e. 'polarizability.npy` or `dipole.npy`, whose shape should be #frames x [9 or 3]. If it's larger than 0.0, this npy should be included."
-    doc_local_weight = "The prefactor of the weight of atomic loss. It should be larger than or equal to 0. It controls the weight of loss corresponding to atomic label, i.e. `atomic_polarizability.npy` or `atomic_dipole.npy`, whose shape should be #frames x ([9 or 3] x #atoms). If it's larger than 0.0, this npy should be included. Both `pref` and `pref_atomic` should be provided, and either can be set to 0.0."
-    doc_enable_atomic_weight = "If true, the atomic loss will be reweighted."
+    doc_global_weight = (
+        "Nonnegative weight for the global `dipole.npy` or `polarizability.npy` labels."
+    )
+    doc_local_weight = (
+        "Nonnegative weight for the per-atom `atomic_dipole.npy` or "
+        "`atomic_polarizability.npy` labels. Set at least one of `pref` "
+        "and `pref_atomic` to a positive value."
+    )
+    doc_enable_atomic_weight = "Weight the per-atom loss using `atomic_weight.npy`."
     return [
         Argument(
             "pref", [float, int], optional=False, default=None, doc=doc_global_weight
@@ -816,7 +814,7 @@ def loss_tensor() -> list[Argument]:
     ]
 
 
-@loss_args_plugin.register("unimol", doc=supported_backends("pt_expt"))
+@loss_args_plugin.register("unimol")
 def loss_unimol() -> list[Argument]:
     doc_masked_token_loss = "Weight of the element-prediction term."
     doc_masked_coord_loss = "Weight of the coordinate-denoising term."
@@ -903,7 +901,14 @@ def loss_unimol() -> list[Argument]:
 
 
 def loss_variant_type_args() -> Variant:
-    doc_loss = "The type of the loss. When the fitting type is `ener`, the loss type should be set to `ener`, its legacy alias `ener_hess`, `dens` (Only DPA4/SeZM supported), or left unset. Hessian supervision is configured through `start_pref_h` and `limit_pref_h` on the `ener` loss. When the fitting type is `property`, the loss type should be set to `property`. When the fitting type is `dipole` or `polar`, the loss type should be set to `tensor`."
+    doc_loss = (
+        "Select the objective for the fitted quantity. Energy defaults to `ener`, "
+        "including the alias `ener_hess`. Use `start_pref_h` and `limit_pref_h` for "
+        "Hessian supervision. Dipoles and polarizabilities use `tensor`. "
+        "Use `property` for an invariant property head. "
+        "The `grid_density` objective compares electron densities on a grid. "
+        "The `dens` objective combines direct-force prediction and denoising."
+    )
 
     return Variant(
         "type",
@@ -915,7 +920,7 @@ def loss_variant_type_args() -> Variant:
 
 
 def loss_args() -> Argument:
-    doc_loss = "The definition of loss function. The loss type should be set to `tensor`, `property`, `ener`, `dens` or left unset. The legacy `ener_hess` type is normalized to `ener`."
+    doc_loss = "Training objective and target weights."
     return Argument(
         "loss", dict, [], [loss_variant_type_args()], optional=True, doc=doc_loss
     )

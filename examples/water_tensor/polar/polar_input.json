@@ -5,6 +5,9 @@
       "O",
       "H"
     ],
+    "atom_exclude_types": [
+      1
+    ],
     "data_stat_nbatch": 10,
     "descriptor": {
       "type": "se_e2_a",
@@ -28,9 +31,6 @@
     },
     "fitting_net": {
       "type": "polar",
-      "sel_type": [
-        0
-      ],
       "fit_diag": false,
       "neuron": [
         100,

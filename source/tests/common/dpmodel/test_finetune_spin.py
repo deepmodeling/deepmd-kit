@@ -217,14 +217,7 @@ class TestSpinModelChangeTypeMap(unittest.TestCase):
         )
 
     def test_change_type_map(self) -> None:
-        """Test that change_type_map delegates to backbone with _spin suffixes.
-
-        DescrptSeA does not support change_type_map, so we verify that the
-        SpinModel correctly constructs the suffixed type map and delegates
-        to the backbone (which raises NotImplementedError from se_e2_a).
-        The full change_type_map workflow is tested via PT backend with
-        mixed-types descriptors.
-        """
+        """The spin model propagates the descriptor's type-map restriction."""
         new_type_map = ["O", "Ni"]
         with self.assertRaises(NotImplementedError):
             self.model.change_type_map(new_type_map)

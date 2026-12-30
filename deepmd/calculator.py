@@ -3,6 +3,9 @@
 
 import logging
 import math
+from functools import (
+    partial,
+)
 from pathlib import (
     Path,
 )
@@ -80,46 +83,40 @@ class DP(Calculator):
     nlist_backend : str, optional
         Neighbor search for models using the extended-coordinate input schema.
         The default ``"auto"`` selects an available accelerated search.
-        PT SeZM/DPA4 checkpoints also accept ``"vesin"`` and ``"nv"`` here
-        to select the graph search, or ``"native"`` for uncached search.
+        Explicit choices are ``"native"``, ``"vesin"`` and ``"nv"``.
     neighbor_graph_method : str, optional
-        Graph search for PT-expt graph models or PT SeZM/DPA4, by default
-        ``"auto"``. Single-frame CUDA inference prefers Vesin. PT-expt graph
-        models also accept ``"dense"``, ``"ase"``, ``"cell"``, ``"vesin"``,
-        and ``"nv"``. PT SeZM checkpoints accept ``"vesin"`` and ``"nv"``.
+        Graph search for models with full neighborhoods, by default
+        ``"auto"``. Single-frame CUDA inference prefers Vesin. Explicit
+        choices are ``"dense"``, ``"ase"``, ``"cell"``, ``"vesin"`` and ``"nv"``.
     neighbor_skin : float, optional
         Vesin candidate-search skin in angstrom, by default 1.0. Set to zero
         to rebuild candidates every step. All searches still use the model's
         exact cutoff for the returned neighbors. Applies to both graph and
         extended-coordinate inference, independently of checkpoint freezing.
     freeze : bool, optional
-        Export an eligible ``.pt`` checkpoint to ``.pt2`` for inference,
-        by default False.
-        Supports portable PT DPA4/SeZM energy models and graph-eligible PT-expt
-        models. Each call retains a private artifact for its evaluator's lifetime and
-        atomically publishes a copy as ``<checkpoint-stem>-ase_single.pt2`` beside
-        the checkpoint. Concurrent processes retain their own selected model heads;
-        the last publication replaces the shared copy. Export uses the
-        backend's freeze-time kernel policy and omits the
-        multi-rank communication artifact. DPA4C models are also compressed
-        when their configuration supports it; otherwise a warning explains
-        why the export remains uncompressed. Other models ignore this option
-        and are loaded directly. Direct checkpoint inference for supported
-        models can be substantially slower; False is intended for debugging
-        without the compilation overhead.
+        Export an eligible full-neighborhood ``.pt`` checkpoint to ``.pt2``
+        for single-process inference, by default False. Other models ignore
+        this option and are loaded directly. Direct checkpoint inference
+        avoids compilation but can be substantially slower on repeated calls.
+
+        Each evaluator keeps a private artifact for its selected head and
+        atomically publishes a copy as ``<checkpoint-stem>-ase_single.pt2``
+        beside the checkpoint. Concurrent exports replace only the shared
+        copy. The export omits the multi-rank communication artifact. DPA4C
+        models use compression when supported. Otherwise a warning explains
+        why the export remains uncompressed.
 
     Examples
     --------
     Compute potential energy
 
     >>> from ase import Atoms
-    >>> from deepmd.tf.calculator import DP
-    >>> water = Atoms('H2O',
-    >>>             positions=[(0.7601, 1.9270, 1),
-    >>>                        (1.9575, 1, 1),
-    >>>                        (1., 1., 1.)],
-    >>>             cell=[100, 100, 100],
-    >>>             calculator=DP(model="frozen_model.pb"))
+    >>> from deepmd.calculator import DP
+    >>> water = Atoms(
+    ...     "H2O",
+    ...     positions=[(0.7601, 1.9270, 1), (1.9575, 1, 1), (1, 1, 1)],
+    ... )
+    >>> water.calc = DP(model="model.pt2")
     >>> print(water.get_potential_energy())
     >>> print(water.get_forces())
 
@@ -158,33 +155,16 @@ class DP(Calculator):
             raise ValueError(
                 f"neighbor_skin must be finite and non-negative, got {neighbor_skin}"
             )
-        model_path = str(Path(resolve_model_source(str(model))).resolve())
-
-        def load(path: str, **options: Any) -> DeepPot:
-            backend = nlist_backend
-            method = neighbor_graph_method
-            skin = neighbor_skin
-            # Only PT SeZM checkpoints accept nlist_backend for a graph.
-            # Their single-domain export uses the PT-expt graph interface.
-            if path != model_path and backend != "auto":
-                if backend == "native":
-                    skin = 0.0
-                else:
-                    method = backend
-                backend = "auto"
-            return DeepPot(
-                path,
+        self.dp = load_single_model(
+            str(Path(resolve_model_source(str(model))).resolve()),
+            partial(
+                DeepPot,
                 auto_batch_size=False,
                 neighbor_list=neighbor_list,
-                nlist_backend=backend,
-                neighbor_graph_method=method,
-                neighbor_skin=skin,
-                **options,
-            )
-
-        self.dp = load_single_model(
-            model_path,
-            load,
+                nlist_backend=nlist_backend,
+                neighbor_graph_method=neighbor_graph_method,
+                neighbor_skin=neighbor_skin,
+            ),
             lambda dp: dp.deep_eval.graph_freezer(freeze),
             head=head,
             freeze=freeze,

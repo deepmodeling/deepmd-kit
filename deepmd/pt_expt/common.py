@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Common utilities for the pt_expt backend.
+"""Module construction and state management for PyTorch models.
 
 This module provides the core infrastructure for automatically wrapping dpmodel
 classes (array_api_compat-based) as PyTorch modules. The key insight is to
@@ -61,7 +61,7 @@ def register_dpmodel_mapping(
 
 @cache
 def _register_converters() -> None:
-    """Initialize shared converters independently of backend entry points."""
+    """Register built-in converters before wrapping a model component."""
     from deepmd.dpmodel.neighbor.env_mat import (
         EnvMat,
     )
@@ -544,7 +544,7 @@ def to_torch_array(array: Any) -> torch.Tensor | None:
 
     This utility function handles conversion from various array-like types (numpy
     arrays, torch tensors on different devices, etc.) to torch tensors on the
-    pt_expt backend's configured device.
+    configured parameter device.
 
     Parameters
     ----------

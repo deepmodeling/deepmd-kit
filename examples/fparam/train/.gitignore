@@ -1,4 +1,4 @@
 *out
 model.ckpt*
-frozen_model.pb
+frozen_model.pt2
 checkpoint

@@ -59,9 +59,6 @@ def export(cfg: dict, path: str) -> None:
     data = {
         "model": md,
         "model_def_script": cfg,
-        "backend": "dpmodel",
-        "software": "deepmd-kit",
-        "version": "3.0.0",
     }
     print(f"Exporting {path}")  # noqa: T201
     # PyTorch 2.11's single-threaded CPU SIMD gather codegen can use an

@@ -29,7 +29,7 @@ class DPChecker(BaseChecker):
         "E8002": (
             "No explicit dtype.",
             "no-explicit-dtype",
-            "Require explicit dtype when initializing a NumPy array, a TensorFlow tensor, or a PyTorch tensor.",
+            "Require explicit dtype when initializing a NumPy array or a PyTorch tensor.",
         ),
     }
 
@@ -37,7 +37,7 @@ class DPChecker(BaseChecker):
         if (
             isinstance(node.func, Attribute)
             and isinstance(node.func.expr, Name)
-            and node.func.expr.name in {"np", "tf", "torch", "xp", "jnp"}
+            and node.func.expr.name in {"np", "torch", "xp"}
             and node.func.attrname
             in {
                 # https://pytorch.org/docs/stable/torch.html#creation-ops

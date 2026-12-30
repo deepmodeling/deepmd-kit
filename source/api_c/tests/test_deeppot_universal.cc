@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include <gtest/gtest.h>
 
-#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -12,42 +11,24 @@ namespace {
 
 using namespace deepmd_test::universal;
 
-template <class Case>
-class DeepPotCTest : public ::testing::TestWithParam<Case> {
+class DeepPotCTest : public ::testing::Test {
  protected:
   DP_DeepPot* dp = nullptr;
-  std::string converted_model;
 
-  void SetUp() override {
-    const auto& param = this->GetParam();
-    if (!backend_enabled(param.backend)) {
-      GTEST_SKIP() << backend_name(param.backend) << " support is not enabled.";
-    }
-    ASSERT_TRUE(path_exists(param.model_path)) << param.model_path;
-    std::string model_path = param.model_path;
-    if (param.convert_pbtxt) {
-      converted_model = "deeppot_c_universal_" + param.name + ".pb";
-      DP_ConvertPbtxtToPb(model_path.c_str(), converted_model.c_str());
-      ASSERT_TRUE(path_exists(converted_model)) << converted_model;
-      model_path = converted_model;
-    }
-    dp = DP_NewDeepPot(model_path.c_str());
+  void load(const char* path) {
+    dp = DP_NewDeepPot(path);
+    check_status();
+  }
+
+  void check_status() {
     const char* error = DP_DeepPotCheckOK(dp);
     const std::string message(error);
     DP_DeleteChar(error);
     ASSERT_TRUE(message.empty()) << message;
   }
 
-  void TearDown() override {
-    DP_DeleteDeepPot(dp);
-    if (!converted_model.empty()) {
-      remove(converted_model.c_str());
-    }
-  }
+  void TearDown() override { DP_DeleteDeepPot(dp); }
 };
-
-using UniversalDeepPotCTest = DeepPotCTest<ModelCase>;
-using FParamAParamDeepPotCTest = DeepPotCTest<FParamAParamCase>;
 
 template <typename T, typename Compute>
 void check_compute(DP_DeepPot* dp,
@@ -72,31 +53,26 @@ void check_compute(DP_DeepPot* dp,
 }
 
 template <typename T, typename Compute>
-void check_legacy(DP_DeepPot* dp,
-                  const ModelCase& param,
-                  double tol,
-                  Compute compute) {
+void check_legacy(DP_DeepPot* dp, double tol, Compute compute) {
   const auto& types = deepmd_test::deeppot_atype();
   const auto coord = cast_values<T>(deepmd_test::deeppot_coord());
   const auto box = cast_values<T>(deepmd_test::deeppot_box());
   const int n = static_cast<int>(types.size());
-  for (const auto* ref : {param.ref, param.no_pbc_ref}) {
-    if (!ref) {
-      continue;
-    }
-    const bool periodic = ref == param.ref;
+  for (bool periodic : {true, false}) {
+    const auto& ref = periodic ? deepmd_test::sea_deeppot_ref()
+                               : deepmd_test::sea_deeppot_no_pbc_ref();
     SCOPED_TRACE(periodic ? "periodic" : "nonperiodic");
     double energy = 0.0;
     std::vector<T> force(n * 3), virial(9), sites(n), tensors(n * 9);
     compute(dp, n, coord.data(), types.data(), periodic ? box.data() : nullptr,
             &energy, force.data(), virial.data(), sites.data(), tensors.data());
-    expect_atomic_reference(energy, force, virial, sites, tensors, *ref, tol);
+    expect_atomic_reference(energy, force, virial, sites, tensors, ref, tol);
   }
 }
 
-TEST_P(UniversalDeepPotCTest, Inference) {
-  const auto& param = GetParam();
-  const auto& ref = *param.ref;
+TEST_F(DeepPotCTest, Inference) {
+  ASSERT_NO_FATAL_FAILURE(load("../../tests/infer/deeppot_sea.pt2"));
+  const auto& ref = deepmd_test::sea_deeppot_ref();
 
   EXPECT_DOUBLE_EQ(DP_DeepPotGetCutoff(dp), ref.cutoff);
   EXPECT_EQ(DP_DeepPotGetNumbTypes(dp), ref.numb_types);
@@ -113,37 +89,23 @@ TEST_P(UniversalDeepPotCTest, Inference) {
   EXPECT_STREQ(type_map, ref.type_map.c_str());
   DP_DeleteChar(type_map);
 
-  check_compute<double>(dp, ref, param.double_tol, DP_DeepPotCompute2, false);
-  check_legacy<double>(dp, param, param.double_tol, DP_DeepPotCompute);
-  if (param.supports_float) {
-    check_compute<float>(dp, ref, param.float_tol, DP_DeepPotComputef2, false);
-    check_legacy<float>(dp, param, param.float_tol, DP_DeepPotComputef);
-  }
+  check_compute<double>(dp, ref, 1e-10, DP_DeepPotCompute2, false);
+  check_legacy<double>(dp, 1e-10, DP_DeepPotCompute);
+  check_compute<float>(dp, ref, 1e-4, DP_DeepPotComputef2, false);
+  check_legacy<float>(dp, 1e-4, DP_DeepPotComputef);
+  check_status();
 }
 
-TEST_P(FParamAParamDeepPotCTest, Inference) {
-  const auto& param = GetParam();
-  const auto ref = fparam_reference(param);
+TEST_F(DeepPotCTest, FrameAndAtomParameters) {
+  ASSERT_NO_FATAL_FAILURE(load("../../tests/infer/fparam_aparam.pt2"));
+  const auto ref = fparam_reference();
   EXPECT_EQ(DP_DeepPotGetDimFParam(dp), 1);
   EXPECT_EQ(DP_DeepPotGetDimAParam(dp), 1);
+  EXPECT_FALSE(DP_DeepPotIsAParamNAll(dp));
   EXPECT_FALSE(DP_DeepPotHasDefaultFParam(dp));
-  check_compute<double>(dp, ref, param.double_tol, DP_DeepPotCompute2, true);
-  check_compute<float>(dp, ref, param.float_tol, DP_DeepPotComputef2, true);
+  check_compute<double>(dp, ref, 1e-7, DP_DeepPotCompute2, true);
+  check_compute<float>(dp, ref, 1e-4, DP_DeepPotComputef2, true);
+  check_status();
 }
-
-INSTANTIATE_TEST_SUITE_P(
-    AvailableBackends,
-    UniversalDeepPotCTest,
-    ::testing::ValuesIn(model_cases()),
-    [](const ::testing::TestParamInfo<UniversalDeepPotCTest::ParamType>& info) {
-      return info.param.name;
-    });
-
-INSTANTIATE_TEST_SUITE_P(
-    FParamAParamBackends,
-    FParamAParamDeepPotCTest,
-    ::testing::ValuesIn(fparam_aparam_cases()),
-    [](const ::testing::TestParamInfo<FParamAParamDeepPotCTest::ParamType>&
-           info) { return info.param.name; });
 
 }  // namespace

@@ -1,9 +1,4 @@
-# Fit energy {{ tensorflow_icon }} {{ pytorch_icon }} {{ jax_icon }} {{ paddle_icon }} {{ dpmodel_icon }}
-
-> [!NOTE]
-> **Supported backends**: TensorFlow and TensorFlow 2
-> {{ tensorflow_icon }}, PyTorch-TorchScript and PyTorch-Exportable {{ pytorch_icon }}, JAX
-> {{ jax_icon }}, Paddle {{ paddle_icon }}, DP {{ dpmodel_icon }}
+# Fit energy
 
 In this section, we will take `$deepmd_source_dir/examples/water/se_e2_a/input.json` as an example of the input file.
 
@@ -118,11 +113,9 @@ limit of the model is pinned. Two model options provide this together:
   read from a JSON file holding such a dictionary, or be listed per type of
   the `type_map`. Every element that occurs in the training data must be
   assigned; elements of a table that are not in the `type_map` are ignored.
-  The elements that occur in the data are collected from the batches sampled
-  for the statistics, or from every frame with `data_stat_full`. An assigned
-  output takes no statistics: elements absent from the data get a zero bias
-  when the model is initialized and keep their bias when it is fine-tuned,
-  and the output std keeps its stored value.
+  The statistics batches determine which elements are present. For an
+  assigned output, absent elements start with zero bias and retain their
+  stored bias during fine-tuning. The output standard deviation is preserved.
 - `vacuum_ref` in the fitting network references the network output of every
   atom to the output the same network gives an isolated atom of the same type,
   under the same frame parameters, atomic parameters and case embedding. With
@@ -294,13 +287,11 @@ atoms from the exported model: a fitting without frame or atomic parameters
 folds the reference into its bias and runs at the speed of a model without the
 option, and a fitting with such parameters, whose reference output varies
 between atoms, stores the table and evaluates its references from it. The
-fused inference operators of the pt_expt backend take a per-type reference
+fused inference operators take a per-type reference
 through the bias; a fitting whose reference varies between atoms is served by
 the autograd route instead.
 
-`vacuum_ref` is available for DPA4/SeZM on the PyTorch backend and for the
-graph-native models (DPA1, DPA2, DPA4 and DPA4C) on the pt_expt backend, whose
-flat node axis carries the reference atoms. Fine-tuning keeps the reference
+`vacuum_ref` is available for graph-based DPA-1, DPA-2, DPA4 and DPA4C models. Fine-tuning keeps the reference
 and applies its configured `preset_out_bias` without fitting assigned outputs.
 Standalone `dp change-bias` also keeps the reference, but fits residuals from
 the stored bias without reapplying checkpoint presets. Non-finite stored bias
@@ -355,7 +346,7 @@ If one does not want to train with virial, then he/she may set the virial prefac
 
 ### Vector force errors and Huber loss
 
-On PyTorch, PyTorch Exportable, JAX and TensorFlow 2, setting `f_use_norm` to `true` requires `loss_func="mae"` or `use_huber=true`. It applies the force loss to the Euclidean length of each atom's force error. The default evaluates the three Cartesian errors separately. For example, the following `loss` settings average the vector error lengths:
+Setting `f_use_norm` to `true` requires `loss_func="mae"` or `use_huber=true`. It applies the force loss to the Euclidean length of each atom's force error. The default evaluates the three Cartesian errors separately. For example, the following `loss` settings average the vector error lengths:
 
 ```json
 {
@@ -365,7 +356,7 @@ On PyTorch, PyTorch Exportable, JAX and TensorFlow 2, setting `f_use_norm` to `t
 }
 ```
 
-Enable `use_huber` with the default `loss_func="mse"` setting. With `loss_func="mae"`, MAE takes precedence on PyTorch, PyTorch Exportable, JAX and TensorFlow 2. Paddle uses MAE for energy and force, but still uses Huber for an active virial loss. Huber loss is incompatible with `relative_f`, atom-prefactor force loss, generalized force loss and full-matrix Hessian loss. [Hessian-vector products](train-energy-hessian.md#hessian-vector-products) use a separate squared error. `huber_delta` sets the transition threshold. Huber uses per-atom energy and virial residuals. Atomic-energy loss shares the energy threshold. A scalar (default `0.01`) applies to all three terms. A list must contain exactly three thresholds in energy, force, virial order, even if a term has zero weight:
+Enable `use_huber` with the default `loss_func="mse"` setting. With `loss_func="mae"`, MAE takes precedence. Huber loss is incompatible with `relative_f`, atom-prefactor force loss, generalized force loss and full-matrix Hessian loss. [Hessian-vector products](train-energy-hessian.md#hessian-vector-products) use a separate squared error. `huber_delta` sets the transition threshold. Huber uses per-atom energy and virial residuals. Atomic-energy loss shares the energy threshold. A scalar (default `0.01`) applies to all three terms. A list must contain exactly three thresholds in energy, force, virial order, even if a term has zero weight:
 
 ```json
 {
@@ -384,7 +375,6 @@ Enable `use_huber` with the default `loss_func="mse"` setting. With `loss_func="
 For symmetric stress or virial labels, set `loss.symm_virial` to `true`.
 The loss compares the symmetric parts of both tensors and retains the
 nine-component averaging convention. The default is `false`.
-This option supports PyTorch Exportable, JAX and TensorFlow 2 energy training.
 
 Training validation, including full validation and EMA validation, uses the
 same setting. Learning curves label the comparison as `rmse_symm_v` or
@@ -405,10 +395,7 @@ when changing the comparison convention.
 
 ### Prefactor force loss with default atom preference
 
-> [!NOTE]
-> **Supported backends**: PyTorch-TorchScript {{ pytorch_icon }}, DP {{ dpmodel_icon }}
-
-When using the prefactor force loss (controlled by {ref}`start_pref_pf <loss[ener]/start_pref_pf>` and {ref}`limit_pref_pf <loss[ener]/limit_pref_pf>`), the training data typically requires an `atom_pref.npy` file in each system directory to specify per-atom prefactors $q_k$. If `atom_pref.npy` is not provided, the {ref}`use_default_pf <loss[ener]/use_default_pf>` option can be set to `true` to use a default atom preference of 1.0 for all atoms:
+When using the prefactor force loss (controlled by {ref}`start_pref_pf <loss[ener]/start_pref_pf>` and {ref}`limit_pref_pf <loss[ener]/limit_pref_pf>`), the training data typically requires an `atom_pref.npy` file in each `set.*` directory to specify per-atom prefactors $q_k$. If `atom_pref.npy` is not provided, the {ref}`use_default_pf <loss[ener]/use_default_pf>` option can be set to `true` to use a default atom preference of 1.0 for all atoms:
 
 ```json
     "loss" : {
@@ -425,7 +412,5 @@ When using the prefactor force loss (controlled by {ref}`start_pref_pf <loss[ene
 ```
 
 This allows using the prefactor force loss without requiring `atom_pref.npy` files. When `atom_pref.npy` is provided in the training data, it will be used as-is regardless of the `use_default_pf` setting.
-
-Note that `use_default_pf` is only effective for the PyTorch-TorchScript and DP (NumPy reference) backends. The TensorFlow and Paddle backends raise `NotImplementedError` when `use_default_pf` is set to `true`.
 
 [^1]: This section is built upon Jinzhe Zeng, Duo Zhang, Denghui Lu, Pinghui Mo, Zeyu Li, Yixiao Chen, Marián Rynik, Li'ang Huang, Ziyao Li, Shaochen Shi, Yingze Wang, Haotian Ye, Ping Tuo, Jiabin Yang, Ye Ding, Yifan Li, Davide Tisi, Qiyu Zeng, Han Bao, Yu Xia, Jiameng Huang, Koki Muraoka, Yibo Wang, Junhan Chang, Fengbo Yuan, Sigbjørn Løland Bore, Chun Cai, Yinnian Lin, Bo Wang, Jiayan Xu, Jia-Xin Zhu, Chenxing Luo, Yuzhi Zhang, Rhys E. A. Goodall, Wenshuo Liang, Anurag Kumar Singh, Sikai Yao, Jingchao Zhang, Renata Wentzcovitch, Jiequn Han, Jie Liu, Weile Jia, Darrin M. York, Weinan E, Roberto Car, Linfeng Zhang, Han Wang, [J. Chem. Phys. 159, 054801 (2023)](https://doi.org/10.1063/5.0155600) licensed under a [Creative Commons Attribution (CC BY) license](http://creativecommons.org/licenses/by/4.0/).

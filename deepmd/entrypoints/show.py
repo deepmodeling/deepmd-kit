@@ -6,16 +6,10 @@ from collections.abc import (
 from contextlib import (
     nullcontext,
 )
-from copy import (
-    copy,
-)
 from typing import (
     Any,
 )
 
-from deepmd.backend.backend import (
-    Backend,
-)
 from deepmd.config.branches import (
     OrderedDictTableWrapper,
     get_model_dict,
@@ -23,63 +17,53 @@ from deepmd.config.branches import (
 from deepmd.dpmodel.elements.configuration import (
     sort_element_type,
 )
-from deepmd.dpmodel.output_def import (
-    FittingOutputDef,
-    ModelOutputDef,
-)
 from deepmd.infer.deep_eval import (
     DeepEval,
-    DeepEvalBackend,
+    ModelEvaluator,
 )
-from deepmd.pretrained.registry import (
-    resolve_model_source,
+from deepmd.infer.reader import (
+    resolve_model_path,
 )
 
 log = logging.getLogger(__name__)
-
-
-def _head_loader(filename: str) -> Callable[[str | int], DeepEval | DeepEvalBackend]:
-    """Bind inspection to one source, sharing checkpoint weights across heads."""
-    source = resolve_model_source(str(filename))
-    if not source.endswith(".pt"):
-        return lambda head: DeepEval(source, head=head)
-
-    from deepmd.pt_expt.checkpoint import (
-        CheckpointPath,
-    )
-
-    checkpoint = CheckpointPath(source)
-    evaluator = Backend.detect_backend_by_model(checkpoint)().deep_eval
-
-    def load(head: str | int) -> DeepEvalBackend:
-        # Each evaluator consumes its own path. A shallow copy shares the
-        # probed model state without retaining optimizer state or copying tensors.
-        return evaluator(
-            copy(checkpoint),
-            ModelOutputDef(FittingOutputDef([])),
-            head=head,
-            no_jit=True,
-        )
-
-    return load
 
 
 def show(
     *,
     INPUT: str,
     ATTRIBUTES: list[str],
-    **kwargs: Any,
 ) -> None:
-    load = _head_loader(INPUT)
-    with load(0) as model:
-        model_params = model.get_model_def_script()
-        _show_definition(model, model_params, ATTRIBUTES)
+    """Inspect a model, loading checkpoint weights once across all tasks."""
+    source = resolve_model_path(str(INPUT))
+    if source.endswith(".pt"):
+        from deepmd.pt_expt.checkpoint import (
+            load_model_state,
+        )
+        from deepmd.pt_expt.infer.deep_eval import DeepEval as TorchEvaluator
+        from deepmd.pt_expt.model.checkpoint import (
+            restore_checkpoint,
+        )
+
+        state = load_model_state(source)
+        selected = restore_checkpoint(state, 0)
+        params = selected.script
+        first = TorchEvaluator(selected.model.eval())
+
+        def load(name: str) -> ModelEvaluator:
+            return TorchEvaluator(restore_checkpoint(state, name).model.eval())
+    else:
+        load = None
+        first = DeepEval(source)
+        params = first.get_model_def_script()
+
+    with first:
+        _show_definition(first, params, ATTRIBUTES)
         if "observed-type" in ATTRIBUTES or "serialization-tree" in ATTRIBUTES:
-            _show_heads(model, model_params, load, ATTRIBUTES)
+            _show_heads(first, params, load, ATTRIBUTES)
 
 
 def _show_definition(
-    model: DeepEval | DeepEvalBackend,
+    model: DeepEval | ModelEvaluator,
     model_params: dict[str, Any],
     attributes: list[str],
 ) -> None:
@@ -133,9 +117,9 @@ def _show_definition(
 
 
 def _show_heads(
-    first: DeepEval | DeepEvalBackend,
+    first: DeepEval | ModelEvaluator,
     model_params: dict[str, Any],
-    load: Callable[[str | int], DeepEval | DeepEvalBackend],
+    load: Callable[[str], ModelEvaluator] | None,
     attributes: list[str],
 ) -> None:
     """Inspect each head once and retain only display text for the tree section."""
@@ -158,6 +142,10 @@ def _show_heads(
             params.get("info", {}).get("observed_type") if show_observed else None
         )
         if show_tree or observed is None:
+            if index and load is None:
+                raise ValueError(
+                    "Only training checkpoints can contain multiple heads."
+                )
             with nullcontext(first) if index == 0 else load(branch) as model:
                 if show_observed and observed is None:
                     observed = model.get_observed_types()["observed_type"]

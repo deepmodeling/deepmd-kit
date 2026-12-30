@@ -10,9 +10,8 @@ and hand back the standard extended quartet ``(extended_coord, extended_atype,
 nlist, mapping)``, so the rest of the model is unchanged.
 
 The neighbor search runs on the device of the input coordinates (CPU or CUDA),
-so on a GPU the whole build stays on the GPU.  When the inputs are numpy arrays
-(the array-API ``dpmodel`` backend) the build is bridged through a CPU torch
-tensor and the result converted back to numpy.  The search itself is
+so on a GPU the whole build stays on the GPU. NumPy inputs are converted to
+CPU tensors for the search and the results converted back to NumPy. The search is
 non-differentiable -- it runs on detached coordinates -- while the returned
 ``extended_coord`` is rebuilt from the (possibly grad-carrying) input
 coordinates so autograd for forces/virials flows through unchanged.
@@ -104,12 +103,8 @@ class VesinNeighborList(NeighborList):
                 "use apply_pair_exclusion (graph variant) on the returned EdgeNeighborList."
             )
         is_numpy = not isinstance(coord, torch.Tensor)
-        # vesin runs on the device of the inputs: numpy (the dpmodel backend) is
-        # bridged through CPU torch; torch tensors stay on their own device.  Pin
-        # the ambient default device (cf. the ``with torch.device(...)`` guard
-        # around ``nl.compute`` below) so ``as_tensor`` is not affected by a
-        # placeholder default device -- e.g. tests set a CUDA default, under
-        # which a device-less ``as_tensor`` triggers CUDA init even for CPU input.
+        # Bind the input device during conversion. Otherwise a CUDA default
+        # device triggers CUDA initialization even for NumPy inputs.
         device = torch.device("cpu") if is_numpy else coord.device
         with torch.device(device):
             coord_t = torch.as_tensor(coord)

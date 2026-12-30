@@ -1,9 +1,4 @@
-# Compress a model {{ tensorflow_icon }} {{ pytorch_icon }} {{ jax_icon }} {{ dpmodel_icon }}
-
-> [!NOTE]
-> **Backends covered below**: TensorFlow and TensorFlow 2
-> {{ tensorflow_icon }}, PyTorch-TorchScript and PyTorch-Exportable
-> {{ pytorch_icon }}, JAX {{ jax_icon }}, and DP {{ dpmodel_icon }}.
+# Compress a model
 
 ## Theory
 
@@ -61,120 +56,58 @@ In the compressed DP model, the number of neighbors is precisely indexed at the 
 
 ## Instructions
 
-Once the frozen model is obtained from DeePMD-kit, we can get the neural network structure and its parameters (weights, biases, etc.) from the trained model, and compress it in the following way:
-
-::::{tab-set}
-
-:::{tab-item} TensorFlow {{ tensorflow_icon }}
+For a model with a descriptor that supports compression, tabulate the
+embedding networks during [freezing](freeze.md).
 
 ```bash
-dp compress -i graph.pb -o graph-compress.pb
+dp freeze -c model.pt -o compressed.pt2 --compress
 ```
-:::
 
-:::{tab-item} TensorFlow 2 {{ tensorflow_icon }}
+To compress a frozen `.pt2` or `.pte` model, pass the input file with
+`-i` and the destination with `-o`. Use `.pt2` for C++ or LAMMPS.
 
 ```bash
-dp --tf2 compress -i model.ckpt.tf2 -o model-compress.savedmodeltf
+dp compress -i model.pt2 -o compressed.pt2
 ```
 
-TensorFlow 2 compression reads a `.tf2` training checkpoint directory or a
-checkpoint prefix and writes a compressed `.savedmodeltf` model. See the
-descriptor documentation for model-specific SavedModel export requirements.
-:::
+Compression preserves the model's choice of a graph or a fixed-size
+neighbor list. Only supported graph models run the tabulated operators
+in the exported program. For other models the archive can contain
+compression tables while the program still evaluates the original
+networks. Check the descriptor requirements, for example
+[DPA-1 model compression](../model/train-se-atten.md#model-compression).
+Compare [test results](../test/test.md) on the same frames before and
+after compression.
 
-:::{tab-item} PyTorch-TorchScript {{ pytorch_icon }}
+To tabulate a portable model, use a portable file for both input and
+output. Supported extensions are `.dp`, `.yaml` and `.yml`.
 
 ```bash
-dp --pt compress -i model.pth -o model-compress.pth
+dp compress -i model.dp -o compressed.dp
 ```
-:::
 
-:::{tab-item} PyTorch-Exportable {{ pytorch_icon }}
+### Table range and spacing
+
+Some descriptors require the minimum neighbor distance to set the table
+range. If the model lacks this statistic, pass the training input with
+`-t` or `--training-script`. The training data must be accessible. For `.pte` or `.pt2`, add
+`--recompute-min-nbor-dist` to replace a stored distance with one
+measured on those data.
 
 ```bash
-dp --pt-expt compress -i dpa1-graph.pt2 -o dpa1-graph-compress.pt2
+dp compress -i model.pt2 -o compressed.pt2 -t input.json
 ```
 
-This command produces an executable compressed artifact only for descriptors
-that support the PyTorch-Exportable compression path. See the
-[DPA-1 model-compression requirements](../model/train-se-atten.md#model-compression)
-for the graph-lowered `.pt2` route used in this example.
-:::
-
-:::{tab-item} JAX {{ jax_icon }}
-
-```bash
-dp --jax compress -i frozen_model.jax -o compressed_model.jax
-```
-
-JAX compression accepts `.jax` and `.hlo` inputs. Use `.jax` for the general,
-lossless compressed serialization path. Descriptor pages document whether a
-compressed model can also be exported to StableHLO `.hlo`.
-:::
-
-:::{tab-item} DP {{ dpmodel_icon }}
-
-```bash
-dp --dp compress -i model.dp -o model-compress.dp
-```
-
-DP compression accepts native `.dp`, `.yaml`, and `.yml` models.
-:::
-
-::::
-
-where `-i` gives the original frozen model, `-o` gives the compressed model.
-The compression entrypoints resolve the minimum neighbor distance and tabulate
-supported descriptor embedding networks. If the model does not contain a
-minimum neighbor distance, pass the training script with `-t` or
-`--training-script` so it can be computed from the training data.
-
-Several other command line options can be passed to `dp compress`, which can be checked with
-
-```bash
-dp compress --help
-```
-
-An explanation will be provided
+For descriptors with a second table, the extrapolation region starts at
+the upper bound of the first table and extends to that bound multiplied
+by the extrapolation factor. For `se_e2_a`, the two table spacings are
+the specified stride and ten times the stride. For `se_e3`, they are
+ten and one hundred times the stride. Use `--step` to set the stride and
+`--extrapolate` to set the extrapolation factor. A smaller stride uses
+more memory for the tables.
 
 ```{program-output} dp compress --help
 
 ```
-
-**Parameter explanation**
-
-Model compression, which includes tabulating the embedding net.
-The table is composed of fifth-order polynomial coefficients and is assembled from two sub-tables. For model descriptor with `se_e2_a` type, the first sub-table takes the stride(parameter) as its uniform stride, while the second sub-table takes 10 _ stride as its uniform stride; For model descriptor with `se_e3` type, the first sub-table takes 10 _ stride as it's uniform stride, while the second sub-table takes 100 _ stride as it's uniform stride.
-The range of the first table is automatically detected by DeePMD-kit, while the second table ranges from the first table's upper boundary(upper) to the extrapolate(parameter) _ upper.
-Finally, we added a check frequency parameter. It indicates how often the program checks for overflow(if the input environment matrix overflows the first or second table range) during the MD inference.
-
-**Justification of model compression**
-
-Model compression, with little loss of accuracy, can greatly speed up MD inference time. According to different simulation systems and training parameters, the speedup can reach more than 10 times at both CPU and GPU devices. At the same time, model compression can greatly change memory usage, reducing as much as 20 times under the same hardware conditions.
-
-**Acceptable original model version**
-
-The model compression interface requires the version of DeePMD-kit used in the original model generation should be `2.0.0-alpha.0` or above. If one has a frozen 1.2 or 1.3 model, one can upgrade it through the `dp convert-from` interface. (eg: `dp convert-from 1.2/1.3 -i old_frozen_model.pb -o new_frozen_model.pb`)
-
-**Acceptable descriptor type**
-
-Not any descriptor supports model compression.
-See the documentation of a specific descriptor to see whether it supports model compression.
-
-**Available activation functions for descriptor:**
-
-- tanh
-- gelu
-- relu
-- relu6
-- softplus
-- sigmoid
-
-## Requirements of installation {{ pytorch_icon }}
-
-When compressing models in the PyTorch-TorchScript backend, the customized OP library for the Python interface must be installed when [freezing the model](../freeze/freeze.md).
-
-The customized OP library for the Python interface is installed by default when building DeePMD-kit from source; see the [installation guide](../install/install-from-source.md) for details.
 
 [^1]: This section is built upon Jinzhe Zeng, Duo Zhang, Denghui Lu, Pinghui Mo, Zeyu Li, Yixiao Chen, Marián Rynik, Li'ang Huang, Ziyao Li, Shaochen Shi, Yingze Wang, Haotian Ye, Ping Tuo, Jiabin Yang, Ye Ding, Yifan Li, Davide Tisi, Qiyu Zeng, Han Bao, Yu Xia, Jiameng Huang, Koki Muraoka, Yibo Wang, Junhan Chang, Fengbo Yuan, Sigbjørn Løland Bore, Chun Cai, Yinnian Lin, Bo Wang, Jiayan Xu, Jia-Xin Zhu, Chenxing Luo, Yuzhi Zhang, Rhys E. A. Goodall, Wenshuo Liang, Anurag Kumar Singh, Sikai Yao, Jingchao Zhang, Renata Wentzcovitch, Jiequn Han, Jie Liu, Weile Jia, Darrin M. York, Weinan E, Roberto Car, Linfeng Zhang, Han Wang, [J. Chem. Phys. 159, 054801 (2023)](https://doi.org/10.1063/5.0155600) licensed under a [Creative Commons Attribution (CC BY) license](http://creativecommons.org/licenses/by/4.0/).

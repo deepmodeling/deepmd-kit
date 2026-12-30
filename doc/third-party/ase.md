@@ -1,6 +1,6 @@
 # Use DeePMD-kit with ASE
 
-Attach `deepmd.calculator.DP` to an [ASE](https://ase-lib.org/) `Atoms` object to calculate energies and forces, relax a structure or run molecular dynamics. Install ASE alongside DeePMD-kit and the backend for your model.
+Attach `deepmd.calculator.DP` to an [ASE](https://ase-lib.org/) `Atoms` object to calculate energies and forces, relax a structure or run molecular dynamics. Install ASE alongside DeePMD-kit and PyTorch.
 
 ```bash
 pip install ase
@@ -25,23 +25,13 @@ The potential energy is in eV. Forces have shape `(N, 3)` in eV/Å, in the order
 
 ## Load a model
 
-The calculator selects the backend from the model file. The same ASE calls work across backends.
-
-| Backend                      | Example file                                 |
-| ---------------------------- | -------------------------------------------- |
-| PyTorch Exportable (PT-expt) | `model.pt2`, `model.pte`                     |
-| PyTorch training checkpoint  | `model.pt`                                   |
-| PyTorch TorchScript          | `model.pth`                                  |
-| TensorFlow                   | `model.pb`                                   |
-| TensorFlow 2                 | `model.savedmodeltf`                         |
-| JAX                          | `model.jax`, `model.hlo`, `model.savedmodel` |
-| Paddle                       | `model.json`, `model.pd`                     |
+Load a training checkpoint (`.pt`) or a [frozen model](../freeze/freeze.md) (`.pt2` or `.pte`). For `.pt2`, use the device type selected at freeze time.
 
 The calculator matches chemical symbols to the model's type map. For custom type names, set `type_dict` explicitly. For example, `DP(model="model.pt2", type_dict={"O": 0, "H": 1})` assigns oxygen to type 0 and hydrogen to type 1.
 
 ### Freeze a PyTorch checkpoint
 
-For repeated calculations, use `DP(model="model.pt", freeze=True)` with a PT-expt graph checkpoint. ASE also uses PT-expt to freeze single-precision [PyTorch DPA4/SeZM energy checkpoints](../model/dpa4.md#freeze-to-pt2) without spin, zone bridging or a denoising head. For a multi-task checkpoint, select the branch with `head`.
+For repeated calculations, use `DP(model="model.pt", freeze=True)` with an eligible graph model. For a multi-task checkpoint, select the branch with `head`.
 
 ```python
 from deepmd.calculator import DP
@@ -291,12 +281,11 @@ print(atoms.get_initial_magnetic_moments())
 
 Start with the default `auto` search. For repeated steps on the same structure, keep the default `neighbor_skin=1.0` Å. Supported searches can reuse candidates while evaluating interactions at the model's exact cutoff.
 
-| Model input                        | Calculator option       | Choices                                       |
-| ---------------------------------- | ----------------------- | --------------------------------------------- |
-| PT-expt graph model                | `neighbor_graph_method` | `auto`, `vesin`, `nv`, `cell`, `ase`, `dense` |
-| Unfrozen PyTorch DPA4/SeZM         | `neighbor_graph_method` | `auto`, `vesin`, `nv`                         |
-| PyTorch models with neighbor lists | `nlist_backend`         | `auto`, `native`, `vesin`, `nv`               |
+| Model input              | Calculator option       | Choices                                       |
+| ------------------------ | ----------------------- | --------------------------------------------- |
+| All neighbors in cutoff  | `neighbor_graph_method` | `auto`, `vesin`, `nv`, `cell`, `ase`, `dense` |
+| Fixed-size neighbor list | `nlist_backend`         | `auto`, `native`, `vesin`, `nv`               |
 
-Choose one option for your model. For example, `DP(model="model.pt2", neighbor_graph_method="vesin")` selects Vesin for a graph model. For PT-expt graph models, including DPA4/SeZM `.pt2` files, `auto` prefers Vesin for a single frame on CUDA and the native cell search on CPU when available. The `dense` search also includes all neighbors within the cutoff but uses quadratic memory.
+Choose one option for your model. For example, `DP(model="model.pt2", neighbor_graph_method="vesin")` selects Vesin for a graph model. For full neighbor graphs, including DPA4/SeZM `.pt2` files, `auto` prefers Vesin for a single frame on CUDA and the native cell search on CPU when available. The `dense` search also includes all neighbors within the cutoff but uses quadratic memory.
 
 See [neighbor search options](../inference/python.md#choosing-a-neighbor-search) for optional dependencies and [environment variables](../env.md) for runtime settings.

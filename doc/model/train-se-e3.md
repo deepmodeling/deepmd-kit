@@ -1,9 +1,4 @@
-# Descriptor `"se_e3"` {{ tensorflow_icon }} {{ pytorch_icon }} {{ jax_icon }} {{ dpmodel_icon }}
-
-> [!NOTE]
-> **Supported backends**: TensorFlow and TensorFlow 2
-> {{ tensorflow_icon }}, PyTorch-TorchScript and PyTorch-Exportable {{ pytorch_icon }}, JAX
-> {{ jax_icon }}, DP {{ dpmodel_icon }}
+# Descriptor `"se_e3"`
 
 The notation of `se_e3` is short for three-body embedding DeepPot-SE, which incorporates embedded bond-angle information.
 The embedding takes bond angles between a central atom and its two neighboring atoms as input (denoted by `e3`).
@@ -67,10 +62,6 @@ The type of the descriptor is set by the key {ref}`type <model[standard]/descrip
 ## Type embedding
 
 Use [`se_e3_tebd`](./train-se-e3-tebd.md) for type embedding support.
-
-## Difference among different backends
-
-In the TensorFlow backend, {ref}`env_protection <model[standard]/descriptor[se_e3]/env_protection>` cannot be set to a non-zero value.
 
 ## Model compression
 

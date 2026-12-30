@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Utilities shared by PyTorch checkpoint backends."""
+"""Read checkpoint payloads, select model branches and restore recorded defaults."""
 
 import logging
 from collections.abc import (
@@ -13,11 +13,8 @@ from typing import (
     Any,
 )
 
-from typing_extensions import (
-    Self,
-)
-
 from deepmd.config.branches import (
+    CheckpointHead,
     resolve_checkpoint_head,
 )
 
@@ -34,55 +31,18 @@ def load_pt_checkpoint(filename: str) -> dict[str, Any]:
     return checkpoint
 
 
-def _model_state(checkpoint: dict[str, Any], filename: str) -> dict[str, Any]:
+def load_model_state(filename: str) -> dict[str, Any]:
+    """Read model weights on the host and release any training state."""
+    checkpoint = load_pt_checkpoint(filename)
     state = checkpoint.get("model", checkpoint)
     if not isinstance(state, dict):
         raise ValueError(f"Expected a model state dictionary in '{filename}'.")
     return state
 
 
-class CheckpointPath(str):
-    """Carry one probed checkpoint from backend selection to its reader.
-
-    Inference releases optimizer state at dispatch. Only a request that
-    transfers training state retains the complete payload. The path belongs
-    to a single invocation, including when a file is replaced between loads.
-    """
-
-    _checkpoint: dict[str, Any] | None = None
-    training: bool
-
-    def __new__(cls, filename: str, *, training: bool = False) -> Self:
-        path = super().__new__(cls, filename)
-        path.training = training
-        return path
-
-    @classmethod
-    def probe(cls, filename: str) -> str | None:
-        """Identify a checkpoint and keep only what its reader requested."""
-        checkpoint = load_pt_checkpoint(filename)
-        state = _model_state(checkpoint, filename)
-        if isinstance(filename, cls):
-            filename._checkpoint = checkpoint if filename.training else state
-        return detect_pt_checkpoint_backend(state)
-
-    @classmethod
-    def load(cls, filename: str, *, training: bool = False) -> dict[str, Any]:
-        """Consume one probe or read the requested state directly on the host."""
-        if (
-            isinstance(filename, cls)
-            and filename._checkpoint is not None
-            and (filename.training or not training)
-        ):
-            checkpoint, filename._checkpoint = filename._checkpoint, None
-        else:
-            checkpoint = load_pt_checkpoint(filename)
-        return checkpoint if training else _model_state(checkpoint, filename)
-
-
 def select_checkpoint_head(
     state: dict[str, Any],
-    head: str | int | None,
+    head: CheckpointHead,
     *,
     require_head: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], str | None]:
@@ -125,68 +85,6 @@ def checkpoint_head_state(
     }
     weights["_extra_state"] = selected
     return weights
-
-
-def checkpoint_model_key(key: str) -> str | None:
-    """Map a task weight to its model key, excluding compiled graph artifacts.
-
-    The wrapper owns only the level directly below the task. A task or a
-    submodule of its underlying model can independently use the same names.
-    """
-    if not key.startswith("model."):
-        return key
-    task, _, name = key.removeprefix("model.").partition(".")
-    if name.startswith(("compiled_forward_lower.", "_task_")):
-        return None
-    if name.startswith("original_model."):
-        return f"model.{task}.{name.removeprefix('original_model.')}"
-    return key
-
-
-def detect_pt_checkpoint_backend(checkpoint: Any) -> str | None:
-    """Detect the parameter dialect of a raw PyTorch checkpoint.
-
-    Parameters
-    ----------
-    checkpoint : Any
-        A checkpoint payload or its unwrapped model state dictionary.
-
-    Returns
-    -------
-    str or None
-        ``"pt-expt"`` or ``"pt"`` when the parameter names identify one
-        backend unambiguously, otherwise ``None``.
-    """
-    state_dict = checkpoint
-    if isinstance(state_dict, Mapping) and "model" in state_dict:
-        state_dict = state_dict["model"]
-    if not isinstance(state_dict, Mapping):
-        return None
-
-    keys = tuple(
-        key
-        for key in state_dict
-        if isinstance(key, str) and checkpoint_model_key(key) is not None
-    )
-
-    # Weight names are decisive. pt_expt DPA4 also contains ordinary
-    # torch-native ``.bias`` parameters, so bias names cannot override a
-    # clear ``.w`` versus ``.matrix`` distinction.
-    has_pt_expt_weight = any(key.endswith(".w") for key in keys)
-    has_pt_weight = any(key.endswith(".matrix") for key in keys)
-    if has_pt_expt_weight or has_pt_weight:
-        if has_pt_expt_weight == has_pt_weight:
-            return None
-        return "pt-expt" if has_pt_expt_weight else "pt"
-
-    # A lone ``.b`` is specific to pt_expt's NativeLayer. A lone ``.bias``
-    # is not specific to pt because pt_expt models can contain torch-native
-    # modules with that suffix, so it remains deliberately unclassified.
-    has_pt_expt_bias = any(key.endswith(".b") for key in keys)
-    has_pt_bias = any(key.endswith(".bias") for key in keys)
-    if has_pt_expt_bias and not has_pt_bias:
-        return "pt-expt"
-    return None
 
 
 def normalize_pt_model_params(model_params: dict[str, Any]) -> dict[str, Any]:

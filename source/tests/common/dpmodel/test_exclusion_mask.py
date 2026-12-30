@@ -36,7 +36,6 @@ class TestAtomExcludeMask(unittest.TestCase):
         np.testing.assert_equal(mask, expected_mask)
 
 
-# to be merged with the tf test case
 class TestPairExcludeMask(unittest.TestCase, TestCaseSingleFrameWithNlist):
     def setUp(self) -> None:
         TestCaseSingleFrameWithNlist.setUp(self)

@@ -3,7 +3,6 @@
 
 import math
 from collections.abc import (
-    Iterable,
     Mapping,
     Sequence,
 )
@@ -92,16 +91,6 @@ def batch_find_flag(values: Sequence[float] | np.ndarray) -> np.float32 | np.nda
     if np.all(flags == flags[0]):
         return flags[0]
     return flags
-
-
-def require_scalar_find_flag(key: str, value: np.float32 | np.ndarray) -> np.float32:
-    """Validate batch-wide availability for consumers with scalar loss weights."""
-    if np.ndim(value):
-        raise ValueError(
-            f"This backend requires uniform {key} within each batch. "
-            "Separate systems by label availability or use a batch size of one."
-        )
-    return np.float32(value)
 
 
 def requirement_value(requirement: Any, key: str, default: Any) -> Any:
@@ -294,15 +283,6 @@ class DataRequirementItem:
 
     def __repr__(self) -> str:
         return f"DataRequirementItem({self.dict})"
-
-
-def has_data_requirement(requirements: Iterable[DataRequirementItem], key: str) -> bool:
-    """Return whether a collection requests data identified by ``key``.
-
-    Consumers should use requirement items as the contract with losses instead
-    of reinterpreting loss-specific configuration such as prefactors.
-    """
-    return any(item.key == key for item in requirements)
 
 
 def min_pair_dist_requirement(min_pair_dist: float) -> DataRequirementItem | None:

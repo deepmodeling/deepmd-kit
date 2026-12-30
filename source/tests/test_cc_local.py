@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Exercise the C++ CI entry point without compiling backend libraries."""
+"""Exercise the C++ CI entry point without compiling the native runtime."""
 
 import csv
 import json
@@ -66,6 +66,7 @@ def build_tree(tmp_path):
     op.write_text("custom op from this build")
     c_api = root / "dp_test/lib/libdeepmd_c.so"
     c_api.touch()
+    (c_api.parent / "libdeepmd_backend_ptexpt.so").touch()
     fake_package = tmp_path / "packages/deepmd"
     fake_package.mkdir(parents=True)
     (fake_package / "__init__.py").touch()
@@ -77,8 +78,10 @@ def build_tree(tmp_path):
     runtime.mkdir(parents=True)
     (runtime / "cxx_op.py").write_text(
         "from deepmd.env import SHARED_LIB_DIR\n"
-        "def has_op(name):\n"
-        '    return name == "border_op" and (SHARED_LIB_DIR / "libdeepmd_op_pt.so").is_file()\n'
+        "def has_op(name, *, namespace):\n"
+        '    assert namespace == "deepmd_export"\n'
+        '    assert name in ("border_op", "border_op_backward")\n'
+        '    return (SHARED_LIB_DIR / "libdeepmd_op_pt.so").is_file()\n'
     )
     installed = tmp_path / "installed_ops"
     installed.mkdir()
@@ -172,9 +175,7 @@ if name == "ctest":
         "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
         "PYTHONPATH": str(fake_package.parent),
         "DP_VARIANT": "cuda",
-        "ENABLE_TENSORFLOW": "TRUE",
         "ENABLE_PYTORCH": "TRUE",
-        "ENABLE_PADDLE": "FALSE",
         "LD_LIBRARY_PATH": "/existing/lib",
         # Do not inherit sanitizer flags from the caller.
         "CXXFLAGS": "",
@@ -240,7 +241,7 @@ def generator_reports(root):
 def check_ctest_report(root, command, gtest_output=None):
     assert command["name"] == "ctest"
     assert command["args"][:2] == ["--output-on-failure", "--output-junit"]
-    assert len(command["args"]) == 3
+    assert command["args"][3:] == ["--no-tests=error"]
     junit = Path(command["args"][2]).resolve()
     assert junit.name == "ctest.xml"
     assert junit.parent.parent == root / "source/build_tests/gtest-reports"
@@ -356,6 +357,7 @@ def test_build_only_installs_without_generating_models_or_running_ctest(
     result, commands = run_script(build_tree, "--build-only", ENABLE_PYTORCH=pytorch)
     assert result.returncode == 0, result.stderr
     assert "BUILD_TESTING:BOOL=FALSE" in commands[0]["args"]
+    assert f"ENABLE_PYTORCH={pytorch}" in commands[0]["args"]
     assert not generated_models(commands)
     assert all(c["name"] != "ctest" for c in commands)
     assert stale.exists()
@@ -428,7 +430,11 @@ def test_kokkos_models_reject_missing_cuda_or_pytorch(build_tree, override):
 
 @pytest.mark.parametrize(
     "missing",
-    ["dp_test/lib/libdeepmd_c.so", "dp_test/lib/libdeepmd_op_pt.so"],
+    [
+        "dp_test/lib/libdeepmd_c.so",
+        "dp_test/lib/libdeepmd_op_pt.so",
+        "dp_test/lib/libdeepmd_backend_ptexpt.so",
+    ],
 )
 def test_kokkos_models_require_the_existing_build(build_tree, missing):
     root, _, _ = build_tree

@@ -28,8 +28,11 @@ from typing import (
 
 import numpy as np
 
-from dpa_adapt._backend import (
-    resolve_pretrained_path,
+from deepmd.pretrained.registry import (
+    resolve_model_source,
+)
+from dpa_adapt.data.loader import (
+    _condition_batches,
 )
 
 if TYPE_CHECKING:
@@ -64,16 +67,10 @@ def _hash_array(h: hashlib._Hash, arr: np.ndarray) -> None:
 
 
 def _system_fingerprint(system: dpdata.System) -> str:
-    """Return a hex fingerprint for a dpdata System.
+    """Hash geometry, species and the frame ranges of supplied conditions.
 
-    Hashes the *full* contents of the descriptor-relevant arrays — ``coords``,
-    ``cells`` and ``atom_types`` — together with ``atom_names``.  Sampling
-    only the first/last few entries (as an earlier version did) let any change
-    in the middle of a long trajectory keep the same key, so the cache could
-    return descriptors extracted from a different structure.  Hashing every
-    element costs O(total array size), but that is negligible next to the
-    descriptor extraction the cache guards, and it makes the key collision-safe
-    for changed systems.
+    A cache hit must be identifiable without loading the model. Include all
+    potential condition columns, even when a particular head ignores one.
     """
     d = system.data
 
@@ -83,10 +80,15 @@ def _system_fingerprint(system: dpdata.System) -> str:
     # atom_names (if present)
     names = d.get("atom_names", [])
     h.update("|".join(str(n) for n in names).encode())
+    h.update(str(bool(d.get("nopbc", False))).encode())
     # full geometry
     _hash_array(h, np.asarray(d["coords"]))
     if "cells" in d:
         _hash_array(h, np.asarray(d["cells"]))
+    for frames, conditions in _condition_batches(system):
+        for key, values in sorted(conditions.items()):
+            h.update(f"{key}:{frames.start}:{frames.stop}".encode())
+            _hash_array(h, values)
     return h.hexdigest()[:16]
 
 
@@ -100,7 +102,7 @@ def _data_fingerprint(systems: list) -> str:
 
 
 def _checkpoint_fingerprint(pretrained: str) -> str:
-    resolved = Path(resolve_pretrained_path(pretrained)).resolve()
+    resolved = Path(resolve_model_source(os.fspath(pretrained))).resolve()
     stat = resolved.stat()
     payload = f"{resolved}|{stat.st_mtime_ns}|{stat.st_size}"
     return hashlib.sha1(payload.encode()).hexdigest()[:16]

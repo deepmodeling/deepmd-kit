@@ -8,7 +8,6 @@ frames in order, splitting chunks at changes in label availability.
 entry point only discovers the systems and reports the run-level average.
 """
 
-import logging
 from typing import (
     Any,
 )
@@ -23,7 +22,6 @@ from deepmd.infer.deep_dos import (
     DeepDOS,
 )
 from deepmd.infer.deep_polar import (
-    DeepGlobalPolar,
     DeepPolar,
 )
 from deepmd.infer.deep_pot import (
@@ -56,8 +54,6 @@ from deepmd.infer.model_test.tensor import (
     PolarTester,
     TensorTester,
 )
-
-log = logging.getLogger(__name__)
 
 __all__ = [
     "ChunkContext",
@@ -99,8 +95,7 @@ def build_tester(dp: Any, *, atomic: bool, symm_virial: bool = False) -> ModelTe
         If no tester covers the model class.
     """
     if isinstance(dp, DeepPot):
-        has_spin = dp.has_spin or dp.get_ntypes_spin() != 0
-        tester = SpinEnerTester if has_spin else EnerTester
+        tester = SpinEnerTester if dp.has_spin else EnerTester
         return tester(dp, atomic=atomic, symm_virial=symm_virial)
     if symm_virial:
         raise ValueError("--symm-virial requires an energy or spin-energy model")
@@ -110,14 +105,6 @@ def build_tester(dp: Any, *, atomic: bool, symm_virial: bool = False) -> ModelTe
         return DensityTester(dp, atomic=atomic)
     if isinstance(dp, DeepProperty):
         return PropertyTester(dp, atomic=atomic)
-    if isinstance(dp, DeepGlobalPolar):
-        # A global polar model reports one tensor per frame, which is what a
-        # polar model does when per-atom output is not requested.
-        log.warning(
-            "Global polar model is not currently supported. Please directly "
-            "use the polar mode and change loss parameters."
-        )
-        return PolarTester(dp, atomic=False)
     if isinstance(dp, DeepPolar):
         return PolarTester(dp, atomic=atomic)
     if isinstance(dp, DeepDipole):

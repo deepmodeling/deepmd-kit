@@ -3,8 +3,8 @@
 
 #include <algorithm>
 #include <cmath>
-#include <fstream>
 #include <limits>
+#include <string>
 #include <vector>
 
 #include "deepmd.hpp"
@@ -27,22 +27,13 @@ class TestInferDeepSpinModeDevi : public ::testing::Test {
   deepmd::hpp::DeepSpinModelDevi dp_md;
 
   void SetUp() override {
-#ifndef BUILD_PYTORCH
-    GTEST_SKIP() << "Skip because PyTorch support is not enabled.";
-#endif
-    {
-      dp0.init("../../tests/infer/deeppot_dpa_spin.pth");
-    }
-    {
-      dp1.init("../../tests/infer/deeppot_dpa_spin.pth");
-    }
-    dp_md.init(
-        std::vector<std::string>({"../../tests/infer/deeppot_dpa_spin.pth",
-                                  "../../tests/infer/deeppot_dpa_spin.pth"}));
+    const std::string model0 = "../../tests/infer/deeppot_dpa_spin_md0.pt2";
+    const std::string model1 = "../../tests/infer/deeppot_dpa_spin_md1.pt2";
+    dp0.init(model0);
+    dp1.init(model1);
+    dp_md.init({model0, model1});
     natoms = atype.size();
-  };
-
-  void TearDown() override {};
+  }
 };
 
 TYPED_TEST_SUITE(TestInferDeepSpinModeDevi, ValueTypes);
@@ -59,12 +50,12 @@ TYPED_TEST(TestInferDeepSpinModeDevi, attrs) {
   deepmd::hpp::DeepSpinModelDevi& dp_md = this->dp_md;
   EXPECT_EQ(dp0.cutoff(), dp_md.cutoff());
   EXPECT_EQ(dp0.numb_types(), dp_md.numb_types());
-  // EXPECT_EQ(dp0.dim_fparam(), dp_md.dim_fparam());
-  // EXPECT_EQ(dp0.dim_aparam(), dp_md.dim_aparam());
+  EXPECT_EQ(dp0.dim_fparam(), dp_md.dim_fparam());
+  EXPECT_EQ(dp0.dim_aparam(), dp_md.dim_aparam());
   EXPECT_EQ(dp1.cutoff(), dp_md.cutoff());
   EXPECT_EQ(dp1.numb_types(), dp_md.numb_types());
-  // EXPECT_EQ(dp1.dim_fparam(), dp_md.dim_fparam());
-  // EXPECT_EQ(dp1.dim_aparam(), dp_md.dim_aparam());
+  EXPECT_EQ(dp1.dim_fparam(), dp_md.dim_fparam());
+  EXPECT_EQ(dp1.dim_aparam(), dp_md.dim_aparam());
 }
 
 TYPED_TEST(TestInferDeepSpinModeDevi, cpu_build_nlist) {
@@ -88,7 +79,8 @@ TYPED_TEST(TestInferDeepSpinModeDevi, cpu_build_nlist) {
   dp1.compute(edir[1], fdir[1], fmagdir[1], vdir[1], coord, spin, atype, box);
   dp_md.compute(emd, fmd, fmmagd, vmd, coord, spin, atype, box);
 
-  EXPECT_EQ(edir.size(), emd.size());
+  ASSERT_GT(std::abs(edir[0] - edir[1]), EPSILON);
+  ASSERT_EQ(edir.size(), emd.size());
   EXPECT_EQ(fdir.size(), fmd.size());
   EXPECT_EQ(fmagdir.size(), fmmagd.size());
   EXPECT_EQ(vdir.size(), vmd.size());
@@ -134,7 +126,8 @@ TYPED_TEST(TestInferDeepSpinModeDevi, cpu_build_nlist_atomic) {
               spin, atype, box);
   dp_md.compute(emd, fmd, fmmagd, vmd, aemd, avmd, coord, spin, atype, box);
 
-  EXPECT_EQ(edir.size(), emd.size());
+  ASSERT_GT(std::abs(edir[0] - edir[1]), EPSILON);
+  ASSERT_EQ(edir.size(), emd.size());
   EXPECT_EQ(fdir.size(), fmd.size());
   EXPECT_EQ(fmagdir.size(), fmmagd.size());
   EXPECT_EQ(vdir.size(), vmd.size());

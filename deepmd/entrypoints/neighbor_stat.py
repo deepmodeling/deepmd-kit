@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import logging
-from typing import (
-    Any,
+from importlib.util import (
+    find_spec,
 )
 
-from deepmd.backend.backend import (
-    Backend,
-)
+import numpy as np
+
 from deepmd.common import (
     expand_sys_str,
 )
@@ -23,9 +22,7 @@ def neighbor_stat(
     rcut: float,
     type_map: list[str] | None,
     mixed_type: bool = False,
-    backend: str = "tensorflow",
-    **kwargs: Any,
-) -> None:
+) -> tuple[float, np.ndarray]:
     """Calculate neighbor statistics.
 
     Parameters
@@ -38,10 +35,6 @@ def neighbor_stat(
         type map
     mixed_type : bool, optional, default=False
         treat all types as a single type
-    backend : str, optional, default="tensorflow"
-        backend to use
-    **kwargs
-        additional arguments
 
     Examples
     --------
@@ -72,12 +65,15 @@ def neighbor_stat(
     min_nbor_dist: 0.6599510670195264
     max_nbor_size: [23, 26, 19, 16, 2, 2, 1, 1, 72, 37, 5, 0, 31, 29, 1, 21, 20, 5]
     """
-    backends = Backend.get_backends_by_feature(Backend.Feature.NEIGHBOR_STAT)
-    try:
-        backend_obj = backends[backend]()
-    except KeyError as e:
-        raise ValueError(f"Invalid backend {backend}") from e
-    NeighborStat = backend_obj.neighbor_stat
+    if find_spec("torch") is None:
+        from deepmd.dpmodel.neighbor.neighbor_stat import (
+            NeighborStat,
+        )
+    else:
+        from deepmd.pt_expt.neighbor.statistics import (
+            NeighborStat,
+        )
+
     all_sys = expand_sys_str(system)
     if not len(all_sys):
         raise RuntimeError("Did not find valid system")

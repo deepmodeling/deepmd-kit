@@ -31,9 +31,6 @@ def main() -> None:
     model = args.model_a if color == 0 else args.model_b
     output = args.output_a if color == 0 else args.output_b
 
-    # Use the low-level wrapper because PyLammps is deprecated and its output
-    # capture is explicitly experimental with more than one MPI rank.  Raw
-    # commands keep this regression focused on communicator ownership.
     lmp = lammps(comm=comm)
     lmp.commands_list(
         [

@@ -18,12 +18,6 @@ and deploy it at simulation scale.**
 [**Model guide**][model-guide] · [**Tutorials**][tutorials] ·
 [**Examples**](./examples) · [**Releases**][releases]
 
-> [!IMPORTANT]
-> **A pretrained model can be your starting point, not just your end result.**
-> Download a built-in pretrained DPA4 checkpoint, fine-tune the full model for
-> your system, then test, export, and deploy it through the same DeePMD-kit
-> workflow.
-
 DeePMD-kit turns quantum-mechanical reference data into fast, scalable
 interatomic potentials. Use it across molecular and materials science—from
 finite molecules and covalent systems to periodic solids and metals—and scale
@@ -36,155 +30,79 @@ dynamics.
 
 <p align="center"><em>The DPA4 model family traces a Pareto frontier across Matbench Discovery CPS and saturated inference throughput.</em></p>
 
-## ⚡ Why DeePMD-kit
+## Install and run
 
-|     | Advantage                           | What it unlocks                                                                                                                                                                  |
-| --- | ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 🧬  | **Pretrained-first workflows**      | Download [pretrained DPA4 models][dpa4-omat24], fine-tune full models, or adapt supported pretrained representations to downstream properties with [DPA-ADAPT].                  |
-| 🏗️  | **Training from scratch**           | Design a model for a new system or physical target, then train it with single-task, multi-task, and distributed workflows across supported backends.                             |
-| 🧠  | **Modern model portfolio**          | For conservative energy/force interatomic potentials, start with [DPA4] for accuracy or [DPA4C] for simulation throughput and scale.                                             |
-| 🧲  | **More than energy and force**      | Model virials, Hessians, spin and magnetic forces, dipoles, polarizabilities, electronic density of states, atomic populations, and arbitrary intensive or extensive properties. |
-| 🔄  | **Backend flexibility**             | Train or run supported models with [TensorFlow, PyTorch, JAX, or Paddle][backends], with backend-aware model formats and conversion paths for compatible architectures.          |
-| 🚀  | **Performance from training to MD** | Use CPUs, CUDA GPUs, ROCm source builds, distributed training, compiled DPA4 paths, compressed DPA4C CUDA inference, AOTInductor `.pt2` export, and MPI-enabled simulation.      |
-| 🔌  | **Deploy where science happens**    | Use the CLI, Python, C, C++, or Node.js, then connect models to LAMMPS, i-PI, ASE, GROMACS, JAX MD, nvalchemi, OpenMM, Amber, CP2K, ABACUS, and more.                            |
-| 🧩  | **Open and extensible**             | Compose hybrid potentials, add analytical ZBL or long-range corrections, create custom models and operators, or connect external GNNs such as MACE and NequIP through plugins.   |
-
-> [!TIP]
-> On supported descriptors and workloads, [model compression][compression] can
-> deliver more than **10× inference speedup** and reduce memory usage by as much
-> as **20×**. Actual gains depend on the model, system, and hardware.
-
-Backend and interface support varies by model and feature. The
-[web documentation][documentation] marks compatibility and limitations on each
-feature page.
-
-## 🧭 Two starting points, one path to dynamics
-
-```mermaid
-flowchart LR
-    A["Pretrained DPA4 model"] --> C["Fine-tune on target data"]
-    B["Model configuration"] --> D["Train from scratch"]
-    E["Target reference data"] --> C
-    E --> D
-    C --> F["Test, compress, export"]
-    D --> F
-    F --> G["Python and native APIs"]
-    F --> H["Molecular dynamics"]
-```
-
-1. **Choose a starting point:** download a pretrained DPA4 checkpoint for
-   adaptation, or configure DPA4 or DPA4C to train from scratch.
-1. **Prepare target data** in DeePMD's NumPy format or convert structures and
-   trajectories with [dpdata][data].
-1. **Fine-tune or train:** adapt the full pretrained DPA4 model, or optimize a
-   new DPA4 or DPA4C model with single-task, multi-task, and distributed
-   training workflows.
-1. **Validate and export** with [`dp test`][testing], [`dp freeze`][freeze],
-   backend conversion, embedding extraction, and supported compression paths.
-1. **Run simulation** through Python or native APIs, or load the model into a
-   supported molecular-dynamics engine.
-
-## 🚀 Start in minutes
-
-DeePMD-kit requires Python 3.10 or later. The fastest installation path is:
+DeePMD-kit 4 uses PyTorch for training, inference and export. Install the
+Python interface in an isolated environment with Python 3.10 or newer.
 
 ```bash
-curl -fsSL https://dp1s.deepmodeling.com | bash
+python -m pip install 'deepmd-kit[torch]>=4,<5'
 dp --version
 dp -h
 ```
 
-The [installation guide][installation] covers pip, conda-forge, containers,
-offline packages, GPU builds, LAMMPS, i-PI, and source installation.
+For an unreleased checkout, install from the repository root with
+`python -m pip install '.[torch]'`. See the [installation guide][installation]
+for GPU builds, native applications, LAMMPS and i-PI.
+The [NumPy reference implementation](./doc/install/install-from-source.md#numpy-reference)
+can run independently of PyTorch.
 
-### Fine-tune a pretrained DPA4 model
+### Train a model from scratch
 
-Download a built-in checkpoint, start from its matching released training
-configuration, and fine-tune it on your target data. This example uses DPA4-Neo,
-one of the recommended general-purpose sizes:
-
-```bash
-dp pretrained download DPA4-Neo-OMat24-v20260805
-curl -fsSL \
-    https://huggingface.co/deepmodelingcommunity/DPA4-OMat24/resolve/main/DPA4-Neo-OMat24-v20260805.json \
-    -o input_finetune.json
-```
-
-The [DPA4 OMat24 release][dpa4-omat24] provides Nano, Mini, Neo, Air, and Plus
-checkpoints together with their matching training configurations. The downloaded
-`input_finetune.json` matches the Neo checkpoint above; for another size or
-version, use the correspondingly named JSON file. Keep its complete `model`
-section unchanged, including the full-periodic-table `type_map`; replace the
-training and validation data, and use a smaller learning rate for fine-tuning.
-Then run:
+Prepare training and validation systems in DeePMD's NumPy format or convert
+structures and trajectories with [dpdata][data]. To try the water example,
+run these commands in a fresh checkout with the matching DeePMD-kit version.
 
 ```bash
-dp --pt train input_finetune.json \
-    --finetune ~/.cache/deepmd/pretrained/models/DPA4-Neo-OMat24-v20260805.pt
+cd examples/water/dpa4/lmp
+dp train input.json
+dp test -m model.ckpt.pt -s ../../data/data_3
+dp freeze -c model.ckpt.pt -o model.pt2
 ```
 
-These are PyTorch single-task checkpoints, so no model branch selection is
-needed. They target inorganic materials in the OMat24 chemical space; validate
-accuracy before using them outside that domain.
+The compact example runs for 500 steps to check deployment. For a longer
+run, use the [full water training input](./examples/water/dpa4/input.json).
+Keep the training checkpoint for restart or fine-tuning. Use the compiled
+`.pt2` file on a compatible target system. See [testing],
+[freezing][freeze] and [model compression][compression] for deployment details.
 
-The [fine-tuning guide][finetune] covers full-model adaptation. [DPA-ADAPT]
-reuses supported pretrained DPA representations for downstream
-property-prediction tasks.
+Other examples include [DPA4C water training](./examples/water/dpa4c/input.json),
+[DPA4 multi-task training](./examples/water/dpa4/input_multitask.json) and
+[DPA-ADAPT property prediction](./examples/dpa_adapt/README.md).
+The [quick-start notebook][quick-start] walks through an entire calculation.
 
-Pretrained model names can also be resolved and cached automatically by
-Python:
+### Fine-tune a pretrained model
+
+Use a [compatible checkpoint][pretrained] and its model configuration.
+DeePMD-kit 4 reads existing `pt_expt` training checkpoints directly.
+Check the source of a `.pt` file before using it. Checkpoints produced by
+the older TorchScript training implementation are incompatible.
+
+Prepare `input_finetune.json` with the target systems, validation data and
+learning rate. For a single-task checkpoint, run the following command in
+a new training directory.
+
+```bash
+dp train input_finetune.json --finetune /path/to/model.pt
+```
+
+See the [fine-tuning guide][finetune] for adapting model weights and selecting
+a task from a multi-task checkpoint. [DPA-ADAPT] reuses learned representations
+for downstream property prediction. You can also evaluate a checkpoint
+directly in Python.
 
 ```python
 from deepmd.infer import DeepPot
 
-potential = DeepPot("DPA4-Neo-OMat24-v20260805")
+potential = DeepPot("/path/to/model.pt")
 ```
-
-### Train a model from scratch
-
-Training from scratch remains a first-class workflow for new architectures,
-fully custom systems, and physical targets without a suitable pretrained
-checkpoint. Clone the examples and start with the compact water system:
-
-```bash
-git clone https://github.com/deepmodeling/deepmd-kit.git
-cd deepmd-kit/examples/water/dpa4
-
-# Accuracy-first DPA4 model
-dp --pt train input.json
-
-# Or the throughput-first DPA4C model
-cd ../dpa4c
-dp --pt-expt train input.json
-```
-
-Ready-to-run inputs include:
-
-- [DPA4 water training](./examples/water/dpa4/input.json)
-- [DPA4C high-throughput water training](./examples/water/dpa4c/input.json)
-- [DPA4 multi-task training](./examples/water/dpa4/input_multitask.json)
-- [DPA-ADAPT property prediction](./examples/dpa_adapt/README.md)
-
-For a guided end-to-end example, open the [web quick-start notebook][quick-start].
 
 ## 🧠 Choose a model family
 
-For conservative energy/force interatomic potentials, start with the DPA4
-family. The choice between its two primary models follows the constraint that
-matters most for your workload:
-
-| Priority                           | Start with | Why                                                                                                  |
-| ---------------------------------- | ---------- | ---------------------------------------------------------------------------------------------------- |
-| Highest accuracy                   | [DPA4]     | SO(3)-equivariant message passing targets the accuracy frontier.                                     |
-| Highest throughput or system scale | [DPA4C]    | A compact one-hop descriptor targets the throughput frontier and supports compressed CUDA inference. |
-
-DPA4 uses the PyTorch backend (`dp --pt`). DPA4C currently uses the PyTorch
-Exportable backend (`dp --pt-expt`); its compressed CUDA path requires
-`float32`.
-
-For other physical targets, use the [model guide][model-guide] to select a
-compatible model and backend. The guide also compares data formats, precision,
-compression, and deployment constraints.
+[DPA4] uses SO(3)-equivariant message passing. [DPA4C] uses a compact one-hop
+descriptor and supports compressed CUDA inference in `float32`.
+The [model guide][model-guide] covers physical targets, precision, compression
+and deployment constraints.
 
 <p align="center">
   <img alt="DPA4 and DPA4C energy and force accuracy versus saturated throughput" src="./doc/_static/dpa4-performance.webp" width="1200">
@@ -198,8 +116,8 @@ compression, and deployment constraints.
 | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
 | **Potential-energy surfaces**          | Energy, atomic forces, virials, Hessians, hybrid descriptors, pair tables, and linear model combinations           |
 | **Magnetic systems**                   | Spin-aware descriptors, atomic and magnetic forces, and spin-capable molecular dynamics                            |
-| **Electronic and response properties** | Dipoles, polarizabilities, density of states, atomic charge populations, and custom property heads                 |
-| **Long- and short-range physics**      | DPLR electrostatics, DPRc range correction for QM/MM, and analytical ZBL bridging                                  |
+| **Electronic and response properties** | Dipoles, polarizabilities, density of states and custom property heads                                             |
+| **Long- and short-range physics**      | Learned long-range interactions, DPRc range correction for QM/MM and analytical ZBL bridging                       |
 | **Representation learning**            | Per-atom descriptors, fitting-network features, structural embeddings, clustering, and downstream auxiliary models |
 
 Explore the complete set of [models and physical targets][model-guide] in the
@@ -216,18 +134,16 @@ web documentation.
 
 ### Simulation and workflow integrations
 
-- [LAMMPS], [i-PI][ipi], [ASE],
-  [JAX MD][jax-md], and [nvalchemi]
+- [LAMMPS], [i-PI][ipi], [ASE] and [nvalchemi]
 - Ecosystem integrations for OpenMM, Amber, CP2K, GROMACS, ABACUS, DP-GEN, and
   MLatom
-- External MACE and NequIP models through the DeePMD-GNN plugin
 
 See the [integration hub][integrations] for maintained interfaces, third-party
 projects, supported scope, and installation guidance.
 
-The native C and C++ interfaces load machine-learning backends as runtime
-plugins. Applications can therefore open the backend required by a model
-without directly linking every framework.
+The native C and C++ interfaces load the PyTorch runtime dynamically.
+Applications can link against the C library without importing PyTorch or
+including its headers. See the [SDK build instructions](./doc/install/install-from-source.md#install-deepmd-kits-c-interface).
 
 > [!NOTE]
 > Working with an AI coding or scientific agent? Start with
@@ -289,13 +205,11 @@ DeePMD-kit is licensed under the
 [agent-install]: https://docs.deepmodeling.com/projects/deepmd/en/latest/install/install-with-agent.html
 [agent-skills]: https://docs.deepmodeling.com/projects/deepmd/en/latest/agent-skills.html
 [ase]: https://docs.deepmodeling.com/projects/deepmd/en/latest/third-party/ase.html
-[backends]: https://docs.deepmodeling.com/projects/deepmd/en/latest/backend.html
 [compression]: https://docs.deepmodeling.com/projects/deepmd/en/latest/freeze/compress.html
 [data]: https://docs.deepmodeling.com/projects/deepmd/en/latest/data/dpdata.html
 [documentation]: https://docs.deepmodeling.com/projects/deepmd/en/latest/
 [dpa-adapt]: https://docs.deepmodeling.com/projects/deepmd/en/latest/dpa_adapt/overview.html
 [dpa4]: https://docs.deepmodeling.com/projects/deepmd/en/latest/model/dpa4.html
-[dpa4-omat24]: https://huggingface.co/deepmodelingcommunity/DPA4-OMat24
 [dpa4c]: https://docs.deepmodeling.com/projects/deepmd/en/latest/model/dpa4c.html
 [embeddings]: https://docs.deepmodeling.com/projects/deepmd/en/latest/inference/embedding.html
 [finetune]: https://docs.deepmodeling.com/projects/deepmd/en/latest/train/finetuning.html
@@ -303,7 +217,6 @@ DeePMD-kit is licensed under the
 [installation]: https://docs.deepmodeling.com/projects/deepmd/en/latest/install/easy-install.html
 [integrations]: https://docs.deepmodeling.com/projects/deepmd/en/latest/third-party/index.html
 [ipi]: https://docs.deepmodeling.com/projects/deepmd/en/latest/third-party/ipi.html
-[jax-md]: https://docs.deepmodeling.com/projects/deepmd/en/latest/third-party/jaxmd.html
 [lammps]: https://docs.deepmodeling.com/projects/deepmd/en/latest/third-party/lammps-command.html
 [logo-guide]: https://docs.deepmodeling.com/projects/deepmd/en/latest/logo.html
 [model-guide]: https://docs.deepmodeling.com/projects/deepmd/en/latest/model/index.html

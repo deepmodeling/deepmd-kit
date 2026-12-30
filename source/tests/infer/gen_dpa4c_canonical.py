@@ -397,7 +397,7 @@ def main() -> None:
     prepare_runtime()
 
     from deepmd.pt_expt.export.serialization import (
-        deserialize_to_file as pt_expt_deserialize_to_file,
+        deserialize_to_file,
     )
 
     base_dir = os.path.dirname(__file__)
@@ -405,7 +405,7 @@ def main() -> None:
         for stem, build, spin, n_blocks, conditioned in cases:
             pt2_path = os.path.join(base_dir, f"{stem}.pt2")
             print(f"Exporting to {pt2_path} (lower_kind='dpa_canonical') ...")  # noqa: T201
-            pt_expt_deserialize_to_file(
+            deserialize_to_file(
                 pt2_path,
                 {"model": build(n_blocks, conditioned).serialize()},
                 lower_kind="dpa_canonical",

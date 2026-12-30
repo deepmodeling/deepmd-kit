@@ -62,6 +62,9 @@ from ...dpa4_fixtures import (
 from ...seed import (
     GLOBAL_SEED,
 )
+from ..data_files import (
+    NIO_SINGLE,
+)
 
 TYPE_MAP = ["Ni", "O"]
 CHARGE = [28.0, 8.0]
@@ -428,8 +431,7 @@ class TestZBLBridgingPtExpt:
         )
 
         data = self.pt_expt_model.serialize()
-        # the flat wire type is "linear" -- the SAME string pt/tf write, so a
-        # composition round-trips across backends
+        # A portable composition stores the flat "linear" model type.
         assert data["type"] == "linear"
         m2 = BaseModel.deserialize(data).to(torch.device("cpu")).eval()
         assert type(m2) is LinearEnergyModel
@@ -691,11 +693,6 @@ class TestZBLBridgingExportAndTraining:
         )
 
     def test_training_smoke(self, tmp_path) -> None:
-        data_dir = os.path.join(
-            os.path.dirname(__file__), "..", "..", "pt", "NiO", "data", "single"
-        )
-        if not os.path.isdir(data_dir):
-            pytest.skip(f"NiO data not found: {data_dir}")
         from deepmd.config.compat import (
             update_deepmd_input,
         )
@@ -727,9 +724,9 @@ class TestZBLBridgingExportAndTraining:
                 "limit_pref_f": 1,
             },
             "training": {
-                "training_data": {"systems": [data_dir], "batch_size": 1},
+                "training_data": {"systems": [NIO_SINGLE], "batch_size": 1},
                 "validation_data": {
-                    "systems": [data_dir],
+                    "systems": [NIO_SINGLE],
                     "batch_size": 1,
                     "numb_btch": 1,
                 },
@@ -764,9 +761,9 @@ class TestZBLBridgingExportAndTraining:
                 assert result.step_applied
                 rmse = result.display_metrics()["rmse"]
                 assert torch.isfinite(rmse) and rmse > 0, f"invalid loss at step {step}"
-            coord = np.load(os.path.join(data_dir, "set.000", "coord.npy"))
-            box = np.load(os.path.join(data_dir, "set.000", "box.npy"))
-            atype = np.loadtxt(os.path.join(data_dir, "type.raw"), dtype=np.int64)
+            coord = np.load(os.path.join(NIO_SINGLE, "set.000", "coord.npy"))
+            box = np.load(os.path.join(NIO_SINGLE, "set.000", "box.npy"))
+            atype = np.loadtxt(os.path.join(NIO_SINGLE, "type.raw"), dtype=np.int64)
             np.testing.assert_allclose(
                 clamp.edges.cpu().numpy()[:2, :2],
                 _shortest_contacts(

@@ -912,10 +912,8 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
             {
                 "@class": "Model",
                 "@version": 3,
-                # ONE wire type across backends: pt/tf write "linear" here, so
-                # dpmodel must too or cross-backend conversion breaks.  The
-                # unambiguous energy-specific name lives in the config/model
-                # registry ("linear_ener"), which is also accepted here.
+                # Portable records use "linear". The training configuration
+                # names the same model "linear_ener".
                 "type": "linear",
                 "models": [model.serialize() for model in self.models],
                 "type_map": self.type_map,
@@ -976,8 +974,11 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
         if parent_path is not None:
             parent_path /= " ".join(self.type_map)
         wrapped_sampler = self._make_wrapped_sampler(sampled_func)
-        self._collect_and_set_observed_type(
-            wrapped_sampler, parent_path, preset_observed_type
+        data_types = self._collect_and_set_observed_type(
+            wrapped_sampler,
+            parent_path,
+            preset_observed_type,
+            compute_or_load_out_stat,
         )
 
         for md in self.models:
@@ -988,11 +989,13 @@ class LinearEnergyAtomicModel(BaseAtomicModel):
                     stat_file_path, [*pairs, *md.get_pair_exclude_types()]
                 ),
                 compute_or_load_out_stat=False,
-                preset_observed_type=self._observed_type,
+                preset_observed_type=self.observed_type,
             )
 
         if compute_or_load_out_stat:
-            self.compute_or_load_out_stat(wrapped_sampler, parent_path)
+            self.compute_or_load_out_stat(
+                wrapped_sampler, parent_path, data_types=data_types
+            )
 
     def _compute_weight(
         self,

@@ -47,15 +47,15 @@ class FrozenModel(NativeOP, BaseModel):
 
     @staticmethod
     def _load_model(model_file: str) -> Any:
-        """Restore the inner model directly in the evaluating backend."""
-        from deepmd.backend.backend import (
-            Backend,
-        )
+        """Restore an Array API model from its portable weights."""
         from deepmd.dpmodel.serialization import (
             deserialize_model,
         )
+        from deepmd.infer.reader import (
+            read_model,
+        )
 
-        return deserialize_model(Backend.read_model(model_file, training=False))
+        return deserialize_model(read_model(model_file))
 
     @property
     def graph_model(self) -> BaseModel:

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Sampling probabilities shared by data formats and training backends."""
+"""Sampling probabilities and frame selection across data formats."""
 
 import os
 from collections.abc import (
@@ -153,16 +153,6 @@ def data_child_seeds(seed: int | None, count: int) -> list[int]:
     ]
 
 
-def global_batch_counts(
-    frame_counts: Sequence[int], batch_sizes: Sequence[int]
-) -> list[int]:
-    """Count source batches before distributed sampling and rank-local padding."""
-    return [
-        (frames + batch_size - 1) // batch_size
-        for frames, batch_size in zip(frame_counts, batch_sizes, strict=True)
-    ]
-
-
 def shuffled_rows(copies: np.ndarray, shuffle_state: tuple | None = None) -> np.ndarray:
     """Apply copy weights once and reproduce an active shuffle without advancing RNG."""
     rows = np.repeat(np.arange(copies.size, dtype=np.int64), copies.ravel())
@@ -297,9 +287,8 @@ def compute_total_numb_batch(
 def get_training_data_size(training_data: object) -> int:
     """Return native data size for default multi-task weights.
 
-    A data adapter may expose a size distinct from its batch/statistics system
-    count. This preserves the PyTorch convention of counting NumPy/HDF5
-    systems and retained LMDB frames, including within composed datasets.
+    Task weights count NumPy/HDF5 systems and retained LMDB frames,
+    including within composed datasets.
     """
     get_size = getattr(training_data, "get_model_sampling_size", None)
     if get_size is not None:

@@ -28,13 +28,15 @@ from .utils import (
 )
 
 ZBL_TABLE = str(
-    Path(__file__).parents[1] / "data" / "zbl_tab_potential" / "H2O_tab_potential.txt"
+    Path(__file__).parents[4]
+    / "data"
+    / "water"
+    / "zbl_tab_potential"
+    / "H2O_tab_potential.txt"
 )
 
 
-def atomic_cases(
-    descriptor: ModuleType, fitting: ModuleType, dipole: type, polar: type
-) -> tuple:
+def atomic_cases(descriptor: ModuleType, fitting: ModuleType) -> tuple:
     """Pair fitting heads with representative neighbor and exclusion layouts."""
     se_a = (descriptor.DescrptSeA, DescriptorParamSeA)
     dpa1 = (descriptor.DescrptDPA1, DescriptorParamDPA1)
@@ -54,10 +56,10 @@ def atomic_cases(
         (*mixed, *energy, 0, []),
         (*se_a, *dos, 0, []),
         (*dpa1, *dos, 2, [0]),
-        (*se_a, dipole, FittingParamDipole, 0, []),
-        (*dpa1, dipole, FittingParamDipole, 2, [0]),
-        (*se_a, polar, FittingParamPolar, 0, []),
-        (*dpa2, polar, FittingParamPolar, 2, [0]),
+        (*se_a, fitting.DipoleFitting, FittingParamDipole, 0, []),
+        (*dpa1, fitting.DipoleFitting, FittingParamDipole, 2, [0]),
+        (*se_a, fitting.PolarFitting, FittingParamPolar, 0, []),
+        (*dpa2, fitting.PolarFitting, FittingParamPolar, 2, [0]),
         (*se_a, *prop, 0, []),
         (*dpa1, *prop, 2, [0]),
     )
@@ -132,14 +134,14 @@ class ZBLAtomicModelTest(AtomicModelTestCase):
                 numb_param=numb_param,
             )
         )
-        model = cls.atomic_model.DPAtomicModel(ds, ft, type_map=cls.expected_type_map)
-        pair_model = cls.atomic_model.PairTabAtomicModel(
+        model = cls.model_class(ds, ft, type_map=cls.expected_type_map)
+        pair_model = cls.pair_class(
             ZBL_TABLE,
             cls.expected_rcut,
             cls.expected_sel,
             type_map=cls.expected_type_map,
         )
-        cls.module = cls.atomic_model.DPZBLLinearEnergyAtomicModel(
+        cls.module = cls.zbl_class(
             model,
             pair_model,
             sw_rmin=0.2,

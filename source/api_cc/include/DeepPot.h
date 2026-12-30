@@ -2,7 +2,6 @@
 #pragma once
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <memory>
 
@@ -12,37 +11,9 @@
 #include "neighbor_list.h"
 
 namespace deepmd {
-/**
- * @brief Deep Potential.
- **/
+/** Execution interface for DeepPot. */
 class DeepPotBackend : public DeepBaseModelBackend {
  public:
-  /**
-   * @brief DP constructor without initialization.
-   **/
-  DeepPotBackend() {};
-  virtual ~DeepPotBackend() {};
-  /**
-   * @brief DP constructor with initialization.
-   * @param[in] model The name of the frozen model file.
-   * @param[in] gpu_rank The GPU rank. Default is 0.
-   * @param[in] file_content The content of the model file. If it is not empty,
-   *DP will read from the string instead of the file.
-   **/
-  DeepPotBackend(const std::string& model,
-                 const int& gpu_rank = 0,
-                 const std::string& file_content = "");
-  /**
-   * @brief Initialize the DP.
-   * @param[in] model The name of the frozen model file.
-   * @param[in] gpu_rank The GPU rank. Default is 0.
-   * @param[in] file_content The content of the model file. If it is not empty,
-   *DP will read from the string instead of the file.
-   **/
-  virtual void init(const std::string& model,
-                    const int& gpu_rank = 0,
-                    const std::string& file_content = "") = 0;
-
   /**
    * @brief Evaluate the energy, force, virial, atomic energy, and atomic virial
    *by using this DP.
@@ -66,6 +37,8 @@ class DeepPotBackend : public DeepBaseModelBackend {
    * nframes x natoms x dim_aparam.
    * natoms x dim_aparam. Then all frames are assumed to be provided with the
    *same aparam.
+   * @param[in] charge_spin Charge and multiplicity, empty for the model
+   * default.
    * @param[in] atomic Request atomic energy and virial if atomic is true.
    * @{
    **/
@@ -79,6 +52,7 @@ class DeepPotBackend : public DeepBaseModelBackend {
                         const std::vector<double>& box,
                         const std::vector<double>& fparam,
                         const std::vector<double>& aparam,
+                        const std::vector<double>& charge_spin,
                         const bool atomic) = 0;
   virtual void computew(std::vector<double>& ener,
                         std::vector<float>& force,
@@ -90,6 +64,7 @@ class DeepPotBackend : public DeepBaseModelBackend {
                         const std::vector<float>& box,
                         const std::vector<float>& fparam,
                         const std::vector<float>& aparam,
+                        const std::vector<double>& charge_spin,
                         const bool atomic) = 0;
   /** @} */
   /**
@@ -117,6 +92,8 @@ class DeepPotBackend : public DeepBaseModelBackend {
    * nframes x natoms x dim_aparam.
    * natoms x dim_aparam. Then all frames are assumed to be provided with the
    *same aparam.
+   * @param[in] charge_spin Charge and multiplicity, empty for the model
+   * default.
    * @param[in] atomic Request atomic energy and virial if atomic is true.
    * @{
    **/
@@ -133,6 +110,7 @@ class DeepPotBackend : public DeepBaseModelBackend {
                         const int& ago,
                         const std::vector<double>& fparam,
                         const std::vector<double>& aparam,
+                        const std::vector<double>& charge_spin,
                         const bool atomic) = 0;
   virtual void computew(std::vector<double>& ener,
                         std::vector<float>& force,
@@ -147,6 +125,7 @@ class DeepPotBackend : public DeepBaseModelBackend {
                         const int& ago,
                         const std::vector<float>& fparam,
                         const std::vector<float>& aparam,
+                        const std::vector<double>& charge_spin,
                         const bool atomic) = 0;
   /** @} */
 
@@ -174,6 +153,8 @@ class DeepPotBackend : public DeepBaseModelBackend {
    * nframes x natoms x dim_aparam.
    * natoms x dim_aparam. Then all frames are assumed to be provided with the
    *same aparam.
+   * @param[in] charge_spin Charge and multiplicity, empty for the model
+   * default.
    * @param[in] atomic Request atomic energy and virial if atomic is true.
    * @{
    **/
@@ -188,6 +169,7 @@ class DeepPotBackend : public DeepBaseModelBackend {
                                    const std::vector<double>& box,
                                    const std::vector<double>& fparam,
                                    const std::vector<double>& aparam,
+                                   const std::vector<double>& charge_spin,
                                    const bool atomic) = 0;
   virtual void computew_mixed_type(std::vector<double>& ener,
                                    std::vector<float>& force,
@@ -200,192 +182,27 @@ class DeepPotBackend : public DeepBaseModelBackend {
                                    const std::vector<float>& box,
                                    const std::vector<float>& fparam,
                                    const std::vector<float>& aparam,
+                                   const std::vector<double>& charge_spin,
                                    const bool atomic) = 0;
   /** @} */
 
   /**
    * @brief Get dimension of charge/spin condition inputs.
-   * Returns 0 for backends that do not support charge/spin conditioning.
+   * Returns 0 for models without charge/spin conditioning.
    **/
-  virtual int dim_chg_spin() const { return 0; }
-
-  /**
-   * @brief Reject a charge/spin condition no embedding table can address.
-   *
-   * A descriptor embeds the condition by gathering one row of a charge table
-   * and one row of a multiplicity table, whose geometry belongs to the
-   * feature rather than to any one descriptor. Neither the gather nor the
-   * compiled kernel bounds-checks the row, so a value outside a table reads
-   * past it and a fractional value is truncated onto a neighbouring row,
-   * both of which answer for a state the caller never asked for. The bounds
-   * mirror ``deepmd/config/charge_state.py``, which holds the same contract
-   * for the Python boundaries.
-   *
-   * Both tests are relational rather than equalities, which keeps them exact
-   * and lets a NaN, which compares false against everything, fall out of the
-   * range test rather than through it.
-   *
-   * @param[in] charge_spin The condition, as ``{charge, multiplicity}``.
-   **/
-  static void require_addressable_charge_spin(
-      const std::vector<double>& charge_spin) {
-    static const char* const names[] = {"charge", "multiplicity"};
-    static const double lows[] = {-100.0, 0.0};
-    static const double highs[] = {100.0, 100.0};
-    const std::size_t checked = std::min<std::size_t>(charge_spin.size(), 2);
-    for (std::size_t ii = 0; ii < checked; ++ii) {
-      const double value = charge_spin[ii];
-      // Flooring leaves an integer where it is and moves everything else
-      // down, so a strict drop is exactly a fractional part.
-      if (std::floor(value) < value) {
-        throw deepmd::deepmd_exception(
-            std::string("the ") + names[ii] +
-            " must be an integer, which indexes one row of its embedding "
-            "table, but is " +
-            std::to_string(value));
-      }
-      if (!(value >= lows[ii] && value < highs[ii])) {
-        throw deepmd::deepmd_exception(
-            std::string("the ") + names[ii] + " must lie in [" +
-            std::to_string(lows[ii]) + ", " + std::to_string(highs[ii]) +
-            "), which its embedding table covers, but is " +
-            std::to_string(value));
-      }
-    }
-  }
+  virtual int dim_chg_spin() const = 0;
 
   /**
    * @brief Fix the charge/spin condition served for the rest of the run.
    *
-   * An override is needed only where the condition has to be folded into state
-   * that is built ahead of the evaluations using it, as in a compressed model
-   * whose tables are specialized to one condition. A backend that reads the
-   * condition as an ordinary per-call input has nothing to install, so the
-   * default is a no-op rather than an error: the condition still reaches such
-   * a backend on every evaluation, through the charge_spin argument of
-   * computew(). The request is refused only by a model that carries no
-   * charge/spin conditioning at all, which no route can honour.
-   *
    * @param[in] charge_spin The condition, of length ``dim_chg_spin()``.
    **/
-  virtual void set_charge_spin(const std::vector<double>& charge_spin) {
-    if (dim_chg_spin() == 0) {
-      throw deepmd::deepmd_exception(
-          "this model does not support a charge/spin condition");
-    }
-  }
+  virtual void set_charge_spin(const std::vector<double>& charge_spin) = 0;
 
-  // charge_spin-aware computew overloads.  Default implementations call the
-  // existing pure-virtual overloads (ignoring charge_spin) so that backends
-  // that do not support charge/spin do not need any changes.  DeepPotPTExpt
-  // overrides these to thread charge_spin through to the model.
-  virtual void computew(std::vector<double>& ener,
-                        std::vector<double>& force,
-                        std::vector<double>& virial,
-                        std::vector<double>& atom_energy,
-                        std::vector<double>& atom_virial,
-                        const std::vector<double>& coord,
-                        const std::vector<int>& atype,
-                        const std::vector<double>& box,
-                        const std::vector<double>& fparam,
-                        const std::vector<double>& aparam,
-                        const std::vector<double>& charge_spin,
-                        const bool atomic) {
-    computew(ener, force, virial, atom_energy, atom_virial, coord, atype, box,
-             fparam, aparam, atomic);
-  }
-  virtual void computew(std::vector<double>& ener,
-                        std::vector<float>& force,
-                        std::vector<float>& virial,
-                        std::vector<float>& atom_energy,
-                        std::vector<float>& atom_virial,
-                        const std::vector<float>& coord,
-                        const std::vector<int>& atype,
-                        const std::vector<float>& box,
-                        const std::vector<float>& fparam,
-                        const std::vector<float>& aparam,
-                        const std::vector<double>& charge_spin,
-                        const bool atomic) {
-    computew(ener, force, virial, atom_energy, atom_virial, coord, atype, box,
-             fparam, aparam, atomic);
-  }
-  virtual void computew(std::vector<double>& ener,
-                        std::vector<double>& force,
-                        std::vector<double>& virial,
-                        std::vector<double>& atom_energy,
-                        std::vector<double>& atom_virial,
-                        const std::vector<double>& coord,
-                        const std::vector<int>& atype,
-                        const std::vector<double>& box,
-                        const int nghost,
-                        const InputNlist& inlist,
-                        const int& ago,
-                        const std::vector<double>& fparam,
-                        const std::vector<double>& aparam,
-                        const std::vector<double>& charge_spin,
-                        const bool atomic) {
-    computew(ener, force, virial, atom_energy, atom_virial, coord, atype, box,
-             nghost, inlist, ago, fparam, aparam, atomic);
-  }
-  virtual void computew(std::vector<double>& ener,
-                        std::vector<float>& force,
-                        std::vector<float>& virial,
-                        std::vector<float>& atom_energy,
-                        std::vector<float>& atom_virial,
-                        const std::vector<float>& coord,
-                        const std::vector<int>& atype,
-                        const std::vector<float>& box,
-                        const int nghost,
-                        const InputNlist& inlist,
-                        const int& ago,
-                        const std::vector<float>& fparam,
-                        const std::vector<float>& aparam,
-                        const std::vector<double>& charge_spin,
-                        const bool atomic) {
-    computew(ener, force, virial, atom_energy, atom_virial, coord, atype, box,
-             nghost, inlist, ago, fparam, aparam, atomic);
-  }
-  virtual void computew_mixed_type(std::vector<double>& ener,
-                                   std::vector<double>& force,
-                                   std::vector<double>& virial,
-                                   std::vector<double>& atom_energy,
-                                   std::vector<double>& atom_virial,
-                                   const int& nframes,
-                                   const std::vector<double>& coord,
-                                   const std::vector<int>& atype,
-                                   const std::vector<double>& box,
-                                   const std::vector<double>& fparam,
-                                   const std::vector<double>& aparam,
-                                   const std::vector<double>& charge_spin,
-                                   const bool atomic) {
-    computew_mixed_type(ener, force, virial, atom_energy, atom_virial, nframes,
-                        coord, atype, box, fparam, aparam, atomic);
-  }
-  virtual void computew_mixed_type(std::vector<double>& ener,
-                                   std::vector<float>& force,
-                                   std::vector<float>& virial,
-                                   std::vector<float>& atom_energy,
-                                   std::vector<float>& atom_virial,
-                                   const int& nframes,
-                                   const std::vector<float>& coord,
-                                   const std::vector<int>& atype,
-                                   const std::vector<float>& box,
-                                   const std::vector<float>& fparam,
-                                   const std::vector<float>& aparam,
-                                   const std::vector<double>& charge_spin,
-                                   const bool atomic) {
-    computew_mixed_type(ener, force, virial, atom_energy, atom_virial, nframes,
-                        coord, atype, box, fparam, aparam, atomic);
-  }
   /**
-   * @brief GPU-resident edge inference backend hook.
-   *
-   * Given device-resident edge tensors, write the per-atom energy, force, and
-   * virial back to the device output pointers. The PyTorch Exportable backend
-   * overrides this; every other backend inherits the throwing default. The
-   * signature is torch-free so the dispatcher stays backend-agnostic and
-   * ``libdeepmd_cc`` need not link PyTorch. See DeepPot::compute_edges_gpu for
-   * the device pointer, graph, and communication contracts.
+   * @brief Evaluate device-resident edges and write the outputs on the GPU.
+   * See DeepPot::compute_edges_gpu for the device pointer, graph and
+   * communication contracts.
    */
   virtual void compute_edges_gpu(double* d_atom_energy,
                                  double* d_force,
@@ -395,7 +212,7 @@ class DeepPotBackend : public DeepBaseModelBackend {
                                  const int* d_edge_index,
                                  const double* d_edge_vec,
                                  const int nloc,
-                                 const int nedge);
+                                 const int nedge) = 0;
   virtual void compute_edges_gpu(double* d_atom_energy,
                                  double* d_force,
                                  double* d_atom_virial,
@@ -408,7 +225,7 @@ class DeepPotBackend : public DeepBaseModelBackend {
                                  const std::vector<double>& fparam,
                                  const std::vector<double>& aparam,
                                  const int nall_nodes,
-                                 const InputNlist* comm_nlist);
+                                 const InputNlist* comm_nlist) = 0;
   virtual void compute_edges_gpu(double* d_atom_energy,
                                  double* d_force,
                                  double* d_atom_virial,
@@ -421,7 +238,7 @@ class DeepPotBackend : public DeepBaseModelBackend {
                                  const std::vector<double>& fparam,
                                  const std::vector<double>& aparam,
                                  const int nall_nodes,
-                                 const InputNlist* comm_nlist);
+                                 const InputNlist* comm_nlist) = 0;
   virtual void compute_canonical_graph_gpu(
       double* d_atom_energy,
       double* d_force,
@@ -442,17 +259,17 @@ class DeepPotBackend : public DeepBaseModelBackend {
       const std::int64_t nall_nodes,
       const std::int64_t edge_storage,
       void* stream,
-      const DP_CanonicalStep* step = nullptr);
-  virtual bool supports_device_edge_inference() const;
-  virtual bool uses_fp32_edge_vectors() const;
-  virtual bool uses_canonical_graph_inference() const;
-  virtual bool canonical_graph_requires_source_csr() const;
-  virtual bool canonical_graph_requires_halo() const;
-  virtual bool has_long_range() const;
+      const DP_CanonicalStep* step = nullptr) = 0;
+  virtual bool supports_device_edge_inference() const = 0;
+  virtual bool uses_fp32_edge_vectors() const = 0;
+  virtual bool uses_canonical_graph_inference() const = 0;
+  virtual bool canonical_graph_requires_source_csr() const = 0;
+  virtual bool canonical_graph_requires_halo() const = 0;
+  virtual bool has_long_range() const = 0;
 };
 
 /**
- * @brief Deep Potential to automatically switch backends.
+ * @brief Potential inference from an exported .pt2 model.
  **/
 class DeepPot : public DeepBaseModel {
  public:
@@ -465,8 +282,7 @@ class DeepPot : public DeepBaseModel {
    * @brief DP constructor with initialization.
    * @param[in] model The name of the frozen model file.
    * @param[in] gpu_rank The GPU rank. Default is 0.
-   * @param[in] file_content The content of the model file. If it is not empty,
-   *DP will read from the string instead of the file.
+   * @param[in] file_content Must be empty. The runtime reads the .pt2 file.
    **/
   DeepPot(const std::string& model,
           const int& gpu_rank = 0,
@@ -475,8 +291,7 @@ class DeepPot : public DeepBaseModel {
    * @brief Initialize the DP.
    * @param[in] model The name of the frozen model file.
    * @param[in] gpu_rank The GPU rank. Default is 0.
-   * @param[in] file_content The content of the model file. If it is not empty,
-   *DP will read from the string instead of the file.
+   * @param[in] file_content Must be empty. The runtime reads the .pt2 file.
    **/
   void init(const std::string& model,
             const int& gpu_rank = 0,
@@ -815,12 +630,7 @@ class DeepPot : public DeepBaseModel {
   /**
    * @brief Fully device-resident inference for graph-input .pt2 models.
    *
-   * Forwards to the PyTorch Exportable (.pt2) backend's GPU edge path; raising
-   * if the active backend is not ``DeepPotPTExpt``.  All pointers reference GPU
-   * memory on the model's device.  See
-   * ``DeepPotPTExpt::compute_edges_gpu`` for the edge contract.  This signature
-   * is intentionally torch-free so MD-engine call sites need no PyTorch
-   * headers.
+   * All pointers reference GPU memory on the model's device.
    *
    * @param[out] d_atom_energy Per-atom energy, GPU [nloc].
    * @param[out] d_force Per-atom force, GPU [nloc * 3] row-major.
@@ -1075,8 +885,8 @@ class DeepPotModelDevi : public DeepBaseModelDevi {
    * @brief DP model deviation constructor with initialization.
    * @param[in] models The names of the frozen model files.
    * @param[in] gpu_rank The GPU rank. Default is 0.
-   * @param[in] file_contents The contents of the model files. If it is not
-   *empty, DP will read from the strings instead of the files.
+   * @param[in] file_contents Each entry must be empty. The runtime reads
+   * the .pt2 files from disk.
    **/
   DeepPotModelDevi(const std::vector<std::string>& models,
                    const int& gpu_rank = 0,
@@ -1086,8 +896,8 @@ class DeepPotModelDevi : public DeepBaseModelDevi {
    * @brief Initialize the DP model deviation contrcutor.
    * @param[in] models The names of the frozen model files.
    * @param[in] gpu_rank The GPU rank. Default is 0.
-   * @param[in] file_contents The contents of the model files. If it is not
-   *empty, DP will read from the strings instead of the files.
+   * @param[in] file_contents Each entry must be empty. The runtime reads
+   * the .pt2 files from disk.
    **/
   void init(const std::vector<std::string>& models,
             const int& gpu_rank = 0,
@@ -1252,10 +1062,8 @@ class DeepPotModelDevi : public DeepBaseModelDevi {
  private:
   /**
    * @brief Check that every model accepts the cell handed to the ensemble.
-   * An empty cell, which a non-periodic system hands a model with a
-   * long-range module, is accepted only when every model carries one: the
-   * neighbor-list entries of other models, such as those of the TensorFlow
-   * backend, read the cell of the region.
+   * In non-periodic long-range inference the ensemble receives an empty
+   * cell and requires a long-range module in every model.
    **/
   template <typename VALUETYPE>
   void check_ensemble_box(const std::vector<VALUETYPE>& dbox) const;

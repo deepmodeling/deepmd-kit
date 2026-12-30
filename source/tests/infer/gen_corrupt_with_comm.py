@@ -11,8 +11,7 @@ been overwritten with garbage bytes. The outer metadata still claims
   try/catch fallback path on the with-comm AOTI loader.
 - Single-rank dispatch (``nswap == 0``) keeps working via the regular
   artifact.
-- Multi-rank dispatch (``nswap > 0``) hits the explicit dispatch-site
-  throw added in PR #5430, instead of silently dropping the MPI
+- Multi-rank dispatch (``nswap > 0``) rejects the unavailable MPI
   ghost-embedding exchange.
 
 Consumed by ``source/api_cc/tests/test_with_comm_load_failure_ptexpt.cc``.
@@ -56,9 +55,6 @@ def main() -> None:
     for src_name, dst_name in pairs:
         src = os.path.join(base_dir, src_name)
         dst = os.path.join(base_dir, dst_name)
-        if not os.path.exists(src):
-            print(f"Skipping {dst_name}: source {src_name} not found.")  # noqa: T201
-            continue
         corrupt_with_comm(src, dst)
         print(f"Wrote {dst}")  # noqa: T201
 

@@ -301,7 +301,7 @@ class TestLearningRateWarmup(unittest.TestCase):
 
 
 class TestLearningRateArrayInput(unittest.TestCase):
-    """Test learning rate with array inputs for JIT compatibility."""
+    """Test learning rate with array inputs."""
 
     def test_array_input_exp(self) -> None:
         """Test exponential decay with array input."""
@@ -372,7 +372,7 @@ class TestLearningRateArrayInput(unittest.TestCase):
 
 
 class TestMakeLearningRateSchedule(unittest.TestCase):
-    """Test the shared factory used by backend trainers."""
+    """Test the learning rate factory used by training."""
 
     def test_dispatches_all_schema_variants_without_mutating_config(self) -> None:
         """Select exp, cosine, and WSD schedules through ``type``."""

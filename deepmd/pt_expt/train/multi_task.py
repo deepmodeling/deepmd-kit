@@ -18,9 +18,7 @@ def preprocess_shared_params(
     model_config: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Bind shared descriptor and fitting definitions to the PyTorch registry."""
-    return preprocess_shared_params_common(
-        model_config, get_class_name, cascade_defaults=True
-    )
+    return preprocess_shared_params_common(model_config, get_class_name)
 
 
 def get_class_name(item_key: str, item_params: dict[str, Any]) -> type:

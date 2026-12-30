@@ -5,9 +5,6 @@ Edge cache construction utilities for DPA4/SeZM.
 This module defines the shared procedures that assemble per-edge geometry,
 radial features, rotation blocks, and normalization terms used by the SeZM
 descriptor.
-
-This module is the dpmodel (array-API) port of
-``deepmd.pt.model.descriptor.sezm_nn.edge_cache``.
 """
 
 from __future__ import (
@@ -112,7 +109,7 @@ class EdgeCache:
         (E, 1); 1 marks a real edge, 0 a padded/invalid slot. ``None`` means
         all slots are valid (e.g. the sparse
         :func:`_edge_cache_from_arrays` path, where masking is folded into
-        the per-edge weights). This field has no pt counterpart.
+        the per-edge weights).
     """
 
     src: Any
@@ -170,10 +167,8 @@ def restrict_edge_cache(
 
     The edges inside ``rcut`` are compacted in their existing order, and two
     masked tail edges keep the symbolic edge axis at least two even for an
-    empty neighborhood. JAX, which compiles static shapes, keeps every edge
-    in place instead and masks those outside ``rcut`` like the tail edges.
-    Lazy CSR and Wigner views are local to this cache. Basis parameters
-    remain shared, while both envelopes use ``rcut``.
+    empty neighborhood. Lazy CSR and Wigner views are local to this cache.
+    Basis parameters remain shared, while both envelopes use ``rcut``.
 
     Parameters
     ----------
@@ -191,35 +186,21 @@ def restrict_edge_cache(
     Returns
     -------
     EdgeCache
-        Retained edges (under JAX, all edges with those outside ``rcut``
-        masked) followed by two masked slots, with local normalization and
-        independent lazy views. Geometry includes any contact clamp of the
+        Retained edges followed by two masked slots, with local normalization
+        and independent lazy views. Geometry includes any contact clamp of the
         parent cache.
     """
     xp = array_api_compat.array_namespace(cache.edge_vec)
     device = array_api_compat.device(cache.edge_vec)
     # === Step 1. Select active edges in their existing order ===
     keep = (cache.edge_len[:, 0] < rcut) & (cache.edge_env[:, 0] != 0)
-    if array_api_compat.is_jax_array(keep):
-        # JAX traces static shapes: every edge keeps its position, and an edge
-        # outside ``rcut`` is zeroed into a masked slot identical to the tail.
-        retained = keep
-
-        def gather(value: Any) -> Any:
-            shape = (keep.shape[0],) + (1,) * (value.ndim - 1)
-            return xp.where(xp.reshape(keep, shape), value, xp.zeros_like(value))
-
-    else:
-        indices = xp.nonzero(keep)[0]
-        xp_hint_dynamic_size(indices)
-        retained = xp.ones_like(indices, dtype=xp.bool)
-
-        def gather(value: Any) -> Any:
-            return xp.take(value, indices, axis=0)
+    indices = xp.nonzero(keep)[0]
+    xp_hint_dynamic_size(indices)
+    retained = xp.ones_like(indices, dtype=xp.bool)
 
     def select(value: Any) -> Any:
         tail = xp.zeros((2, *value.shape[1:]), dtype=value.dtype, device=device)
-        return xp.concat((gather(value), tail), axis=0)
+        return xp.concat((xp.take(value, indices, axis=0), tail), axis=0)
 
     # === Step 2. Append masked slots and evaluate the local envelopes ===
     src, dst = select(cache.src), select(cache.dst)

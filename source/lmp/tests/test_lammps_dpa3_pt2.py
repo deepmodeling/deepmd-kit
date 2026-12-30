@@ -79,10 +79,6 @@ type_HO = np.array([2, 1, 1, 2, 1, 1])
 
 
 def setup_module() -> None:
-    if os.environ.get("ENABLE_PYTORCH", "1") != "1":
-        pytest.skip(
-            "Skip test because PyTorch support is not enabled.",
-        )
     global references, expected_e, expected_f, expected_v
     references = read_expected_ref(ref_file)
     expected_e = references["pbc"]["expected_e"].sum()

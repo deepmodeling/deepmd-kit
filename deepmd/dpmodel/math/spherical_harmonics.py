@@ -2,9 +2,7 @@
 """
 Real spherical harmonics matching the e3nn convention used by SeZM.
 
-This module is a torch-free, pure-numpy replacement for the exact e3nn call
-used by the SeZM Lebedev S2-grid projection code
-(``deepmd/pt/model/descriptor/sezm_nn/projection.py``)::
+The Lebedev grid projection uses the following convention::
 
     e3nn.o3.spherical_harmonics(
         list(range(lmax + 1)), vecs, normalize=True, normalization="norm"

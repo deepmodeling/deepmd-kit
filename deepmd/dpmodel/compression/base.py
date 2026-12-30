@@ -13,22 +13,18 @@ from typing import (
 )
 
 import numpy as np
-from scipy.special import (
-    comb,
-)
 
 log = logging.getLogger(__name__)
 
 
 class BaseTabulate(ABC):
-    """A base class for pt and tf tabulation."""
+    """Build quintic interpolation tables for descriptor embedding networks."""
 
     def __init__(
         self,
         descrpt: Any,
         neuron: list[int],
         type_one_side: bool,
-        exclude_types: list[list[int]],
     ) -> None:
         """Constructor."""
         super().__init__()
@@ -37,12 +33,10 @@ class BaseTabulate(ABC):
         self.descrpt = descrpt
         self.neuron = neuron
         self.type_one_side = type_one_side
-        self.exclude_types = exclude_types
 
         """Need to be initialized in the subclass."""
         self.descrpt_type = "Base"
 
-        self.sel_a = []
         self.rcut = 0.0
         self.rcut_smth = 0.0
 
@@ -51,7 +45,6 @@ class BaseTabulate(ABC):
         self.ntypes = 0
 
         self.layer_size = 0
-        self.table_size = 0
 
         self.bias = {}
         self.matrix = {}
@@ -88,61 +81,33 @@ class BaseTabulate(ABC):
         upper : dict[str, float]
             The upper boundary of environment matrix by net
         """
-        # tabulate range [lower, upper] with stride0 'stride0'
         lower, upper = self._get_env_mat_range(min_nbor_dist)
-        # Normalize to per-type scalars: PT serialized data produces
-        # multi-dimensional arrays (ntypes, nnei) while TF produces 1D.
-        if lower.ndim > 1:
-            lower = np.min(lower, axis=tuple(range(1, lower.ndim)))
-            upper = np.max(upper, axis=tuple(range(1, upper.ndim)))
-        if self.descrpt_type in ("Atten", "AEbdV2"):
-            uu = np.max(upper)
-            ll = np.min(lower)
-            xx = np.arange(ll, uu, stride0, dtype=self.data_type)
-            xx = np.append(
-                xx,
-                np.arange(uu, extrapolate * uu, stride1, dtype=self.data_type),
-            )
-            xx = np.append(xx, np.array([extrapolate * uu], dtype=self.data_type))
-            nspline = ((uu - ll) / stride0 + (extrapolate * uu - uu) / stride1).astype(
-                int
-            )
-            self._build_lower("filter_net", xx, 0, uu, ll, stride0, stride1, nspline)
-        elif self.descrpt_type in ("A", "R"):
-            for ii in range(self.table_size):
-                if (self.type_one_side and not self._all_excluded(ii)) or (
-                    not self.type_one_side
-                    and (ii // self.ntypes, ii % self.ntypes) not in self.exclude_types
-                ):
-                    if self.type_one_side:
-                        net = "filter_-1_net_" + str(ii)
-                        # A zero neighbor capacity does not exclude that
-                        # species from the set of possible center atoms.
-                        idx = [
-                            (type_i, ii) not in self.exclude_types
-                            for type_i in range(self.ntypes)
-                        ]
-                        uu = np.max(upper[idx])
-                        ll = np.min(lower[idx])
-                    else:
-                        ielement = ii // self.ntypes
-                        net = (
-                            "filter_" + str(ielement) + "_net_" + str(ii % self.ntypes)
-                        )
-                        uu = upper[ielement]
-                        ll = lower[ielement]
-                    xx = np.arange(ll, uu, stride0, dtype=self.data_type)
-                    xx = np.append(
-                        xx,
-                        np.arange(uu, extrapolate * uu, stride1, dtype=self.data_type),
-                    )
-                    xx = np.append(
-                        xx, np.array([extrapolate * uu], dtype=self.data_type)
-                    )
-                    nspline = (
-                        (uu - ll) / stride0 + (extrapolate * uu - uu) / stride1
-                    ).astype(int)
-                    self._build_lower(net, xx, ii, uu, ll, stride0, stride1, nspline)
+        if self.descrpt_type in ("Atten", "A", "R"):
+            # Every serialized embedding needs a table. Exclusions mask real
+            # neighbors, but vacant slots still use the same networks.
+            if self.descrpt_type == "Atten":
+                radial = [("filter_net", np.min(lower), np.max(upper))]
+            elif self.type_one_side:
+                # Every species can be a center, even at zero neighbor capacity.
+                ll, uu = np.min(lower), np.max(upper)
+                radial = [(f"filter_-1_net_{j}", ll, uu) for j in range(self.ntypes)]
+            else:
+                radial = [
+                    (f"filter_{i}_net_{j}", lower[i], upper[i])
+                    for i in range(self.ntypes)
+                    for j in range(self.ntypes)
+                ]
+            for idx, (net, ll, uu) in enumerate(radial):
+                xx = np.arange(ll, uu, stride0, dtype=self.data_type)
+                xx = np.append(
+                    xx,
+                    np.arange(uu, extrapolate * uu, stride1, dtype=self.data_type),
+                )
+                xx = np.append(xx, np.array([extrapolate * uu], dtype=self.data_type))
+                nspline = (
+                    (uu - ll) / stride0 + (extrapolate * uu - uu) / stride1
+                ).astype(int)
+                self._build_lower(net, xx, idx, uu, ll, stride0, stride1, nspline)
         elif self.descrpt_type in ("T", "T_TEBD"):
             # Angular networks are indexed by neighbor types or shared by
             # all pairs. Each network therefore spans every center type.
@@ -328,10 +293,6 @@ class BaseTabulate(ABC):
         """
         pass
 
-    def _all_excluded(self, ii: int) -> bool:
-        """Whether all type pairs involving species ii are excluded."""
-        return all((ii, type_i) in self.exclude_types for type_i in range(self.ntypes))
-
     @abstractmethod
     def _get_descrpt_type(self) -> str:
         """Get the descrpt type."""
@@ -341,24 +302,6 @@ class BaseTabulate(ABC):
     def _get_layer_size(self) -> int:
         """Get the number of embedding layer."""
         pass
-
-    def _get_table_size(self) -> int:
-        table_size = 0
-        if self.descrpt_type in ("Atten", "AEbdV2", "T_TEBD"):
-            table_size = 1
-        elif self.descrpt_type == "A":
-            table_size = self.ntypes * self.ntypes
-            if self.type_one_side:
-                table_size = self.ntypes
-        elif self.descrpt_type == "T":
-            table_size = int(comb(self.ntypes + 1, 2))
-        elif self.descrpt_type == "R":
-            table_size = self.ntypes * self.ntypes
-            if self.type_one_side:
-                table_size = self.ntypes
-        else:
-            raise RuntimeError("Unsupported descriptor")
-        return table_size
 
     def _get_data_type(self) -> type | None:
         for item in self.matrix["layer_" + str(self.layer_size)]:
@@ -390,12 +333,15 @@ class BaseTabulate(ABC):
     def _get_env_mat_range(self, min_nbor_dist: float) -> tuple[np.ndarray, np.ndarray]:
         """Change the embedding net range to sw / min_nbor_dist."""
         sw = self._spline5_switch(min_nbor_dist, self.rcut_smth, self.rcut)
-        if self.descrpt_type in ("Atten", "A", "AEbdV2"):
+        if self.descrpt_type in ("Atten", "A", "R"):
             lower = -self.davg[:, 0] / self.dstd[:, 0]
             upper = ((1 / min_nbor_dist) * sw - self.davg[:, 0]) / self.dstd[:, 0]
+            # A single interval per center type covers all components.
+            if lower.ndim > 1:
+                lower = np.min(lower, axis=tuple(range(1, lower.ndim)))
+                upper = np.max(upper, axis=tuple(range(1, upper.ndim)))
         elif self.descrpt_type in ("T", "T_TEBD"):
-            # TF flattens the neighbor and component axes. Only the three
-            # directional components of each slot enter the dot product.
+            # Only the directional components of each slot enter the dot product.
             mean = self.davg.reshape(self.ntypes, -1, 4)[..., 1:]
             std = self.dstd.reshape(self.ntypes, -1, 4)[..., 1:]
             # The raw vector has norm at most sw / r. Scaling stretches it
@@ -405,9 +351,6 @@ class BaseTabulate(ABC):
             radius += np.linalg.norm(mean / std, axis=-1)
             upper = np.square(np.max(radius, axis=1))
             lower = -upper
-        elif self.descrpt_type == "R":
-            lower = -self.davg[:, 0] / self.dstd[:, 0]
-            upper = ((1 / min_nbor_dist) * sw - self.davg[:, 0]) / self.dstd[:, 0]
         else:
             raise RuntimeError("Unsupported descriptor")
         log.info("training data with lower boundary: " + str(lower))

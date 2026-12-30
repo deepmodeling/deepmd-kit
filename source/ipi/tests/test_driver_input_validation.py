@@ -9,14 +9,14 @@ from pathlib import (
 
 
 class TestDPIPIInputValidation(unittest.TestCase):
-    """Test driver input validation without requiring a socket or model backend."""
+    """Test driver input validation before loading a model or opening a socket."""
 
     def test_unknown_atom_name_is_rejected_before_model_loading(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_path = Path(tmp_dir)
             coord_file = tmp_path / "unknown_atom.xyz"
             config_file = tmp_path / "config.json"
-            missing_model = tmp_path / "model-that-must-not-be-loaded.pb"
+            missing_model = tmp_path / "model-that-must-not-be-loaded.pt2"
 
             coord_file.write_text(
                 "1\nunknown atom name regression test\nXx 0.0 0.0 0.0\n",
@@ -64,7 +64,7 @@ class TestDPIPIInputValidation(unittest.TestCase):
             tmp_path = Path(tmp_dir)
             coord_file = tmp_path / "coord.xyz"
             config_file = tmp_path / "config.json"
-            missing_model = tmp_path / "model-that-must-not-be-loaded.pb"
+            missing_model = tmp_path / "model-that-must-not-be-loaded.pt2"
 
             coord_file.write_text(
                 "1\nmissing atom map\nO 0.0 0.0 0.0\n", encoding="utf-8"

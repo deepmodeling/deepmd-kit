@@ -674,12 +674,7 @@ _cpu_library: torch.library.Library | None = None
 
 
 def ensure_registered() -> None:
-    """Register the fake / backward / CPU implementations for the ops.
-
-    Idempotent; a no-op when the C++ operator library is not loaded (so the
-    plain pt inference path, which never dispatches here, does not require
-    the ops).
-    """
+    """Register fake, backward and CPU kernels once the native schema is loaded."""
     global _cpu_library
     if _cpu_library is not None or not op_available():
         return

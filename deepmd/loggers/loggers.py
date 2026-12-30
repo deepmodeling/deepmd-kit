@@ -100,7 +100,7 @@ class _DistributedLogContext:
 
     @classmethod
     def from_environment(cls) -> "_DistributedLogContext | None":
-        """Read torchrun-compatible rank metadata without importing a backend."""
+        """Read torchrun-compatible rank metadata without importing Torch."""
         rank = os.environ.get("RANK")
         if rank is None:
             return None
@@ -362,8 +362,6 @@ def set_log_handles(
     References
     ----------
     https://groups.google.com/g/mpi4py/c/SaNzc8bdj6U
-    https://stackoverflow.com/questions/35869137/avoid-tensorflow-print-on-standard-error
-    https://stackoverflow.com/questions/56085015/suppress-openmp-debug-messages-when-running-tensorflow-on-cpu
 
     Notes
     -----
@@ -379,27 +377,10 @@ def set_log_handles(
     Node and global summaries keep the single-process format. Per-rank files
     identify their owner by filename and keep the standard file format.
 
-    Logging levels:
-
-    +---------+--------------+----------------+----------------+----------------+
-    |         | our notation | python logging | tensorflow cpp | OpenMP         |
-    +=========+==============+================+================+================+
-    | debug   | 10           | 10             | 0              | 1/on/true/yes  |
-    +---------+--------------+----------------+----------------+----------------+
-    | info    | 20           | 20             | 1              | 0/off/false/no |
-    +---------+--------------+----------------+----------------+----------------+
-    | warning | 30           | 30             | 2              | 0/off/false/no |
-    +---------+--------------+----------------+----------------+----------------+
-    | error   | 40           | 40             | 3              | 0/off/false/no |
-    +---------+--------------+----------------+----------------+----------------+
-
+    Logging levels follow the standard Python logging values.
     """
-    # silence logging for OpenMP when running on CPU if level is any other than debug
-    if level <= 10:
+    if level <= logging.DEBUG:
         os.environ["KMP_WARNINGS"] = "FALSE"
-
-    # set TF cpp internal logging level
-    os.environ["TF_CPP_MIN_LOG_LEVEL"] = str(int((level / 10) - 1))
 
     # check if arguments are present
     MPI = None

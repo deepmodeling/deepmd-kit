@@ -94,7 +94,6 @@ def load_library(module_name: str) -> bool:
                     "runtime."
                 ) from e
 
-            # different versions may cause incompatibility, see TF
             if PT_VERSION != pt_py_version:
                 raise RuntimeError(
                     "The version of PyTorch used to compile this "
@@ -172,10 +171,9 @@ def has_op(
     dispatch_key = _DISPATCH_KEYS.get(kind)
     if dispatch_key is None:
         return False
-    packet = getattr(getattr(torch.ops, namespace), op_name, None)
-    if not isinstance(packet, torch._ops.OpOverloadPacket):
-        return False
     qualified = f"{namespace}::{op_name}"
+    if not torch._C._dispatch_has_kernel(qualified):
+        return False
     if torch._C._dispatch_has_kernel_for_dispatch_key(qualified, dispatch_key):
         return True
     return allow_composite and torch._C._dispatch_has_kernel_for_dispatch_key(

@@ -174,7 +174,6 @@ class TestRoundtrip:
         net2 = GLUFittingNet.deserialize(net.serialize())
         x = np.random.default_rng(1).normal(size=(4, 8))
         np.testing.assert_array_equal(net.call(x), net2.call(x))
-        # state keys follow the pt state_dict contract
         assert set(net.serialize()["@variables"]) == {
             "hidden_layers.0.linear.matrix",
             "hidden_layers.0.linear.bias",

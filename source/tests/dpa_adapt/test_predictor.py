@@ -1,54 +1,15 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Tests for DPAPredictor — no real DPA checkpoint or torch required.
+"""Tests for the fitted scikit-learn predictors and their serialization."""
 
-A mock torch module is injected into sys.modules so that torch.save /
-torch.load are backed by pickle.  All DPA descriptor calls are also mocked.
-"""
-
-import pickle
-import sys
 from pathlib import (
     Path,
 )
 from unittest.mock import (
-    MagicMock,
     patch,
 )
 
 import numpy as np
 import pytest
-
-# ---------------------------------------------------------------------------
-# Use real torch serialization when available; otherwise fall back to a minimal
-# pickle-backed mock so these tests can still run without a torch install.
-# ---------------------------------------------------------------------------
-
-
-def _pickle_save(obj, path, **kwargs):
-    with open(path, "wb") as f:
-        pickle.dump(obj, f)
-
-
-def _pickle_load(path, **kwargs):
-    with open(path, "rb") as f:
-        return pickle.load(f)
-
-
-try:
-    import torch as _torch_for_test
-except Exception:
-    _mock_torch = MagicMock()
-    _mock_torch.save = _pickle_save
-    _mock_torch.load = _pickle_load
-    _mock_torch.cuda.is_available.return_value = False
-    # Prevent scipy._lib.array_api_compat.is_torch_array from crashing
-    # (it tries issubclass(cls, torch.Tensor); we make Tensor a real class).
-    _mock_torch.Tensor = type("Tensor", (), {})
-    _torch_for_test = _mock_torch
-
-    # Inject before any dpa_adapt import so the lazy `import torch` lines inside
-    # freeze() / DPAPredictor.__init__ pick up the mock.
-    sys.modules.setdefault("torch", _mock_torch)
 
 from dpa_adapt import (
     DPAFineTuner,
@@ -166,11 +127,9 @@ class TestFreezeBundle:
             ft.fit(str(system), target_key="energy")
             frozen = ft.freeze(str(tmp_path / "model.pth"))
 
-        from dpa_adapt._backend import (
-            load_torch_file,
-        )
+        import torch
 
-        bundle = load_torch_file(frozen)
+        bundle = torch.load(frozen, map_location="cpu", weights_only=False)
 
         assert bundle["format_version"] == 1
         assert bundle["model_branch"] == "Omat24"
@@ -203,9 +162,7 @@ def _make_mlp_bundle(tmp_path, n_frames=20):
         ),
     )
 
-    from dpa_adapt._backend import (
-        load_torch_file,
-    )
+    import torch
 
     bundle = {
         "predictor": pipeline,
@@ -218,8 +175,11 @@ def _make_mlp_bundle(tmp_path, n_frames=20):
         "condition_manager": None,
     }
     path = str(tmp_path / "mlp_model.pth")
-    _torch_for_test.save(bundle, path)
-    assert load_torch_file(path)["target_key"] == "energy"
+    torch.save(bundle, path)
+    assert (
+        torch.load(path, map_location="cpu", weights_only=False)["target_key"]
+        == "energy"
+    )
     return path
 
 
@@ -248,9 +208,7 @@ def _make_rf_bundle(tmp_path, n_frames=20):
     y = rng.random(n_frames)
     pipeline.fit(X, y)
 
-    from dpa_adapt._backend import (
-        load_torch_file,
-    )
+    import torch
 
     bundle = {
         "predictor": pipeline,
@@ -263,8 +221,11 @@ def _make_rf_bundle(tmp_path, n_frames=20):
         "condition_manager": None,
     }
     path = str(tmp_path / "rf_model.pth")
-    _torch_for_test.save(bundle, path)
-    assert load_torch_file(path)["target_key"] == "energy"
+    torch.save(bundle, path)
+    assert (
+        torch.load(path, map_location="cpu", weights_only=False)["target_key"]
+        == "energy"
+    )
     return path
 
 
@@ -297,9 +258,7 @@ def _make_multioutput_rf_bundle(tmp_path, n_frames=20):
     y = rng.random((n_frames, 2))
     pipeline.fit(X, y)
 
-    from dpa_adapt._backend import (
-        load_torch_file,
-    )
+    import torch
 
     bundle = {
         "predictor": pipeline,
@@ -312,8 +271,11 @@ def _make_multioutput_rf_bundle(tmp_path, n_frames=20):
         "condition_manager": None,
     }
     path = str(tmp_path / "multioutput_rf_model.pth")
-    _torch_for_test.save(bundle, path)
-    assert load_torch_file(path)["target_key"] == ["homo", "lumo"]
+    torch.save(bundle, path)
+    assert torch.load(path, map_location="cpu", weights_only=False)["target_key"] == [
+        "homo",
+        "lumo",
+    ]
     return path
 
 

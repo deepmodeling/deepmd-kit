@@ -153,7 +153,7 @@ def embedding(
         Output HDF5 file. Each system becomes a group holding the three
         embedding datasets.
     head : str, optional
-        (Supported backend: PyTorch, PyTorch Exportable) Task head if in
+        Task head if in
         multi-task mode.
     dtype : str
         Output dtype for embedding arrays: ``"fp32"``, ``"fp64"``, or

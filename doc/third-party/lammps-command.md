@@ -7,6 +7,11 @@
 > Each MPI rank can only use at most one GPU card.
 > See [How to control the parallelism of a job](../troubleshooting/howtoset_num_nodes.md) for details.
 
+[Freeze each model](../freeze/freeze.md) to a `.pt2` file on the device
+type used for inference. For a multi-rank run, leave `--single-rank` off.
+Choose `deepmd` for an ordinary energy model, `deepspin` for a virtual-atom
+spin model, or `dpa4spin` for a native-spin model.
+
 Leave the pair Newton setting at its default. Omit `newton` from the input
 and omit Newton and neighbor-list overrides from `-pk kokkos`. Ordinary
 runs use Newton on. GPU Kokkos runs with `-k on g N -sf kk` use Newton off
@@ -27,25 +32,25 @@ The most commonly used units are `metal`, since the internal units of distance, 
 
 For the `deepmd` pair style, LAMMPS converts quantities automatically when using `real` or `si`.
 
-The only thing that one needs to take care is the unit of the output of `compute deeptensor/atom`. Working with `metal` units for `compute deeptensor/atom` is totally fine, since there is no unit conversion. For other unit styles, we currently assume that the output of the `compute deeptensor/atom` command has the unit of distance and have applied the unit conversion factor of distance. If a user wants to infer quantities with units other than distance, the user is encouraged to open a GitHub feature request, so that the unit conversion factor can be added.
-
 ## Enable DeePMD-kit plugin (plugin mode)
 
-If you are using the plugin mode, enable DeePMD-kit package in LAMMPS with `plugin` command:
+For the [SDK plugin](../install/install-lammps.md#install-lammps-plugin-mode),
+load the library in the LAMMPS input before setting the pair style.
+Specify the full path if the library is outside the loader's search path.
 
 ```lammps
 plugin load libdeepmd_lmp.so
 ```
 
-After LAMMPS version `patch_24Mar2022`, another way to load plugins is to set the environmental variable `LAMMPS_PLUGIN_PATH`:
+With LAMMPS `patch_24Mar2022` or later, you can also set
+`LAMMPS_PLUGIN_PATH` before starting LAMMPS. Here `$deepmd_root` is the
+[SDK installation prefix](../install/install-from-source.md).
 
 ```sh
-LAMMPS_PLUGIN_PATH=$deepmd_root/lib/deepmd_lmp
+export LAMMPS_PLUGIN_PATH="$deepmd_root/lib/deepmd_lmp"
 ```
 
-where `$deepmd_root` is the directory to [install C++ interface](../install/install-from-source.md).
-
-The built-in mode doesn't need this step.
+The built-in mode loads DeePMD-kit automatically.
 
 ## pair_style `deepmd`
 
@@ -92,26 +97,24 @@ pair_style deepmd models ... keyword value ...
 ### Examples
 
 ```lammps
-pair_style deepmd graph.pb
-pair_style deepmd graph.pb fparam 1.2
-pair_style deepmd graph_0.pb graph_1.pb graph_2.pb out_file md.out out_freq 10 atomic relative 1.0
-pair_style deepmd graph_0.pb graph_1.pth out_file md.out out_freq 100
+pair_style deepmd model.pt2
+pair_style deepmd model.pt2 fparam 1.2
+pair_style deepmd model_0.pt2 model_1.pt2 model_2.pt2 out_file md.out out_freq 10 atomic relative 1.0
+pair_style deepmd model_0.pt2 model_1.pt2 out_file md.out out_freq 100
 pair_coeff * * O H
 
-pair_style deepmd cp.pb fparam_from_compute TEMP
+pair_style deepmd cp.pt2 fparam_from_compute TEMP
 compute    TEMP all temp
 
-pair_style deepmd ener.pb aparam_from_compute 1
+pair_style deepmd ener.pt2 aparam_from_compute 1
 compute    1 all ke/atom
 
-pair_style deepmd dpa3.pth charge_spin 1.0 2.0
+pair_style deepmd dpa3.pt2 charge_spin 1.0 2.0
 ```
 
 ### Description
 
-Evaluate the interaction of the system by using [Deep Potential][dp] or [Deep Potential Smooth Edition][dp-se]. It is noticed that deep potential is not a "pairwise" interaction, but a multi-body interaction.
-
-This pair style takes the deep potential defined in a model file that usually has .pb/.pth/.savedmodel extensions. The model can be trained and frozen from multiple backends by package [DeePMD-kit](https://github.com/deepmodeling/deepmd-kit), which can have either double or single float precision interface.
+The `deepmd` pair style evaluates the many-body interaction defined by a [Deep Potential][dp] or [Deep Potential Smooth Edition][dp-se] model.
 
 The model deviation evaluates the consistency of the force predictions from multiple models. By default, only the maximal, minimal and average model deviations are output. If the key `atomic` is set, then the model deviation of force prediction of each atom will be output.
 The unit follows [LAMMPS units](#units) and the [scale factor](https://docs.lammps.org/pair_hybrid.html) is not applied.
@@ -194,26 +197,24 @@ pair_style deepspin models ... keyword value ...
 ### Examples
 
 ```lammps
-pair_style deepspin graph.pb
-pair_style deepspin graph.pb fparam 1.2
-pair_style deepspin graph_0.pb graph_1.pb graph_2.pb out_file md.out out_freq 10 atomic relative 1.0
-pair_style deepspin graph_0.pb graph_1.pth out_file md.out out_freq 100
+pair_style deepspin model.pt2
+pair_style deepspin model.pt2 fparam 1.2
+pair_style deepspin model_0.pt2 model_1.pt2 model_2.pt2 out_file md.out out_freq 10 atomic relative 1.0
+pair_style deepspin model_0.pt2 model_1.pt2 out_file md.out out_freq 100
 pair_coeff * * Ni O
 
-pair_style deepspin cp.pb fparam_from_compute TEMP
+pair_style deepspin cp.pt2 fparam_from_compute TEMP
 compute    TEMP all temp
 
-pair_style deepspin spin.pb aparam_from_compute 1
+pair_style deepspin spin.pt2 aparam_from_compute 1
 compute    1 all ke/atom
 
-pair_style deepspin dpa4_spin.pt2 charge_spin 1.0 2.0
+pair_style deepspin spin.pt2 charge_spin 1.0 2.0
 ```
 
 ### Description
 
-Evaluate the interaction of the system with spin by using [DeepSPIN][dpspin] models. It is noticed that deep spin model is not a "pairwise" interaction, but a multi-body interaction.
-
-This pair style takes the deep spin model defined in a model file that usually has .pb/.pth/.savedmodel extensions. The model can be trained and frozen from multiple backends by package [DeePMD-kit](https://github.com/deepmodeling/deepmd-kit), which can have either double or single float precision interface.
+Use a frozen [DeepSPIN][dpspin] model that represents spins with virtual atoms. For models with native magnetic moments, use [pair_style `dpa4spin`](#pair_style-dpa4spin).
 
 If the keyword `charge_spin` is set, the given per-frame charge/spin value(s) will be fed to models that were trained with a charge/spin embedding. If the keyword is not set, the model's stored `default_chg_spin` (if any) is used. When multiple models are given, the same `charge_spin` is fed to every model.
 
@@ -292,7 +293,7 @@ The model deviation of the force and the magnetic force is written as by [pair_s
 - For virtual-atom spin models, use [pair_style `deepspin`](#pair_style-deepspin).
 - Use one source per frame or atomic parameter. Fix values must be available when pair forces are evaluated. An atomic fix must supply per-atom values every force step. A fix updated at the end of a step supplies its last stored value.
 - For compute-backed parameters during minimization, see the [`deepmd` minimization restriction](#pair_style-deepmd).
-- For `dpa4spin/kk`, freeze every model on CUDA with `dp --pt-expt freeze`. Use a single-precision DPA4 model without frame or atomic parameters, or a compressed DPA4C model. Each archive must use the compact canonical graph format.
+- For `dpa4spin/kk`, freeze every model on CUDA with `dp freeze`. Use a single-precision DPA4 model without frame or atomic parameters, or a compressed DPA4C model. Each archive must use the compact canonical graph format.
 - Use LAMMPS 4 Jul 2026 or newer with the KOKKOS CUDA backend for `dpa4spin/kk`. Earlier releases can corrupt ghost spin-field communication and migrated atom velocities.
 - In [plugin mode](../install/install-lammps.md#install-lammps-plugin-mode), `dpa4spin/kk` requires a DeePMD-kit plugin built with `DEEPMD_LAMMPS_KOKKOS=ON`.
 - The `fix nve/spin` of a stock LAMMPS build does not use the magnetic force of this pair style: the fix evaluates the magnetic force itself, through the pair styles whose names begin with `spin`. With no such pair style, the fix runs silently on a single MPI rank and stops with a sectoring error on several. Spin dynamics with this pair style uses the TSPIN fixes, which LAMMPS provides in its releases after 30 Sep 2026.
@@ -312,55 +313,27 @@ compute ID group-ID deepmd/fparam/dedn source [delta]
 - The compute performs two additional model-energy evaluations, at `source + delta`
   and `source - delta`. It does not consume a direct derivative tensor from the model.
 - This path currently requires `pair_style deepmd` with one model and one frame-parameter
-  dimension. It therefore works with existing supported backends and models that accept
-  a scalar frame parameter; no `o_dE_dN` or other derivative output is required.
-
-## Compute tensorial properties
-
-The DeePMD-kit package provides the compute `deeptensor/atom` for computing atomic tensorial properties.
-
-```lammps
-compute ID group-ID deeptensor/atom model_file
-```
-
-- ID: user-assigned name of the computation
-- group-ID: ID of the group of atoms to compute
-- deeptensor/atom: the style of this compute
-- model_file: the name of the binary model file.
-
-At this time, the training parameter {ref}`type_map <model/type_map>` will be mapped to LAMMPS atom types.
-
-### Examples
-
-```lammps
-compute         dipole all deeptensor/atom dipole.pb
-```
-
-The result of the compute can be dumped to trajectory file by
-
-```lammps
-dump            1 all custom 100 water.dump id type c_dipole[1] c_dipole[2] c_dipole[3]
-```
-
-### Restrictions
-
-- The `deeptensor/atom` compute is provided in the USER-DEEPMD package, which is compiled from the DeePMD-kit, visit the [DeePMD-kit website](https://github.com/deepmodeling/deepmd-kit) for more information.
-- For the issue of using a unit style for `compute deeptensor/atom`, refer to the discussions in [units](#units) of this page.
+  dimension. The model only needs to accept that scalar frame parameter.
 
 ## Combine with other commands
 
 ### Long-range interaction
 
-The reciprocal space part of the long-range interaction can be calculated by LAMMPS command `kspace_style`. To use it with DeePMD-kit, one writes
+For a model trained on the short-range part of a fixed-charge interaction,
+LAMMPS can add the reciprocal-space term using its KSPACE package. Supply
+the charges in the LAMMPS system and match the splitting parameter to the
+training data. For example, for a splitting parameter of 0.45 in inverse
+distance units, use
 
 ```lammps
-pair_style	deepmd graph.pb
-pair_coeff  * *
-kspace_style	pppm 1.0e-5
-kspace_modify	gewald 0.45
+pair_style deepmd model.pt2
+pair_coeff * *
+kspace_style pppm 1.0e-5
+kspace_modify gewald 0.45
 ```
 
-Please notice that the DeePMD does nothing to the direct space part of the electrostatic interaction, because this part is assumed to be fitted in the DeePMD model (the direct space cut-off is thus the cut-off of the DeePMD model). The splitting parameter `gewald` is modified by the `kspace_modify` command.
+The model must already account for the direct-space interaction. Adding a
+reciprocal-space term to a model that includes it would count it twice.
 
 ### Use of the centroid/stress/atom to get the full 3x3 "atomic-virial"
 
@@ -371,11 +344,12 @@ $$dvatom=-\sum_{m}( \mathbf{r}_n- \mathbf{r}_m) \frac{de_m}{d\mathbf{r}_n}$$
 Where $\mathbf{r}_n$ is the atomic position of nth atom, $\mathbf{v}_n$ velocity of the atom and $\frac{de_m}{d\mathbf{r}_n}$ the derivative of the atomic energy.
 
 Graph models frozen to `.pt2` include per-atom virials automatically.
-For a model with a fixed-size neighbor list, enable the correction when
-converting the model. Forces and the total virial do not require this option.
+For a fixed-size neighbor list, include `--atomic-virial` at freeze time
+before using `compute pe/atom` or `compute centroid/stress/atom`. Forces
+and the total virial do not require this option.
 
 ```bash
-dp convert-backend --atomic-virial model.pth model.pt2
+dp freeze -c model.pt -o model.pt2 --atomic-virial
 ```
 
 In LAMMPS, request the per-atom stress with `centroid/stress/atom`.
@@ -436,10 +410,10 @@ If you use these features please cite [D. Tisi, L. Zhang, R. Bertossa, H. Wang, 
 > Requires LAMMPS version 4Feb2025 or newer.
 
 The DP model can be trained using plain DFT calculations without the dispersion correction, and the dispersion correction can be added during the simulation via the [`pair_style dispersion/d3` command](https://docs.lammps.org/pair_dispersion_d3.html#pair-style-dispersion-d3-command).
-For example, when `water.pb` is trained against the PBE0 functional, the simulation can be performed under the PBE0-D3 level with the following commands:
+For example, when `water.pt2` is trained against the PBE0 functional, the simulation can be performed under the PBE0-D3 level with the following commands:
 
 ```lammps
-pair_style hybrid/overlay deepmd water.pb dispersion/d3 original pbe0 30.0 20.0
+pair_style hybrid/overlay deepmd water.pt2 dispersion/d3 original pbe0 30.0 20.0
 pair_coeff * * deepmd O H
 pair_coeff * * dispersion/d3 O H
 ```

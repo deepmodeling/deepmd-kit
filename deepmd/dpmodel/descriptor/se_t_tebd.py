@@ -780,12 +780,8 @@ class DescrptBlockSeTTebd(NativeOP, DescriptorBlock):
         Parameters
         ----------
         merged : Union[Callable[[], list[dict]], list[dict]]
-            - list[dict]: A list of data samples from various data systems.
-                Each element, `merged[i]`, is a data dictionary containing `keys`: `paddle.Tensor`
-                originating from the `i`-th data system.
-            - Callable[[], list[dict]]: A lazy function that returns data samples in the above format
-                only when needed. Since the sampling process can be slow and memory-intensive,
-                the lazy function helps by only sampling once.
+            One dictionary of sampled arrays per system, or a callable that
+            loads the samples only when the statistics need to be computed.
         path : Optional[DPPath]
             The path to the stat file.
 

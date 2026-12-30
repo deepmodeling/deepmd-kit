@@ -1,64 +1,65 @@
-# Working on DeePMD-kit
+# Developing DeePMD-kit
 
-Use [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, code style and pull requests.
-Start from the command or API in the report. Identify the backend, model and input format,
-then follow the call through the current checkout.
+Start at the user's command, API or model file. Trace the actual call in this
+checkout. Establish the observable result and the smallest check that could
+disprove the change. Respect the requested scope and preserve unrelated work.
 
-## Locate the change
+## Decisions
 
-| Change                         | Start with                                                       | Check first                                                |
-| ------------------------------ | ---------------------------------------------------------------- | ---------------------------------------------------------- |
-| CLI and backend selection      | `deepmd/main.py`, `deepmd/backend/`, `deepmd/entrypoints/`       | `source/tests/common/` and the selected backend            |
-| Input options and presets      | `deepmd/utils/argcheck.py`, then the definition and its consumer | Schema, defaults and examples in `source/tests/common/`    |
-| Models and derivatives         | `deepmd/dpmodel/` and the backend implementation                 | `source/tests/common/dpmodel/`, `source/tests/consistent/` |
-| Data and training              | `deepmd/data/`, the backend trainer and the selected loss        | Batch contents, a training step and restart behavior       |
-| Inference and export           | `deepmd/infer/` and the backend loader and exporter              | `source/tests/infer/` and backend inference tests          |
-| Native libraries and operators | `source/lib/`, `source/op/`, `source/api_cc/`, `source/api_c/`   | Component tests and the calling backend                    |
-| MD integrations                | `source/lmp/`, `source/ipi/`                                     | `source/lmp/tests/`, `source/ipi/tests/`                   |
-| Build and packaging            | `pyproject.toml`, `backend/`, `source/CMakeLists.txt`            | Install and load the affected artifact in a clean process  |
+- Preserve physical correctness and the supported public contract first.
+  Among correct choices, prefer efficient execution and a single maintainable
+  implementation. State any real tradeoff and the evidence behind it.
+- Fix the cause in the code that owns the behavior. Remove superseded paths
+  and update all callers. Keep a boundary check when it enforces a real
+  constraint. Do not keep internal aliases for tests or private scripts.
+- Make routine decisions within scope. Escalate a genuine conflict over
+  public behavior, scientific meaning or authority. A design or review request
+  authorizes analysis. It does not authorize edits, commits or publication.
 
-For implementation examples, see [adding a descriptor](.github/skills/add-descriptor/SKILL.md)
-and [debugging gradients](.github/skills/debug-gradient-flow/SKILL.md).
-The [user skills](skills/) cover installation, training and inference workflows.
+## Choose guidance by the decision
 
-## Keep behavior consistent
+Follow the relevant link and read its instructions even if the client does
+not discover repository skills automatically. Combine guides when the work
+has several distinct decisions. A routine local edit needs no ceremony.
 
-- Check [backend support](doc/backend.md) before changing a shared interface.
-  `--pt` and `--pt-expt` select different implementations. Both can read files
-  named `.pt`. Use the backend registry to identify the model format.
-- Put shared model math in `deepmd/dpmodel/` when it can use the Array API.
-  Keep framework registration, compilation and device kernels in their backend.
-  Shared imports must work without optional frameworks.
-- Trace each new option from its definition through normalization to the code
-  that consumes it. Check the default, an explicit override and the generated
-  input documentation. Update affected callers when a signature changes.
-- Preserve frame and atom order, units, dtype, device and gradient flow.
-  Keep missing labels distinct from zero values. When changing batching,
-  compare single-frame and batched results, including padding where supported.
+| Decision                                                              | Guide                                                              |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| Where does the behavior belong? Which implementation should survive?  | [Design principles](.agents/skills/design-principles/SKILL.md)     |
+| What must stay true for this change to be accepted?                   | [Project goals](.agents/skills/project-goals/SKILL.md)             |
+| Which explanation or optimization is supported by measurements?       | [Empirical research](.agents/skills/empirical-research/SKILL.md)   |
+| How does a descriptor expose the same semantics to NumPy and PyTorch? | [Add a descriptor](.agents/skills/add-descriptor/SKILL.md)         |
+| Where does a physical response or parameter gradient disappear?       | [Debug gradient flow](.agents/skills/debug-gradient-flow/SKILL.md) |
 
-## Verify the affected path
+For a substantial change, identify the affected goal, select a design and
+test its most uncertain assumption. Report the evidence in the work itself
+or the review. Keep project standards stable unless a maintainer changes
+them. A failing check is not permission to relax a goal.
 
-Start with a focused test that can expose the failure. For a bug fix, reproduce
-it before the change when possible. Extend an existing case when it exercises
-the same behavior.
+## Locate the work
 
-- For shared behavior, check the reference and affected backends on identical
-  inputs and weights. See `source/tests/universal/` for physical invariants.
-  Inspect skips and confirm that the intended backend ran.
-- For forces and virials, check derivatives against a suitable reference.
-  For force training, also compare parameter gradients through the force loss.
-- For checkpoint changes, compare a resumed step with uninterrupted training.
-  For export changes, reload the artifact and compare the requested outputs
-  through the public API.
-- For native changes, rebuild the affected targets and confirm which libraries
-  and device the process actually used.
-- For performance changes, verify the optimized path ran. Match inputs, precision
-  and hardware. Report startup time, steady-state time and peak memory separately.
+| Concern                                               | Start in                                                                                     |
+| ----------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| User commands, inputs and presets                     | `deepmd/entrypoints/`, `deepmd/config/`                                                      |
+| Model mathematics, neighborhoods and physical outputs | `deepmd/dpmodel/`                                                                            |
+| Parameters, execution and device implementations      | `deepmd/pt_expt/model/`, `deepmd/pt_expt/execution/`, `deepmd/pt_expt/kernels/`              |
+| Sampling, objectives, restart and metrics             | `deepmd/data/`, `deepmd/dpmodel/train/`, `deepmd/pt_expt/train/`, `deepmd/evaluation/`       |
+| Public predictions and frozen programs                | `deepmd/infer/`, `deepmd/pt_expt/infer/`, `deepmd/pt_expt/export/`                           |
+| Native algorithms, operators, SDK and simulators      | `source/lib/`, `source/op/`, `source/api_c/`, `source/api_cc/`, `source/lmp/`, `source/ipi/` |
 
-Use a scratch directory for generated models and training outputs. Some tests
-replace files in their working directory. Review the final diff and report
-the checks run, their results and any unverified paths.
+Use `CONTRIBUTING.md` for setup, checks and contribution conventions.
+`skills/` contains the user workflows distributed with DeePMD-kit.
+Use the nearest behavior test under `source/tests/` or beside the native
+consumer. Run tests that write models in a scratch directory.
 
-## Before committing
+## Deliver the change
 
-- **ALWAYS follow conventional commit format**: All commit messages and PR titles must use conventional commit specification (`type(scope): description`)
+- Keep code, comments and documentation in English. Describe current
+  behavior, invariants and units. Leave development history in version control.
+  User documentation states how to use the feature and what it returns.
+- Extend or consolidate a meaningful test. Avoid checks for incidental
+  structure. Never weaken a physical assertion to make a change pass.
+- Verify that the intended implementation ran. Inspect skips, compare the
+  relevant outputs and review the final diff. Distinguish observed results,
+  inferences and remaining gaps. Flag unsupported claims during review.
+- When committing is authorized, use the repository's pre-commit checks and
+  Conventional Commits for commit messages and PR titles.

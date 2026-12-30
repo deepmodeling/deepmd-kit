@@ -103,8 +103,6 @@ exhale_projects_args = {
         "containmentFolder": "./API_CC",
         "exhaleDoxygenStdin": """INPUT = ../source/api_cc/include/
                                  INCLUDE_PATH += ../source/api_c/include/
-                                 PREDEFINED += BUILD_TENSORFLOW
-                                               BUILD_PYTORCH
         """,
         "rootFileTitle": "C++ API",
         "rootFileName": "api_cc.rst",
@@ -120,8 +118,8 @@ exhale_projects_args = {
         "exhaleDoxygenStdin": """INPUT = ../source/lib/include/
                                  INPUT += ../source/op/pt/runtime/cuda_execution_stream.h
                                  INPUT += ../source/op/pt/runtime/graph_replay.h
-                                 PREDEFINED += GOOGLE_CUDA
-                                              TENSORFLOW_USE_ROCM
+                                 PREDEFINED += DEEPMD_USE_CUDA=1 DEEPMD_USE_ROCM=1
+                                 PREDEFINED += DEEPMD_TORCH_HAS_CUDA
         """,
         "rootFileTitle": "Core API",
         "rootFileName": "api_core.rst",
@@ -152,16 +150,14 @@ intersphinx_timeout = 30
 intersphinx_mapping = {
     "numpy": ("https://docs.scipy.org/doc/numpy/", None),
     "python": ("https://docs.python.org/", None),
-    "tensorflow": (
-        "https://www.tensorflow.org/api_docs/python",
-        "https://github.com/mr-ubik/tensorflow-intersphinx/raw/master/tf2_py_objects.inv",
-    ),
     "ase": ("https://wiki.fysik.dtu.dk/ase/", None),
     "torch": ("https://pytorch.org/docs/master/", None),
     "dargs": ("https://docs.deepmodeling.com/projects/dargs/en/stable/", None),
     "h5py": ("https://docs.h5py.org/en/latest/", None),
     "array_api_compat": ("https://data-apis.org/array-api-compat/", None),
 }
+# NumPy-style docstrings are processed by numpydoc.
+napoleon_numpy_docstring = False
 numpydoc_xref_param_type = True
 
 
@@ -175,14 +171,6 @@ rst_epilog = f"""
 .. |ACTIVATION_FN| replace:: {list_to_doc(ACTIVATION_FN_DICT.keys())}
 .. |PRECISION| replace:: {list_to_doc(PRECISION_DICT.keys())}
 """
-
-myst_substitutions = {
-    "tensorflow_icon": """![TensorFlow](/_static/tensorflow.svg){class=platform-icon}""",
-    "pytorch_icon": """![PyTorch](/_static/pytorch.svg){class=platform-icon}""",
-    "jax_icon": """![JAX](/_static/jax.svg){class=platform-icon}""",
-    "paddle_icon": """![Paddle](/_static/paddle.svg){class=platform-icon}""",
-    "dpmodel_icon": """![DP](/_static/logo_icon.svg){class=platform-icon}""",
-}
 
 # -- Options for HTML output -------------------------------------------------
 
@@ -214,8 +202,6 @@ myst_enable_extensions = [
     "alert",
     "dollarmath",
     "colon_fence",
-    "substitution",
-    "attrs_inline",
 ]
 myst_fence_as_directive = ("math",)
 # fix emoji issue in pdf
@@ -230,10 +216,6 @@ latex_elements = {
 \setlistdepth{99}
 """,
 }
-
-# For TF automatic generated OP docs
-napoleon_google_docstring = True
-napoleon_numpy_docstring = False
 
 bibtex_bibfiles = ["../CITATIONS.bib"]
 
@@ -287,7 +269,7 @@ def _cap_cli_secnumbers(app: Sphinx, doctree: nodes.document, docname: str) -> N
 
 
 def setup(app: Sphinx) -> dict[str, bool]:
-    # AutoAPI records exact source locations without importing backend modules.
+    # AutoAPI records exact source locations without importing model modules.
     # Reuse that metadata for commit-pinned GitHub links after AutoAPI's default
     # priority-500 ``builder-inited`` callback has populated the environment.
     app.connect(

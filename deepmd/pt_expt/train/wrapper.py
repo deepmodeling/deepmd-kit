@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Coordinate derivatives and the task loss within the distributed module."""
 
+import json
 from typing import (
     Any,
 )
@@ -10,7 +11,8 @@ import torch
 from deepmd.dpmodel.loss.loss import (
     Loss,
 )
-from deepmd.dpmodel.train.metrics import (
+from deepmd.dpmodel.train import (
+    DEFAULT_TASK_KEY,
     ValidationMetricAccumulator,
 )
 from deepmd.pt_expt.execution.model import (
@@ -47,6 +49,30 @@ class ModelWrapper(ModelState):
             enable_tf32=False
         )
         self.executors: dict[str, ModelExecutor] = {}
+
+    def record_observed_types(self, observed: dict[str, list[str] | None]) -> None:
+        """Keep the live model definitions and checkpoint metadata in agreement.
+
+        Zero output bias does not imply an absent species. Only an explicit
+        declaration, a statistics result or a restart record identifies the
+        observed elements. Virtual spin sites are internal to the backbone.
+        """
+        params = self.get_extra_state()["model_params"]
+        branches = params.get("model_dict", {DEFAULT_TASK_KEY: params})
+        for key, branch in branches.items():
+            info = branch.get("info", {})
+            names = info.get("observed_type")
+            if names is None:
+                names = observed.get(key)
+            if names is None:
+                continue
+            model = self.model[key]
+            physical = set(model.get_type_map())
+            elements = [name for name in names if name in physical]
+            info = {**info, "observed_type": elements}
+            branches[key] = {**branch, "info": info}
+            model.model_def_script = json.dumps(branches[key])
+        self.model_params = params if self.multi_task else branches[DEFAULT_TASK_KEY]
 
     def forward(
         self,

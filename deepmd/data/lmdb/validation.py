@@ -14,7 +14,6 @@ from typing import (
     Any,
 )
 
-import array_api_compat
 import msgpack
 import numpy as np
 
@@ -440,8 +439,7 @@ class LmdbTestData:
             if boxes
             else np.zeros((0, 9), dtype=self._resolve_dtype("box"))
         )
-        xp = array_api_compat.array_namespace(result["box"])
-        if xp.any(_periodic_cells(result["box"]) != self.pbc):
+        if np.any(_periodic_cells(result["box"]) != self.pbc):
             raise ValueError(
                 "LMDB test frames mix periodic and nonperiodic boundary conditions. "
                 "Test periodic and nonperiodic systems separately."

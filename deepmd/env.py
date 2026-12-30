@@ -65,26 +65,6 @@ if platform.system() != "Windows":
         LRU_CACHE_SIZE = soft_limit // 2
 
 
-def set_env_if_empty(key: str, value: str, verbose: bool = True) -> None:
-    """Set environment variable only if it is empty.
-
-    Parameters
-    ----------
-    key : str
-        env variable name
-    value : str
-        env variable value
-    verbose : bool, optional
-        if True action will be logged, by default True
-    """
-    if os.environ.get(key) is None:
-        os.environ[key] = value
-        if verbose:
-            log.warning(
-                f"Environment variable {key} is empty. Use the default value {value}"
-            )
-
-
 def set_default_nthreads() -> None:
     """Set internal number of threads to default=automatic selection.
 
@@ -93,16 +73,12 @@ def set_default_nthreads() -> None:
     `DP_INTRA_OP_PARALLELISM_THREADS` and `DP_INTER_OP_PARALLELISM_THREADS`
     control configuration of multithreading.
     """
-    if (
-        "OMP_NUM_THREADS" not in os.environ
-        # for backward compatibility
-        or (
-            "DP_INTRA_OP_PARALLELISM_THREADS" not in os.environ
-            and "TF_INTRA_OP_PARALLELISM_THREADS" not in os.environ
-        )
-        or (
-            "DP_INTER_OP_PARALLELISM_THREADS" not in os.environ
-            and "TF_INTER_OP_PARALLELISM_THREADS" not in os.environ
+    if any(
+        key not in os.environ
+        for key in (
+            "OMP_NUM_THREADS",
+            "DP_INTRA_OP_PARALLELISM_THREADS",
+            "DP_INTER_OP_PARALLELISM_THREADS",
         )
     ):
         log.warning(
@@ -112,35 +88,15 @@ def set_default_nthreads() -> None:
             "DP_INTER_OP_PARALLELISM_THREADS. See "
             "https://deepmd.rtfd.io/parallelism/ for more information."
         )
-    if "TF_INTRA_OP_PARALLELISM_THREADS" not in os.environ:
-        set_env_if_empty("DP_INTRA_OP_PARALLELISM_THREADS", "0", verbose=False)
-    if "TF_INTER_OP_PARALLELISM_THREADS" not in os.environ:
-        set_env_if_empty("DP_INTER_OP_PARALLELISM_THREADS", "0", verbose=False)
+    os.environ.setdefault("DP_INTRA_OP_PARALLELISM_THREADS", "0")
+    os.environ.setdefault("DP_INTER_OP_PARALLELISM_THREADS", "0")
 
 
 def get_default_nthreads() -> tuple[int, int]:
-    """Get parallelism settings.
-
-    The method will first read the environment variables with the prefix `DP_`.
-    If not found, it will read the environment variables with the prefix `TF_`
-    for backward compatibility.
-
-    Returns
-    -------
-    tuple[int, int]
-        number of `DP_INTRA_OP_PARALLELISM_THREADS` and
-        `DP_INTER_OP_PARALLELISM_THREADS`
-    """
-    return int(
-        os.environ.get(
-            "DP_INTRA_OP_PARALLELISM_THREADS",
-            os.environ.get("TF_INTRA_OP_PARALLELISM_THREADS", "0"),
-        )
-    ), int(
-        os.environ.get(
-            "DP_INTER_OP_PARALLELISM_THREADS",
-            os.environ.get("TF_INTER_OP_PARALLELISM_THREADS", "0"),
-        )
+    """Return intra-op and inter-op thread counts, with zero for automatic sizing."""
+    return (
+        int(os.environ.get("DP_INTRA_OP_PARALLELISM_THREADS", "0")),
+        int(os.environ.get("DP_INTER_OP_PARALLELISM_THREADS", "0")),
     )
 
 

@@ -6,9 +6,13 @@ from __future__ import (
 )
 
 import os
+import runpy
 import site
 import sys
 import warnings
+from argparse import (
+    ArgumentParser,
+)
 from dataclasses import (
     dataclass,
 )
@@ -28,16 +32,33 @@ from sysconfig import (
     get_path,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
+    Literal,
 )
 
 from dependency_groups import resolve as resolve_dependency_group
+from packaging.requirements import (
+    Requirement,
+)
 from packaging.specifiers import (
     SpecifierSet,
 )
 from packaging.version import (
     Version,
 )
+from scikit_build_core.builder.builder import (
+    get_cmake_args_from_settings,
+    set_environment_from_settings,
+)
+from scikit_build_core.settings.skbuild_read_settings import (
+    SettingsReader,
+)
+
+if TYPE_CHECKING:
+    from scikit_build_core.settings.skbuild_model import (
+        ScikitBuildSettings,
+    )
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -108,77 +129,67 @@ def read_dependency_group(group: str) -> tuple[str, ...]:
     return resolve_dependency_group(groups, group)
 
 
-def discover_package(module_name: str, root_env: str) -> str | None:
-    """Locate an installed framework package directory.
-
-    Searches in order:
-
-    1. Explicit ``root_env`` directory (raises if set but invalid).
-    2. Current Python environment via :func:`importlib.util.find_spec`.
-    3. User site-packages when enabled.
-    4. System purelib site-packages.
-
-    Parameters
-    ----------
-    module_name : str
-        Top-level Python package name (for example, ``"torch"`` or
-        ``"tensorflow"``).
-    root_env : str
-        Environment variable pointing to the package root directory.
-
-    Returns
-    -------
-    str or None
-        Resolved package directory, or ``None`` if not installed.
-    """
-    explicit_root = os.environ.get(root_env)
+def find_torch() -> Path | None:
+    """Locate the selected PyTorch package without importing the runtime."""
+    explicit_root = os.environ.get("PYTORCH_ROOT")
     if explicit_root:
         root = Path(explicit_root).absolute()
         if not root.is_dir():
             raise RuntimeError(
-                f"Expected a {module_name} package directory at {root_env}={explicit_root!r}."
+                f"Expected a torch package directory at PYTORCH_ROOT={explicit_root!r}."
             )
-        return str(root)
+        return root
 
-    spec = find_spec(module_name)
+    spec = find_spec("torch")
     if spec is None and site.ENABLE_USER_SITE:
         user_site = site.getusersitepackages()
         if user_site:
-            spec = FileFinder(user_site).find_spec(module_name)
+            spec = FileFinder(user_site).find_spec("torch")
     if spec is None:
         purelib = get_path("purelib")
         if purelib:
-            spec = FileFinder(purelib).find_spec(module_name)
+            spec = FileFinder(purelib).find_spec("torch")
     if spec is None or not spec.submodule_search_locations:
         return None
-    return str(spec.submodule_search_locations[0])
+    return Path(spec.submodule_search_locations[0])
+
+
+def resolve_torch(root: Path | None) -> tuple[str, Version | None]:
+    """Return the extension ABI requirement and the selected PyTorch release."""
+    shared = read_pyproject()["tool"]["deepmd_build_backend"]["shared"]
+    (default,) = shared["torch-runtime"]
+    if root is None:
+        version = os.environ.get("PYTORCH_VERSION")
+        if not version:
+            return default, None
+    else:
+        # Package replacement can preserve the timestamp and size used to
+        # validate bytecode. Read version.py from the selected installation.
+        version = runpy.run_path(str(root / "version.py"), run_name="torch.version")[
+            "__version__"
+        ]
+    release = Version(version)
+    if not Requirement(default).specifier.contains(release, prereleases=True):
+        raise RuntimeError(f"Expected {default}, found torch {version}.")
+    # Prefix matching also accepts CPU and CUDA local versions.
+    return f"torch=={release.base_version}.*", release
 
 
 @dataclass(frozen=True)
 class BuildConfig:
-    """Immutable build configuration resolved from environment variables."""
+    """CMake settings and matching Python dependencies for one build."""
 
     dp_variant: str
     cmake_defines: tuple[tuple[str, str], ...]
-    extra_scripts: tuple[tuple[str, str], ...]
-    enable_tensorflow: bool
-    enable_pytorch: bool
-    tf_root: str | None
-    tf_version: str
-    pt_root: str | None
-    pt_version: str
-    cibuildwheel: bool
-    cuda_version: str
+    enable_ipi: bool
+    build_requires: tuple[str, ...]
+    torch_runtime: tuple[str, ...]
+    torch_version: Version | None
 
 
 @lru_cache
 def resolve_build_config() -> BuildConfig:
-    """Resolve CMake arguments, framework discovery, and build toggles."""
-    from .frameworks import (
-        read_pt_version,
-        read_tf_version,
-    )
-
+    """Resolve native build options and dependencies without importing PyTorch."""
     dp_variant = os.environ.get("DP_VARIANT", "cpu").strip().lower() or "cpu"
     if dp_variant not in {"cpu", "cuda", "rocm"}:
         raise RuntimeError(f"Unsupported DP_VARIANT option: {dp_variant!r}")
@@ -191,21 +202,15 @@ def resolve_build_config() -> BuildConfig:
             "the LAMMPS plugin"
         )
     dp_ipi = parse_bool_env("DP_ENABLE_IPI", False)
-    enable_tensorflow = parse_bool_env("DP_ENABLE_TENSORFLOW", True)
     enable_pytorch = parse_bool_env("DP_ENABLE_PYTORCH", True)
     cibuildwheel = parse_bool_env("CIBUILDWHEEL", False)
-    cuda_version = os.environ.get("CUDA_VERSION", "12.2" if cibuildwheel else "")
     if cibuildwheel:
-        validate_cuda_version(cuda_version)
+        validate_cuda_version(os.environ.get("CUDA_VERSION", ""))
 
-    tf_root: str | None = None
-    tf_version = ""
-    if enable_tensorflow:
-        tf_root = discover_package("tensorflow", "TENSORFLOW_ROOT")
-        tf_version = read_tf_version(tf_root)
-
-    pt_root: str | None = None
-    pt_version = ""
+    pt_root = None
+    torch_version = None
+    build_requires: list[str] = []
+    torch_runtime: list[str] = []
     if enable_pytorch:
         if dp_variant == "cuda" and not os.environ.get("CUDA_HOME"):
             warnings.warn(
@@ -214,15 +219,25 @@ def resolve_build_config() -> BuildConfig:
                 UserWarning,
                 stacklevel=2,
             )
-        pt_root = discover_package("torch", "PYTORCH_ROOT")
-        pt_version = read_pt_version(pt_root)
+        pt_root = find_torch()
+        requirement, torch_version = resolve_torch(pt_root)
+        torch_runtime.append(requirement)
+        if pt_root is None:
+            if cibuildwheel and torch_version is None:
+                build_requires.extend(read_dependency_group("pin_pytorch_cpu"))
+            else:
+                build_requires.extend(torch_runtime)
+        # Repaired wheels load MPI from the host package on Linux and macOS.
+        if cibuildwheel and sys.platform in {"linux", "darwin"}:
+            build_requires.append("mpich")
+            torch_runtime.append("mpich")
 
     rocm_root = ""
     if dp_variant == "rocm":
         rocm_root = os.environ.get("ROCM_ROOT") or os.environ.get("ROCM_PATH", "")
 
     # Wheels with the same tag share a CMake cache. Specify the complete
-    # Python build selection, including empty hints for disabled frameworks.
+    # Python build selection, including empty hints for disabled features.
     settings: dict[str, bool | str] = {
         "BUILD_PY_IF": True,
         "BUILD_CPP_IF": bool(dp_lammps_version) or dp_ipi,
@@ -237,11 +252,8 @@ def resolve_build_config() -> BuildConfig:
         "LAMMPS_VERSION": dp_lammps_version,
         "DEEPMD_LAMMPS_KOKKOS": dp_lammps_kokkos,
         "ENABLE_IPI": dp_ipi,
-        "ENABLE_TENSORFLOW": enable_tensorflow,
-        "TENSORFLOW_VERSION": tf_version,
-        "TENSORFLOW_ROOT": tf_root or "",
         "ENABLE_PYTORCH": enable_pytorch,
-        "PYTORCH_ROOT": pt_root or "",
+        "PYTORCH_ROOT": str(pt_root) if pt_root else "",
         "CMAKE_HIP_COMPILER_ROCM_ROOT": rocm_root,
     }
 
@@ -251,20 +263,43 @@ def resolve_build_config() -> BuildConfig:
             (key, str(int(value)) if isinstance(value, bool) else value)
             for key, value in settings.items()
         ),
-        extra_scripts=(("dp_ipi", "deepmd.entrypoints.ipi:dp_ipi"),) if dp_ipi else (),
-        enable_tensorflow=enable_tensorflow,
-        enable_pytorch=enable_pytorch,
-        tf_root=tf_root,
-        tf_version=tf_version,
-        pt_root=pt_root,
-        pt_version=pt_version,
-        cibuildwheel=cibuildwheel,
-        cuda_version=cuda_version,
+        enable_ipi=dp_ipi,
+        build_requires=tuple(build_requires),
+        torch_runtime=tuple(torch_runtime),
+        torch_version=torch_version,
+    )
+
+
+def _python_only(settings: ScikitBuildSettings) -> bool:
+    """Check the native targets before scikit-build-core writes wheel metadata."""
+    env = os.environ.copy()
+    set_environment_from_settings(env, settings)
+    args = get_cmake_args_from_settings(settings, env)
+
+    # CMake applies -D arguments after cmake.define, with the last value
+    # winning. A preload script or cache removal can change those defaults.
+    if any(arg.startswith(("-C", "-U")) for arg in args):
+        return False
+    parser = ArgumentParser(add_help=False)
+    defaults = [f"{key}={value}" for key, value in settings.cmake.define.items()]
+    parser.add_argument("-D", dest="defines", action="append", default=defaults)
+    options, _ = parser.parse_known_args(args)
+    defines = {}
+    for definition in options.defines:
+        key, _, value = definition.partition("=")
+        defines[key.partition(":")[0].strip()] = value
+    return all(
+        defines[key].lower() in _FALSE_VALUES
+        for key in ("ENABLE_PYTORCH", "BUILD_CPP_IF")
     )
 
 
 def scikit_build_settings(
     config_settings: dict[str, Any] | None = None,
+    *,
+    state: Literal[
+        "wheel", "editable", "metadata_wheel", "metadata_editable"
+    ] = "wheel",
 ) -> dict[str, Any]:
     """Merge Python build defaults with the frontend's PEP 517 settings."""
     resolve_build_config.cache_clear()
@@ -277,7 +312,9 @@ def scikit_build_settings(
                 os.environ["HIPFLAGS"] = (
                     f"{existing} {hipcc_flags}" if existing else hipcc_flags
                 )
-    # scikit-build-core merges definitions by key and appends user CMake
-    # arguments after them. Its cmake.args list is replaced as a whole.
     defaults = {f"cmake.define.{key}": value for key, value in config.cmake_defines}
-    return defaults | (config_settings or {})
+    settings = defaults | (config_settings or {})
+    effective = SettingsReader(read_pyproject(), settings, state=state).settings
+    if effective.wheel.platlib is None and _python_only(effective):
+        settings["wheel.platlib"] = "false"
+    return settings

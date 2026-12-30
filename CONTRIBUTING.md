@@ -20,7 +20,7 @@ related work. Add new evidence to an existing thread when possible.
   for a broken link, missing explanation or maintenance task.
 
 Remove credentials and private data from logs and examples. For a change that
-affects several backends or a public interface, discuss the intended behavior
+affects a public interface or a shared model definition, discuss the intended behavior
 with maintainers before investing in a large implementation.
 
 ## Set up a development branch
@@ -41,10 +41,17 @@ If you already have a checkout, check your remotes with `git remote -v` and
 start from the fetch step.
 
 Follow the [source installation guide](doc/install/install-from-source.md)
-for your backend and build options. For Python development, install the
-checkout in an isolated environment with the test dependencies. Use the
-[Python CI workflow](.github/workflows/test_python.yml) for working examples
-of backend-specific environments.
+to select a compatible PyTorch installation and compiler. For Python
+development, install the checkout in an isolated environment.
+
+```bash
+python -m pip install -e '.[torch,test]'
+```
+
+See the [Python CI workflow](.github/workflows/test_python.yml) for the tested
+environments. When changing shared model code, also exercise the
+[NumPy reference](doc/install/install-from-source.md#numpy-reference)
+without PyTorch installed.
 
 ## Make and verify the change
 
@@ -66,8 +73,7 @@ the relevant cases ran. For native and GPU changes, consult the
 workflows.
 
 To preview the documentation, check the [build prerequisites](doc/README),
-install the [documentation dependencies](doc/requirements.txt) and run
-`make -C doc html` from the repository root.
+then follow the commands there in a separate environment.
 
 The [pre-commit hooks](.pre-commit-config.yaml) check several languages and
 can rewrite files. You can install them with `prek install`. Review any fixes

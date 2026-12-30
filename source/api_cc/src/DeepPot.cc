@@ -5,7 +5,7 @@
 #include <stdexcept>
 
 #include "AtomMap.h"
-#include "BackendPlugin.h"
+#include "Runtime.h"
 #include "common.h"
 
 using namespace deepmd;
@@ -30,14 +30,9 @@ void DeepPot::init(const std::string& model,
               << std::endl;
     return;
   }
-  const DPBackend backend = get_backend(model);
-  if (deepmd::DPBackend::Unknown == backend) {
-    throw deepmd::deepmd_exception("Unknown file type");
-  }
-  dp = create_deeppot_backend_from_plugin(backend, model, gpu_rank,
-                                          file_content);
+  dp = model_runtime(model, file_content).load_potential(model, gpu_rank);
+  dpbase = dp;
   inited = true;
-  dpbase = dp;  // make sure the base funtions work
 }
 
 template <typename VALUETYPE>
@@ -563,157 +558,6 @@ template void DeepPot::compute_mixed_type<float>(
     const std::vector<float>& aparam,
     const std::vector<double>& charge_spin);
 
-void DeepPotBackend::compute_edges_gpu(double* d_atom_energy,
-                                       double* d_force,
-                                       double* d_atom_virial,
-                                       const double* d_coord,
-                                       const int* d_atype,
-                                       const int* d_edge_index,
-                                       const double* d_edge_vec,
-                                       const int nloc,
-                                       const int nedge) {
-  (void)d_atom_energy;
-  (void)d_force;
-  (void)d_atom_virial;
-  (void)d_coord;
-  (void)d_atype;
-  (void)d_edge_index;
-  (void)d_edge_vec;
-  (void)nloc;
-  (void)nedge;
-  throw deepmd::deepmd_exception(
-      "compute_edges_gpu (GPU-resident edge inference) is only supported by "
-      "the PyTorch Exportable (.pt2) backend.");
-}
-
-void DeepPotBackend::compute_edges_gpu(double* d_atom_energy,
-                                       double* d_force,
-                                       double* d_atom_virial,
-                                       const double* d_coord,
-                                       const int* d_atype,
-                                       const int* d_edge_index,
-                                       const double* d_edge_vec,
-                                       const int nloc,
-                                       const int nedge,
-                                       const std::vector<double>& fparam,
-                                       const std::vector<double>& aparam,
-                                       const int nall_nodes,
-                                       const InputNlist* comm_nlist) {
-  if (fparam.empty() && aparam.empty() &&
-      (nall_nodes == 0 || nall_nodes == nloc) && comm_nlist == nullptr) {
-    compute_edges_gpu(d_atom_energy, d_force, d_atom_virial, d_coord, d_atype,
-                      d_edge_index, d_edge_vec, nloc, nedge);
-    return;
-  }
-  (void)d_atom_energy;
-  (void)d_force;
-  (void)d_atom_virial;
-  (void)d_coord;
-  (void)d_atype;
-  (void)d_edge_index;
-  (void)d_edge_vec;
-  (void)comm_nlist;
-  (void)nloc;
-  (void)nedge;
-  (void)fparam;
-  (void)aparam;
-  (void)nall_nodes;
-  throw deepmd::deepmd_exception(
-      "compute_edges_gpu (GPU-resident edge inference) is only supported by "
-      "the "
-      "PyTorch Exportable (.pt2) backend.");
-}
-
-void DeepPotBackend::compute_edges_gpu(double* d_atom_energy,
-                                       double* d_force,
-                                       double* d_atom_virial,
-                                       const double* d_coord,
-                                       const int* d_atype,
-                                       const int* d_edge_index,
-                                       const float* d_edge_vec,
-                                       const int nloc,
-                                       const int nedge,
-                                       const std::vector<double>& fparam,
-                                       const std::vector<double>& aparam,
-                                       const int nall_nodes,
-                                       const InputNlist* comm_nlist) {
-  (void)d_atom_energy;
-  (void)d_force;
-  (void)d_atom_virial;
-  (void)d_coord;
-  (void)d_atype;
-  (void)d_edge_index;
-  (void)d_edge_vec;
-  (void)comm_nlist;
-  (void)nloc;
-  (void)nedge;
-  (void)fparam;
-  (void)aparam;
-  (void)nall_nodes;
-  throw deepmd::deepmd_exception(
-      "compute_edges_gpu with float32 edge vectors is only supported by a "
-      "compatible PyTorch Exportable (.pt2) backend.");
-}
-
-void DeepPotBackend::compute_canonical_graph_gpu(
-    double* d_atom_energy,
-    double* d_force,
-    double* d_virial,
-    double* d_atom_virial,
-    const std::int64_t* d_atype,
-    const void* d_source,
-    DP_CanonicalIndexWidth index_width,
-    const float* d_edge_vec,
-    const std::int64_t* d_destination_row_ptr,
-    const std::int64_t* d_source_row_ptr,
-    const std::int64_t* d_source_order,
-    const double* d_coord,
-    void* world,
-    const DP_HaloExchange* halo,
-    const double* box,
-    const std::int64_t nloc,
-    const std::int64_t nall_nodes,
-    const std::int64_t edge_storage,
-    void* stream,
-    const DP_CanonicalStep* step) {
-  (void)d_atom_energy;
-  (void)d_force;
-  (void)d_virial;
-  (void)d_atom_virial;
-  (void)d_atype;
-  (void)d_source;
-  (void)d_edge_vec;
-  (void)d_destination_row_ptr;
-  (void)d_source_row_ptr;
-  (void)d_source_order;
-  (void)d_coord;
-  (void)world;
-  (void)halo;
-  (void)box;
-  (void)nloc;
-  (void)nall_nodes;
-  (void)edge_storage;
-  (void)stream;
-  (void)step;
-  throw deepmd::deepmd_exception(
-      "compact canonical graph inference is only supported by a compatible "
-      "PyTorch Exportable backend.");
-}
-
-bool DeepPotBackend::uses_fp32_edge_vectors() const { return false; }
-
-bool DeepPotBackend::canonical_graph_requires_source_csr() const {
-  return false;
-}
-
-bool DeepPotBackend::canonical_graph_requires_halo() const { return false; }
-
-bool DeepPotBackend::supports_device_edge_inference() const { return false; }
-
-bool DeepPotBackend::uses_canonical_graph_inference() const { return false; }
-
-bool DeepPotBackend::has_long_range() const { return false; }
-
 void DeepPot::compute_edges_gpu(double* d_atom_energy,
                                 double* d_force,
                                 double* d_atom_virial,
@@ -740,10 +584,6 @@ void DeepPot::compute_edges_gpu(double* d_atom_energy,
                                 const std::vector<double>& aparam,
                                 const int nall_nodes,
                                 const InputNlist* comm_nlist) {
-  // Backend-agnostic dispatch: backends that implement device edge inference
-  // override ``compute_edges_gpu``, while the others inherit the throwing
-  // default. ``libdeepmd_cc`` does not link any backend, so the dispatch stays
-  // virtual rather than casting to a concrete backend type.
   dp->compute_edges_gpu(d_atom_energy, d_force, d_atom_virial, d_coord, d_atype,
                         d_edge_index, d_edge_vec, nloc, nedge, fparam, aparam,
                         nall_nodes, comm_nlist);
@@ -962,9 +802,8 @@ template void DeepPotModelDevi::compute<float>(
     const std::vector<float>& aparam,
     const std::vector<double>& charge_spin);
 
-// LAMMPS hands a model with a long-range module no cell for a non-periodic
-// system, whereas the neighbor-list entries of other models, such as those of
-// the TensorFlow backend, read the cell of the region.
+// For non-periodic long-range ensembles, LAMMPS passes an empty cell to
+// every member. The ensemble contract requires a uniform long-range mode.
 template <typename VALUETYPE>
 void DeepPotModelDevi::check_ensemble_box(
     const std::vector<VALUETYPE>& dbox) const {

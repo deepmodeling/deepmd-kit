@@ -293,10 +293,8 @@ def warn_configuration_mismatch_during_finetune(
         return
     log.warning(
         "Descriptor configuration mismatch detected between input.json and "
-        f"pretrained model (branch '{model_branch}'). Only descriptor parameters "
-        "that are compatible with the pretrained model can be reused; "
-        "incompatible parameters may be reinitialized, skipped, or rejected by "
-        "backend-specific loading:\n"
+        f"pretrained model (branch '{model_branch}'). Loading may reinitialize, "
+        "skip or reject incompatible descriptor parameters.\n"
         + _format_descriptor_differences(differences, overwrite=False)
     )
 
@@ -466,6 +464,9 @@ class FinetuneRuleItem:
         self.type_map = type_map
         self.model_branch = model_branch
         self.random_fitting = random_fitting
+        # RANDOM starts a new task in both components. A fresh fitting can
+        # also read the complete descriptor of an existing task.
+        self.reset_descriptor_task = random_fitting
         self.resuming = resuming
         self.convert_to_native_spin = convert_to_native_spin
         self.update_type = self.p_type_map != self.type_map
@@ -504,11 +505,10 @@ class FinetuneRuleItem:
 
 
 class FinetuneRuleBuilder:
-    """Build backend-independent fine-tuning config rules.
+    """Build fine-tuning rules from model definitions and branch selections.
 
-    The builder only handles model-config and branch-selection semantics. Backend
-    wrappers are still responsible for loading pretrained model params, and
-    backend trainers are responsible for copying tensor/state values.
+    The training source provides the pretrained model parameters. The trainer
+    applies these rules when copying weights.
     """
 
     def __init__(
@@ -775,7 +775,7 @@ def get_finetune_rule_single(
     model_branch_from: str = "",
     change_model_params: bool = False,
 ) -> tuple[dict[str, Any], FinetuneRuleItem]:
-    """Build one backend-independent fine-tuning rule."""
+    """Build one fine-tuning rule."""
     builder = FinetuneRuleBuilder(
         model_param_pretrained,
         single_param_target,

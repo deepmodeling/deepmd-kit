@@ -9,10 +9,6 @@
 
 namespace LAMMPS_NS {
 
-inline bool is_pt2_path(const std::string& path) {
-  return path.size() >= 4 && path.compare(path.size() - 4, 4, ".pt2") == 0;
-}
-
 std::vector<double> pt2_virtual_scale(const std::string& path);
 
 struct PrecisionProbe {

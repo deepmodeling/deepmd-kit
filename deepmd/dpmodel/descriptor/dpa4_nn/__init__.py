@@ -4,9 +4,6 @@ Public building blocks for the DPA4/SeZM descriptor.
 
 This package re-exports the helper functions, embeddings, equivariant layers,
 and quaternion-based Wigner-D utilities used by the DPA4/SeZM descriptor and model.
-
-This package is the dpmodel (array-API) port of
-``deepmd.pt.model.descriptor.sezm_nn``.
 """
 
 from .activation import (
@@ -70,10 +67,8 @@ from .lora import (
     LoRASO3,
     apply_lora_to_sezm,
     build_merged_state_dict,
-    fold_lora_state_dict_keys,
     has_lora,
     merge_lora_into_base,
-    strip_lora_from_extra_state,
 )
 from .mlp import (
     SwiGLUMLP,
@@ -182,7 +177,6 @@ __all__ = [
     "build_merged_state_dict",
     "build_rotate_inv_rescale",
     "edge_cache_to_dtype",
-    "fold_lora_state_dict_keys",
     "get_promoted_dtype",
     "get_so3_dim_of_lmax",
     "has_lora",
@@ -202,5 +196,4 @@ __all__ = [
     "safe_norm",
     "segment_envelope_gated_softmax",
     "so3_packed_index",
-    "strip_lora_from_extra_state",
 ]

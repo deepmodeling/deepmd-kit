@@ -23,7 +23,7 @@ from pathlib import (
     Path,
 )
 
-MODEL = Path(__file__).resolve().parents[2] / "tests/infer/deeppot_sea.pth"
+MODEL = Path(__file__).resolve().parents[2] / "tests/infer/deeppot_sea.pt2"
 
 
 def receive(connection: socket.socket, size: int) -> bytes:

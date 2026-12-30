@@ -12,7 +12,7 @@ from deepmd.pt_expt.descriptor.base_descriptor import (
 @BaseDescriptor.register("unimol")
 @torch_module
 class DescrptUniMol(DescrptUniMolDP):
-    """Uni-Mol v1 backbone on the PyTorch-Exportable backend."""
+    """Uni-Mol v1 backbone with shared PyTorch parameters."""
 
     def share_params(
         self,

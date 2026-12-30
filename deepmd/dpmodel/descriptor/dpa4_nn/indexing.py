@@ -4,9 +4,6 @@ SO(3) packed-index and projection helpers for DPA4/SeZM.
 
 This module defines the packed `(l, m)` indexing helpers and the projection
 utilities used by the SeZM equivariant operators.
-
-This module is the dpmodel (array-API) port of
-``deepmd.pt.model.descriptor.sezm_nn.indexing``.
 """
 
 from __future__ import (

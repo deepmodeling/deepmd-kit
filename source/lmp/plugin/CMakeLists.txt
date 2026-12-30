@@ -33,8 +33,6 @@ if(lmp_build AND EXISTS "${lmp_build}/CMakeCache.txt")
       MPI_CXX_COMPILE_DEFINITIONS
       LAMMPS_SIZES
       LAMMPS_LONGLONG_TO_LONG
-      PKG_KSPACE
-      FFT_SINGLE
       PKG_EXTRA-FIX
       PKG_KOKKOS
       KOKKOS_PREC
@@ -60,7 +58,7 @@ set_target_properties(deepmd_lmp_objects PROPERTIES POSITION_INDEPENDENT_CODE
 deepmd_target_defaults(deepmd_lmp_objects)
 deepmd_lammps_sources(
   deepmd_lmp_objects "${lmp_src}" "${LAMMPS_VERSION_NUMBER}"
-  "${DEEPMD_LAMMPS_KOKKOS}" "${host_PKG_KSPACE}" "${host_PKG_EXTRA-FIX}")
+  "${DEEPMD_LAMMPS_KOKKOS}" "${host_PKG_EXTRA-FIX}")
 target_include_directories(deepmd_lmp_objects PRIVATE "${lmp_src}"
                                                       "${lmp_src}/PLUGIN")
 target_compile_definitions(deepmd_lmp_objects PRIVATE LMPPLUGIN)
@@ -124,9 +122,6 @@ endif()
 if(host_LAMMPS_SIZES)
   string(TOUPPER "${host_LAMMPS_SIZES}" sizes)
   target_compile_definitions(deepmd_lmp_objects PRIVATE LAMMPS_${sizes})
-endif()
-if(host_PKG_KSPACE AND host_FFT_SINGLE)
-  target_compile_definitions(deepmd_lmp_objects PRIVATE FFT_SINGLE)
 endif()
 
 set(plugins)

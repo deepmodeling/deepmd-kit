@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "prod_env_mat.h"
 
-#include <string.h>
-
 #include <cassert>
 #include <iostream>
 
@@ -314,76 +312,3 @@ template void deepmd::prod_env_mat_r_cpu<float>(float* em,
                                                 const float rcut,
                                                 const float rcut_smth,
                                                 const std::vector<int> sec);
-
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
-void deepmd::env_mat_nbor_update(InputNlist& inlist,
-                                 InputNlist& gpu_inlist,
-                                 int& max_nbor_size,
-                                 int*& nbor_list_dev,
-                                 const int* mesh,
-                                 const int size) {
-  // Keep the decoded mesh storage exception-safe because capacity validation
-  // below can reject malformed external neighbor lists.
-  std::vector<int> mesh_host(size);
-  // mesh may still be written on the caller's (TensorFlow's non-blocking)
-  // stream; the copy below runs on the legacy default stream.
-  DPErrcheck(gpuGetLastError());
-  DPErrcheck(gpuDeviceSynchronize());
-  memcpy_device_to_host(mesh, mesh_host.data(), size);
-  memcpy(&inlist.ilist, 4 + mesh_host.data(), sizeof(int*));
-  memcpy(&inlist.numneigh, 8 + mesh_host.data(), sizeof(int*));
-  memcpy(&inlist.firstneigh, 12 + mesh_host.data(), sizeof(int**));
-  const int ago = mesh_host[0];
-  if (ago == 0 || gpu_inlist.inum < inlist.inum) {
-    const int inum = inlist.inum;
-    // The row width is hard-capped because downstream GPU kernels use the
-    // same limit.  Reject oversized rows before allocating or copying device
-    // buffers; silently capping here would corrupt the following row.
-    int _max_nbor_size = validate_nlist_gpu_capacity(inlist, GPU_MAX_NBOR_SIZE);
-    if (gpu_inlist.inum < inum) {
-      delete_device_memory(gpu_inlist.ilist);
-      delete_device_memory(gpu_inlist.numneigh);
-      delete_device_memory(gpu_inlist.firstneigh);
-      malloc_device_memory(gpu_inlist.ilist, inum);
-      malloc_device_memory(gpu_inlist.numneigh, inum);
-      malloc_device_memory(gpu_inlist.firstneigh, inum);
-    }
-    memcpy_host_to_device(gpu_inlist.ilist, inlist.ilist, inum);
-    memcpy_host_to_device(gpu_inlist.numneigh, inlist.numneigh, inum);
-    if (_max_nbor_size <= 256) {
-      _max_nbor_size = 256;
-    } else if (_max_nbor_size <= 512) {
-      _max_nbor_size = 512;
-    } else if (_max_nbor_size <= 1024) {
-      _max_nbor_size = 1024;
-    } else if (_max_nbor_size <= 2048) {
-      _max_nbor_size = 2048;
-    } else {
-      _max_nbor_size = 4096;
-    }
-    if (nbor_list_dev == NULL || _max_nbor_size > max_nbor_size ||
-        inum > gpu_inlist.inum) {
-      delete_device_memory(nbor_list_dev);
-      malloc_device_memory(nbor_list_dev, inum * _max_nbor_size);
-    }
-    // update info
-    gpu_inlist.inum = inum;
-    max_nbor_size = _max_nbor_size;
-
-    // copy nbor list from host to the device
-    std::vector<int> nbor_list_host(static_cast<size_t>(inum) * max_nbor_size,
-                                    0);
-    int** _firstneigh = (int**)malloc(sizeof(int*) * inum);
-    for (int ii = 0; ii < inum; ii++) {
-      _firstneigh[ii] = nbor_list_dev + ii * max_nbor_size;
-      for (int jj = 0; jj < inlist.numneigh[ii]; jj++) {
-        nbor_list_host[ii * max_nbor_size + jj] = inlist.firstneigh[ii][jj];
-      }
-    }
-    memcpy_host_to_device(nbor_list_dev, &nbor_list_host[0],
-                          static_cast<size_t>(inum) * max_nbor_size);
-    memcpy_host_to_device(gpu_inlist.firstneigh, _firstneigh, inum);
-    free(_firstneigh);
-  }
-}
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM

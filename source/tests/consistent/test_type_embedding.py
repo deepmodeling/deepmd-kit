@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import unittest
+from collections.abc import (
+    Callable,
+)
 from typing import (
     Any,
 )
@@ -10,54 +13,24 @@ from deepmd.dpmodel.common import (
     to_numpy_array,
 )
 from deepmd.dpmodel.nn.type_embed import TypeEmbedNet as TypeEmbedNetDP
-from deepmd.utils.argcheck import (
-    type_embedding_args,
-)
 
 from .common import (
     INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_JAX,
-    INSTALLED_PD,
-    INSTALLED_PT,
-    INSTALLED_TF,
-    INSTALLED_TF2,
-    CommonTest,
+    INSTALLED_PT_EXPT,
+    ArrayAPITest,
     parameterized_cases,
 )
 
-if INSTALLED_PT:
+if INSTALLED_PT_EXPT:
     import torch
 
-    from deepmd.pt.model.network.network import TypeEmbedNetConsistent as TypeEmbedNetPT
-    from deepmd.pt_expt.runtime.env import DEVICE as PT_DEVICE
+    from deepmd.pt_expt.nn.type_embed import TypeEmbedNet as TypeEmbedNetPTExpt
 else:
-    TypeEmbedNetPT = object
-if INSTALLED_TF:
-    from deepmd.tf.utils.type_embed import TypeEmbedNet as TypeEmbedNetTF
-else:
-    TypeEmbedNetTF = object
-if INSTALLED_JAX:
-    from deepmd.jax.env import (
-        jnp,
-    )
-    from deepmd.jax.utils.type_embed import TypeEmbedNet as TypeEmbedNetJAX
-else:
-    TypeEmbedNetJAX = object
+    TypeEmbedNetPTExpt = None
 if INSTALLED_ARRAY_API_STRICT:
     from ..array_api_strict.utils.type_embed import TypeEmbedNet as TypeEmbedNetStrict
 else:
     TypeEmbedNetStrict = None
-if INSTALLED_PD:
-    import paddle
-
-    from deepmd.pd.model.network.network import TypeEmbedNetConsistent as TypeEmbedNetPD
-    from deepmd.pd.utils.env import DEVICE as PD_DEVICE
-else:
-    TypeEmbedNetPD = object
-if INSTALLED_TF2:
-    from deepmd.tf2.utils.type_embed import TypeEmbedNet as TypeEmbedNetTF2
-else:
-    TypeEmbedNetTF2 = None
 
 
 TYPE_EMBEDDING_CASE_FIELDS = (
@@ -103,8 +76,8 @@ TYPE_EMBEDDING_CURATED_CASES = (
 
 
 @parameterized_cases(*TYPE_EMBEDDING_CURATED_CASES)
-class TestTypeEmbedding(CommonTest, unittest.TestCase):
-    """Useful utilities for descriptor tests."""
+class TestTypeEmbedding(ArrayAPITest, unittest.TestCase):
+    """Compare type embedding tables with and without electronic configurations."""
 
     @property
     def data(self) -> dict:
@@ -124,127 +97,31 @@ class TestTypeEmbedding(CommonTest, unittest.TestCase):
             "seed": 20240327,
         }
 
-    tf_class = TypeEmbedNetTF
-    tf2_class = TypeEmbedNetTF2
     dp_class = TypeEmbedNetDP
-    pt_class = TypeEmbedNetPT
-    jax_class = TypeEmbedNetJAX
-    pd_class = TypeEmbedNetPD
+    pt_expt_class = TypeEmbedNetPTExpt
     array_api_strict_class = TypeEmbedNetStrict
-    args = type_embedding_args()
-    skip_jax = not INSTALLED_JAX
-    skip_array_api_strict = not INSTALLED_ARRAY_API_STRICT
-    skip_tf2 = not INSTALLED_TF2
 
     @property
     def additional_data(self) -> dict:
-        (
-            resnet_dt,
-            precision,
-            padding,
-            use_econf_tebd,
-            use_tebd_bias,
-        ) = self.param
-        # implicit argument not input by users
+        _, _, padding, use_econf_tebd, _ = self.param
         return {
-            "ntypes": self.ntypes,
+            "ntypes": 2,
             "padding": padding,
             "type_map": ["O", "H"] if use_econf_tebd else None,
         }
 
     def setUp(self) -> None:
-        CommonTest.setUp(self)
+        if self.data["precision"] == "float32":
+            self.rtol = self.atol = 1e-4
 
-        self.ntypes = 2
-
-    def build_tf(self, obj: Any, suffix: str) -> tuple[list, dict]:
-        return [
-            obj.build(
-                obj.ntypes,
-                suffix=suffix,
-            ),
-        ], {}
-
-    def eval_dp(self, dp_obj: Any) -> Any:
-        return (dp_obj(),)
-
-    def eval_pt(self, pt_obj: Any) -> Any:
-        return [
-            x.detach().cpu().numpy() if torch.is_tensor(x) else x
-            for x in (pt_obj(device=PT_DEVICE),)
-        ]
-
-    def eval_jax(self, jax_obj: Any) -> Any:
-        out = jax_obj()
-        # ensure output is not numpy array
-        for x in (out,):
-            if isinstance(x, np.ndarray):
-                raise ValueError("Output is numpy array")
-        return [np.array(x) if isinstance(x, jnp.ndarray) else x for x in (out,)]
-
-    def eval_pd(self, pd_obj: Any) -> Any:
-        return [
-            x.detach().cpu().numpy() if paddle.is_tensor(x) else x
-            for x in (pd_obj(device=PD_DEVICE),)
-        ]
-
-    def eval_array_api_strict(self, array_api_strict_obj: Any) -> Any:
-        out = array_api_strict_obj()
-        return [
-            to_numpy_array(x) if hasattr(x, "__array_namespace__") else x
-            for x in (out,)
-        ]
-
-    def eval_tf2(self, tf2_obj: Any) -> Any:
-        out = tf2_obj()
-        return [
-            to_numpy_array(x) if hasattr(x, "__array_namespace__") else x
-            for x in (out,)
-        ]
-
-    def extract_ret(self, ret: Any, backend) -> tuple[np.ndarray, ...]:
-        return (ret[0],)
-
-    @property
-    def rtol(self) -> float:
-        """Relative tolerance for comparing the return value."""
-        (
-            resnet_dt,
-            precision,
-            padding,
-            use_econf_tebd,
-            use_tebd_bias,
-        ) = self.param
-        if precision == "float64":
-            return 1e-10
-        elif precision == "float32":
-            return 1e-4
-        elif precision == "bfloat16":
-            return 1e-1
-        else:
-            raise ValueError(f"Unknown precision: {precision}")
-
-    @property
-    def atol(self) -> float:
-        """Absolute tolerance for comparing the return value."""
-        (
-            resnet_dt,
-            precision,
-            padding,
-            use_econf_tebd,
-            use_tebd_bias,
-        ) = self.param
-        if precision == "float64":
-            return 1e-10
-        elif precision == "float32":
-            return 1e-4
-        elif precision == "bfloat16":
-            return 1e-1
-        else:
-            raise ValueError(f"Unknown precision: {precision}")
+    def evaluate(self, model: Any, asarray: Callable) -> np.ndarray:
+        result = to_numpy_array(model())
+        if self.additional_data["padding"]:
+            np.testing.assert_array_equal(result[-1], 0.0)
+        return result
 
 
-@unittest.skipUnless(INSTALLED_PT, "PyTorch is not installed")
+@unittest.skipUnless(INSTALLED_PT_EXPT, "PyTorch is not installed")
 class TestDpmodelElectronicConfigurationBackend(unittest.TestCase):
     """Exercise dpmodel with backend weights but portable NumPy constants."""
 

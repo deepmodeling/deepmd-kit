@@ -1,29 +1,16 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Regression test for splitting DeepPot.eval optional outputs in `dp test`.
+"""Optional energy outputs follow the order in ``DeepPot.eval``.
 
-`DeepPot.eval` appends optional outputs after (energy, force, virial) in a fixed
-order: atomic (atom_energy, atom_virial), then spin (force_mag, mask_mag), then
-hessian. `dp test` used to read the hessian unconditionally from ret[3], so when
-atomic or spin outputs were also present the hessian slot was mistaken for an
-atomic energy / magnetic force. This checks the hessian (and the other optional
-outputs) are read from the correct advancing index.
+Atomic energy and virial precede magnetic force and mask. The Hessian
+follows all requested atomic and spin outputs.
 """
 
 import unittest
-from types import (
-    SimpleNamespace,
-)
 
 import numpy as np
 
-from deepmd.infer.deep_pot import (
-    DeepPot,
-)
-from deepmd.infer.model_test import (
-    build_tester,
-)
 from deepmd.infer.model_test.ener import (
-    SpinEnerTester,
+    _OptionalEnerOutputs,
     _split_optional_ener_outputs,
 )
 
@@ -49,7 +36,7 @@ def _ret(*, atomic: bool, spin: bool, hessian: bool) -> tuple:
 
 
 class TestSplitOptionalEnerOutputs(unittest.TestCase):
-    def _run(self, atomic: bool, spin: bool, hessian: bool):
+    def _run(self, atomic: bool, spin: bool, hessian: bool) -> _OptionalEnerOutputs:
         return _split_optional_ener_outputs(
             _ret(atomic=atomic, spin=spin, hessian=hessian),
             has_atom_ener=atomic,
@@ -88,17 +75,6 @@ class TestSplitOptionalEnerOutputs(unittest.TestCase):
         self.assertEqual(out.atom_energy[0, 0], AE)
         self.assertEqual(out.force_mag[0, 0], FM)
         self.assertIsNone(out.hessian)
-
-
-def test_legacy_spin_model_dispatch() -> None:
-    """Legacy TF spin metadata selects the spin-aware energy tester."""
-    dp = object.__new__(DeepPot)
-    dp.deep_eval = SimpleNamespace(
-        get_has_spin=lambda: False,
-        get_ntypes_spin=lambda: 1,
-    )
-
-    assert isinstance(build_tester(dp, atomic=False), SpinEnerTester)
 
 
 if __name__ == "__main__":

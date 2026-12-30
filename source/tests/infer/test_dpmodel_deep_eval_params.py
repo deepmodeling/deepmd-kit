@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Direct-backend tests for dpmodel DeepEval parameter shorthand."""
+"""Verify parameter shorthand in the NumPy evaluator."""
 
 import copy
 
@@ -87,14 +87,13 @@ def model_file(tmp_path_factory: pytest.TempPathFactory) -> str:
         {
             "model": model.serialize(),
             "model_def_script": MODEL_CONFIG,
-            "backend": "dpmodel",
         },
     )
     return str(path)
 
 
-def _backend(model_file: str, auto_batch_size: bool | int):
-    """Return the low-level backend without public input normalization."""
+def _evaluator(model_file: str, auto_batch_size: bool | int):
+    """Return the NumPy evaluator without public input normalization."""
     return DeepEval(model_file, auto_batch_size=auto_batch_size).deep_eval
 
 
@@ -133,14 +132,14 @@ def test_shared_parameters_are_tiled_before_batching(
 ) -> None:
     """Frame and atomic shorthand expand before any automatic batch split."""
     # A fresh batcher keeps the split independent of any reference evaluation.
-    actual = _backend(model_file, auto_batch_size).eval(
+    actual = _evaluator(model_file, auto_batch_size).eval(
         COORDS,
         BOXES,
         ATOM_TYPES,
         fparam=FPARAM.tolist(),
         aparam=shared_aparam,
     )
-    expected = _backend(model_file, auto_batch_size=False).eval(
+    expected = _evaluator(model_file, auto_batch_size=False).eval(
         COORDS,
         BOXES,
         ATOM_TYPES,
@@ -158,14 +157,14 @@ def test_distinct_full_parameters_preserve_frame_order_when_split(
     fparam = np.stack((FPARAM, FPARAM + np.array([0.4, -0.2])))
     aparam = np.stack((APARAM_PER_ATOM, APARAM_PER_ATOM + 0.35))
 
-    split = _backend(model_file, auto_batch_size=len(ATOM_TYPES)).eval(
+    split = _evaluator(model_file, auto_batch_size=len(ATOM_TYPES)).eval(
         COORDS,
         BOXES,
         ATOM_TYPES,
         fparam=fparam,
         aparam=aparam,
     )
-    unsplit = _backend(model_file, auto_batch_size=False).eval(
+    unsplit = _evaluator(model_file, auto_batch_size=False).eval(
         COORDS,
         BOXES,
         ATOM_TYPES,
@@ -188,7 +187,7 @@ def test_invalid_parameter_size_has_clear_error(
     model_file: str, parameter: str, value: np.ndarray, message: str
 ) -> None:
     """Reject invalid sizes before NumPy emits an opaque reshape error."""
-    evaluator = _backend(model_file, auto_batch_size=False)
+    evaluator = _evaluator(model_file, auto_batch_size=False)
     parameters = {
         "fparam": np.tile(FPARAM, (NFRAMES, 1)),
         "aparam": np.tile(APARAM_PER_ATOM, (NFRAMES, 1, 1)),

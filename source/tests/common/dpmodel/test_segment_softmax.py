@@ -383,38 +383,6 @@ class TestSignedPhantomStrictPositivity:
         (w * v).sum().backward()
         assert torch.all(torch.isfinite(data.grad))
 
-    def test_float32_jax_backward_finite(self) -> None:
-        """Same float32 autodiff guarantee through JAX (the reviewer
-        reproduced the NaN gradient there as well).
-        """
-        jax = pytest.importorskip("jax")
-        jnp = jax.numpy
-
-        ids = np.array([0, 0], dtype=np.int64)
-        v = np.array([1.0, 2.0], dtype=np.float32)
-
-        def loss(x):
-            w = segment_softmax(
-                x,
-                jnp.asarray(ids),
-                1,
-                phantom_count=jnp.asarray([-1.0], dtype=jnp.float32),
-                phantom_logit=-20.0,
-                slot_weight=jnp.ones(2, dtype=jnp.float32),
-            )
-            return (w * jnp.asarray(v)).sum()
-
-        # inactive-floor regime (reviewer repro)
-        g = jax.grad(loss)(jnp.asarray([20.0, 21.0], dtype=jnp.float32))
-        assert np.all(np.isfinite(np.asarray(g)))
-        w64 = np.exp([20.0, 21.0] - np.float64(21.0))
-        w64 = w64 / w64.sum()
-        ref = w64 * (np.array([1.0, 2.0]) - (w64 * [1.0, 2.0]).sum())
-        np.testing.assert_allclose(np.asarray(g), ref, rtol=1e-4)
-        # active-floor regime
-        g = jax.grad(loss)(jnp.asarray([-21.0, -21.0], dtype=jnp.float32))
-        assert np.all(np.isfinite(np.asarray(g)))
-
     def test_floor_does_not_disturb_dense_parity_regime(self) -> None:
         """In the in-design regime (all logits >= phantom_logit, count >= 0)
         the floor never fires (its gate excludes non-negative counts), so
@@ -591,19 +559,21 @@ class TestGradientContinuity:
 
 
 class TestFloat32HighLogitBackward:
-    """OutisLi round 7: in-design HIGH logits (count >= 0) make
-    ``ph_e = exp(phantom_logit - segment_max)`` subnormal in float32; a
-    ``log(ex_t / ph_e)`` tail -- even with the numerator where-substituted
-    -- overflows ``1 / ph_e`` (torch) or ``ph_e**2`` (jax) in the UNSELECTED
-    branch's backward, and 0 * inf poisons the selected gradient.  The
-    log-space chi must keep float32 gradients finite and exactly dense.
+    """A high segment maximum can make the phantom exponential subnormal.
+
+    Computing its reciprocal can overflow in the inactive branch of the
+    backward pass and contaminate the gradient through multiplication by zero.
+    The log-space calculation must reproduce the dense softmax derivative.
     """
 
-    def test_torch_high_logits_backward_finite(self) -> None:
+    @pytest.mark.parametrize("logits", [(24.0, 25.0), (68.0, 69.0)])
+    def test_torch_high_logits_backward_finite(
+        self, logits: tuple[float, float]
+    ) -> None:
         import torch
 
         data = torch.tensor(
-            [68.0, 69.0], dtype=torch.float32, requires_grad=True, device="cpu"
+            logits, dtype=torch.float32, requires_grad=True, device="cpu"
         )
         ids = torch.tensor([0, 0], dtype=torch.int64, device="cpu")
         w = segment_softmax(
@@ -617,36 +587,10 @@ class TestFloat32HighLogitBackward:
         v = torch.tensor([1.0, 2.0], device="cpu")
         (w * v).sum().backward()
         assert torch.all(torch.isfinite(data.grad))
-        w64 = np.exp([68.0, 69.0] - np.float64(69.0))
+        w64 = np.exp(np.asarray(logits, dtype=np.float64) - max(logits))
         w64 = w64 / w64.sum()
         ref = w64 * (np.array([1.0, 2.0]) - (w64 * [1.0, 2.0]).sum())
         np.testing.assert_allclose(data.grad.numpy(), ref, rtol=1e-4)
-
-    def test_jax_high_logits_backward_finite(self) -> None:
-        jax = pytest.importorskip("jax")
-        jnp = jax.numpy
-
-        ids = np.array([0, 0], dtype=np.int64)
-        v = np.array([1.0, 2.0], dtype=np.float32)
-
-        def loss(x):
-            w = segment_softmax(
-                x,
-                jnp.asarray(ids),
-                1,
-                phantom_count=jnp.asarray([0.0], dtype=jnp.float32),
-                phantom_logit=-20.0,
-                slot_weight=jnp.ones(2, dtype=jnp.float32),
-            )
-            return (w * jnp.asarray(v)).sum()
-
-        # the reviewer's jax repro threshold: ph_e**2 underflows already here
-        g = jax.grad(loss)(jnp.asarray([24.0, 25.0], dtype=jnp.float32))
-        assert np.all(np.isfinite(np.asarray(g)))
-        w64 = np.exp([24.0, 25.0] - np.float64(25.0))
-        w64 = w64 / w64.sum()
-        ref = w64 * (np.array([1.0, 2.0]) - (w64 * [1.0, 2.0]).sum())
-        np.testing.assert_allclose(np.asarray(g), ref, rtol=1e-4)
 
 
 class TestFloat32WaterFillingStability:

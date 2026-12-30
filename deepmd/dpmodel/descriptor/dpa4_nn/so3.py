@@ -5,9 +5,6 @@ SO(3)-equivariant linear layers for DPA4/SeZM.
 This module defines the channel-only and focus-aware linear maps used by SeZM
 SO(3) feature transformations, and their expert variants of a mixture of
 experts (MoE).
-
-This module is the dpmodel (array-API) port of
-``deepmd.pt.model.descriptor.sezm_nn.so3``.
 """
 
 from __future__ import (

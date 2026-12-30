@@ -330,9 +330,8 @@ class AttentionCompression(GraphLowerState):
             table = DPTabulate(
                 block,
                 block.neuron,
-                block.type_one_side,
-                block.exclude_types,
-                block.activation_function,
+                type_one_side=block.type_one_side,
+                activation_fn=block.activation_function,
             )
             self.compress_data, self.compress_info = table.build_parameters(
                 min_nbor_dist,
@@ -371,7 +370,7 @@ class AttentionCompression(GraphLowerState):
                 env.basis.contiguous(),
                 gate.reshape(-1, ng).contiguous(),
                 ng,
-                not block.exclude_types,
+                block.is_sorted,
             )[0]
 
         embedding = block.embeddings[0].call(radial)
@@ -383,10 +382,18 @@ class AttentionCompression(GraphLowerState):
 
 
 class DPA1Common(AttentionCompression):
-    """PT-expt execution and state for DPA1 and the stripped attention descriptor."""
+    """PyTorch execution and state for DPA1 and the stripped attention descriptor."""
 
     _update_sel_cls = UpdateSel
     supports_fused_energy_only = True
+
+    def need_sorted_nlist_for_lower(self) -> bool:
+        """Keep padding contiguous when the tabulated kernel folds the row tail.
+
+        Descriptor exclusions can create gaps even after distance sorting,
+        so the kernel visits every slot when exclusions are active.
+        """
+        return self.geo_compress and self.se_atten.is_sorted
 
     def graph_output_dtype(self, xp: Any, edge_dtype: torch.dtype) -> torch.dtype:
         """The graph path returns features in the statistics precision."""
@@ -1064,4 +1071,4 @@ class DPA1Common(AttentionCompression):
 @BaseDescriptor.register("dpa1")
 @torch_module
 class DescrptDPA1(DPA1Common, DescrptDPA1DP):
-    """DPA1 descriptor with PT-expt graph and tabulated embedding kernels."""
+    """DPA1 descriptor with PyTorch graph and tabulated embedding kernels."""

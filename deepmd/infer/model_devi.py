@@ -294,14 +294,13 @@ def calc_model_devi(
 
     Examples
     --------
-    >>> from deepmd.tf.infer import calc_model_devi
-    >>> from deepmd.tf.infer import DeepPot as DP
+    >>> from deepmd.infer import DeepPot, calc_model_devi
     >>> import numpy as np
     >>> coord = np.array([[1, 0, 0], [0, 0, 1.5], [1, 0, 3]]).reshape([1, -1])
     >>> cell = np.diag(10 * np.ones(3)).reshape([1, -1])
     >>> atype = [1, 0, 1]
-    >>> graphs = [DP("graph.000.pb"), DP("graph.001.pb")]
-    >>> model_devi = calc_model_devi(coord, cell, atype, graphs)
+    >>> models = [DeepPot("model.000.pt2"), DeepPot("model.001.pt2")]
+    >>> model_devi = calc_model_devi(coord, cell, atype, models)
     """
     predictions = [
         dp.eval(coord, box, atype, fparam=fparam, aparam=aparam, mixed_type=mixed_type)[

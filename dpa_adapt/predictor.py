@@ -7,6 +7,9 @@ from typing import (
 
 import numpy as np
 
+from dpa_adapt._validation import (
+    validate_predictor_path,
+)
 from dpa_adapt.conditions import (
     DPAConditionError,
 )
@@ -92,18 +95,20 @@ class DPAPredictor:
     Parameters
     ----------
     model_path : str
-        Path to a frozen model file produced by ``DPAFineTuner.freeze()``.
+        Path to a trusted sklearn predictor bundle from ``DPAFineTuner.freeze()``.
     n_committee : int
         Number of committee members for uncertainty estimation.
         Default 1 uses the single estimator from the bundle unchanged.
     """
 
     def __init__(self, model_path: str, n_committee: int = 1) -> None:
-        from dpa_adapt._backend import (
-            load_torch_file,
-        )
+        import torch
 
-        bundle = load_torch_file(model_path)
+        validate_predictor_path(model_path)
+        # The trusted predictor bundle stores the fitted scikit-learn estimator.
+        bundle = torch.load(model_path, map_location="cpu", weights_only=False)
+        if not isinstance(bundle, dict) or "predictor" not in bundle:
+            raise ValueError("Expected a dpa_adapt predictor bundle from freeze().")
 
         # Reject bundles from future versions we cannot read.
         fmt = bundle.get("format_version")
@@ -115,7 +120,7 @@ class DPAPredictor:
             )
 
         # Detect models frozen with dpa_adapt <0.2 (missing modern metadata).
-        if "predictor" in bundle and "pooling" not in bundle:
+        if "pooling" not in bundle:
             raise ValueError(
                 "This model was frozen with dpa_adapt <0.2. "
                 "Re-freeze with the current version: "
@@ -148,8 +153,6 @@ class DPAPredictor:
             DPAFineTuner,
         )
 
-        # TODO: replace with dedicated DescriptorExtractor class after refactor.
-        # For now, DPAFineTuner is reused purely as a descriptor feature extractor.
         self._extractor = DPAFineTuner(
             pretrained=self._pretrained,
             model_branch=self._model_branch,

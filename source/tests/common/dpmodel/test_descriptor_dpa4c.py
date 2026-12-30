@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
-import dataclasses
 import math
 from typing import (
     Any,
@@ -324,15 +323,19 @@ class TestDPA4C:
             rtol=2e-13,
         )
 
-    def test_lmax4_o3_translation_and_permutation_invariance(self) -> None:
+    @pytest.mark.parametrize(("radial_modes", "seed"), [(0, 19), (2, 43)])
+    def test_lmax4_o3_translation_and_permutation_invariance(
+        self, radial_modes: int, seed: int
+    ) -> None:
         descriptor = DescrptDPA4C(
             rcut=3.0,
             ntypes=2,
             channels=16,
             lmax=4,
             n_radial=4,
+            radial_modes=radial_modes,
             precision="float64",
-            seed=19,
+            seed=seed,
         )
         rotation = np.array(
             [
@@ -849,45 +852,6 @@ class TestDPA4C:
         mismatched["rcut"] = [3.0, 2.5]
         with pytest.raises(ValueError, match="further blocks"):
             DescrptDPA4C.deserialize(mismatched)
-
-    def test_jax_lmax4_matches_numpy(self) -> None:
-        pytest.importorskip("jax")
-        from deepmd.jax.env import (
-            jax,
-            jnp,
-        )
-
-        descriptor = DescrptDPA4C(
-            rcut=3.0,
-            ntypes=2,
-            channels=16,
-            lmax=4,
-            n_radial=4,
-            radial_modes=2,
-            precision="float64",
-            seed=43,
-        )
-        graph, atype_local = build_graph(descriptor)
-        reference = descriptor.call_graph(graph, atype_local).invariant
-        graph_jax = dataclasses.replace(
-            graph,
-            n_node=jnp.asarray(graph.n_node),
-            edge_index=jnp.asarray(graph.edge_index),
-            edge_vec=jnp.asarray(graph.edge_vec),
-            edge_mask=jnp.asarray(graph.edge_mask),
-        )
-        atype_jax = jnp.asarray(atype_local)
-
-        def evaluate_jax(edge_vec: object) -> object:
-            current_graph = dataclasses.replace(graph_jax, edge_vec=edge_vec)
-            return descriptor.call_graph(current_graph, atype_jax).invariant
-
-        np.testing.assert_allclose(
-            np.asarray(jax.jit(evaluate_jax)(graph_jax.edge_vec)),
-            reference,
-            atol=3e-10,
-            rtol=3e-10,
-        )
 
     def test_addition_theorem_and_parity_through_degree_four(self) -> None:
         rng = np.random.default_rng(41)

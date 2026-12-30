@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """PyTorch form of the contact clamp of a bridged model.
 
-The pt and pt_expt backends share this module. It keeps the contact record and
-the data edges as persistent buffers, records them from the training batches
-in place, so that a compiled evaluation graph reading the edges sees every
-update, and merges the records of the ranks of a distributed training.
+Training batches update the persistent contact record and edge buffers
+in place so compiled evaluation graphs see each update. Distributed training
+merges the records across ranks.
 """
 
 from typing import (
@@ -30,9 +29,12 @@ class ContactClamp(ContactClampDP):
 
     The clamp acts in training as in evaluation, so a training batch is read
     as the deployed model reads it: the contacts of the fewer frames below an
-    edge are read through the clamp. Every batch is observed before it is
-    evaluated, and a graph that reads the edges sees each update.
+    edge are read through the clamp. A trainable descriptor observes each
+    batch before evaluation. A frozen descriptor retains its contact history
+    and the resulting edges.
     """
+
+    frozen: bool = False
 
     def _use_cuda_record(self, data: torch.Tensor) -> bool:
         return (
@@ -55,6 +57,8 @@ class ContactClamp(ContactClampDP):
         node_frame: torch.Tensor,
     ) -> None:
         """Read both types, the frame and the distance in the minima pass."""
+        if self.frozen:
+            return
         if (
             not edge_vec.is_contiguous()
             or not self._use_cuda_record(edge_vec)
@@ -84,6 +88,8 @@ class ContactClamp(ContactClampDP):
         mask: torch.Tensor,
         frame: torch.Tensor,
     ) -> None:
+        if self.frozen:
+            return
         if self._use_cuda_record(distance):
             contacts = torch.ops.deepmd.contact_record(
                 distance.contiguous(),
@@ -168,9 +174,14 @@ def require_checkpoint_contact_records(
                     )
 
 
+def active_contact_clamps(module: torch.nn.Module) -> list[ContactClamp]:
+    """Return the distinct contact clamps that observe training batches."""
+    return [m for m in module.modules() if isinstance(m, ContactClamp) and not m.frozen]
+
+
 @torch.no_grad()
 def synchronize_contact_edges(module: torch.nn.Module) -> None:
-    """Merge the contact records of every contact clamp of a module over all ranks.
+    """Merge the active contact records of a module over all ranks.
 
     Each rank observes its own batches, so after the merge every rank holds
     the record, and hence the edges, of all of them. Every rank calls this at
@@ -183,7 +194,7 @@ def synchronize_contact_edges(module: torch.nn.Module) -> None:
     """
     if not (dist.is_available() and dist.is_initialized()):
         return
-    clamps = [m for m in module.modules() if isinstance(m, ContactClamp)]
+    clamps = active_contact_clamps(module)
     if not clamps:
         return
     flat = torch.cat([clamp.contacts.reshape(-1) for clamp in clamps])

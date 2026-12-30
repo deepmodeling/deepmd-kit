@@ -17,7 +17,6 @@ from typing import (
     Any,
 )
 
-import array_api_compat
 import msgpack
 import numpy as np
 
@@ -138,19 +137,6 @@ def _decode_value(val: Any, *, copy_arrays: bool = True) -> Any:
     return val
 
 
-def _decode_frame(
-    raw_bytes: bytes,
-    *,
-    copy_arrays: bool = True,
-) -> dict[str, Any]:
-    """Decode a msgpack-serialized frame into a dict of numpy arrays / scalars."""
-    frame = msgpack.unpackb(raw_bytes, raw=False)
-    result = {}
-    for key, val in frame.items():
-        result[key] = _decode_value(val, copy_arrays=copy_arrays)
-    return result
-
-
 def _remap_keys(frame: dict[str, Any]) -> dict[str, Any]:
     """Remap LMDB key names to the canonical in-memory DeePMD convention."""
     return {
@@ -225,9 +211,8 @@ class LmdbDecodeConfig:
     frame_transform
         Optional callable applied to every decoded frame, as
         ``transform(frame, frame_index)``. Self-supervised objectives corrupt
-        their inputs and derive their labels here, before the model runs, which
-        is the only place that works for a backend whose loss never sees the
-        model. ``None``, the default, leaves decoding unchanged.
+        their inputs and derive their labels here, before the model runs.
+        ``None``, the default, leaves decoding unchanged.
     lmdb_type_map
         Source element symbols used to identify unsupported atom types in
         frame-level diagnostics.
@@ -664,8 +649,7 @@ def decode_lmdb_frame(
 
 def _periodic_cells(boxes: np.ndarray) -> np.ndarray:
     """Return one periodicity flag per flattened cell."""
-    xp = array_api_compat.array_namespace(boxes)
-    return ~xp.all(xp.abs(xp.reshape(boxes, (-1, 9))) <= 1e-8, axis=1)
+    return ~np.all(np.abs(boxes.reshape(-1, 9)) <= 1e-8, axis=1)
 
 
 def _is_periodic(box: np.ndarray | None) -> bool:

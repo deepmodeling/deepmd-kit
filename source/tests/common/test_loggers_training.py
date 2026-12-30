@@ -40,8 +40,7 @@ def isolated_logging(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(logger, "propagate", logger.propagate)
     for name in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE"):
         monkeypatch.delenv(name, raising=False)
-    for name in ("KMP_WARNINGS", "TF_CPP_MIN_LOG_LEVEL"):
-        monkeypatch.setenv(name, os.environ.get(name, ""))
+    monkeypatch.setenv("KMP_WARNINGS", os.environ.get("KMP_WARNINGS", ""))
     yield
     for handler in logger.handlers:
         handler.close()

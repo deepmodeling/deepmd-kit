@@ -90,7 +90,7 @@ def test_symmetric_metrics_use_nine_components() -> None:
 
 
 class _VirialEvaluator:
-    has_efield = has_spin = has_hessian = False
+    has_spin = has_hessian = False
 
     def get_dim_fparam(self) -> int:
         return 0

@@ -274,11 +274,7 @@ def test_progress_is_logged_after_the_losses(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Each display reports the losses first and closes with the wall time.
-
-    The order matches the other backends, so a single log parser serves them
-    all, and the run ends with the average step time.
-    """
+    """Log losses before wall time and end the run with the average step time."""
     trainer = DummyTrainer(
         TrainerConfig(
             num_steps=4,

@@ -11,5 +11,4 @@ Training
    parallel-training
    multi-task-training
    tensorboard
-   gpu-limitations
    finetuning

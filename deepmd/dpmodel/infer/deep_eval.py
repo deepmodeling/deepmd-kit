@@ -8,6 +8,10 @@ from typing import (
 
 import numpy as np
 
+from deepmd.config.branches import (
+    CheckpointHead,
+    resolve_checkpoint_head,
+)
 from deepmd.config.charge_state import (
     validate_charge_states,
 )
@@ -22,7 +26,11 @@ from deepmd.dpmodel.infer.batch_size import (
 )
 from deepmd.dpmodel.model.base_model import (
     BaseModel,
+    graph_model,
     model_output_kind,
+)
+from deepmd.dpmodel.model.spin_model import (
+    SpinModel,
 )
 from deepmd.dpmodel.output_def import (
     ModelOutputDef,
@@ -34,7 +42,7 @@ from deepmd.dpmodel.serialization import (
 )
 from deepmd.infer.deep_eval import DeepEval as DeepEvalWrapper
 from deepmd.infer.deep_eval import (
-    DeepEvalBackend,
+    ModelEvaluator,
 )
 from deepmd.infer.model_type import (
     evaluator_type,
@@ -44,15 +52,15 @@ if TYPE_CHECKING:
     import ase.neighborlist
 
 
-class DeepEval(DeepEvalBackend):
-    """NumPy backend implementation of DeepEval.
+class DeepEval(ModelEvaluator):
+    """Evaluate a portable file or live NumPy model.
 
     Parameters
     ----------
-    model_file : Path
-        The name of the frozen model file.
-    output_def : ModelOutputDef
-        The output definition of the model.
+    model_file : str or model
+        A portable model file or NumPy model instance.
+    output_def : ModelOutputDef, optional
+        The requested outputs. The model supplies its own definition by default.
     *args : list
         Positional arguments.
     auto_batch_size : bool or int or AutomaticBatchSize, default: True
@@ -65,23 +73,37 @@ class DeepEval(DeepEvalBackend):
         Keyword arguments.
     """
 
-    _supports_late_output_def = True
-
     def __init__(
         self,
-        model_file: str,
-        output_def: ModelOutputDef,
+        model_file: str | BaseModel | SpinModel,
+        output_def: ModelOutputDef | None = None,
         *args: Any,
         auto_batch_size: bool | int | AutoBatchSize = True,
         neighbor_list: Optional["ase.neighborlist.NewPrimitiveNeighborList"] = None,
+        head: CheckpointHead = None,
         **kwargs: Any,
     ) -> None:
-        self.output_def = output_def
-        self.model_path = model_file
-
-        self.dp = deserialize_model(
-            load_dp_model(model_file), external_neighbors=neighbor_list is not None
+        resolve_checkpoint_head(None, head)
+        if isinstance(model_file, str):
+            self.model_path = model_file
+            self.dp = deserialize_model(
+                load_dp_model(model_file), external_neighbors=neighbor_list is not None
+            )
+        else:
+            if neighbor_list is not None:
+                raise ValueError("A live NumPy model builds its own neighbor list.")
+            self.model_path = None
+            self.dp = model_file
+        self.output_def = (
+            self.dp.model_output_def() if output_def is None else output_def
         )
+        self._output_kind = model_output_kind(self.dp)
+        # The model names its own fitted fields. Public tensor wrappers can
+        # also request short names, such as polar for polarizability.
+        self._output_keys = self._OUTPUT_KEYS | {
+            name: key
+            for name, (key, _) in self.output_def.public_keys(self._output_kind).items()
+        }
         self.rcut = self.dp.get_rcut()
         self.type_map = self.dp.get_type_map()
         if isinstance(auto_batch_size, bool):
@@ -131,7 +153,7 @@ class DeepEval(DeepEvalBackend):
     @property
     def model_type(self) -> type["DeepEvalWrapper"]:
         """The evaluator of the model type."""
-        return evaluator_type(model_output_kind(self.dp))
+        return evaluator_type(self._output_kind)
 
     def get_sel_type(self) -> list[int]:
         """Get the selected atom types of this model.
@@ -146,23 +168,15 @@ class DeepEval(DeepEvalBackend):
         """Get the number of DOS."""
         return self.dp.get_numb_dos()
 
-    def get_has_efield(self) -> bool:
-        """Check if the model has efield."""
-        return False
-
     def get_has_spin(self) -> bool:
-        """Check if the model has spin atom types."""
-        return hasattr(self.dp, "spin")
+        """Check whether the loaded model consumes spin vectors."""
+        return self.dp.has_spin()
 
     def get_use_spin(self) -> list[bool]:
         """Get the per-type spin usage of this model."""
-        if hasattr(self.dp, "spin"):
-            return self.dp.spin.use_spin.tolist()
+        if self.get_has_spin():
+            return graph_model(self.dp).spin.use_spin.tolist()
         return []
-
-    def get_ntypes_spin(self) -> int:
-        """Get the number of spin atom types of this model."""
-        return 0
 
     def eval(
         self,
@@ -216,10 +230,6 @@ class DeepEval(DeepEvalBackend):
                 coords, cells, atom_types, fparam, aparam, copy_shared=False
             )
         )
-        # The public evaluator accepts a superset of backend/model inputs (for
-        # example ``efield`` is TensorFlow-only). Forward only the dpmodel
-        # inputs understood here instead of leaking unrelated ``None`` values
-        # into concrete model ``call`` signatures.
         model_kwargs = {}
         charge_spin = kwargs.get("charge_spin")
         if charge_spin is not None:
@@ -313,16 +323,17 @@ class DeepEval(DeepEvalBackend):
         if isinstance(batch_output, tuple):
             batch_output = batch_output[0]
 
-        keys = tuple(self._OUTDEF_DP2BACKEND[d.name] for d in request_defs)
+        keys = tuple(self._output_keys[d.name] for d in request_defs)
         return self._collect_outputs(batch_output, request_defs, keys, nframes, natoms)
 
     def get_model_def_script(self) -> dict:
-        """Get model definition script."""
-        return json.loads(self.dp.get_model_def_script())
+        """Return the recorded definition, or an empty mapping for a live model."""
+        script = self.dp.get_model_def_script()
+        return json.loads(script) if script else {}
 
     def serialize(self) -> dict[str, Any]:
-        model = self.dp
-        return model.serialize()
+        """Return the NumPy model tree and its trained weights."""
+        return self.dp.serialize()
 
     def get_observed_types(self) -> dict:
         """Get observed types (elements) of the model during data statistics.
@@ -349,12 +360,6 @@ class DeepEval(DeepEvalBackend):
             "observed_type": sort_element_type(observed_type_list),
         }
 
-    def get_model(self) -> "BaseModel":
-        """Get the dpmodel BaseModel.
-
-        Returns
-        -------
-        BaseModel
-            The dpmodel BaseModel.
-        """
+    def get_model(self) -> BaseModel | SpinModel:
+        """Return the live NumPy model."""
         return self.dp

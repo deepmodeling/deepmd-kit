@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Expansion of the ``bridging_method`` sugar into its canonical config form.
+"""Expansion of ``bridging_method`` into a linear energy composition.
 
-A bridged model IS a linear composition: the learned model plus an
-analytical close-contact potential, summed by ``linear_ener``. The canonical
-config spelling is therefore::
+A bridged model sums a learned energy and an analytical close-contact
+potential. The corresponding ``linear_ener`` configuration is::
 
     "model": {
         "type": "linear_ener", "weights": "sum", "type_map": [...],
@@ -23,12 +22,8 @@ that pair (see
 :mod:`deepmd.dpmodel.neighbor.contact_clamp`), with the read separation frozen
 below ``clamp`` times that data edge.
 
-The concise spelling -- a ``bridging_method`` flag on the ``dpa4`` (or
-``standard``) model type -- is the recommended user interface; it is pure
-sugar over the canonical form. This module is the ONE owner of that
-expansion (issue #5948): every backend's ``get_model`` entry point calls
-:func:`expand_bridging_method` before dispatch, so no per-builder flag
-handling can drift.
+The model factory expands the concise ``bridging_method`` option on
+``dpa4`` and ``standard`` models before constructing the components.
 """
 
 import copy
@@ -55,7 +50,6 @@ __all__ = [
     "drop_retired_descriptor_options",
     "drop_retired_window_options",
     "expand_bridging_method",
-    "is_bridged_sezm_config",
     "resolve_bridging_options",
     "resolve_sezm_pair_exclude_types",
     "route_canonical_learned_options",
@@ -73,43 +67,6 @@ DEFAULT_SUPPORT = 3
 """Rank, counted from the smallest, of the distinct per-frame shortest
 separation of a pair that becomes its data edge."""
 
-_DPA4_FAMILY_TYPES = ("dpa4", "sezm")
-
-
-def is_bridged_sezm_config(data: dict) -> bool:
-    """Return whether a config is a bridged DPA4/SeZM linear composition.
-
-    True for a ``linear_ener`` config whose children contain an
-    ``inner_potential`` sub-model and a DPA4/SeZM-family learned
-    sub-model -- the canonical form the ``bridging_method`` sugar expands
-    to. Checkpoint consumers that route DPA4/SeZM models specially (e.g.
-    the ``.pt2`` freeze path) must recognize this shape too, because the
-    persisted model params keep the canonical spelling while the pt
-    backend realizes it as a ``SeZMModel``.
-
-    Parameters
-    ----------
-    data : dict
-        The model section of a training config.
-    """
-    if str(data.get("type", "standard")).lower() != "linear_ener":
-        return False
-    children = [sub for sub in (data.get("models") or []) if isinstance(sub, dict)]
-    if not any(sub.get("type") == "inner_potential" for sub in children):
-        return False
-
-    def _is_dpa4_family(sub: dict) -> bool:
-        if str(sub.get("type", "standard")).lower() in _DPA4_FAMILY_TYPES:
-            return True
-        descriptor = sub.get("descriptor")
-        return (
-            isinstance(descriptor, dict)
-            and str(descriptor.get("type", "")).lower() in _DPA4_FAMILY_TYPES
-        )
-
-    return any(_is_dpa4_family(sub) for sub in children)
-
-
 # Routing of the concise-form top-level keys during sugar expansion. Every
 # key the `standard`/`dpa4` argcheck schemas declare must appear in exactly
 # one tuple below: a schema-coverage test derives the key universe from
@@ -121,6 +78,7 @@ _COMPOSITION_KEYS = (
     "type",
     "type_map",
     "spin",
+    "info",
     "atom_exclude_types",
     "pair_exclude_types",
 )
@@ -141,10 +99,6 @@ _RETIRED_WINDOW_KEYS = (
     "bridging_fraction_inner",
     "bridging_fraction_outer",
 )
-# Training-owned keys: the trainer reads them from the top level of the
-# model section, so they stay at the composition level and must never be
-# forwarded to a sub-model.
-_TRAINER_KEYS = ("lora",)
 # Learned-model options are routed to the same child in both concise and
 # canonical compositions.
 _LEARNED_CHILD_KEYS = (
@@ -154,26 +108,18 @@ _LEARNED_CHILD_KEYS = (
     # rejects it beside the bridging term.
     "long_range",
     "model_branch_alias",
-    "info",
-    "use_compile",
-    "enable_tf32",
     "data_stat_nbatch",
     "data_stat_protect",
-    "data_stat_full",
     "data_bias_nsample",
     "use_srtab",
     "smin_alpha",
     "sw_rmin",
     "sw_rmax",
     "preset_out_bias",
-    "srtab_add_bias",
-    "type_embedding",
-    "modifier",
-    "compress",
     "finetune_head",
     "task",
 )
-_NON_CHILD_KEYS = _COMPOSITION_KEYS + BRIDGING_OPTIONS + _TRAINER_KEYS
+_NON_CHILD_KEYS = _COMPOSITION_KEYS + BRIDGING_OPTIONS
 # The routing tables are pairwise disjoint: a key has exactly one owner.
 assert not set(_LEARNED_CHILD_KEYS) & set(_NON_CHILD_KEYS)
 
@@ -317,9 +263,8 @@ def expand_bridging_method(data: dict, *, add_potential: bool = True) -> dict:
     An energy model is rewritten to the canonical composition form: a
     ``linear_ener`` model with ``weights: "sum"`` over the learned
     sub-model and an ``inner_potential`` sub-model. The exclusion lists
-    move to the composition level; a top-level ``spin`` section and the
-    training-owned keys (``lora``) stay at the top level; every other key
-    stays on the learned child.
+    move to the composition level together with the ``spin`` section and
+    model metadata. All other options stay on the learned child.
 
     Descriptor exclusions stay on the learned child.
 
@@ -380,9 +325,7 @@ def expand_bridging_method(data: dict, *, add_potential: bool = True) -> dict:
         "atom_exclude_types": data.get("atom_exclude_types", []),
         "pair_exclude_types": pair_exclude_types,
     }
-    if "spin" in data:
-        canonical["spin"] = data["spin"]
-    for key in _TRAINER_KEYS:
+    for key in ("spin", "info"):
         if key in data:
             canonical[key] = data[key]
     return canonical

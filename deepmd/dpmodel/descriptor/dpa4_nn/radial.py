@@ -4,9 +4,6 @@ Radial building blocks for the DPA4/SeZM descriptor.
 
 This module defines the cutoff envelope, radial basis and radial multilayer
 perceptron used by SeZM.
-
-This module is the dpmodel (array-API) port of
-``deepmd.pt.model.descriptor.sezm_nn.radial``.
 """
 
 from __future__ import (
@@ -317,14 +314,13 @@ class RadialBasis(NativeOP):
 
     Notes
     -----
-    The Bessel basis uses PyTorch's sinc function for numerical stability::
+    The Bessel basis uses the normalized sinc function for numerical stability::
 
         phi_n(r) = w_n * sinc(w_n * r / π)
 
-    where ``torch.sinc(z) = sin(π*z) / (π*z)``. This is mathematically
-    equivalent to the standard form ``sin(w_n * r) / r``, but sinc handles
-    the r->0 limit via Taylor expansion, providing continuous gradients
-    without explicit epsilon clamping.
+    where ``sinc(z) = sin(π*z) / (π*z)``. This is mathematically
+    equivalent to the standard form ``sin(w_n * r) / r``. At zero the
+    guarded denominator gives the finite limit and zero radial derivative.
 
     The ``r -> 0`` limit is finite::
 
@@ -346,8 +342,8 @@ class RadialBasis(NativeOP):
     basis_type : str, optional
         Radial basis type. Supported values are ``"bessel"``, ``"gaussian"``,
         ``"bessel/fix"`` and ``"gaussian/fix"``; the ``/fix`` forms are
-        evaluated like their family and differ only in training, where the
-        backends keep their frequencies or centres fixed.
+        evaluated like their family and keep their frequencies or centres
+        fixed during training.
     precision : str
         Floating-point precision for the radial basis frequencies and outputs.
     exponent : int, optional
@@ -370,7 +366,7 @@ class RadialBasis(NativeOP):
         if self.n_radial <= 0:
             raise ValueError("`n_radial` must be positive")
         self.basis_type = str(basis_type).lower()
-        # Parameter promotion in every backend consumes this trainability flag.
+        # Parameter promotion uses this flag to identify fixed frequencies.
         self.basis_family, fixed = parse_basis_type(self.basis_type)
         self.trainable = not fixed
         self.precision = precision
@@ -426,7 +422,7 @@ class RadialBasis(NativeOP):
         if self.basis_family == "bessel":
             # phi_n(r) = w_n * sinc(w_n * r / π)
             x = r * freqs  # (N, n_rbf)
-            # torch.sinc(z) = sin(π z) / (π z) with sinc(0) = 1. The array API
+            # sinc(z) = sin(π z) / (π z) with sinc(0) = 1. The array API
             # has no sinc, so evaluate it directly with a guarded denominator so
             # the r -> 0 limit and its gradient stay finite.
             z = x / self.pi_tensor

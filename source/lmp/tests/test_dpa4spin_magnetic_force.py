@@ -84,8 +84,6 @@ def _unavailable(reason: str) -> None:
 
 @pytest.fixture(scope="module")
 def adapter():
-    if os.environ.get("ENABLE_PYTORCH", "1") != "1":
-        pytest.skip("PyTorch backend is disabled")
     try:
         module = importlib.import_module("lammps")
     except ImportError as exc:

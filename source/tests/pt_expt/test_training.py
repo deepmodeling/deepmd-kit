@@ -67,6 +67,9 @@ from .compile_utils import (
     assert_compiled_predictions_match,
     assert_compiled_training_matches_eager,
 )
+from .data_files import (
+    WATER_TABLE,
+)
 
 EXAMPLE_DIR = os.path.join(
     os.path.dirname(__file__),
@@ -417,12 +420,12 @@ class TestTraining(unittest.TestCase):
                 self.assertIsInstance(trainer.optimizer, optimizer_class)
 
     def test_unsupported_optimizer_has_clear_error(self) -> None:
-        config = _make_config(self.data_dir)
-        config["optimizer"] = {"type": "LKF"}
-        config = update_deepmd_input(config, warning=False)
-        config = normalize(config)
+        config = normalize(
+            update_deepmd_input(_make_config(self.data_dir), warning=False)
+        )
+        config["optimizer"] = {"type": "unknown"}
 
-        with self.assertRaisesRegex(ValueError, "Unsupported optimizer type: LKF"):
+        with self.assertRaisesRegex(ValueError, "Unsupported optimizer type: unknown"):
             get_trainer(config)
 
     def _run_training(
@@ -752,15 +755,7 @@ class TestTraining(unittest.TestCase):
         config["model"] = {
             # The table carries three element columns.
             "type_map": ["O", "H", "B"],
-            "use_srtab": os.path.join(
-                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                "pt",
-                "model",
-                "water",
-                "data",
-                "zbl_tab_potential",
-                "H2O_tab_potential.txt",
-            ),
+            "use_srtab": WATER_TABLE,
             "smin_alpha": 0.1,
             "sw_rmin": 0.2,
             "sw_rmax": 1.0,
@@ -1167,11 +1162,9 @@ class TestMinPairDistFilter(unittest.TestCase):
 class TestAdditionalDataRequirement(unittest.TestCase):
     """Cover both branches of fparam handling in get_additional_data_requirement.
 
-    Regression guard for the bug where pt_expt hard-coded ``default=0.0`` for
-    fparam, ignoring the model's ``default_fparam``.  When the dataset has no
-    ``fparam.npy``, that caused the data system to feed zeros to the fitting
-    net while pt fed the model default — producing a constant DC offset
-    (e.g. ``[0, -100]`` after fparam normalisation) that slowed training.
+    A dataset without ``fparam.npy`` uses the model's ``default_fparam``.
+    Substituting zero for a nonzero default would introduce a constant
+    offset after normalization.
     """
 
     def test_has_default_fparam(self) -> None:

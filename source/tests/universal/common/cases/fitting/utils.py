@@ -6,10 +6,6 @@ from copy import (
 
 import numpy as np
 
-from deepmd.dpmodel.neighbor.exclusions import (
-    AtomExcludeMask,
-)
-
 from .....seed import (
     GLOBAL_SEED,
 )
@@ -33,36 +29,14 @@ class FittingTestCase(TestCaseSingleFrameWithNlist):
     def test_forward_consistency(self) -> None:
         serialize_dict = self.module.serialize()
         # set random bias
-        rng = np.random.default_rng()
+        rng = np.random.default_rng(GLOBAL_SEED)
         serialize_dict["@variables"]["bias_atom_e"] = rng.random(
             size=serialize_dict["@variables"]["bias_atom_e"].shape
         )
         self.module = self.module.deserialize(serialize_dict)
-        ret = []
-        for module in self.modules_to_test:
-            module = self.forward_wrapper(module)
-            ret.append(
-                module(
-                    self.mock_descriptor,
-                    self.atype_ext[:, : self.nloc],
-                    gr=self.mock_gr,
-                )
-            )
-        for kk in ret[0]:
-            subret = []
-            for rr in ret:
-                if rr is not None:
-                    subret.append(rr[kk])
-            if len(subret):
-                for ii, rr in enumerate(subret[1:]):
-                    if subret[0] is None:
-                        assert rr is None
-                    else:
-                        np.testing.assert_allclose(
-                            subret[0],
-                            rr,
-                            err_msg=f"compare {kk} output between 0 and {ii}",
-                        )
+        self.assert_round_trip(
+            self.mock_descriptor, self.atype_ext[:, : self.nloc], gr=self.mock_gr
+        )
 
     def test_exclude_types(
         self,
@@ -70,7 +44,7 @@ class FittingTestCase(TestCaseSingleFrameWithNlist):
         atype_device = self.atype_ext[:, : self.nloc]
         serialize_dict = self.module.serialize()
         # set random bias
-        rng = np.random.default_rng()
+        rng = np.random.default_rng(GLOBAL_SEED)
         serialize_dict["@variables"]["bias_atom_e"] = rng.random(
             size=serialize_dict["@variables"]["bias_atom_e"].shape
         )
@@ -81,9 +55,7 @@ class FittingTestCase(TestCaseSingleFrameWithNlist):
             var_name = "polarizability"
 
         for em in [[0], [1]]:
-            ex_pair = AtomExcludeMask(self.nt, em)
-            atom_mask = ex_pair.build_type_exclude_mask(atype_device)
-            # exclude neighbors in the output
+            atom_mask = ~np.isin(atype_device, em)
             rd = ff(
                 self.mock_descriptor,
                 self.atype_ext[:, : self.nloc],

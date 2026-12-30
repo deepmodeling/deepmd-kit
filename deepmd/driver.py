@@ -3,14 +3,19 @@
 
 # Derived from https://github.com/deepmodeling/dpdata/blob/18a0ed5ebced8b1f6887038883d46f31ae9990a4/dpdata/plugins/deepmd.py#L361-L443
 # under LGPL-3.0-or-later license.
-# The original deepmd driver maintained in the dpdata package will be overridden.
-# The class in the dpdata package needs to handle different situations for v1 and v2 interface,
-# which is too complex with the development of deepmd-kit.
-# So, it will be a good idea to ship it with DeePMD-kit itself.
+from typing import (
+    TYPE_CHECKING,
+)
+
 import dpdata
 from dpdata.utils import (
     sort_atom_names,
 )
+
+if TYPE_CHECKING:
+    from deepmd.infer.deep_pot import (
+        DeepPot,
+    )
 
 
 @dpdata.driver.Driver.register("dp")
@@ -21,23 +26,20 @@ class DPDriver(dpdata.driver.Driver):
 
     Parameters
     ----------
-    dp : deepmd.DeepPot or str
+    dp : deepmd.infer.DeepPot or str
         The deepmd-kit potential class or the filename of the model.
 
     Examples
     --------
-    >>> DPDriver("frozen_model.pb")
+    >>> DPDriver("model.pt2")
     """
 
-    def __init__(self, dp: str) -> None:
+    def __init__(self, dp: "DeepPot | str") -> None:
         from deepmd.infer.deep_pot import (
             DeepPot,
         )
 
-        if not isinstance(dp, DeepPot):
-            self.dp = DeepPot(dp, auto_batch_size=True)
-        else:
-            self.dp = dp
+        self.dp = dp if isinstance(dp, DeepPot) else DeepPot(dp)
 
     def label(self, data: dict) -> dict:
         """Label a system data by deepmd-kit. Returns new data with energy, forces, and virials.

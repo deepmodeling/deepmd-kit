@@ -180,9 +180,10 @@ def read_saved_min_nbor_dist(model: Any, model_dict: dict) -> tuple[float | None
     min_nbor_dist = model_dict.get("min_nbor_dist")
     if min_nbor_dist is not None:
         return float(min_nbor_dist), "the model file"
-    min_nbor_dist = (model_dict.get("@variables") or {}).get("min_nbor_dist")
-    if min_nbor_dist is not None:
-        return float(min_nbor_dist), "the model file (@variables)"
+    for group in ("@variables", "constants"):
+        min_nbor_dist = (model_dict.get(group) or {}).get("min_nbor_dist")
+        if min_nbor_dist is not None:
+            return float(min_nbor_dist), f"the model file ({group})"
     return None, ""
 
 
@@ -323,8 +324,8 @@ def save_dp_model(filename: str, model_dict: dict) -> None:
         The filename to save to.
     model_dict : dict
         The model dict to save. The caller retains ownership, and this function does
-        not modify it. Portable ``training`` records are omitted: optimizer and
-        EMA state belong to backend training checkpoints, not inference models.
+        not modify it. Optimizer and EMA state belong to training checkpoints,
+        so inference files omit the ``training`` record.
     """
     model_dict = {key: value for key, value in model_dict.items() if key != "training"}
     filename_extension = Path(filename).suffix
@@ -334,7 +335,7 @@ def save_dp_model(filename: str, model_dict: dict) -> None:
         # use UTC+0 time
         "time": str(datetime.datetime.now(tz=datetime.timezone.utc)),
     }
-    if filename_extension in (".dp", ".hlo"):
+    if filename_extension == ".dp":
         variable_counter = Counter()
         with h5py.File(filename, "w") as f:
             model_dict = traverse_model_dict(
@@ -376,7 +377,7 @@ def load_dp_model(filename: str) -> dict:
         The loaded model dict, including meta information.
     """
     filename_extension = Path(filename).suffix
-    if filename_extension in {".dp", ".hlo"}:
+    if filename_extension == ".dp":
         with h5py.File(filename, "r") as f:
             model_dict = json.loads(f.attrs["json"])
             model_dict = traverse_model_dict(model_dict, lambda x: f[x][()].copy())
@@ -388,21 +389,17 @@ def load_dp_model(filename: str) -> dict:
         raise ValueError(f"Unknown filename extension: {filename_extension}")
     # Portable edge records describe a complete cutoff graph, independent
     # of the target runtime's representation of its displacement tensors.
-    if (
-        filename_extension != ".hlo"
-        and model_dict.get("lower_input_kind") == "edge_vec"
-    ):
+    if model_dict.get("lower_input_kind") == "edge_vec":
         model_dict["lower_input_kind"] = "graph"
     return model_dict
 
 
 def serialize_from_file(filename: str) -> dict:
-    """Serialize a DPModel container for backend conversion.
+    """Read a portable model record with explicit lower-input semantics.
 
-    DPModel files store model parameters rather than an executable lower ABI.
-    Concrete provenance written by an earlier conversion is retained; a native
-    file without provenance reports ``"auto"`` so the executable target selects
-    a compatible lower from the model capabilities.
+    A portable file contains parameters and may specify the input interface
+    used for prediction. An unspecified interface is reported as ``"auto"`` so
+    the runtime can select one supported by the model.
 
     Parameters
     ----------

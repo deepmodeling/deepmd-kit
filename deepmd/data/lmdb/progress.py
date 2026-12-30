@@ -143,7 +143,7 @@ class BatchCursor:
         reader, sampler = self._reader, self._sampler
         if not isinstance(sampler, LmdbBatchSampler):
             raise TypeError("LMDB progress requires an LMDB batch sampler")
-        config = {
+        return {
             "path": reader.lmdb_path,
             "transaction": reader._transaction().id(),
             "nframes": len(reader),
@@ -166,16 +166,12 @@ class BatchCursor:
                 msgpack.packb(sampler._block_targets, use_bin_type=True)
             ).hexdigest(),
         }
-        if sampler._pad_to_multiple != 1:
-            config["pad_to_multiple"] = sampler._pad_to_multiple
-        return config
 
     def _check_restore_config(
         self, config: dict[str, Any], *, final: bool = True
     ) -> None:
         """Reject changed sampling, deferring trainer-selected configuration."""
         current = self._sampling_config()
-        # Optional entries, such as the device padding, appear on either side.
         for key in sorted(current.keys() | config.keys()):
             if not final and key in {"ragged", "availability_keys"}:
                 continue

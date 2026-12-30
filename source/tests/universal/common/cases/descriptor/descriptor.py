@@ -1,4 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from types import (
+    ModuleType,
+)
+
 from deepmd.dpmodel.descriptor.dpa2 import (
     RepformerArgs,
     RepinitArgs,
@@ -428,6 +432,22 @@ def DescriptorParamHybridMixedTTebd(ntypes, rcut, rcut_smth, sel, type_map, **kw
         "list": [ddsub0, ddsub1],
     }
     return input_dict
+
+
+def descriptor_cases(descriptor: ModuleType) -> tuple:
+    """Pair each descriptor with the inputs exercising its neighborhood."""
+    return (
+        (DescriptorParamSeA, descriptor.DescrptSeA),
+        (DescriptorParamSeR, descriptor.DescrptSeR),
+        (DescriptorParamSeT, descriptor.DescrptSeT),
+        (DescriptorParamSeTTebd, descriptor.DescrptSeTTebd),
+        (DescriptorParamDPA1, descriptor.DescrptDPA1),
+        (DescriptorParamDPA2, descriptor.DescrptDPA2),
+        (DescriptorParamDPA3, descriptor.DescrptDPA3),
+        (DescriptorParamHybrid, descriptor.DescrptHybrid),
+        (DescriptorParamHybridMixed, descriptor.DescrptHybrid),
+        (DescriptorParamHybridMixedTTebd, descriptor.DescrptHybrid),
+    )
 
 
 class DescriptorTest(DescriptorTestCase):

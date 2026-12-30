@@ -46,9 +46,7 @@
       "precision": "float32",
       "seed": 42,
       "vacuum_ref": true
-    },
-    "use_compile": false,
-    "enable_tf32": true
+    }
   },
   "learning_rate": {
     "type": "wsd",

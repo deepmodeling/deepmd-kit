@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Check the tabulated pair interaction against a Lennard-Jones potential."""
+
+from pathlib import (
+    Path,
+)
+
+import numpy as np
+import torch
+
+from deepmd.dpmodel.atomic_model import (
+    PairTabAtomicModel,
+)
+from deepmd.pt_expt.common import (
+    auto_wrapped_class,
+)
+from deepmd.pt_expt.runtime.env import (
+    DEVICE,
+)
+
+
+def test_pairtab_lennard_jones(tmp_path: Path) -> None:
+    """Distinct well depths identify both like pairs and the mixed pair."""
+    table = tmp_path / "lj.txt"
+    r = np.linspace(1.1, 2.0, 9001)
+    v = 4 * (r**-12 - r**-6)
+    np.savetxt(table, np.column_stack((r, v, 2 * v, 3 * v)))
+    model = auto_wrapped_class(PairTabAtomicModel)(
+        tab_file=str(table), rcut=2.0, sel=4, type_map=["A", "B"]
+    ).to(DEVICE)
+
+    # Each pair appears twice in the neighbor list. The last slot is vacant.
+    positions = torch.tensor(
+        [[0, 0, 0], [1.23456, 0, 0], [0, 1.37453, 0], [1.30302, 1.30781, 0]],
+        dtype=torch.float64,
+        device=DEVICE,
+    )
+    types = torch.tensor([[0, 1, 0, 1]], device=DEVICE)
+    nlist = types.new_tensor(
+        [[[1, 2, 3, -1], [2, 3, 0, -1], [3, 0, 1, -1], [0, 1, 2, -1]]]
+    )
+    before = positions.clone()
+    coords = positions.view(1, 4, 3)
+    energy = model.forward_atomic(coords, types, nlist)["energy"]
+    assert not coords.requires_grad
+    torch.testing.assert_close(positions, before)
+
+    # Sum each unordered pair once in the analytic reference.
+    positions.requires_grad_()
+    i, j = torch.triu_indices(4, 4, offset=1, device=DEVICE)
+    epsilon = 1 + types[0, i] + types[0, j]
+    distance = torch.linalg.vector_norm(positions[i] - positions[j], dim=1)
+    expected = (4 * epsilon * (distance**-12 - distance**-6)).sum()
+    actual = model.forward_atomic(positions[None], types, nlist)["energy"].sum()
+    for value in (energy.sum(), actual):
+        torch.testing.assert_close(value, expected, atol=1e-10, rtol=0)
+    (grad,) = torch.autograd.grad(actual, positions)
+    (reference,) = torch.autograd.grad(expected, positions)
+    torch.testing.assert_close(grad, reference, atol=1e-9, rtol=0)

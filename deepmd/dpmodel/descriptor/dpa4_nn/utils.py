@@ -4,9 +4,6 @@ Utility helpers for the DPA4/SeZM descriptor package.
 
 This module provides small numerical helpers and dtype conversion utilities
 shared across the SeZM descriptor implementation.
-
-This module is the dpmodel (array-API) port of
-``deepmd.pt.model.descriptor.sezm_nn.utils``.
 """
 
 from __future__ import (

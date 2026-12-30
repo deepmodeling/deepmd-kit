@@ -2,8 +2,7 @@
 """Wall-clock accounting of a training run.
 
 Progress is reported once per display interval and summarized once at the end
-of the run. Both numbers come from the same bookkeeping, which is independent
-of the backend performing the steps.
+of the run. Both reports use the same step timings.
 """
 
 from __future__ import (

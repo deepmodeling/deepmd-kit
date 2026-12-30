@@ -51,14 +51,11 @@ endif()
 
 set(DEEPMD_LMP_SOURCES
     compute_deepmd_fparam_dedn.cpp
-    compute_deeptensor_atom.cpp
-    fix_dplr.cpp
     model_deviation.cpp
     pair_base.cpp
     pair_deepmd.cpp
     pair_deepspin.cpp
     pair_dpa4spin.cpp
-    pppm_dplr.cpp
     pt2_metadata.cpp)
 set(DEEPMD_LMP_KOKKOS_SOURCES pair_deepmd_kokkos.cpp pair_dpa4spin_kokkos.cpp)
 list(TRANSFORM DEEPMD_LMP_SOURCES PREPEND "${CMAKE_CURRENT_LIST_DIR}/")
@@ -66,14 +63,7 @@ list(TRANSFORM DEEPMD_LMP_KOKKOS_SOURCES PREPEND "${CMAKE_CURRENT_LIST_DIR}/")
 
 include("${CMAKE_CURRENT_LIST_DIR}/citations.cmake")
 
-function(
-  deepmd_lammps_sources
-  target
-  src
-  version
-  kokkos
-  kspace
-  ttm)
+function(deepmd_lammps_sources target src version kokkos ttm)
   set(root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}")
   deepmd_citation_header("${CMAKE_CURRENT_BINARY_DIR}/deepmd_citations.h")
   configure_file("${root}/deepmd_version.h.in" deepmd_version.h @ONLY)
@@ -85,20 +75,12 @@ function(
   target_compile_definitions(${target}
                              PRIVATE "LAMMPS_VERSION_NUMBER=${version}")
   target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}"
-                                               "${root}" "${src}/KSPACE")
+                                               "${root}")
   if(kokkos)
     target_sources(${target} PRIVATE ${DEEPMD_LMP_KOKKOS_SOURCES})
   endif()
 
-  # PPPMDPLR inherits PPPM and the temperature parameter uses FixTTM RTTI.
-  # Source-only plugins supply both implementations when no host is specified.
-  if(NOT kspace)
-    target_sources(
-      ${target}
-      PRIVATE "${src}/KSPACE/pppm.cpp" "${src}/KSPACE/fft3d.cpp"
-              "${src}/KSPACE/fft3d_wrap.cpp" "${src}/KSPACE/remap.cpp"
-              "${src}/KSPACE/remap_wrap.cpp")
-  endif()
+  # The temperature parameter uses FixTTM RTTI even for source-only plugins.
   if(version GREATER_EQUAL 20210831 AND EXISTS "${src}/EXTRA-FIX/fix_ttm.cpp")
     target_include_directories(${target} PRIVATE "${src}/EXTRA-FIX")
     if(NOT ttm)

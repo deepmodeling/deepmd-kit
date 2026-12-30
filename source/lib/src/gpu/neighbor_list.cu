@@ -1,6 +1,6 @@
-#if GOOGLE_CUDA
+#if DEEPMD_USE_CUDA
 #include <cub/block/block_scan.cuh>
-#elif TENSORFLOW_USE_ROCM
+#elif DEEPMD_USE_ROCM
 #include <hipcub/hipcub.hpp>
 namespace cub = hipcub;
 #else

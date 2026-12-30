@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Build frozen tabulation parameters for PT-expt descriptors."""
+"""Build frozen tabulation parameters for PyTorch descriptors."""
 
 from typing import (
     Any,
@@ -11,42 +11,20 @@ from deepmd.dpmodel.compression.tables import DPTabulate as DPTabulateBase
 
 
 class DPTabulate(DPTabulateBase):
-    """Tabulation helper for pt_expt descriptors.
-
-    The descriptor passed to this class must serialize to a dict with
-    ``@variables`` (davg/dstd) and ``embeddings`` at the top level.
-    For DPA2, pass the **repinit block** (not the full DPA2 descriptor)
-    so that ``serialize()`` returns the correct structure directly.
+    """Build interpolation tables for a descriptor's embedding networks.
 
     Parameters
     ----------
     descrpt
-        The pt_expt descriptor (or sub-block) instance.
+        Descriptor or block whose serialized record contains statistics and
+        embeddings. For DPA2, use the repinit block.
     neuron
-        Number of neurons in each hidden layer of the embedding net.
+        Number of neurons in each embedding layer.
     type_one_side
-        Whether to use one-side type embedding.
-    exclude_types
-        Excluded type pairs.
-    activation_fn_name
-        Name of the activation function (e.g. "tanh", "gelu").
+        Whether the embedding depends only on the neighbor type.
+    activation_fn
+        Name of the embedding network's activation function.
     """
-
-    def __init__(
-        self,
-        descrpt: Any,
-        neuron: list[int],
-        type_one_side: bool = False,
-        exclude_types: list[list[int]] | None = None,
-        activation_fn_name: str = "tanh",
-    ) -> None:
-        super().__init__(
-            descrpt,
-            neuron,
-            type_one_side,
-            exclude_types,
-            activation_fn_name=activation_fn_name,
-        )
 
     def _table_keys(self) -> list[str | None]:
         """Return table names in the embedding network's checkpoint order."""
@@ -108,7 +86,7 @@ class DPTabulate(DPTabulateBase):
         return data.train(training), info.train(training)
 
     def _get_math_backend_sample(self) -> Any:
-        """Run shared tabulation math on the pt_expt torch device."""
+        """Run shared tabulation math on the parameter device."""
         from deepmd.pt_expt.kernels.utils import (
             parameter_device,
         )

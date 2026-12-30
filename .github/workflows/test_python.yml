@@ -38,78 +38,59 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -U uv
-      - run: |
-          source/install/uv_with_retry.sh pip install --system openmpi --group pin_tensorflow_cpu --group pin_pytorch_cpu --torch-backend cpu
-          export TENSORFLOW_ROOT=$(python -c 'import importlib.util,pathlib;print(pathlib.Path(importlib.util.find_spec("tensorflow").origin).parent)')
+      - name: Test the NumPy installation without PyTorch
+        if: matrix.python == '3.10' && matrix.group == 1
+        env:
+          DP_ENABLE_PYTORCH: "0"
+        run: |
+          uv venv --python "$(command -v python)" "$RUNNER_TEMP/numpy"
+          source "$RUNNER_TEMP/numpy/bin/activate"
+          source/install/uv_with_retry.sh pip install . pytest pytest-timeout
+          cd "$RUNNER_TEMP"
+          python -c 'from importlib.util import find_spec; assert find_spec("torch") is None'
+          dp --help
+          suite="$GITHUB_WORKSPACE/source/tests/common"
+          python -m pytest -q "$suite/test_argcheck_training.py" \
+            "$suite/dpmodel/test_dp_model.py" \
+            "$suite/dpmodel/test_dpa1_graph_model_energy.py::test_binding_sel_preserves_neighbor_selection"
+      - name: Install the CPU runtime
+        run: |
+          source/install/uv_with_retry.sh pip install --system openmpi --group pin_pytorch_cpu --torch-backend cpu
           export PYTORCH_ROOT=$(python -c 'import torch;print(torch.__path__[0])')
           . source/install/build_parallel.sh
-          source/install/uv_with_retry.sh pip install --system -e .[test,jax,torch] mpi4py tensorboard --group pin_jax_cpu
-          source/install/uv_with_retry.sh pip install --system --find-links "https://www.paddlepaddle.org.cn/packages/nightly/cpu/paddlepaddle/" --index-url https://pypi.org/simple --trusted-host www.paddlepaddle.org.cn --trusted-host paddlepaddle.org.cn paddlepaddle==3.4.0.dev20260310
+          source/install/uv_with_retry.sh pip install --system -e '.[test,mpi,torch]' --group pin_pytorch_cpu --torch-backend cpu
         env:
-          # Please note that uv has some issues with finding
-          # existing TensorFlow package. Currently, it uses
-          # TensorFlow in the build dependency, but if it
-          # changes, setting `TENSORFLOW_ROOT`.
-          DP_ENABLE_PYTORCH: 1
           DP_BUILD_TESTING: 1
-          HOROVOD_WITH_TENSORFLOW: 1
-          HOROVOD_WITHOUT_PYTORCH: 1
-          HOROVOD_WITH_MPI: 1
-          # https://cmake.org/cmake/help/latest/variable/CMAKE_POLICY_VERSION_MINIMUM.html
-          CMAKE_POLICY_VERSION_MINIMUM: 3.5
           UV_HTTP_TIMEOUT: 120
-      - run: dp --version
-      - name: Restore durations for each test environment
+      - name: Verify the CPU operators
+        run: |
+          dp --version
+          python - <<'PY'
+          from deepmd.pt_expt.runtime.cxx_op import has_op
+          from deepmd.pt_expt.runtime.env import DEVICE
+
+          assert DEVICE.type == "cpu", DEVICE
+          assert has_op("border_op", namespace="deepmd_export"), "Missing CPU border operator"
+          PY
+      - name: Restore test durations
         uses: actions/cache/restore@v6.1.0
         with:
           path: .test_durations
           key: test5-durations-${{ matrix.python }}-${{ github.sha }}
           restore-keys: test5-durations-${{ matrix.python }}-
-      # Graph and eager modes share some test IDs but execute different backends.
       - name: Test Python
         run: |
           mkdir -p .test_durations
-          python -m pytest -p source.tests.ci_split --cov=deepmd \
-            source/tests --ignore=source/tests/tf2 \
+          python -m pytest -p source.tests.ci_split --cov=deepmd source/tests \
             --ci-splits "$CI_SPLITS" --ci-group ${{ matrix.group }} \
             --store-durations --clean-durations --durations-path=.test_durations/main.json
         env:
           NUM_WORKERS: 0
-          DP_CI_IMPORT_PADDLE_BEFORE_TF: 1
-          FLAGS_use_stride_compute_kernel: 0
-      - name: Test TF2 eager mode
-        run: >-
-          python -m pytest -p source.tests.ci_split --cov=deepmd --cov-append
-          source/tests/tf2 source/jax2tf_tests source/tests/consistent
-          -k 'tf2 or jax2tf_tests or test_io.py'
-          --ci-splits "$CI_SPLITS" --ci-group ${{ matrix.group }}
-          --store-durations --clean-durations --durations-path=.test_durations/eager.json
-        env:
-          NUM_WORKERS: 0
-          DP_TEST_TF2_ONLY: 1
-          DP_DTYPE_PROMOTION_STRICT: 1
-          DP_CI_IMPORT_PADDLE_BEFORE_TF: 1
-      - name: Test sharded JAX training on two logical CPU devices
-        if: matrix.python == '3.13' && matrix.group == 1
-        env:
-          JAX_PLATFORMS: cpu
-          XLA_FLAGS: --xla_force_host_platform_device_count=2
-          DP_CI_IMPORT_PADDLE_BEFORE_TF: 1
-          NUM_WORKERS: 0
-        run: |
-          python -m pytest --cov=deepmd --cov-append --junitxml=jax-cpu.xml \
-            source/tests/jax/test_distributed_training.py source/tests/jax/test_grouped_loss.py
-          python - <<'PY'
-          import xml.etree.ElementTree as ET
-
-          suite = ET.parse("jax-cpu.xml").find(".//testsuite")
-          assert suite.get("skipped") == "0", suite.attrib
-          PY
       - name: Upload partial durations
         uses: actions/upload-artifact@v7
         with:
           name: split-${{ matrix.python }}-${{ matrix.group }}
-          path: .test_durations
+          path: .test_durations/main.json
           include-hidden-files: true
           if-no-files-found: error
       - name: Upload coverage to Codecov (non-blocking)
@@ -135,20 +116,18 @@ jobs:
         with:
           pattern: split-${{ matrix.python }}-*
           path: shards
-      - name: Combine disjoint shards for each environment
+      - name: Combine disjoint shards
         run: |
           mkdir -p .test_durations
-          for mode in main eager; do
-            jq -s --argjson count "$CI_SPLITS" '
-              if length != $count then error("missing duration shard")
-              elif (map(.assignment // error("missing shard assignment")) | unique | length) != 1
-              then error("inconsistent shard assignments, rerun all jobs")
-              else map(.durations // error("missing shard timings")) end |
-              add as $all |
-              if ($all | length) != (map(length) | add) then error("duplicate test ID across shards")
-              else $all end
-            ' shards/*/"$mode.json" > ".test_durations/$mode.json"
-          done
+          jq -s --argjson count "$CI_SPLITS" '
+            if length != $count then error("missing duration shard")
+            elif (map(.assignment // error("missing shard assignment")) | unique | length) != 1
+            then error("inconsistent shard assignments, rerun all jobs")
+            else map(.durations // error("missing shard timings")) end |
+            add as $all |
+            if ($all | length) != (map(length) | add) then error("duplicate test ID across shards")
+            else $all end
+          ' shards/*/main.json > .test_durations/main.json
       - name: Cache combined durations
         uses: actions/cache/save@v6.1.0
         with:

@@ -24,21 +24,9 @@ if TYPE_CHECKING:
     )
 
 
-def _is_ndtensorflow_namespace(xp: Any) -> bool:
-    return getattr(xp, "__name__", "") == "deepmd._vendors.ndtensorflow"
-
-
 def _arange_nbuff(nbuff: Array, index: int, xp: Any, device: Any) -> Array:
-    bound = nbuff[index]
-    if not _is_ndtensorflow_namespace(xp):
-        bound = int(bound)
+    bound = int(nbuff[index])
     return xp.arange(-bound, bound + 1, 1, dtype=xp.int64, device=device)
-
-
-def _size(x: Array, xp: Any) -> Any:
-    if _is_ndtensorflow_namespace(xp):
-        return x.size
-    return array_api_compat.size(x)
 
 
 def _is_static_shape(shape: Any) -> bool:
@@ -186,17 +174,10 @@ def build_neighbor_list(
     nall = coord.shape[1] // 3
     # fill virtual atoms with large coords so they are not neighbors of any
     # real atom.
-    if _size(coord, xp) > 0:
+    if array_api_compat.size(coord) > 0:
         xmax = xp.max(coord) + 2.0 * rcut
     else:
-        if _is_ndtensorflow_namespace(xp):
-            xmax = xp.asarray(
-                2.0 * rcut,
-                dtype=coord.dtype,
-                device=array_api_compat.device(coord),
-            )
-        else:
-            xmax = 2.0 * rcut
+        xmax = 2.0 * rcut
     # nf x nall
     is_vir = atype < 0
     coord1 = xp.where(
@@ -553,16 +534,9 @@ def extend_coord_with_ghosts(
         shift_idx = xp.take(xyz, xp.argsort(xp.linalg.vector_norm(xyz, axis=1)), axis=0)
         ns, _ = shift_idx.shape
         nall = ns * nloc
-        if array_api_compat.is_jax_namespace(xp):
-            # Avoid JAX internal errors in tensordot.
-            shift_vec = xp.sum(
-                shift_idx[xp.newaxis, :, :, xp.newaxis] * cell[:, xp.newaxis, :, :],
-                axis=2,
-            )
-        else:
-            # shift_vec = xp.einsum("sd,fdk->fsk", shift_idx, cell)
-            shift_vec = xp.tensordot(shift_idx, cell, axes=([1], [1]))
-            shift_vec = xp.permute_dims(shift_vec, (1, 0, 2))
+        # Contract lattice indices with the cell vectors of each frame.
+        shift_vec = xp.tensordot(shift_idx, cell, axes=([1], [1]))
+        shift_vec = xp.permute_dims(shift_vec, (1, 0, 2))
         extend_coord = coord[:, None, :, :] + shift_vec[:, :, None, :]
         extend_atype = xp.tile(atype[:, :, xp.newaxis], (1, ns, 1))
         extend_aidx = xp.tile(aidx[:, :, xp.newaxis], (1, ns, 1))

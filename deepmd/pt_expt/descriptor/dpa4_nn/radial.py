@@ -14,9 +14,8 @@ This wrapper rebuilds ``net`` as a ``ModuleList`` once the tree is constructed,
 converting each ``NativeOP`` entry through the standard registry (so the linear
 maps become trainable :class:`~deepmd.pt_expt.nn.network.NativeLayer` weights
 and the norms become promotable buffers) and replacing the plain activation with
-a parameter-free torch module.  The activation reuses the backend's
-``_torch_activation`` so it is bit-identical to the reference pt
-``ActivationFn`` and safe under ``make_fx`` tracing.
+a parameter-free torch module. The shared ``_torch_activation`` keeps the
+activation traceable by ``make_fx``.
 """
 
 from __future__ import (

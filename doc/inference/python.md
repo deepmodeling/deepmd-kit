@@ -3,93 +3,89 @@
 > [!NOTE]
 > See [Environment variables](../env.md) for the runtime environment variables.
 
-One may use the python interface of DeePMD-kit for model inference, an example is given as follows
+Use `DeepPot` to evaluate an energy model from a training checkpoint
+(`.pt`) or a [frozen model](../freeze/freeze.md) (`.pt2` or `.pte`).
+Pass `head="water"` to select the `water` branch of a multi-task checkpoint.
+
+The example assumes a type map of `["O", "H"]`. Coordinates and cell
+vectors are in Å. Use `None` for the cell of a nonperiodic system.
 
 ```python
-from deepmd.infer import DeepPot
 import numpy as np
 
-dp = DeepPot("graph.pb")
-coord = np.array([[1, 0, 0], [0, 0, 1.5], [1, 0, 3]]).reshape([1, -1])
-cell = np.diag(10 * np.ones(3)).reshape([1, -1])
+from deepmd.infer import DeepPot
+
+dp = DeepPot("model.pt")
+coord = np.array([[[1.0, 0.0, 0.0], [0.0, 0.0, 1.5], [1.0, 0.0, 3.0]]])
+cell = (10 * np.eye(3)).reshape(1, 9)
 atype = [1, 0, 1]
 e, f, v = dp.eval(coord, cell, atype)
 ```
 
-where `e`, `f` and `v` are predicted energy, force and virial of the system, respectively.
+For a standard energy model, `e` is the total energy in eV with shape
+`(nframes, 1)`, `f` contains forces in eV/Å with shape `(nframes, natoms, 3)`,
+and `v` is the virial in eV with shape `(nframes, 9)`. Forces follow the
+input atom order. Reuse the model instance across frames.
 
-One can also evaluate the descriptors of the model:
+For batched molecular dynamics and relaxation with graph models, see
+[nvalchemi](../third-party/nvalchemi.md).
+
+## Portable weights
+
+Use a portable model file (`.dp`, `.yaml` or `.yml`) for NumPy reference
+calculations. For example, save the weights of a single-task checkpoint
+and evaluate its energy on the same frame.
 
 ```python
-from deepmd.infer import DeepPot
-import numpy as np
+from deepmd.dpmodel.serialization import save_dp_model
+from deepmd.infer.reader import read_model
 
-dp = DeepPot("graph.pb")
-coord = np.array([[1, 0, 0], [0, 0, 1.5], [1, 0, 3]]).reshape([1, -1])
-cell = np.diag(10 * np.ones(3)).reshape([1, -1])
-atype = [1, 0, 1]
+save_dp_model("model.dp", read_model("model.pt"))
+reference = DeepPot("model.dp")
+energy = reference.eval(coord, cell, atype)[0]
+```
+
+The portable file omits training state. NumPy does not differentiate the
+energy with respect to coordinates or cell vectors. Use the checkpoint
+or an exported program when you need forces and virials.
+
+## Descriptors and embeddings
+
+For a non-spin model with a descriptor, use `eval_descriptor` to return
+the per-atom descriptor matrix. The command-line equivalent is
+[`dp eval-desc`](../test/test.md#evaluate-descriptors).
+
+```python
 descriptors = dp.eval_descriptor(coord, cell, atype)
 ```
 
-where `descriptors` is the descriptor matrix of the system. This can also be done using the command line interface `dp eval-desc` as described in the [test documentation](../test/test.md).
+For models with graph support, [`eval_embedding`](embedding.md) returns
+the descriptor, per-atom feature and per-structure feature in one pass.
+Both methods accept `dtype="fp32"`, `"fp64"` or `"native"`.
+The default is `"native"` for descriptors and `"fp32"` for embeddings.
 
-> [!NOTE]
-> `eval_descriptor` is the descriptor-only interface supported across backends.
-> The PyTorch and PyTorch Exportable backends additionally provide
-> [`eval_embedding`](embedding.md), which returns the descriptor, per-atom feature,
-> and per-structure feature in a single forward pass. Both interfaces accept
-> `dtype="fp32"`, `"fp64"`, or `"native"`; `eval_descriptor` defaults to `native`,
-> while `eval_embedding` defaults to `fp32`.
+## Model deviation
 
-Furthermore, one can use the python interface to calculate model deviation.
+Evaluate [model deviation](../test/model-deviation.md) with an ensemble
+of independently trained models that use the same type map.
 
 ```python
 from deepmd.infer import calc_model_devi
-from deepmd.infer import DeepPot as DP
-import numpy as np
 
-coord = np.array([[1, 0, 0], [0, 0, 1.5], [1, 0, 3]]).reshape([1, -1])
-cell = np.diag(10 * np.ones(3)).reshape([1, -1])
-atype = [1, 0, 1]
-graphs = [DP("graph.000.pb"), DP("graph.001.pb")]
-model_devi = calc_model_devi(coord, cell, atype, graphs)
+models = [DeepPot("model.000.pt"), DeepPot("model.001.pt")]
+model_devi = calc_model_devi(coord, cell, atype, models)
 ```
-
-Note that if the model inference or model deviation is performed cyclically, one should avoid calling the same model multiple times.
-Otherwise, TensorFlow or PyTorch will never release the memory, and this may lead to an out-of-memory (OOM) error.
-
-For batched molecular dynamics and relaxation with graph-native PyTorch Exportable models, see [nvalchemi](../third-party/nvalchemi.md).
 
 ## Choosing a neighbor search
 
-### External neighbor list {{ tensorflow_icon }}
-
-> [!NOTE]
-> **Supported backends**: TensorFlow {{ tensorflow_icon }}
-
-The native neighbor list algorithm of the DeePMD-kit is in $O(N^2)$ complexity ($N$ is the number of atoms).
-While this is not a problem for small systems that quantum methods can afford, the large systems for molecular dynamics have slow performance.
-In this case, one may pass an external neighbor list that has lower complexity to {class}`DeepPot <deepmd.infer.DeepPot>`, once it is compatible with {class}`ase.neighborlist.NewPrimitiveNeighborList`.
-
-```py
-import ase.neighborlist
-
-neighbor_list = ase.neighborlist.NewPrimitiveNeighborList(
-    cutoffs=6, bothways=True, self_interaction=False
-)
-dp = DeepPot("graph.pb", neighbor_list=neighbor_list)
-```
-
-The `update` and `build` methods will be called by {class}`DeepPot <deepmd.infer.DeepPot>`, and `first_neigh`, `pair_second`, and `offset_vec` properties will be used.
-
-### PyTorch Exportable neighbor lists {{ pytorch_icon }}
+### Fixed-size neighbor lists
 
 For a `.pt`, `.pt2` or `.pte` model with a fixed-size neighbor list, both
 `DeepPot` and the ASE calculator accept `nlist_backend`. The default,
 `"auto"`, selects an available search for the input batch. For a single
 frame it tries Vesin, then NV, then the native search. For multiple frames it
-tries NV, then Vesin, then the native search. Virtual-atom spin models with
-the neighbor-list lower accept `"auto"` and `"native"` and use the native
+tries NV, then Vesin, then the native search. Virtual-atom spin models
+accept `"auto"` and `"native"` and use the native
 search for both.
 
 Without an optional search library,
@@ -113,7 +109,20 @@ atoms.calc = DP(model="model.pt2", nlist_backend="vesin")
 
 Here `atoms` is an ASE `Atoms` object.
 
-### PyTorch Exportable neighbor graphs {{ pytorch_icon }}
+To supply an external neighbor list for a fixed-size model, use
+{class}`ase.neighborlist.NewPrimitiveNeighborList` with the model cutoff.
+Leave `nlist_backend` at its default.
+
+```python
+from ase.neighborlist import NewPrimitiveNeighborList
+
+neighbor_list = NewPrimitiveNeighborList(
+    cutoffs=dp.get_rcut(), bothways=True, self_interaction=False
+)
+dp = DeepPot("model.pt2", neighbor_list=neighbor_list)
+```
+
+### Full neighbor graphs
 
 For graph models, including DPA4/SeZM, DPA4.5 and DPA4C, use
 `neighbor_graph_method` with `DeepPot` or the [ASE calculator](../third-party/ase.md#choose-a-neighbor-search).

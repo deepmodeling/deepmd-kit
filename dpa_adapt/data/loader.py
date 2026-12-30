@@ -1,9 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-# data/loader.py
-#
-# Polymorphic entry point: normalises str / Path / glob / dpdata objects
-# into a flat list[dpdata.System].  Disk I/O and format detection are
-# delegated to dpdata.
+"""Read dpdata systems, their DeePMD labels and frame conditions."""
 
 from __future__ import (
     annotations,
@@ -13,13 +9,33 @@ import glob as _glob
 from pathlib import (
     Path,
 )
+from typing import (
+    TYPE_CHECKING,
+)
 
 import dpdata
 import numpy as np
 
+from deepmd.data.columns import (
+    SetColumns,
+    frame_count,
+)
+from deepmd.utils.path import (
+    DPPath,
+)
 from dpa_adapt.data.errors import (
     DPADataError,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        Collection,
+        Iterator,
+    )
+
+    from deepmd.infer import (
+        DeepEval,
+    )
 
 _SOURCE_ATTR = "_dpa_source"
 
@@ -57,7 +73,79 @@ def _set_nframes(set_dir: Path) -> int | None:
     coord = set_dir / "coord.npy"
     if not coord.is_file():
         return None
-    return int(np.load(str(coord), mmap_mode="r").shape[0])
+    return frame_count(DPPath(str(set_dir)))
+
+
+def _condition_batches(
+    system: dpdata.System,
+    keys: Collection[str] = ("fparam", "aparam", "charge_spin"),
+) -> Iterator[tuple[slice, dict[str, np.ndarray]]]:
+    """Align condition columns with dpdata's concatenated coordinate frames.
+
+    Explicit arrays on the system take precedence. For the other fields,
+    retain set boundaries so an absent file can select the model default
+    independently of the neighboring sets.
+    """
+    nframes = len(system)
+    arrays = {key: np.asarray(system.data[key]) for key in keys if key in system.data}
+    for key, values in arrays.items():
+        if not values.ndim or len(values) != nframes:
+            raise DPADataError(
+                f"Expected {key} for {nframes} frames, got shape {values.shape}."
+            )
+    missing = [key for key in keys if key not in arrays]
+    source = _get_source(system)
+    folders = sorted(Path(source).glob("set.*")) if source and missing else []
+    if not folders:
+        yield slice(0, nframes), arrays
+        return
+
+    start = 0
+    for folder in folders:
+        directory = DPPath(str(folder))
+        count = frame_count(directory)
+        frames = slice(start, start + count)
+        columns = SetColumns(directory, count, {})
+        batch = {key: value[frames] for key, value in arrays.items()}
+        for key in missing:
+            column = columns.column(key, must=False)
+            if column is not None:
+                batch[key] = column[1]
+        yield frames, batch
+        start += count
+    if start != nframes:
+        raise DPADataError(
+            f"Expected {nframes} frames for the system, found {start} in {source}."
+        )
+
+
+def _descriptor_conditions(
+    system: dpdata.System, model: DeepEval
+) -> Iterator[tuple[slice, dict[str, np.ndarray]]]:
+    """Read only the selected head's inputs and preserve the per-frame layout."""
+    from deepmd.infer.inputs import (
+        model_conditions,
+    )
+
+    natoms = len(system.data["atom_types"])
+    widths = {
+        key: width * natoms if atomic else width
+        for key, width, atomic, _ in model_conditions(model)
+    }
+    for frames, conditions in _condition_batches(system, widths):
+        count = frames.stop - frames.start
+        for key, values in conditions.items():
+            width = widths[key]
+            if values.size != count * width or (
+                count > 1 and values.ndim > 1 and len(values) != count
+            ):
+                raise DPADataError(
+                    f"Expected {key} with {count} frames of {width} values, "
+                    f"got shape {values.shape}."
+                )
+            # The inference runtime shares writable NumPy buffers.
+            conditions[key] = np.require(values, requirements=["C", "W"])
+        yield frames, conditions
 
 
 def _find_label_npys(source: str | Path, key: str) -> list[Path]:

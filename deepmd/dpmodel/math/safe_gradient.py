@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Safe versions of some functions that have problematic gradients.
+"""Functions with finite derivatives at masked singularities.
 
-Check https://jax.readthedocs.io/en/latest/faq.html#gradients-contain-nan-where-using-where
-for more information.
+The inactive branch of ``where`` can still contribute a nonfinite derivative.
+Substituting a regular input before evaluating that branch avoids multiplying
+an infinite derivative by a zero gradient.
 """
 
 from typing import (
@@ -22,7 +23,7 @@ def safe_for_sqrt(x: Any) -> Any:
 def safe_for_vector_norm(
     x: Any, /, *, axis: Any | None = None, keepdims: bool = False, ord: Any = 2
 ) -> Any:
-    """Safe version of sqrt that has a gradient of 0 at x = 0."""
+    """Compute the vector norm with zero gradient at the origin."""
     xp = array_api_compat.array_namespace(x)
     mask = xp.sum(xp.square(x), axis=axis, keepdims=True) > 0
     if keepdims:

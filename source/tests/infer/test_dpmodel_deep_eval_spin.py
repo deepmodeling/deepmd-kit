@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Regression tests for spin inputs in the dpmodel DeepEval backend."""
+"""Regression tests for spin inputs in the NumPy evaluator."""
 
 from pathlib import (
     Path,
@@ -8,6 +8,9 @@ from pathlib import (
 import numpy as np
 import pytest
 
+from deepmd.dpmodel.model.frozen import (
+    FrozenModel,
+)
 from deepmd.infer import (
     DeepEval,
 )
@@ -74,7 +77,8 @@ def test_spin_is_forwarded_and_sliced_by_auto_batch() -> None:
     batched_eval = DeepEval(MODEL_FILE, auto_batch_size=len(ATOM_TYPES))
     actual = batched_eval.eval(coords, boxes, ATOM_TYPES, spin=spins)
 
-    unbatched_eval = DeepEval(MODEL_FILE, auto_batch_size=False)
+    unbatched_eval = DeepEval(FrozenModel(str(MODEL_FILE)), auto_batch_size=False)
+    assert unbatched_eval.use_spin == batched_eval.use_spin
     expected_by_frame = [
         unbatched_eval.eval(COORD, BOX, ATOM_TYPES, spin=frame_spin)
         for frame_spin in (SPIN, 2.0 * SPIN)
@@ -100,7 +104,7 @@ def test_spin_model_requires_spin_input() -> None:
         evaluator.eval(COORD, BOX, ATOM_TYPES)
 
 
-def test_plain_model_ignores_inputs_for_other_backends() -> None:
+def test_plain_model_ignores_unused_inputs() -> None:
     """The generic ``dp test`` kwarg set must not reach model ``call``."""
     evaluator = DeepEval(PLAIN_MODEL_FILE, auto_batch_size=False)
 
@@ -108,7 +112,6 @@ def test_plain_model_ignores_inputs_for_other_backends() -> None:
         COORD,
         BOX,
         ATOM_TYPES,
-        efield=None,
         spin=None,
         charge_spin=None,
     )

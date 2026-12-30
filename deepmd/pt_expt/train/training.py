@@ -1,10 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Training loop for the pt_expt backend.
-
-Uses ``DeepmdDataSystem`` (numpy-based batch provider) instead of the
-pt backend's ``DpLoaderSet`` + ``DataLoader``.  NumPy batches are
-converted to torch tensors at the boundary.
-"""
+"""Training loop with NumPy batches converted to tensors at the data boundary."""
 
 import functools
 import gc
@@ -79,6 +74,9 @@ from deepmd.data.system import (
 from deepmd.dpmodel.batch import (
     normalize_batch,
 )
+from deepmd.dpmodel.descriptor.base_descriptor import (
+    BaseDescriptor,
+)
 from deepmd.dpmodel.loss import (
     EnergyLoss,
     EnergySpinLoss,
@@ -127,9 +125,6 @@ from deepmd.dpmodel.train.data import (
 from deepmd.dpmodel.train.ema import (
     EMA_CHECKPOINT_KEY,
     get_ema_checkpoint_prefix,
-)
-from deepmd.dpmodel.train.entrypoint import (
-    validate_training_backend,
 )
 from deepmd.dpmodel.train.finetune import (
     FinetuneRuleItem,
@@ -180,7 +175,7 @@ from deepmd.pt_expt.model.graph_lower import (
     model_uses_graph_lower,
 )
 from deepmd.pt_expt.neighbor.contact_clamp import (
-    ContactClamp,
+    active_contact_clamps,
     synchronize_contact_edges,
 )
 from deepmd.pt_expt.runtime import (
@@ -289,7 +284,7 @@ def _as_task_map(
 
 
 class Trainer(AbstractTrainer):
-    """Training driver for the pt_expt backend.
+    """Training driver for PyTorch models.
 
     Uses ``DeepmdDataSystem`` for data loading (numpy batches converted
     to torch tensors at the boundary).  Supports single-task and multi-task
@@ -333,9 +328,6 @@ class Trainer(AbstractTrainer):
             shared_links = source.shared_links
         model_params = config["model"]
         training_params = config["training"]
-        validate_training_backend(
-            training_params, "pt_expt", optimizer=config.get("optimizer")
-        )
         self.tensorboard_dir = (
             training_params.get("tensorboard_log_dir", "log")
             if training_params.get("tensorboard")
@@ -457,7 +449,7 @@ class Trainer(AbstractTrainer):
         self.model = self.models if self.multi_task else self.models[DEFAULT_TASK_KEY]
 
         # Loss ----------------------------------------------------------------
-        self.losses = build_losses(config, self.models, backend="pt_expt")
+        self.losses = build_losses(config, self.models)
         for key, loss in self.losses.items():
             if isinstance(loss, EnergyLoss) and loss.has_h:
                 _validate_hessian_model(self.models[key], loss)
@@ -514,6 +506,15 @@ class Trainer(AbstractTrainer):
 
         # Statistics ----------------------------------------------------------
         synchronize_model_state = not resuming
+        observed_types: dict[str, list[str] | None] = {}
+        if source is not None and self.restart_training:
+            branches = source.model_params.get(
+                "model_dict", {DEFAULT_TASK_KEY: source.model_params}
+            )
+            observed_types = {
+                key: params.get("info", {}).get("observed_type")
+                for key, params in branches.items()
+            }
         self._sample_funcs: dict[str, Any] = {}
         for model_key in self.model_keys:
             _nbatch = self.model_params_by_task[model_key].get("data_stat_nbatch", 10)
@@ -549,15 +550,23 @@ class Trainer(AbstractTrainer):
                             self.stat_file_specs[_model_key]
                         ) as stat_file_path,
                     ):
-                        self.models[_model_key].compute_or_load_stat(
+                        model = self.models[_model_key]
+                        info = self.model_params_by_task[_model_key].get("info", {})
+                        model.compute_or_load_stat(
                             sampled_func=_sample_func,
                             stat_file_path=stat_file_path,
+                            preset_observed_type=info.get("observed_type"),
                         )
+                        observed_types[_model_key] = model.atomic_model.observed_type
 
                 self._run_on_chief(
                     initialize_statistics,
                     operation=f"statistics initialization for task {model_key!r}",
                 )
+
+        if synchronize_model_state and self.is_distributed:
+            observed_types = self._broadcast_value_from_rank0(observed_types)
+        self.wrapper.record_observed_types(observed_types)
 
         # Training schedule ---------------------------------------------------
         run_state = source.run_state if source is not None else {}
@@ -748,6 +757,7 @@ class Trainer(AbstractTrainer):
             for parameter in branch_local_parameters(model)
         )
 
+        self._freeze_descriptors(source)
         self._optimizer_parameters = optimizer_parameters(self.wrapper)
         if source is not None:
             source.validate_parameters(self.wrapper, self._optimizer_parameters)
@@ -947,6 +957,42 @@ class Trainer(AbstractTrainer):
             sharding=self.sharding,
             matmul_precision=self.matmul_precision,
         )
+
+    def _freeze_descriptors(self, source: TrainingSource | None) -> None:
+        """Freeze entire descriptor trees after resolving shared parameter identities."""
+        descriptors = [
+            module
+            for module in self.wrapper.modules()
+            if isinstance(module, BaseDescriptor)
+            and getattr(module, "trainable", True) is False
+        ]
+        # Contact histories are branch-local buffers, independent of optimizer
+        # flags. Restarts without a recorded freeze policy keep observing batches.
+        for descriptor in descriptors:
+            clamp = getattr(descriptor, "contact_clamp", None)
+            if clamp is not None:
+                clamp.frozen = self.wrapper.train_infos.setdefault(
+                    "freeze_descriptor_contacts", not self.restart_training
+                )
+        parameters = {
+            parameter
+            for descriptor in descriptors
+            for parameter in descriptor.parameters()
+            if parameter.requires_grad
+        }
+        if not parameters:
+            return
+        if source is not None and source.keep_descriptor_trainability(self.wrapper):
+            log.warning(
+                "Restarting %s with %d trainable parameters in descriptors marked "
+                "trainable=False to preserve optimizer updates. Use --init-model "
+                "to freeze these parameters and start a fresh optimizer.",
+                source.path,
+                len(parameters),
+            )
+            return
+        for parameter in parameters:
+            parameter.requires_grad_(False)
 
     def _initialize_finetune_fittings(
         self,
@@ -1764,7 +1810,7 @@ class Trainer(AbstractTrainer):
         return True
 
     def _make_training_tasks(self) -> TrainingTaskCollection:
-        """Build the backend-independent task collection."""
+        """Build the task collection in model order."""
         return TrainingTaskCollection(
             [
                 TrainingTask(
@@ -1782,9 +1828,7 @@ class Trainer(AbstractTrainer):
     def _warmup_context(self) -> Iterator[None]:
         """Keep speculative training forwards out of data, random and contact histories."""
         records = [
-            (m, m.contacts.clone())
-            for m in self._unwrapped.modules()
-            if isinstance(m, ContactClamp)
+            (m, m.contacts.clone()) for m in active_contact_clamps(self._unwrapped)
         ]
         devices = [env.DEVICE] if env.DEVICE.type == "cuda" else []
         with (
@@ -1866,7 +1910,7 @@ class Trainer(AbstractTrainer):
         log.info("All %d ranks compiled; entering the optimization loop.", world_size)
 
     def run(self) -> None:
-        """Run pt_expt training through the backend-independent trainer loop."""
+        """Run the training loop with the configured tasks."""
         log.info("Start to train %d steps.", self.num_steps)
         try:
             self._precompile_outside_collectives()
@@ -2069,7 +2113,7 @@ class Trainer(AbstractTrainer):
             self.wrapper.train(was_training)
 
     def train_step(self, task: TrainingTask, step: int) -> TrainStepResult:
-        """Run one pt_expt optimizer step."""
+        """Run one optimizer step."""
         task_key = task.key
         self.optimizer.zero_grad(set_to_none=True)
         switching = step == self.training_amp.cutoff_step and step > self.start_step

@@ -1,9 +1,4 @@
-# Descriptor DPA3 {{ tensorflow_icon }} {{ pytorch_icon }} {{ jax_icon }} {{ paddle_icon }} {{ dpmodel_icon }}
-
-> [!NOTE]
-> **Supported backends**: TensorFlow 2 {{ tensorflow_icon }}, PyTorch-TorchScript and
-> PyTorch-Exportable {{ pytorch_icon }}, JAX {{ jax_icon }}, Paddle
-> {{ paddle_icon }}, DP {{ dpmodel_icon }}
+# Descriptor DPA3
 
 DPA3 is an advanced interatomic potential based on message passing.
 As a large atomic model (LAM), it is designed to integrate and jointly train on datasets from different domains,
@@ -122,50 +117,6 @@ The loss prefactors (0.2|20, 100|60, 0.02|1) correspond to (`start_pref_e`|`limi
 Virial RMSEs were averaged exclusively for systems containing virial labels (`Alloy`, `AlMgCu`, `W`, and `Boron`).
 
 Note that all DPA3 models use `float32`, while other models use `float64` by default.
-
-## Requirements of installation from source code {{ pytorch_icon }} {{ paddle_icon }}
-
-::::{tab-set}
-
-:::{tab-item} PyTorch-TorchScript {{ pytorch_icon }}
-
-To run the DPA3 model on LAMMPS via source code installation
-(users can skip this step if using [easy installation](../install/easy-install.md)),
-the custom OP library for Python interface integration must be compiled and linked
-during the [model freezing process](../freeze/freeze.md).
-
-The customized OP library for the Python interface is installed by default when building DeePMD-kit from source.
-
-If one runs LAMMPS with MPI, the customized OP library for the C++ interface should be compiled against the same MPI library as the runtime MPI.
-If one runs LAMMPS with MPI and CUDA devices, it is recommended to compile the customized OP library for the C++ interface with a [CUDA-Aware MPI](https://developer.nvidia.com/mpi-solutions-gpus) library and CUDA,
-otherwise the communication between GPU cards falls back to the slower CPU implementation.
-:::
-
-:::{tab-item} Paddle {{ paddle_icon }}
-
-The customized OP library for the Python interface can be installed by
-
-```sh
-cd deepmd-kit/source/op/pd
-python setup.py install
-```
-
-If one runs LAMMPS with MPI, the customized OP library for the C++ interface should be compiled against the same MPI library as the runtime MPI.
-If one runs LAMMPS with MPI and CUDA devices, it is recommended to compile the customized OP library for the C++ interface with a [CUDA-Aware MPI](https://developer.nvidia.com/mpi-solutions-gpus) library and CUDA,
-otherwise the communication between GPU cards falls back to the slower CPU implementation.
-:::
-
-::::
-
-## Limitations of the JAX backend with LAMMPS {{ jax_icon }}
-
-When using the JAX backend, 2 or more MPI ranks are not supported. One must set `map` to `yes` using the [`atom_modify`](https://docs.lammps.org/atom_modify.html) command.
-
-```lammps
-atom_modify map yes
-```
-
-See the example `examples/water/lmp/jax_dpa.lammps`.
 
 ## Data format
 

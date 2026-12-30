@@ -10,13 +10,11 @@ from deepmd.dpmodel.output_def import (
 
 
 def make_hessian_model(T_Model: type) -> type:
-    """Make a model that can compute Hessian.
+    """Make a model that can request Cartesian Hessians.
 
-    With the JAX-mirrored approach, hessian is computed in
-    ``forward_common_atomic`` (in make_model.py) on extended coordinates.
-    This wrapper only needs to override ``atomic_output_def()`` to set
-    ``r_hessian=True``, and ``communicate_extended_output`` in dpmodel
-    naturally maps it from nall to nloc.
+    The wrapper sets ``r_hessian`` on a private copy of the atomic output
+    definition. The model computes derivatives on extended coordinates and
+    maps them back to the local atoms.
 
     Parameters
     ----------

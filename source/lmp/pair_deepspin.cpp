@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <map>
 
 #include "atom.h"
 #include "error.h"
@@ -25,7 +24,7 @@ void PairDeepSpin::parse_options(int narg,
   for (int i = 0; i < iarg; ++i) {
     const auto& model = i == 0 ? *primary : ensemble[i - 1];
     const std::string path(arg[i]);
-    if (!is_pt2_path(path) || model.uses_native_spin_scheme()) {
+    if (model.uses_native_spin_scheme()) {
       continue;
     }
     const auto values = pt2_virtual_scale(path);
@@ -112,6 +111,4 @@ void PairDeepSpin::compute(int eflag, int vflag) {
                                  fparam, atomic, charge_spin);
   frame.tally(this, out, eflag, vflag, scale[1][1], ener_unit_cvt_factor,
               force_unit_cvt_factor);
-  std::map<int, int>().swap(new_idx_map);
-  std::map<int, int>().swap(old_idx_map);
 }

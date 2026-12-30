@@ -1,37 +1,82 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import json
+"""Create a joint training input for one auxiliary and one downstream task."""
+
+from __future__ import (
+    annotations,
+)
+
+import copy
 import os
 from typing import (
-    Any,
+    TYPE_CHECKING,
 )
 
-from dpa_adapt._backend import (
-    resolve_dp_command,
+from deepmd.config.model import (
+    FITTING_FIELD_ALIASES,
+    FITTING_TYPE_ALIASES,
+    canonical_fields,
+)
+from deepmd.config.output_bias import (
+    normalize_preset_out_bias,
+    remap_preset_out_bias,
+)
+from deepmd.config.type_map import (
+    map_atom_exclude_types,
+)
+from dpa_adapt.trainer import (
+    DEFAULT_FITTING_NET,
+    adaptation_inputs,
 )
 
-# Default property-head architecture for MFT DOWNSTREAM when
-# downstream_task_type="property". Mirrors DPATrainer.DEFAULT_FITTING_NET
-# (trainer.py L64-70) plus dim_case_embd=31, which the DPA-3.1-3M ckpt
-# requires for the case-embedding layer in multi-task mode. (DPATrainer is
-# single-task and doesn't need this field; in MFT the descriptor is shared
-# across branches so the property head must declare it.)
-_PROPERTY_FITTING_NET_BASE = {
-    "type": "property",
-    "neuron": [240, 240, 240],
-    "activation_function": "tanh",
-    "resnet_dt": True,
-    "precision": "float32",
-    "dim_case_embd": 31,
-}
+if TYPE_CHECKING:
+    from dpa_adapt.mft import (
+        MFTFineTuner,
+    )
 
 
-def _build_property_fitting_net(t: Any) -> dict:
-    """Construct a property fitting_net dict from a tuner's property params.
-    The property head is independent of the aux branch's ener fitting_net
-    that came out of the ckpt — reusing the ener config silently introduces
-    a force-field bias layer (Bug root cause).
-    """
-    fn = dict(_PROPERTY_FITTING_NET_BASE)
+def _energy_head(t: MFTFineTuner, params: dict, indices: list[int]) -> dict:
+    """Retain the selected potential while assigning the target task its own identity."""
+    if "use_srtab" in params and params["type_map"] != t.type_map:
+        raise ValueError(
+            "MFT with use_srtab requires the checkpoint type_map in its original "
+            "order because each table column represents a fixed element pair."
+        )
+    fitting = {}
+    for options in (params.get("fitting_net", {}), t.fitting_net_params):
+        kind = options.get("type", fitting.get("type", "ener"))
+        if kind in FITTING_TYPE_ALIASES["dpa4_ener"]:
+            kind = "dpa4_ener"
+        if kind not in ("ener", "dpa4_ener"):
+            raise ValueError(f"MFT requires an auxiliary energy fitting, got {kind!r}.")
+        fitting.update(canonical_fields(options, FITTING_FIELD_ALIASES[kind]))
+
+    # The complete potential includes any long-range module or switched pair
+    # table. Only the task identity and observed species belong to the old run.
+    head = {
+        key: value
+        for key, value in params.items()
+        if key not in ("task", "model_branch_alias", "info")
+    }
+    head["finetune_head"] = t.aux_branch
+    head["fitting_net"] = fitting
+    if fitting.get("atom_ener"):
+        values = fitting["atom_ener"]
+        fitting["atom_ener"] = [values[i] if i >= 0 else None for i in indices]
+    if params.get("atom_exclude_types"):
+        head["atom_exclude_types"] = map_atom_exclude_types(
+            params["atom_exclude_types"], indices
+        )
+    if params.get("preset_out_bias") and params["type_map"] != t.type_map:
+        preset = normalize_preset_out_bias(
+            params["preset_out_bias"], params["type_map"]
+        )
+        head["preset_out_bias"] = remap_preset_out_bias(preset, indices)
+    return head
+
+
+def _build_property_fitting_net(t: MFTFineTuner) -> dict:
+    """Initialize the independent downstream head with the paper's case embedding."""
+    fn = {**DEFAULT_FITTING_NET, "dim_case_embd": 31}
     fn.update(
         {
             "property_name": t.property_name,
@@ -40,17 +85,13 @@ def _build_property_fitting_net(t: Any) -> dict:
             "seed": t.seed,
         }
     )
-    if getattr(t, "fparam_dim", 0) > 0:
+    if t.fparam_dim > 0:
         fn["numb_fparam"] = t.fparam_dim
     return fn
 
 
 def _build_property_loss() -> dict:
-    """Property-task loss for DOWNSTREAM. Notes:
-    - No start_pref_f / start_pref_v: HOMO/LUMO data has no forces/virials.
-    - property_name MUST NOT appear here: deepmd 3.1.3 strict-mode dargs
-      rejects unknown keys inside loss_property (it belongs on fitting_net).
-    """
+    """Only the auxiliary branch supervises force and virial."""
     return {
         "type": "property",
         "loss_func": "mse",
@@ -71,165 +112,71 @@ _ENER_LOSS = {
 
 
 class MFTConfigManager:
-    def __init__(self, tuner: Any) -> None:
+    def __init__(self, tuner: MFTFineTuner) -> None:
         self.t = tuner
 
-    def build(self) -> dict:
+    def build(self, params: dict) -> dict:
         t = self.t
-        aux_fitting_net = (
-            t.fitting_net_params
-            if getattr(t, "fitting_net_params", None)
-            else {"type": "ener"}
-        )
-        # DOWNSTREAM branch: ener (legacy, sensitivity-analysis callers) or
-        # property (paper-faithful BOOM eval). Default 'ener' for back-compat
-        # with FakeTuners and existing callers that don't set the attr.
-        downstream_task_type = getattr(t, "downstream_task_type", "ener")
-        is_property = downstream_task_type == "property"
-        # Branch key for the downstream head. Paper qm9_gap/mft uses "property";
-        # legacy ener mode keeps "DOWNSTREAM" so mp_data sensitivity-analysis
-        # configs stay byte-for-byte unchanged (renaming would break the branch
-        # name in their already-trained ckpts).
-        downstream_key = "property" if is_property else "DOWNSTREAM"
+        inputs, indices = adaptation_inputs(params, t.type_map)
+        descriptor = inputs.pop("descriptor")
+        is_property = t.downstream_task_type == "property"
+        downstream_key = t.downstream_head
+        if t.aux_branch == downstream_key:
+            raise ValueError(
+                f"Auxiliary and downstream tasks both use {downstream_key!r}."
+            )
+        shared = {**inputs, "type_map": "type_map", "descriptor": "shared_descriptor"}
+        if "data_stat_protect" in params:
+            shared["data_stat_protect"] = params["data_stat_protect"]
+        aux_head = {**_energy_head(t, params, indices), **shared}
         if is_property:
-            downstream_fitting_net = _build_property_fitting_net(t)
+            downstream_head = {
+                **shared,
+                "finetune_head": "RANDOM",
+                "fitting_net": _build_property_fitting_net(t),
+            }
             downstream_loss = _build_property_loss()
         else:
-            downstream_fitting_net = aux_fitting_net
+            width = aux_head["fitting_net"].get("numb_fparam", 0)
+            if t.fparam_dim > 0 and t.fparam_dim != width:
+                raise ValueError(
+                    "Energy MFT reuses the auxiliary fitting network with "
+                    f"numb_fparam={width}, incompatible with fparam_dim={t.fparam_dim}."
+                )
+            downstream_head = copy.deepcopy(aux_head)
             downstream_loss = dict(_ENER_LOSS)
 
-        # Paper qm9_gap/mft alignment is applied ONLY in property mode. The
-        # legacy ener path (mp_data sensitivity analysis) stays byte-for-byte
-        # unchanged.
-        descriptor = {
-            "type": "dpa3",
-            "repflow": {
-                "n_dim": 128,
-                "e_dim": 64,
-                "a_dim": 32,
-                "nlayers": 16,
-                "e_rcut": 6.0,
-                "e_rcut_smth": 5.3,
-                "e_sel": 1200,
-                "a_rcut": 4.0,
-                "a_rcut_smth": 3.5,
-                "a_sel": 300,
-                "axis_neuron": 4,
-                "skip_stat": True,
-                "a_compress_rate": 1,
-                "a_compress_e_rate": 2,
-                "a_compress_use_split": True,
-                "update_angle": True,
-                "smooth_edge_update": True,
-                "use_dynamic_sel": True,
-                "sel_reduce_factor": 10.0,
-                "update_style": "res_residual",
-                "update_residual": 0.1,
-                "update_residual_init": "const",
-                "n_multi_edge_message": 1,
-                "optim_update": True,
-                "use_exp_switch": True,
-            },
-            "activation_function": "silut:3.0" if is_property else "custom_silu:3.0",
-            "precision": "float32",
-            "use_tebd_bias": False,
-            "concat_output_tebd": False,
-            "exclude_types": [],
-            "env_protection": 0.0,
-            "trainable": True,
-            "use_econf_tebd": False,
-        }
-        if is_property:
-            descriptor["repflow"]["fix_stat_std"] = 0.3
-
-        # MFT branch heads. In property mode the paper pins finetune_head:
-        # the aux head loads from its named branch, the downstream property
-        # head is RANDOM-initialized (paper Eq 12). Legacy ener mode keeps the
-        # original layout (no finetune_head on aux; downstream = aux branch),
-        # including key order, so the emitted JSON is byte-for-byte unchanged.
-        if is_property:
-            aux_head = {
-                "type_map": "type_map",
-                "descriptor": "dpa3_descriptor",
-                "fitting_net": aux_fitting_net,
-                "finetune_head": t.aux_branch,
-            }
-            downstream_head = {
-                "finetune_head": "RANDOM",
-                "type_map": "type_map",
-                "descriptor": "dpa3_descriptor",
-                "fitting_net": downstream_fitting_net,
-            }
-        else:
-            aux_head = {
-                "type_map": "type_map",
-                "descriptor": "dpa3_descriptor",
-                "fitting_net": aux_fitting_net,
-            }
-            downstream_head = {
-                "finetune_head": t.aux_branch,
-                "type_map": "type_map",
-                "descriptor": "dpa3_descriptor",
-                "fitting_net": downstream_fitting_net,
-            }
-
-        decay_steps = (
-            t.decay_steps
-            if getattr(t, "decay_steps", None) is not None
-            else (1000 if is_property else 5000)
-        )
-        # Per-branch batch sizes: explicit override wins, then paper defaults
-        # for property mode, then the single batch_size for legacy ener mode.
-        aux_batch = getattr(t, "aux_batch_size", None) or (
-            "auto:128" if is_property else t.batch_size
-        )
-        downstream_batch = getattr(t, "downstream_batch_size", None) or (
+        decay_steps = t.decay_steps
+        if decay_steps is None:
+            decay_steps = 1000 if is_property else 5000
+        aux_batch = t.aux_batch_size or ("auto:128" if is_property else t.batch_size)
+        downstream_batch = t.downstream_batch_size or (
             "auto:512" if is_property else t.batch_size
         )
-        # Paper default 0.5/0.5; aux_prob (default 0.5) controls the split, the
-        # downstream share is the complement. Legacy keeps downstream at 1.0.
-        aux_prob = float(t.aux_prob)
-        if not 0.0 <= aux_prob <= 1.0:
-            raise ValueError(f"aux_prob must be in [0, 1]; got {t.aux_prob!r}.")
-        downstream_prob = (1.0 - aux_prob) if is_property else 1.0
-
-        aux_systems = t.aux_data if isinstance(t.aux_data, list) else [t.aux_data]
-        train_systems = (
-            t.train_data if isinstance(t.train_data, list) else [t.train_data]
-        )
-        valid_systems = None
-        if getattr(t, "valid_data", None) is not None:
-            valid_systems = (
-                t.valid_data if isinstance(t.valid_data, list) else [t.valid_data]
-            )
+        downstream_prob = (1.0 - t.aux_prob) if is_property else 1.0
 
         training = {
-            "model_prob": {t.aux_branch: aux_prob, downstream_key: downstream_prob},
+            "model_prob": {t.aux_branch: t.aux_prob, downstream_key: downstream_prob},
             "data_dict": {
                 t.aux_branch: {
-                    "training_data": {"systems": aux_systems, "batch_size": aux_batch}
+                    "training_data": {"systems": t.aux_data, "batch_size": aux_batch}
                 },
                 downstream_key: {
                     "training_data": {
-                        "systems": train_systems,
+                        "systems": t.train_data,
                         "batch_size": downstream_batch,
                     }
                 },
             },
             "numb_steps": t.max_steps,
             "save_freq": t.save_freq,
-            # Pin the checkpoint prefix under output_dir (matching DPATrainer),
-            # so DeePMD writes model.ckpt-*.pt there regardless of the process
-            # cwd. Otherwise _freeze_ckpt()/evaluate()/predict() — which look
-            # under output_dir — cannot find the checkpoint after a successful
-            # fit() launched from another directory.
             "save_ckpt": os.path.join(t.output_dir, "model.ckpt"),
             "disp_freq": t.disp_freq,
             "seed": t.seed,
         }
-        if valid_systems is not None:
+        if t.valid_data is not None:
             training["data_dict"][downstream_key]["validation_data"] = {
-                "systems": valid_systems,
+                "systems": t.valid_data,
                 "batch_size": downstream_batch,
             }
 
@@ -240,7 +187,7 @@ class MFTConfigManager:
         return {
             "model": {
                 "shared_dict": {
-                    "dpa3_descriptor": descriptor,
+                    "shared_descriptor": {**descriptor, "trainable": True},
                     "type_map": t.type_map,
                 },
                 "model_dict": {t.aux_branch: aux_head, downstream_key: downstream_head},
@@ -250,11 +197,7 @@ class MFTConfigManager:
                 "start_lr": t.learning_rate,
                 "stop_lr": t.stop_lr,
                 "decay_steps": decay_steps,
-                **(
-                    {"warmup_steps": t.warmup_steps}
-                    if getattr(t, "warmup_steps", 0) > 0
-                    else {}
-                ),
+                **({"warmup_steps": t.warmup_steps} if t.warmup_steps > 0 else {}),
             },
             "loss_dict": {
                 t.aux_branch: dict(_ENER_LOSS),
@@ -262,23 +205,3 @@ class MFTConfigManager:
             },
             "training": training,
         }
-
-    def save(self, config: dict, path: str) -> str:
-        with open(path, "w") as f:
-            json.dump(config, f, indent=2)
-        return path
-
-    def build_cmd(self, input_json_path: str) -> list[str]:
-        t = self.t
-        # MFT mode: do not pass --model-branch (branches are keyed by model_dict).
-        # The full descriptor config is already in the JSON, so
-        # --use-pretrain-script is not needed.
-        return [
-            resolve_dp_command(),
-            "--pt",
-            "train",
-            input_json_path,
-            "--skip-neighbor-stat",
-            "--finetune",
-            t.pretrained,
-        ]

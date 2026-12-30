@@ -5,7 +5,7 @@
 #include <stdexcept>
 
 #include "AtomMap.h"
-#include "BackendPlugin.h"
+#include "Runtime.h"
 #include "common.h"
 
 using namespace deepmd;
@@ -30,21 +30,9 @@ void DeepSpin::init(const std::string& model,
               << std::endl;
     return;
   }
-  const DPBackend backend = get_backend(model);
-  if (deepmd::DPBackend::TensorFlow == backend ||
-      deepmd::DPBackend::PyTorch == backend ||
-      deepmd::DPBackend::PyTorchExportable == backend) {
-    dp = create_deepspin_backend_from_plugin(backend, model, gpu_rank,
-                                             file_content);
-  } else if (deepmd::DPBackend::Paddle == backend) {
-    throw deepmd::deepmd_exception("PaddlePaddle backend is not supported yet");
-  } else if (deepmd::DPBackend::JAX == backend) {
-    throw deepmd::deepmd_exception("JAX backend is not supported yet");
-  } else {
-    throw deepmd::deepmd_exception("Unknown file type");
-  }
+  dp = model_runtime(model, file_content).load_spin(model, gpu_rank);
+  dpbase = dp;
   inited = true;
-  dpbase = dp;  // make sure the base funtions work
 }
 
 // support spin
@@ -508,8 +496,7 @@ void DeepSpinBackend::compute_canonical_graph_gpu(
   (void)stream;
   (void)step;
   throw deepmd::deepmd_exception(
-      "compact canonical graph inference is only supported by a compatible "
-      "PyTorch Exportable backend.");
+      "Compact canonical spin inference requires a native-spin model.");
 }
 
 bool DeepSpinBackend::uses_canonical_graph_inference() const { return false; }
@@ -570,10 +557,6 @@ void DeepSpin::compute_canonical_graph_gpu(
     const std::int64_t edge_storage,
     void* stream,
     const DP_CanonicalStep* step) {
-  // Backend-agnostic dispatch: backends that implement device-resident
-  // canonical inference override the hook, while the others inherit the
-  // throwing default. ``libdeepmd_cc`` does not link any backend, so the
-  // dispatch stays virtual rather than casting to a concrete backend type.
   dp->compute_canonical_graph_gpu(
       d_atom_energy, d_force, d_force_mag, d_virial, d_atom_virial, d_atype,
       d_source, index_width, d_edge_vec, d_destination_row_ptr,

@@ -37,7 +37,6 @@ from deepmd.dpmodel.common import (
     cast_precision,
     get_xp_precision,
     to_numpy_array,
-    to_numpy_dtype,
 )
 from deepmd.dpmodel.compression.tables import (
     DPTabulate,
@@ -367,9 +366,8 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
     attn_dotr: bool
             If dot the angular gate to the attention weights
     attn_mask: bool
-            (Only support False to keep consistent with other backend references.)
-            (Not used in this version. True option is not implemented.)
-            If mask the diagonal of attention weights
+            Whether to mask the diagonal of the attention weights.
+            Only ``False`` is supported.
     exclude_types : list[list[int]]
             The excluded pairs of types which have no interaction with each other.
             For example, `[[0, 1]]` means no interaction between type 0 and type 1.
@@ -408,15 +406,7 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
             Maximum angular degree of the Cartesian moment basis. Supported
             values are 1 through 4.
     spin
-            (Only support None to keep consistent with other backend references.)
-            (Not used in this version. Not-none option is not implemented.)
-            The old implementation of deepspin.
-
-    Limitations
-    -----------
-    The currently implementation will not support the following deprecated features
-    1. spin is not None
-    2. attn_mask == True
+            The descriptor accepts only ``None``.
 
     References
     ----------
@@ -476,7 +466,6 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
             raise NotImplementedError(
                 "old implementation of attn_mask is not supported."
             )
-        #  to keep consistent with default value in this backends
         if ln_eps is None:
             ln_eps = 1e-5
 
@@ -907,8 +896,7 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
 
         For DPA-1, compression is available for stripped type embeddings. The
         type embedding branch is always precomputed; the radial embedding table
-        is enabled only when there is no attention layer, matching the PT/TF
-        compression semantics.
+        is enabled only when there is no attention layer.
         """
         if self.compress:
             raise ValueError("Compression is already enabled.")
@@ -948,7 +936,6 @@ class DescrptDPA1(NativeOP, BaseDescriptor):
                 self,
                 self.se_atten.neuron,
                 self.se_atten.type_one_side,
-                self.se_atten.exclude_types,
                 self.se_atten.activation_function,
             )
             table_config = [
@@ -1484,12 +1471,8 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
         Parameters
         ----------
         merged : Union[Callable[[], list[dict]], list[dict]]
-            - list[dict]: A list of data samples from various data systems.
-                Each element, `merged[i]`, is a data dictionary containing `keys`: `paddle.Tensor`
-                originating from the `i`-th data system.
-            - Callable[[], list[dict]]: A lazy function that returns data samples in the above format
-                only when needed. Since the sampling process can be slow and memory-intensive,
-                the lazy function helps by only sampling once.
+            One dictionary of sampled arrays per system, or a callable that
+            loads the samples only when the statistics need to be computed.
         path : Optional[DPPath]
             The path to the stat file.
 
@@ -1559,7 +1542,7 @@ class DescrptBlockSeAtten(NativeOP, DescriptorBlock):
     ) -> None:
         """Store tabulated geometric embedding-net data."""
         net = "filter_net"
-        dtype = to_numpy_dtype(self.mean.dtype)
+        dtype = self.mean.dtype
         self.compress_info = [
             np.asarray(
                 [

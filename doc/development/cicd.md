@@ -1,17 +1,19 @@
-# CI/CD
+# Continuous integration and packaging
 
-<!-- TODO: To be written... -->
+The [Python tests](https://github.com/deepmodeling/deepmd-kit/actions/workflows/test_python.yml)
+exercise the Python package. The
+[native tests](https://github.com/deepmodeling/deepmd-kit/actions/workflows/test_cc.yml)
+exercise the C and C++ interfaces. Review the selected jobs and skipped
+cases to confirm that the relevant runtime and hardware were exercised.
 
-## CI
+## Test CUDA
 
-<!-- TODO: To be written... -->
+A maintainer can apply the `Test CUDA` label to a pull request to trigger
+[GPU tests](https://github.com/deepmodeling/deepmd-kit/actions/workflows/test_cuda.yml)
+on a self-hosted runner. Check the GPU job logs for the PyTorch and CUDA
+versions, device and test results.
 
-### Test CUDA
+## Packages
 
-`Test CUDA` action runs tests on a self-hosted runner with the NVIDIA card. It is not triggered by every PR. The developer who has the permission to manage the label can apply the label `Test CUDA` to a PR to trigger this action.
-
-The eager Python tests use PyTorch 2.10. A separate job uses PyTorch 2.11 to compare compiled training with eager training on the same GPU.
-
-## CD
-
-GitHub Actions is used to build pre-compiled packages for each commit. See the [Easy install the latest development version](../install/easy-install-dev.md) section to learn how to install the latest development version.
+See [development builds](../install/easy-install-dev.md) for Python wheels
+and C library artifacts.

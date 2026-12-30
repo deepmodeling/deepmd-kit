@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Manage testing models in a standard way.
 
-For each model, a YAML file ending with `-testcase.yaml` must be given. It should contains the following keys:
+For each model, a YAML file ending with `-testcase.yaml` must be given. It should contain the following keys:
 
 - `key`: The key of the model.
 - `filename`: The path to the model file.
@@ -30,15 +30,17 @@ from pathlib import (
 import numpy as np
 import yaml
 
-from deepmd.entrypoints.convert_backend import (
-    convert_backend,
+from deepmd.dpmodel.serialization import (
+    load_dp_model,
+    save_dp_model,
+)
+
+from .gen_common import (
+    export_yaml,
 )
 
 this_directory = Path(__file__).parent.resolve()
-# create a temporary directory under this directory
-# to store the temporary model files
-# it will be deleted when the program exits
-tempdir = tempfile.TemporaryDirectory(dir=this_directory, prefix="deepmd_test_models_")
+tempdir = tempfile.TemporaryDirectory(prefix="deepmd_test_models_")
 
 
 class Result:
@@ -153,32 +155,15 @@ class Case:
         self.model_def_script = config.get("model_def_script")
 
     @lru_cache
-    def get_model(self, suffix: str, out_file: str | None = None) -> str:
-        """Get the model file with the specified suffix.
-
-        Parameters
-        ----------
-        suffix : str
-            The suffix of the model file.
-        out_file : str, optional
-            The path to the output model file. If not given, a temporary file will be created.
-
-        Returns
-        -------
-        str
-            The path to the model file.
-        """
-        # generate a temporary model file
-        if out_file is None:
-            out_file = tempfile.NamedTemporaryFile(
-                suffix=suffix, dir=tempdir.name, delete=False, prefix=self.key + "_"
-            ).name
-        # For .pte/.pt2, export with atomic virial so tests can verify
-        # per-atom virial against reference values.
-        kwargs: dict = {}
-        if suffix in (".pte", ".pt2"):
-            kwargs["atomic_virial"] = True
-        convert_backend(INPUT=self.filename, OUTPUT=out_file, **kwargs)
+    def get_model(self, suffix: str) -> str:
+        """Save the fixture once per format and return its temporary path."""
+        out_file = str(Path(tempdir.name) / f"{self.key}{suffix}")
+        if suffix == ".dp":
+            save_dp_model(out_file, load_dp_model(self.filename))
+        elif suffix in (".pte", ".pt2"):
+            export_yaml(self.filename, out_file)
+        else:
+            raise ValueError(f"Unsupported inference fixture format {suffix!r}")
         return out_file
 
 

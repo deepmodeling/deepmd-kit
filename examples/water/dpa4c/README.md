@@ -1,11 +1,10 @@
 # Input for the DPA4C model
 
 This directory stores a configuration file for training DPA4C, the compact and
-compressible degree-wise member of the DPA4 family. It runs on the pt_expt
-backend:
+compressible degree-wise member of the DPA4 family. Run from this directory.
 
 ```bash
-dp --pt-expt train input.json
+dp train input.json
 ```
 
 The recommended new-training path selects the `Nano` grade with the named preset

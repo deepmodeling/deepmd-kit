@@ -20,12 +20,14 @@ Train with the configuration in `../input.json` and freeze to a `.pt2` archive.
 The archive is target-specific and is not shipped, so freeze locally:
 
 ```bash
-dp --pt-expt train ../input.json
-dp --pt-expt freeze -c model.ckpt.pt -o frozen_model --lower-kind graph
+cd ..
+dp train input.json
+dp freeze -c model.ckpt.pt -o lmp/frozen_model.pt2 --lower-kind graph
+cd lmp
 ```
 
 `dpa4spin` accepts either a graph-lower archive, as frozen above, or the
-compressed archive that `dp --pt-expt compress` produces and that runs the
+compressed archive that `dp compress` produces and that runs the
 fused CUDA kernels. See
 [model compression](../../../../doc/model/dpa4c.md#model-compression) for that
 workflow, and point `pair_style` at the compressed archive if you follow it.

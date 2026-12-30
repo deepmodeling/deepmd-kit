@@ -27,7 +27,10 @@
 // instantiates in the same namespace.
 #pragma once
 
+#include <ATen/record_function.h>
+#include <c10/util/ScopeExit.h>
 #include <gtest/gtest.h>
+#include <torch/torch.h>
 
 #include <algorithm>
 #include <cmath>
@@ -39,15 +42,9 @@
 #include <vector>
 
 #include "DeepPotPTExpt.h"
+#include "commonPT.h"
 #include "expected_ref.h"
 #include "test_utils.h"
-
-#if defined(BUILD_PYTORCH) && BUILD_PT_EXPT
-#include <ATen/record_function.h>
-#include <c10/util/ScopeExit.h>
-#include <torch/torch.h>
-
-#include "commonPT.h"
 #ifdef DEEPMD_TORCH_HAS_CUDA
 #include <ATen/cuda/Sleep.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -57,7 +54,6 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
-#endif
 #endif
 
 namespace deepmd_test {
@@ -227,7 +223,7 @@ inline std::vector<double> fold_onto_owners(const std::vector<double>& values,
   return folded;
 }
 
-#if defined(BUILD_PYTORCH) && BUILD_PT_EXPT && defined(DEEPMD_TORCH_HAS_CUDA)
+#ifdef DEEPMD_TORCH_HAS_CUDA
 /// A CUDA graph capture that another thread holds open on a stream of its own
 /// from construction until ``close``.
 class CaptureElsewhere {
@@ -301,7 +297,6 @@ class TestInferDpa4cCanonicalPtExpt : public ::testing::Test {
   Results host;
   bool capturing_stderr = false;
 
-#if defined(BUILD_PYTORCH) && BUILD_PT_EXPT
   /// A compact canonical graph on the device, with the owner of each node
   /// and, for the spin model, the moment of each node.
   struct Graph {
@@ -327,12 +322,8 @@ class TestInferDpa4cCanonicalPtExpt : public ::testing::Test {
   torch::Tensor out_force_mag;
   torch::Tensor out_virial;
   torch::Tensor out_atom_virial;
-#endif
 
   void SetUp() override {
-#if !defined(BUILD_PYTORCH) || !BUILD_PT_EXPT
-    GTEST_SKIP() << "Skip because PyTorch support is not enabled.";
-#else
     if (!torch::cuda::is_available()) {
       GTEST_SKIP() << "Skip because the compact canonical path needs a CUDA "
                       "device.";
@@ -371,7 +362,6 @@ class TestInferDpa4cCanonicalPtExpt : public ::testing::Test {
     // results; only its warning tells the two apart.
     testing::internal::CaptureStderr();
     capturing_stderr = true;
-#endif
   }
 
   void TearDown() override {
@@ -461,7 +451,6 @@ class TestInferDpa4cCanonicalPtExpt : public ::testing::Test {
     }
   }
 
-#if defined(BUILD_PYTORCH) && BUILD_PT_EXPT
   /// The compact canonical graph that the host entry points build for a
   /// configuration, on the device. A folded graph holds the local atoms
   /// alone, as one rank builds it; an unfolded one gives every ghost atom a
@@ -693,14 +682,12 @@ class TestInferDpa4cCanonicalPtExpt : public ::testing::Test {
             .to(graph_atype.device());
     return exchange;
   }
-#endif
 };
 
 TYPED_TEST_SUITE_P(TestInferDpa4cCanonicalPtExpt);
 
 TYPED_TEST_P(TestInferDpa4cCanonicalPtExpt, output_layouts_and_replay) {
   this->expect_reference(this->host, "default_state");
-#if defined(BUILD_PYTORCH) && BUILD_PT_EXPT
   this->check_replay("initial outputs");
 
   // Changing output addresses invalidates the captured graph. Keep the
@@ -727,10 +714,8 @@ TYPED_TEST_P(TestInferDpa4cCanonicalPtExpt, output_layouts_and_replay) {
   } else {
     EXPECT_THROW(this->evaluate(/*source_csr=*/false), std::exception);
   }
-#endif
 }
 
-#if defined(BUILD_PYTORCH) && BUILD_PT_EXPT
 TYPED_TEST_P(TestInferDpa4cCanonicalPtExpt,
              a_caller_stream_orders_the_evaluation) {
 #ifdef DEEPMD_TORCH_HAS_CUDA
@@ -967,10 +952,6 @@ REGISTER_TYPED_TEST_SUITE_P(TestInferDpa4cCanonicalPtExpt,
                             a_graph_with_halo_nodes_matches_the_host_entry,
                             a_capture_elsewhere_stays_valid,
                             a_charge_state_reaches_the_replay);
-#else
-REGISTER_TYPED_TEST_SUITE_P(TestInferDpa4cCanonicalPtExpt,
-                            output_layouts_and_replay);
-#endif
 
 template <class Case>
 class TestInferDpa4cCanonicalHalo : public TestInferDpa4cCanonicalPtExpt<Case> {
@@ -980,7 +961,6 @@ TYPED_TEST_SUITE_P(TestInferDpa4cCanonicalHalo);
 
 TYPED_TEST_P(TestInferDpa4cCanonicalHalo,
              self_exchange_matches_complete_graph) {
-#if defined(BUILD_PYTORCH) && BUILD_PT_EXPT
   ASSERT_TRUE(this->dp.canonical_graph_requires_halo());
   this->expect_reference(this->host, "default_state");
   const auto graph = this->build_graph(this->system, /*fold=*/false);
@@ -996,7 +976,6 @@ TYPED_TEST_P(TestInferDpa4cCanonicalHalo,
   // A failed C API call stores its error on the handle, so rejection is
   // checked after the successful evaluations of that handle.
   EXPECT_THROW(this->run_device_entry(nullptr), std::exception);
-#endif
 }
 
 REGISTER_TYPED_TEST_SUITE_P(TestInferDpa4cCanonicalHalo,

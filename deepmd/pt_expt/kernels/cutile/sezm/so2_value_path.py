@@ -38,6 +38,9 @@ from torch import (
     Tensor,
 )
 
+from deepmd.dpmodel.descriptor.dpa4_nn.activation import (
+    GatedActivation,
+)
 from deepmd.pt_expt.kernels.so2 import (
     mixing_stack_supported,
     uniform_mixer,
@@ -97,7 +100,7 @@ class CuTileValuePath:
             blocks_m0.append(weight[:, :split, :split])
             blocks_m1.append(weight[:, split:, split:])
             non_linear = conv.non_linearities[layer]
-            if type(non_linear).__name__ == "GatedActivation":
+            if isinstance(non_linear, GatedActivation):
                 gates.append(
                     non_linear.gate_linear.weight.detach()
                     .view(
@@ -164,7 +167,7 @@ def _is_supported(conv: SO2Convolution) -> bool:
         or conv.node_wise_grid_product is not None
         or (conv.focus_compete and conv.n_focus > 1)
         # The rotate-mix operator gathers only the source rows.
-        or getattr(conv, "two_source_message", False)
+        or conv.two_source_message
     ):
         return False
     mixer = conv.radial_degree_mixer

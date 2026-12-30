@@ -1,5 +1,5 @@
 {
-  "_comment": "DPA4.5-MoE-Nano trained on two tasks that share one descriptor and one fitting network with a mixture of experts (moe): every branch is a task, and its key names the task. Train with dp --pt-expt train; merge the experts of a branch with dp --pt-expt moe-merge --task before freezing.",
+  "_comment": "DPA4.5-MoE-Nano trained on two tasks with a shared mixture of experts in the descriptor and fitting network. Merge the experts for the selected task before freezing.",
   "model": {
     "preset": "dpa4.5-nano-v20261111",
     "shared_dict": {

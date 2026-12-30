@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""PyTorch-exportable execution backend for DPA4C.
+"""PyTorch execution and export for DPA4C.
 
 ``deepmd.dpmodel.descriptor.dpa4c`` defines the graph algorithm and tensor
 contracts. This module implements its performance-critical primitives with
-native PyTorch operations, promotes DPA4C trainable arrays to parameters,
-owns the mixed-precision and compressed-inference policies, and registers the
-descriptor with the pt_expt backend.
+native PyTorch operations, promotes trainable arrays to parameters and
+controls mixed precision and compressed inference.
 """
 
 import warnings

@@ -39,18 +39,21 @@ class LossTestCase:
             target, prediction = rng.random((2, *shape))
             # The data loader normalizes the atomic_ prefix to atom_.
             key = item.key.replace("atomic_", "atom_")
-            labels[key] = target
-            labels[f"find_{key}"] = 1.0
-            predictions[prediction_keys.get(key, key)] = prediction
+            labels[key] = self.convert_from_numpy(target)
+            labels[f"find_{key}"] = self.convert_from_numpy(np.asarray(1.0))
+            predictions[prediction_keys.get(key, key)] = self.convert_from_numpy(
+                prediction
+            )
             expected += weights[item.key] * self._term(key, prediction - target, natoms)
         if "force_mag" in predictions:
-            predictions["mask_mag"] = np.ones((nframes, natoms, 1), dtype=bool)
+            predictions["mask_mag"] = self.convert_from_numpy(
+                np.ones((nframes, natoms, 1), dtype=bool)
+            )
 
-        module = self.forward_wrapper(self.module)
         rate = self.inputs.get("starter_learning_rate", 1.0)
-        _, loss, _ = module({}, lambda: predictions, labels, natoms, rate)
+        loss, _ = self.module(rate, natoms, predictions, labels)
         assert expected > 0
-        np.testing.assert_allclose(loss, expected, rtol=1e-6)
+        np.testing.assert_allclose(self.convert_to_numpy(loss), expected, rtol=1e-6)
 
     def _term(self, key: str, error: np.ndarray, natoms: int) -> float:
         if "out_std" in self.inputs:

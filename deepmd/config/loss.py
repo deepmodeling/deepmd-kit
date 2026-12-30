@@ -1,32 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import math
-from collections.abc import (
-    Mapping,
-)
 from dataclasses import (
     dataclass,
 )
-from typing import (
-    Any,
-)
-
-
-def validate_loss_backend(loss: Mapping[str, Any], backend: str | None) -> None:
-    """Reject unsupported objectives before registering their labels."""
-    if backend not in (None, "pt_expt") and "hvp" in loss:
-        raise ValueError(
-            "loss.hvp requires the PyTorch Exportable backend (dp --pt-expt train)"
-        )
-    kind = loss.get("type", "ener")
-    if backend == "jax" and kind not in ("ener", "ener_spin", "property"):
-        raise RuntimeError(f"unknown loss type {kind}")
-    if backend == "tf2":
-        if kind == "ener_hess" or loss.get("start_pref_h") or loss.get("limit_pref_h"):
-            raise NotImplementedError(
-                "TF2 training does not support Hessian or HVP loss."
-            )
-        if kind not in ("ener", "dos", "tensor", "property"):
-            raise ValueError(f"Unsupported loss type for tf2: {kind}")
 
 
 def check_smooth_l1_beta(beta: float) -> bool:

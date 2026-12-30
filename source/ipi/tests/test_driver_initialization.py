@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Validate framing of the standard i-PI initialization message."""
 
-import os
 import socket
 import struct
 import unittest
@@ -12,10 +11,6 @@ from driver_session import (
 )
 
 
-@unittest.skipIf(
-    os.environ.get("ENABLE_PYTORCH", "1") != "1",
-    reason="Skip test because PyTorch support is not enabled.",
-)
 class TestDPIPIInitialization(unittest.TestCase):
     def assert_ready(self, connection: socket.socket) -> None:
         connection.sendall(b"STATUS      ")

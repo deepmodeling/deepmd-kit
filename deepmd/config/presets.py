@@ -46,6 +46,7 @@ from deepmd.config.model import (
     FITTING_FIELD_ALIASES,
     FITTING_TYPE_ALIASES,
     REPFLOW_FIELD_ALIASES,
+    canonical_fields,
 )
 from deepmd.config.preset_data import (
     MODEL_PRESETS,
@@ -109,21 +110,6 @@ def get_model_preset(name: str) -> dict[str, Any]:
     return deepcopy(MODEL_PRESETS[key])
 
 
-def _canonical_fields(
-    options: dict[str, Any], aliases: dict[str, str]
-) -> dict[str, Any]:
-    """Apply aliases before merging explicit fields with preset defaults.
-
-    If both spellings are supplied the duplicate remains visible to strict
-    argument checking.
-    """
-    result = options.copy()
-    for field, alias in aliases.items():
-        if field not in result and alias in result:
-            result[field] = result.pop(alias)
-    return result
-
-
 def _canonicalize_aliases(
     region: str, component_type: Any, explicit: dict[str, Any]
 ) -> dict[str, Any]:
@@ -131,14 +117,12 @@ def _canonicalize_aliases(
     if not isinstance(component_type, str):
         return explicit
     if region == "fitting_net":
-        return _canonical_fields(
-            explicit, FITTING_FIELD_ALIASES.get(component_type, {})
-        )
-    result = _canonical_fields(
+        return canonical_fields(explicit, FITTING_FIELD_ALIASES.get(component_type, {}))
+    result = canonical_fields(
         explicit, DESCRIPTOR_FIELD_ALIASES.get(component_type, {})
     )
     if component_type == "dpa3" and isinstance(result.get("repflow"), dict):
-        result["repflow"] = _canonical_fields(result["repflow"], REPFLOW_FIELD_ALIASES)
+        result["repflow"] = canonical_fields(result["repflow"], REPFLOW_FIELD_ALIASES)
     if component_type == "hybrid" and isinstance(result.get("list"), list):
         result["list"] = [_hybrid_descriptor(item) for item in result["list"]]
     return result
@@ -263,9 +247,8 @@ def expand_model_preset(model_config: dict[str, Any]) -> dict[str, Any]:
     has none of its own and the base of the ``shared_dict`` entries that the
     branches reference as ``descriptor`` or ``fitting_net``; ``type``,
     ``type_map``, ``descriptor``, ``fitting_net`` and ``bridging_method``
-    written next to ``model_dict`` are branch defaults in the same way as the
-    model-wide options of the PyTorch backend, so they take part in the merge
-    of every branch that expands a preset. The preset supplies ``type``,
+    written next to ``model_dict`` supply defaults for every branch that
+    expands a preset. The preset supplies ``type``,
     ``type_map``, ``descriptor``, ``fitting_net`` and optional model-level
     options such as ``bridging_method``; entries written explicitly take
     precedence within a given component type. Changing the type replaces the
@@ -329,9 +312,7 @@ def expand_model_preset(model_config: dict[str, Any]) -> dict[str, Any]:
     expanded = {
         key: value
         for key, value in model_config.items()
-        # The regions distributed to every branch above no longer belong at
-        # the top level; a downstream backend without its own model-wide
-        # cascade would otherwise reject them as unknown top-level keys.
+        # The branches already own these regions after preset expansion.
         if key != "preset" and not (has_default and key in regions)
     }
     if has_default and isinstance(model_config.get("shared_dict"), dict):

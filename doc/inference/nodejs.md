@@ -5,12 +5,12 @@
 
 If [Node.js interface is installed](../install/install-nodejs.md), one can use the Node.js interface for model inference, which is a wrapper of [the header-only C++ API](./cxx.md).
 
-A simple example is shown below.
+Use a [compiled model](../freeze/freeze.md) for the device type on which you run Node.js. This example assumes a type map of `["O", "H"]`.
 
 ```js
 const deepmd = require("deepmd-kit");
 
-const dp = new deepmd.DeepPot("graph.pb");
+const dp = new deepmd.DeepPot("model.pt2");
 
 const coord = [1, 0, 0, 0, 0, 1.5, 1, 0, 3];
 const atype = [1, 0, 1];

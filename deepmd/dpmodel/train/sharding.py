@@ -7,8 +7,8 @@ one, the gradients as well at stage two, and the parameters on top of that at
 stage three. Every consequence of that choice -- which wrapper holds the
 model, how the optimizer is built, how a checkpoint is collected, whether a
 gradient norm may be reduced locally -- follows from the stage alone. The
-stage is therefore resolved into a policy object once, which the backends
-then query for the individual decisions.
+trainer resolves the stage once and consults the resulting policy for each
+decision.
 """
 
 from __future__ import (

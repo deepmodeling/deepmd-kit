@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Request-local input for PT-expt initialization, restart and fine-tuning."""
+"""Request-local input for initialization, restart and fine-tuning."""
 
 from __future__ import (
     annotations,
@@ -234,7 +234,7 @@ class TrainingSource:
         )
 
         payload = load_pt_checkpoint(path)
-        state = checkpoint_weights(payload.get("model", payload), require_dialect=False)
+        state = checkpoint_weights(payload.get("model", payload))
         extra = state.get("_extra_state", {})
         if not isinstance(extra, dict):
             raise ValueError(f"Invalid '_extra_state' in '{path}'.")
@@ -357,6 +357,30 @@ class TrainingSource:
             slots.add(first.data_ptr())
         return True
 
+    def _matches_optimizer_layout(
+        self, parameters: list[tuple[list[str], bool]]
+    ) -> bool:
+        if "optimizer_parameters" in self.run_state:
+            return self.run_state["optimizer_parameters"] == parameters
+        return self._matches_sharing(parameters)
+
+    def _same_freeze_settings(self, wrapper: ModelState) -> bool:
+        return _frozen_layers(self.model_params) == _frozen_layers(wrapper.model_params)
+
+    def keep_descriptor_trainability(self, wrapper: ModelState) -> bool:
+        """Preserve optimizer updates inside a nominally frozen descriptor.
+
+        Checkpoints without explicit parameter flags used the trainability
+        of the constructed modules. A missing Adam slot can mean that a
+        parameter received no gradient, so it cannot identify a frozen layer.
+        """
+        return (
+            self.mode == "restart"
+            and "optimizer" in self.run_state
+            and self._same_freeze_settings(wrapper)
+            and self._matches_optimizer_layout(optimizer_parameters(wrapper))
+        )
+
     def validate_parameters(
         self, wrapper: ModelState, parameters: list[tuple[list[str], bool]]
     ) -> None:
@@ -374,16 +398,11 @@ class TrainingSource:
                 )
             return
 
-        if "optimizer_parameters" in self.run_state:
-            compatible = self.run_state["optimizer_parameters"] == parameters
-        else:
+        compatible = self._matches_optimizer_layout(parameters)
+        if "optimizer_parameters" not in self.run_state and self.model_params:
             # A state_dict detaches parameters. Only the script records which
             # layers were frozen when no explicit optimizer layout is present.
-            compatible = (
-                not self.model_params
-                or _frozen_layers(self.model_params)
-                == _frozen_layers(wrapper.model_params)
-            ) and self._matches_sharing(parameters)
+            compatible = compatible and self._same_freeze_settings(wrapper)
         if not compatible:
             raise ValueError(
                 f"Cannot restart '{self.path}' with a different optimizer parameter "

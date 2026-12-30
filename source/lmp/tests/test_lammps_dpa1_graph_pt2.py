@@ -17,7 +17,6 @@ from lammps_test_utils import (
     check_graph_mpi,
     check_water,
     remove_test_files,
-    require_backend,
     requires_mpi,
     run_mpi_pair_runner,
 )
@@ -49,7 +48,6 @@ type_OH = np.array([1, 2, 2, 1, 2, 2])
 
 
 def setup_module() -> None:
-    require_backend("ENABLE_PYTORCH", "PyTorch")
     write_lmp_data(box, coord, type_OH, data_file)
     write_lmp_data(
         np.array([0, 30, 0, 13, 0, 13, 0, 0, 0]),

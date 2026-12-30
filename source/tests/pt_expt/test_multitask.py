@@ -68,21 +68,15 @@ from .compile_utils import (
     REQUIRES_SUPPORTED_COMPILE,
     assert_compiled_training_matches_eager,
 )
+from .data_files import (
+    WATER_DATA,
+)
 
 _energy_data_requirement = [
     DataRequirementItem("energy", ndof=1, atomic=False, must=False, high_prec=True),
     DataRequirementItem("force", ndof=3, atomic=True, must=False, high_prec=False),
     DataRequirementItem("virial", ndof=9, atomic=False, must=False, high_prec=False),
 ]
-
-# Paths to the water data used by PT tests
-_PT_DATA = str(Path(__file__).parent.parent / "pt" / "water" / "data" / "data_0")
-
-
-def _skip_if_no_data() -> None:
-    if not os.path.isdir(_PT_DATA):
-        raise unittest.SkipTest(f"Test data not found: {_PT_DATA}")
-
 
 # ---------------------------------------------------------------------------
 # Descriptor configs (small models for fast testing)
@@ -188,7 +182,7 @@ _fitting_net = {
 
 def _make_multitask_config(
     descriptor: dict,
-    data_dir: str = _PT_DATA,
+    data_dir: str = WATER_DATA,
     numb_steps: int = 1,
     share_fitting: bool = False,
 ) -> dict:
@@ -305,7 +299,6 @@ class MultiTaskTrainTest:
 
     @classmethod
     def setUpClass(cls) -> None:
-        _skip_if_no_data()
         workdir = tempfile.TemporaryDirectory(prefix="pt_expt_mt_pretrain_")
         cls.addClassCleanup(workdir.cleanup)
         cls.checkpoint = os.path.join(workdir.name, "model.ckpt.pt")
@@ -480,7 +473,7 @@ class MultiTaskTrainTest:
             ref_model_params["type_map"] = ft_type_map
             ref_model = get_model(ref_model_params).to(DEVICE)
 
-            data_systems = process_systems([_PT_DATA])
+            data_systems = process_systems([WATER_DATA])
             data = DeepmdDataSystem(
                 systems=data_systems,
                 batch_size=1,
@@ -813,7 +806,7 @@ class TestMultiTaskSeA(MultiTaskTrainTest, unittest.TestCase):
         fitting = finetune_config["model"]["shared_dict"]["my_fitting"]
         fitting.update(numb_fparam=1, numb_aparam=1)
         tasks = finetune_config["training"]["data_dict"]
-        water = Path(_PT_DATA)
+        water = Path(WATER_DATA)
         natoms = np.loadtxt(water / "type.raw").size
         for offset, (key, task) in enumerate(tasks.items()):
             data = Path(key) / "set.000"
@@ -1013,7 +1006,6 @@ class TestMultiTaskDPA3ShareFit(MultiTaskTrainTest, unittest.TestCase):
 )
 def test_change_type_map_stat(descriptor: dict) -> None:
     """Preserve O/H statistics and initialize the new type with or without data."""
-    _skip_if_no_data()
     config = _make_multitask_config(descriptor)
     config["model"], _ = preprocess_shared_params(config["model"])
     config = normalize(update_deepmd_input(config, warning=False), multi_task=True)
@@ -1024,7 +1016,7 @@ def test_change_type_map_stat(descriptor: dict) -> None:
         params["type_map"] = type_map
         model = get_model(params).to(DEVICE)
         data = DeepmdDataSystem(
-            systems=process_systems([_PT_DATA]),
+            systems=process_systems([WATER_DATA]),
             batch_size=1,
             test_size=1,
             type_map=type_map,
@@ -1078,11 +1070,10 @@ class TestMultiTaskEpochSchedule(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        _skip_if_no_data()
         # Both tasks read the same system one frame per batch, so their epoch
         # lengths are equal to its frame count.
         cls.epoch_length = np.load(
-            os.path.join(_PT_DATA, "set.000", "coord.npy")
+            os.path.join(WATER_DATA, "set.000", "coord.npy")
         ).shape[0]
 
     def setUp(self) -> None:
@@ -1143,8 +1134,7 @@ def test_compile_multitask_correctness(
             task["validation_data"]["systems"] = systems[:1]
         sequence = [(0, 2, 6), (1, 3, 4), (0, 2, 6)]
     else:
-        _skip_if_no_data()
-        sequence = [(0, 1, np.loadtxt(Path(_PT_DATA) / "type.raw").size)]
+        sequence = [(0, 1, np.loadtxt(Path(WATER_DATA) / "type.raw").size)]
 
     config["model"], links = preprocess_shared_params(config["model"])
     config = normalize(update_deepmd_input(config, warning=False), multi_task=True)

@@ -14,7 +14,7 @@ neighbor        1.0 bin
 read_data       data.system
 mass            1 28.0855
 mass            2 15.999
-pair_style      deepmd graph_compressed.pb
+pair_style      deepmd model.pt2
 pair_coeff      * * Si O
 
 thermo_style    custom step temp pe ke etotal press vol lx ly lz xy xz yz

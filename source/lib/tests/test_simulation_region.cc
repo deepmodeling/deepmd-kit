@@ -73,7 +73,7 @@ TEST_F(TestRegion, cpu) {
     EXPECT_LT(fabs(ri2[ii] - ref_ri[ii]), 1e-10);
   }
 }
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 TEST_F(TestRegion, gpu) {
   // check rec_box
   deepmd::Region<double> region;
@@ -138,7 +138,7 @@ TEST_F(TestRegion, gpu) {
   deepmd::delete_device_memory(rp_dev);
   deepmd::delete_device_memory(ri2_dev);
 }
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#endif  // DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 
 // double square_root (const double xx)
 // {

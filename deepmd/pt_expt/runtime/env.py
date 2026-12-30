@@ -28,8 +28,6 @@ if sys.platform != "win32":
 else:
     log.debug("Skipping fork start method on Windows (not supported).")
 
-SAMPLER_RECORD = os.environ.get("SAMPLER_RECORD", False)
-DP_DTYPE_PROMOTION_STRICT = os.environ.get("DP_DTYPE_PROMOTION_STRICT", "0") == "1"
 try:
     # only linux
     ncpus = len(os.sched_getaffinity(0))
@@ -52,11 +50,6 @@ if os.environ.get("DEVICE") == "cpu" or torch.cuda.is_available() is False:
     DEVICE = torch.device("cpu")
 else:
     DEVICE = torch.device(f"cuda:{LOCAL_RANK}")
-
-JIT = False
-CACHE_PER_SYS = 5  # keep at most so many sets per sys in memory
-ENERGY_BIAS_TRAINABLE = True
-CUSTOM_OP_USE_JIT = False
 
 PRECISION_DICT = {
     "float16": torch.float16,
@@ -94,7 +87,7 @@ set_default_nthreads()
 intra_nthreads, inter_nthreads = get_default_nthreads()
 if inter_nthreads > 0:  # the behavior of 0 is not documented
     # torch.set_num_interop_threads can only be called once per process.
-    # Guard to avoid RuntimeError when multiple backends are imported.
+    # A host application may already have initialized its worker pool.
     try:
         if torch.get_num_interop_threads() != inter_nthreads:
             torch.set_num_interop_threads(inter_nthreads)
@@ -109,19 +102,14 @@ if intra_nthreads > 0:
         log.warning(f"Could not set torch intra threads: {err}")
 
 __all__ = [
-    "CACHE_PER_SYS",
-    "CUSTOM_OP_USE_JIT",
     "DEFAULT_PRECISION",
     "DEVICE",
-    "ENERGY_BIAS_TRAINABLE",
     "GLOBAL_ENER_FLOAT_PRECISION",
     "GLOBAL_NP_FLOAT_PRECISION",
     "GLOBAL_PT_ENER_FLOAT_PRECISION",
     "GLOBAL_PT_FLOAT_PRECISION",
-    "JIT",
     "LOCAL_RANK",
     "NUM_WORKERS",
     "PRECISION_DICT",
     "RESERVED_PRECISION_DICT",
-    "SAMPLER_RECORD",
 ]

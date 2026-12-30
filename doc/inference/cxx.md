@@ -1,179 +1,109 @@
 # C/C++ interface
 
-> [!NOTE]
-> See [Environment variables](../env.md) for the runtime environment variables.
+[Freeze the model](../freeze/freeze.md) to a `.pt2` file on the device type
+used for inference. Pass the path to the file on disk. The examples use
+`model.pt2` with the type map `["O", "H"]` and a water molecule in a periodic
+cell. Coordinates and cell vectors are in Å. Energy and virial are in eV,
+and forces are in eV/Å.
+
+Run the commands in [examples/infer_water](../../examples/infer_water/) with
+your model saved as `model.pt2`. Each program also accepts a model path as
+its first argument. The compilation commands assume a Linux [SDK installation](../install/install-from-source.md#install-deepmd-kits-c-interface)
+under `$deepmd_root`. See [Environment variables](../env.md) for runtime settings.
 
 ## C++ interface
 
-The C++ interface of DeePMD-kit is also available for the model interface, which is considered faster than the Python interface. An example `infer_water.cpp` is given below:
-
-```cpp
-#include "deepmd/DeepPot.h"
-
-int main(){
-  deepmd::DeepPot dp ("graph.pb");
-  std::vector<double > coord = {1., 0., 0., 0., 0., 1.5, 1. ,0. ,3.};
-  std::vector<double > cell = {10., 0., 0., 0., 10., 0., 0., 0., 10.};
-  std::vector<int > atype = {1, 0, 1};
-  double e;
-  std::vector<double > f, v;
-  dp.compute (e, f, v, coord, atype, cell);
-}
-```
-
-where `e`, `f` and `v` are predicted energy, force and virial of the system, respectively.
+In `infer_water.cpp`, the vectors `f` and `v` hold the
+forces in input atom order and the nine components of the virial.
 See {cpp:class}`deepmd::DeepPot` for details.
 
-You can compile `infer_water.cpp` using `gcc`:
-
-```sh
-gcc infer_water.cpp -L $deepmd_root/lib -I $deepmd_root/include -Wl,--no-as-needed -ldeepmd_cc -lstdc++ -Wl,-rpath=$deepmd_root/lib -o infer_water
+```{literalinclude} ../../examples/infer_water/infer_water.cpp
+---
+language: cpp
+---
 ```
 
-and then run the program:
-
 ```sh
+c++ infer_water.cpp -L "$deepmd_root/lib" -I "$deepmd_root/include" -ldeepmd_cc -Wl,-rpath="$deepmd_root/lib" -o infer_water
 ./infer_water
 ```
 
 ## Backend plugins
 
-The C and C++ libraries load backend implementations as runtime plugins.
-An application links to `libdeepmd_cc` or `libdeepmd_c`; it does not need to link directly to TensorFlow, PyTorch, JAX, or Paddle.
-When a model is opened, DeePMD-kit detects the backend from the model format and loads only the corresponding backend plugin.
+Link your application to `libdeepmd_cc` or `libdeepmd_c`. The SDK loads the
+model runtime when you open the model. Install the runtime
+(`libdeepmd_backend_ptexpt.so` on Linux) and its operator library
+(`libdeepmd_op_pt.so`) from the same build as the SDK. The client itself
+does not need to link against PyTorch.
 
-The plugin library names are:
+The SDK searches for the runtime in this order.
 
-- TensorFlow: `libdeepmd_backend_tf.so`
-- PyTorch: `libdeepmd_backend_pt.so`
-- PyTorch exportable: `libdeepmd_backend_ptexpt.so`
-- JAX: `libdeepmd_backend_jax.so`
-- Paddle: `libdeepmd_backend_pd.so`
+1. Directories listed in {envvar}`DP_BACKEND_PLUGIN_PATH`, separated by
+   `:` on Unix and `;` on Windows.
+1. The directory containing `libdeepmd_cc`.
+1. The platform's dynamic library search path.
 
-On macOS the suffix is `.dylib`; on Windows the libraries use `.dll` without the `lib` prefix.
-Native installs and the pre-compiled C library package place these plugins in the same `lib` directory as `libdeepmd_cc` and `libdeepmd_c`.
-Python wheels place them in `deepmd/lib`.
-
-The backend plugin search order is:
-
-1. directories listed in {envvar}`DP_BACKEND_PLUGIN_PATH`, split by `:` on Unix and `;` on Windows;
-1. the directory that contains `libdeepmd_cc`;
-1. the platform dynamic loader search path for the bare plugin library name.
-
-If the requested plugin or its backend runtime cannot be loaded, only that backend fails with a `Unable to load ... backend plugin` error.
-Other backends can still run as long as their own plugins and runtime libraries are available.
-Install the plugins from the same build as `libdeepmd_cc`. The entry points a plugin exports carry the version of the backend interface it was built against, so `libdeepmd_cc` finds none of them in a plugin of another interface version, and that backend fails to load in the same way.
-This also allows a no-backend `libdeepmd_cc` or `libdeepmd_c` build; install or copy the backend plugin next to the library, or set {envvar}`DP_BACKEND_PLUGIN_PATH`, before loading a model that uses that backend.
-Build instructions for this layout are in [Install DeePMD-kit's C++ interface](../install/install-from-source.md#install-deepmd-kits-c-interface).
-
-{envvar}`DP_PLUGIN_PATH` is different: it is used for customized OP plugin libraries after the backend has been selected.
+Native installations normally place the libraries together under `lib`.
+Python wheels use `deepmd/lib`. If the runtime is installed separately,
+set {envvar}`DP_BACKEND_PLUGIN_PATH` to its directory before starting your
+application. Use {envvar}`DP_PLUGIN_PATH` for custom operator libraries.
 
 ## C interface
 
-Although C is harder to write, the C library will not be affected by different versions of C++ compilers.
+In `infer_water.c`, allocate output arrays before calling
+{cpp:func}`DP_DeepPotCompute2`. This example evaluates one frame of three
+atoms and passes `NULL` for the unused frame and atom parameters and
+per-atom outputs.
 
-An example `infer_water.c` is given below:
-
-```cpp
-#include <stdio.h>
-#include <stdlib.h>
-#include "deepmd/c_api.h"
-
-int main(){
-  const char* model = "graph.pb";
-  double coord[] = {1., 0., 0., 0., 0., 1.5, 1. ,0. ,3.};
-  double cell[] = {10., 0., 0., 0., 10., 0., 0., 0., 10.};
-  int atype[] = {1, 0, 1};
-  // init C pointers with given memory
-  double* e = malloc(sizeof(*e));
-  double* f = malloc(sizeof(*f) * 9); // natoms * 3
-  double* v = malloc(sizeof(*v) * 9);
-  double* ae = malloc(sizeof(*ae) * 9); // natoms
-  double* av = malloc(sizeof(*av) * 27); // natoms * 9
-  // DP model
-  DP_DeepPot* dp = DP_NewDeepPot(model);
-  DP_DeepPotCompute (dp, 3, coord, atype, cell, e, f, v, ae, av);
-  // print results
-  printf("energy: %f\n", *e);
-  for (int ii = 0; ii < 9; ++ii)
-    printf("force[%d]: %f\n", ii, f[ii]);
-  for (int ii = 0; ii < 9; ++ii)
-    printf("force[%d]: %f\n", ii, v[ii]);
-  // free memory
-  free(e);
-  free(f);
-  free(v);
-  free(ae);
-  free(av);
-  DP_DeleteDeepPot(dp);
-}
+```{literalinclude} ../../examples/infer_water/infer_water.c
+---
+language: c
+---
 ```
 
-where `e`, `f` and `v` are predicted energy, force and virial of the system, respectively.
-`ae` and `av` are atomic energy and atomic virials, respectively.
-See {cpp:func}`DP_DeepPotCompute` for details.
-
-You can compile `infer_water.c` using `gcc`:
-
-```sh
-gcc infer_water.c -L $deepmd_root/lib -I $deepmd_root/include -Wl,--no-as-needed -ldeepmd_c -Wl,-rpath=$deepmd_root/lib -o infer_water
-```
-
-and then run the program:
+For per-atom energies and virials, supply arrays of length `natoms` and
+`natoms * 9` as the last two arguments. For a fixed-size neighbor list,
+[freeze with `--atomic-virial`](../freeze/freeze.md#choose-the-neighborhood)
+before requesting either output.
 
 ```sh
+cc infer_water.c -L "$deepmd_root/lib" -I "$deepmd_root/include" -ldeepmd_c -Wl,-rpath="$deepmd_root/lib" -o infer_water
 ./infer_water
 ```
 
 ## Header-only C++ library interface (recommended)
 
-The header-only C++ library is built based on the C library.
-Thus, it has the same ABI compatibility as the C library but provides a powerful C++ interface.
-To use it, include `deepmd/deepmd.hpp`.
+The header-only C++ interface uses the C library's ABI. Link
+`infer_water_hpp.cpp` against `libdeepmd_c`.
+See {cpp:class}`deepmd::hpp::DeepPot` for the available methods.
 
-```cpp
-#include "deepmd/deepmd.hpp"
-
-int main(){
-  deepmd::hpp::DeepPot dp ("graph.pb");
-  std::vector<double > coord = {1., 0., 0., 0., 0., 1.5, 1. ,0. ,3.};
-  std::vector<double > cell = {10., 0., 0., 0., 10., 0., 0., 0., 10.};
-  std::vector<int > atype = {1, 0, 1};
-  double e;
-  std::vector<double > f, v;
-  dp.compute (e, f, v, coord, atype, cell);
-}
+```{literalinclude} ../../examples/infer_water/infer_water_hpp.cpp
+---
+language: cpp
+---
 ```
 
-Note that the feature of the header-only C++ library is still limited compared to the original C++ library.
-See {cpp:class}`deepmd::hpp::DeepPot` for details.
-
-You can compile `infer_water_hpp.cpp` using `gcc`:
-
 ```sh
-gcc infer_water_hpp.cpp -L $deepmd_root/lib -I $deepmd_root/include -Wl,--no-as-needed -ldeepmd_c -Wl,-rpath=$deepmd_root/lib -o infer_water_hpp
-```
-
-and then run the program:
-
-```sh
+c++ infer_water_hpp.cpp -L "$deepmd_root/lib" -I "$deepmd_root/include" -ldeepmd_c -Wl,-rpath="$deepmd_root/lib" -o infer_water_hpp
 ./infer_water_hpp
 ```
 
-In some cases, one may want to pass the custom neighbor list instead of the native neighbor list. The above code can be revised as follows:
+### Supply an external neighbor list
 
-```cpp
-  // neighbor list
-  std::vector<std::vector<int >> nlist_vec = {
-    {1, 2},
-    {0, 2},
-    {0, 1}
-    };
-  std::vector<int> ilist(3), numneigh(3);
-  std::vector<int*> firstneigh(3);
-  InputNlist nlist(3, &ilist[0], &numneigh[0], &firstneigh[0]);
-  convert_nlist(nlist, nlist_vec);
-  dp.compute (e, f, v, coord, atype, cell, 0, nlist, 0);
+In [`infer_water_nlist.cpp`](../../examples/infer_water/infer_water_nlist.cpp),
+each row lists the neighbors of one central atom. The first zero in the
+`compute` call specifies that there are no ghost atoms. The last zero
+tells the model that the list has been rebuilt.
+
+```{literalinclude} ../../examples/infer_water/infer_water_nlist.cpp
+---
+language: cpp
+start-after: // neighbor list
+end-before: std::printf
+dedent: 2
+---
 ```
 
-Here, `nlist_vec` means the neighbors of atom 0 are atom 1 and atom 2, the neighbors of atom 1 are atom 0 and atom 2, and the neighbors of atom 2 are atom 0 and atom 1.
+Keep the neighbor vectors alive while using the list. If atoms interact
+across a periodic boundary, include the required periodic images as
+ghost atoms and provide their mapping to real atoms.

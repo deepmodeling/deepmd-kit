@@ -1,4 +1,4 @@
-# bulk water
+# Frame-dependent potential
 
 units           metal
 boundary        p p p
@@ -10,8 +10,8 @@ neigh_modify    every 10 delay 0 check no
 read_data	conf.lmp
 mass 		1 16
 
-# pair_style	deepmd frozen_model.pb fparam 0.68938740
-pair_style	deepmd frozen_model.pb fparam 0.25852028
+# pair_style	deepmd frozen_model.pt2 fparam 0.68938740
+pair_style	deepmd frozen_model.pt2 fparam 0.25852028
 pair_coeff	* *
 
 velocity        all create 2000 23456789

@@ -192,9 +192,8 @@ class DescrptUniMol(NativeOP, BaseDescriptor):
             [token_of.get(sym, self.unk_idx) for sym in self.type_map], dtype=np.int64
         )
 
-        # The token embedding is trained, so it is a layer rather than a bare
-        # array: a bare array becomes a buffer on the torch backends, and a
-        # buffer never receives a gradient.
+        # A layer exposes the token embedding as trainable weights. PyTorch
+        # registers bare arrays as buffers that receive no gradient.
         self.embed_tokens = NativeLayer(
             self.ntokens,
             encoder_embed_dim,

@@ -1,12 +1,7 @@
 Training Parameters
-======================================
-.. note::
-   One can load, modify, and export the input file by using our effective web-based tool `DP-GUI <https://dpgui.deepmodeling.com/input/deepmd-kit-2.0>`_ online or hosted using the :ref:`command line interface <cli>` :code:`dp gui`. All training parameters below can be set in DP-GUI. By clicking "SAVE JSON", one can download the input file for further training.
+===================
 
-.. note::
-   One can benefit from IntelliSense and validation when
-   :ref:`writing JSON files using Visual Studio Code <json_vscode>`.
-   See :ref:`here <json_vscode>` to learn how to configure.
+Use ``dp gui`` to launch the configuration editor with the optional ``dpgui`` package installed. For editor completion and input validation, :ref:`generate a JSON schema <json_vscode>` from the installed version of DeePMD-kit.
 
 .. dargs::
    :module: deepmd.utils.argcheck
@@ -35,8 +30,7 @@ overrides need to be written:
       "model": {
          "preset": "dpa4-ultra-v20260911",
          "descriptor": {"use_amp": true, "seed": 42},
-         "fitting_net": {"seed": 42},
-         "use_compile": true
+         "fitting_net": {"seed": 42}
       }
    }
 

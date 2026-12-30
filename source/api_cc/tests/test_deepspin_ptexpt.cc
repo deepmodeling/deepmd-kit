@@ -1,29 +1,18 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// DeepSpin inference through the virtual-atom and native-spin PT2 backends.
+// DeepSpin inference for virtual-atom and native-spin models.
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cmath>
-#include <fstream>
 #include <numeric>
 #include <string>
 #include <type_traits>
 #include <vector>
 
-#include "DeepPotPTExpt.h"
 #include "DeepSpin.h"
-#include "DeepSpinPTExpt.h"
-#include "NativeSpinPTExpt.h"
 #include "expected_ref.h"
 #include "neighbor_list.h"
 #include "ptexpt_test_utils.h"
-
-#if defined(BUILD_PYTORCH) && !defined(BUILD_PT_EXPT)
-#error "BUILD_PT_EXPT undefined: DeepPotPTExpt.h must be included."
-#endif
-#if defined(BUILD_PYTORCH) && !defined(BUILD_PT_EXPT_NATIVE_SPIN)
-#error "BUILD_PT_EXPT_NATIVE_SPIN undefined: include NativeSpinPTExpt.h."
-#endif
 
 namespace {
 enum class SpinModel { Virtual, Native, NativeZbl };
@@ -193,6 +182,45 @@ void check_spin(deepmd::DeepSpin& dp,
     std::vector<T> f, fm, v;
     dp.compute(energy, f, fm, v, coord, spin, types, box, 0, list, 0);
     check(energy, f, fm, v);
+    if (!native) {
+      // A null atom between two active sites exercises spin compaction. Its
+      // distinct spin cannot replace that of the next magnetic atom.
+      auto xyz = coord;
+      auto moments = spin;
+      auto padded_types = types;
+      xyz.insert(xyz.begin() + 9, {8.1, 7.2, 6.3});
+      moments.insert(moments.begin() + 9, {0.91, -0.73, 0.57});
+      padded_types.insert(padded_types.begin() + 3, -1);
+      std::vector<std::vector<int>> padded_rows = {
+          {1, 2, 4, 5, 6}, {0, 2, 4, 5, 6}, {0, 1, 4, 5, 6}, {},
+          {0, 1, 2, 5, 6}, {0, 1, 2, 4, 6}, {0, 1, 2, 4, 5}};
+      int centers[7], sizes[7];
+      int* first[7];
+      deepmd::InputNlist padded(7, centers, sizes, first);
+      convert_nlist(padded, padded_rows);
+      double padded_energy;
+      std::vector<T> pf, pm, pv;
+      dp.compute(padded_energy, pf, pm, pv, xyz, moments, padded_types, box, 0,
+                 padded, 0);
+      f.insert(f.begin() + 9, 3, 0);
+      fm.insert(fm.begin() + 9, 3, 0);
+      const auto tol = std::is_same<T, double>::value ? 1e-10 : 1e-5;
+      EXPECT_NEAR(padded_energy, energy, tol);
+      ASSERT_EQ(pf.size(), f.size());
+      ASSERT_EQ(pm.size(), fm.size());
+      ASSERT_EQ(pv.size(), v.size());
+      for (std::size_t i = 0; i < pf.size(); ++i) {
+        EXPECT_NEAR(pf[i], f[i], tol);
+        EXPECT_NEAR(pm[i], fm[i], tol);
+      }
+      for (std::size_t i = 9; i < 12; ++i) {
+        EXPECT_EQ(pf[i], 0);
+        EXPECT_EQ(pm[i], 0);
+      }
+      for (std::size_t i = 0; i < pv.size(); ++i) {
+        EXPECT_NEAR(pv[i], v[i], tol);
+      }
+    }
   }
   {
     SCOPED_TRACE("external list atomic");
@@ -238,9 +266,6 @@ void check_spin(deepmd::DeepSpin& dp,
 
 void check_archive(const std::string& stem, SpinModel model) {
   const std::string path = "../../tests/infer/" + stem;
-  if (model != SpinModel::Virtual && !std::ifstream(path + ".pt2").good()) {
-    GTEST_SKIP() << "Optional archive not generated: " << path;
-  }
   deepmd::DeepSpin dp;
   dp.init(path + ".pt2");
   deepmd_test::ExpectedRef file;
@@ -260,7 +285,6 @@ void check_archive(const std::string& stem, SpinModel model) {
   }
 }
 
-#if defined(BUILD_PYTORCH) && BUILD_PT_EXPT_SPIN
 TEST(TestInferDeepSpinDpaPtExpt, Inference) {
   check_archive("deeppot_dpa_spin", SpinModel::Virtual);
 }
@@ -325,9 +349,7 @@ TEST(TestInferDeepSpinDpaPtExpt, periodic_image_derivatives) {
     }
   }
 }
-#endif
 
-#if defined(BUILD_PYTORCH) && BUILD_PT_EXPT_NATIVE_SPIN
 TEST(TestInferDeepSpinDpa4GraphPtExpt, Inference) {
   check_archive("deeppot_dpa4_spin_graph", SpinModel::Native);
 }
@@ -335,5 +357,4 @@ TEST(TestInferDeepSpinDpa4GraphPtExpt, Inference) {
 TEST(TestInferDeepSpinDpa4ZblPtExpt, Inference) {
   check_archive("deeppot_dpa4_spin_zbl_graph", SpinModel::NativeZbl);
 }
-#endif
 }  // namespace

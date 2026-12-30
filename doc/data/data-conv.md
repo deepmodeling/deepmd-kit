@@ -34,7 +34,7 @@ O H
 
 The type `0` is named by `"O"` and the type `1` is named by `"H"`.
 
-For training models with descriptor `se_atten`, a [new system format](../model/train-se-atten.md#data-format) is supported to put together the frame-sparse systems with the same atom number.
+For descriptors that support [mixed types](system.md#mixed-type), frames with different compositions can share one system.
 
 ## HDF5 format
 

@@ -30,8 +30,6 @@ class TestRealSphericalHarmonics:
         rng = np.random.default_rng(0)
         v = rng.standard_normal((64, 3))
         v /= np.linalg.norm(v, axis=1, keepdims=True)
-        # exact call convention used by the SeZM Lebedev projection path
-        # (deepmd/pt/model/descriptor/sezm_nn/projection.py)
         ref = o3.spherical_harmonics(
             list(range(lmax + 1)),
             torch.from_numpy(v),

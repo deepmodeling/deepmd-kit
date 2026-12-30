@@ -53,7 +53,7 @@ def test_explicit_entries_override_and_supplement(caplog) -> None:
         "type_map": ["O", "H"],
         "descriptor": {"rcut": 5.0, "use_amp": True, "seed": 1},
         "fitting_net": {"seed": 1},
-        "use_compile": False,
+        "data_stat_protect": 0.005,
     }
     original = copy.deepcopy(model)
     with caplog.at_level(logging.INFO, logger="deepmd.config.presets"):
@@ -71,7 +71,7 @@ def test_explicit_entries_override_and_supplement(caplog) -> None:
         if key != "rcut":
             assert expanded["descriptor"][key] == value
     assert expanded["fitting_net"] == {**preset["fitting_net"], "seed": 1}
-    assert expanded["use_compile"] is False
+    assert expanded["data_stat_protect"] == 0.005
     _normalize_model(expanded)
 
     # Only entries that change a preset value are reported as overrides.
@@ -388,14 +388,10 @@ def test_multi_task_top_level_regions_are_branch_defaults() -> None:
     assert water_2["descriptor"]["rcut"] == 5.0
     assert water_2["descriptor"]["lmax"] == 2
     assert water_2["fitting_net"]["seed"] == 3
-    # The top-level region is consumed once distributed to every branch, so a
-    # downstream backend without its own model-wide cascade (dpmodel-based
-    # entrypoints) does not see it as an unknown top-level key.
+    # Preset expansion consumes model defaults before shared parameters resolve.
     assert "descriptor" not in expanded
     assert "preset" not in expanded
-    processed, _ = preprocess_shared_params(
-        expanded, lambda item_key, params: dict, cascade_defaults=False
-    )
+    processed, _ = preprocess_shared_params(expanded, lambda item_key, params: dict)
     assert "descriptor" not in processed
 
 

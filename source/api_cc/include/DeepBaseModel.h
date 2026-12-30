@@ -10,53 +10,14 @@
 
 namespace deepmd {
 
-/**
- * @brief Optional archive metadata shared by citation-aware backends.
- *
- * The independent base keeps the plugin interface unchanged. A backend
- * without citation metadata contributes no method keys.
- */
-class ModelCitations {
+/** Model state shared by the potential and spin runtimes. */
+class DeepBaseModelBackend {
  public:
+  virtual ~DeepBaseModelBackend() = default;
+
   const std::vector<std::string>& get_citation_keys() const {
     return citation_keys_;
   }
-
- protected:
-  ~ModelCitations() = default;
-  std::vector<std::string> citation_keys_;
-};
-
-/**
- * @brief Deep Potential Base Model.
- **/
-class DeepBaseModelBackend {
- public:
-  /**
-   * @brief DP constructor without initialization.
-   **/
-  DeepBaseModelBackend() {};
-  virtual ~DeepBaseModelBackend() {};
-  /**
-   * @brief DP constructor with initialization.
-   * @param[in] model The name of the frozen model file.
-   * @param[in] gpu_rank The GPU rank. Default is 0.
-   * @param[in] file_content The content of the model file. If it is not empty,
-   *DP will read from the string instead of the file.
-   **/
-  DeepBaseModelBackend(const std::string& model,
-                       const int& gpu_rank = 0,
-                       const std::string& file_content = "");
-  /**
-   * @brief Initialize the DP.
-   * @param[in] model The name of the frozen model file.
-   * @param[in] gpu_rank The GPU rank. Default is 0.
-   * @param[in] file_content The content of the model file. If it is not empty,
-   *DP will read from the string instead of the file.
-   **/
-  virtual void init(const std::string& model,
-                    const int& gpu_rank = 0,
-                    const std::string& file_content = "") = 0;
 
   /**
    * @brief Get the cutoff radius.
@@ -106,11 +67,12 @@ class DeepBaseModelBackend {
 
   /** Set the global model-atom count for single-frame domain evaluations. */
   virtual void set_global_natoms(std::int64_t) {}
+
+ protected:
+  std::vector<std::string> citation_keys_;
 };
 
-/**
- * @brief Deep Potential Base Model to automatically switch backends.
- **/
+/** Metadata and state common to DeepPot and DeepSpin. */
 class DeepBaseModel {
  public:
   /**
@@ -118,16 +80,6 @@ class DeepBaseModel {
    **/
   DeepBaseModel();
   virtual ~DeepBaseModel();
-  /**
-   * @brief DP constructor with initialization.
-   * @param[in] model The name of the frozen model file.
-   * @param[in] gpu_rank The GPU rank. Default is 0.
-   * @param[in] file_content The content of the model file. If it is not empty,
-   *DP will read from the string instead of the file.
-   **/
-  DeepBaseModel(const std::string& model,
-                const int& gpu_rank = 0,
-                const std::string& file_content = "");
 
   /**
    * @brief Print the DP summary to the screen.

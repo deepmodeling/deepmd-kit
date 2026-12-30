@@ -13,7 +13,6 @@ from ..common import (
     ACTIVATION_FN_DICT,
     PRECISION_DICT,
     list_to_doc,
-    supported_backends,
 )
 from ..experts import (
     moe_argument,
@@ -211,14 +210,12 @@ def descrpt_dpa4c_args() -> list[Argument]:
 
 
 def descrpt_se_zm_args() -> list[Argument]:
-    # Follows exact order of docstring in sezm.py DescrptSeZM class
-    doc_sel = 'The neighbor-search capacity, with a default of 256. The conservative energy path keeps every neighbor within `rcut` regardless of this value, so `sel` only sets the initial search capacity of the O(N) `nvalchemiops` builder (which grows on demand) and never truncates the energy-path neighbor list. The denoising (`dens`) path still caps the neighbor list at `sum(sel)`, so for that mode `sel` must cover the true maximum neighbor count. It can be:\n\n\
+    doc_sel = 'The neighbor-search capacity, with a default of 256. The conservative energy path keeps every neighbor within `rcut` regardless of this value, so `sel` only sets the initial search capacity of the O(N) `nvalchemiops` builder (which grows on demand) and never truncates the energy-path neighbor list. For denoising (`dens`), choose a total capacity that covers the maximum neighbor count. It can be:\n\n\
     - `int`: the total capacity across all atom types.\n\n\
     - `list[int]`: `sel[i]` is the type-i capacity; only `sum(sel)` is used.\n\n\
     - `str`: "auto" or "auto:factor" sizes `sel` from the training data via neighbor statistics (`factor` larger than 1, rounded up to a multiple of 4; "auto" equals "auto:1.1"). This requires the neighbor-statistics pass and is therefore unavailable under `--skip-neighbor-stat`.'
     doc_rcut = (
-        "A cutoff radius in angstrom, or a list with one radius per interaction "
-        "block (JAX and PyTorch Exportable backends)."
+        "A cutoff radius in angstrom, or a list with one radius per interaction block."
     )
     doc_parity = (
         "Make the model O(3)-equivariant. The default is false. Native-spin "
@@ -287,8 +284,7 @@ def descrpt_se_zm_args() -> list[Argument]:
     doc_l_schedule = (
         "Degree of each block, e.g. [3, 3, 2] or [1, 2]. If set, lmax and n_blocks "
         "will be ignored. A schedule whose degree rises after a block requires "
-        "the JAX or PyTorch Exportable backend, with full_attn_res and "
-        "block_attn_res set to 'none'."
+        "full_attn_res and block_attn_res set to 'none'."
     )
     doc_mmax = "Maximum SO(2) order (|m|), only used when `m_schedule` is None. If None, defaults to the per-block lmax."
     doc_m_schedule = (
@@ -328,7 +324,7 @@ def descrpt_se_zm_args() -> list[Argument]:
     doc_mixing_layers = (
         "Number of learnable mixing layers in the per-edge message core of each "
         "block (legacy alias: so2_layers). An integer applies to every block; a "
-        "list (JAX and PyTorch Exportable backends) gives one value per block, "
+        "list gives one value per block, "
         "e.g. `[1, 3]`. `0` applies only the edge-condition "
         "modulation: the rotation-free per-degree radial scaling on the SO(2) "
         "path, or a single `x @ T_e` when edge_cartesian applies. The per-node "
@@ -393,8 +389,8 @@ def descrpt_se_zm_args() -> list[Argument]:
     )
     doc_ffn_blocks = (
         "Number of FFN sublayers per interaction block. An integer applies to "
-        "every block; a list (JAX and PyTorch Exportable backends) gives one "
-        "value per block, e.g. `[1, 1, 2, 2]` with `l_schedule: [2, 3, 4, 4]` "
+        "every block. A list gives one value per block, such as `[1, 1, 2, 2]` "
+        "with `l_schedule: [2, 3, 4, 4]` "
         "to deepen the higher-degree blocks, whose many-body terms carry the "
         "largest angular content. Every value must be at least 1. The hidden "
         "width of every sublayer is set independently by `ffn_neurons`."
@@ -560,8 +556,8 @@ def descrpt_se_zm_args() -> list[Argument]:
         "through a router, on the charge and spin multiplicity of its frame "
         "(with `add_chg_spin_ebd`). Every branch of a multi-task model is a "
         "task, and a single-task model is one task. An empty section `{}` uses "
-        "all of them with the defaults. Before freezing, `dp --pt-expt "
-        "moe-merge` merges the experts into a model without MoE, or into one "
+        "all of them with the defaults. Before freezing, `dp moe-merge` "
+        "merges the experts into a model without MoE, or into one "
         "that keeps the weights of chosen elements."
     )
 
@@ -584,7 +580,7 @@ def descrpt_se_zm_args() -> list[Argument]:
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("jax", "pt_expt") + doc_parity,
+            doc=doc_parity,
         ),
         Argument(
             "env_exp",
@@ -617,35 +613,35 @@ def descrpt_se_zm_args() -> list[Argument]:
             [float, None],
             optional=True,
             default=None,
-            doc=supported_backends("jax", "pt_expt") + doc_density_floor,
+            doc=doc_density_floor,
         ),
         Argument(
             "use_env_seed",
             bool,
             optional=True,
             default=True,
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_use_env_seed,
+            doc=doc_use_env_seed,
         ),
         Argument(
             "random_gamma",
             bool,
             optional=True,
             default=True,
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_random_gamma,
+            doc=doc_random_gamma,
         ),
         Argument(
             "edge_cartesian",
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_edge_cartesian,
+            doc=doc_edge_cartesian,
         ),
         Argument(
             "node_cartesian",
             [str, int],
             optional=True,
             default="none",
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_node_cartesian,
+            doc=doc_node_cartesian,
         ),
         Argument("lmax", int, optional=True, default=3, doc=doc_lmax),
         Argument(
@@ -665,7 +661,7 @@ def descrpt_se_zm_args() -> list[Argument]:
             default=1,
             extra_check=lambda x: x >= 0,
             extra_check_errmsg="must be >= 0",
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_kmax,
+            doc=doc_kmax,
         ),
         Argument(
             "m_schedule", list[int], optional=True, default=None, doc=doc_m_schedule
@@ -696,7 +692,7 @@ def descrpt_se_zm_args() -> list[Argument]:
             default="none",
             extra_check=lambda x: x in attn_res_modes,
             extra_check_errmsg="must be one of 'none', 'independent', or 'dependent'",
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_so2_attn_res,
+            doc=doc_so2_attn_res,
         ),
         Argument(
             "radial_so2_mode",
@@ -705,7 +701,7 @@ def descrpt_se_zm_args() -> list[Argument]:
             default="degree_channel",
             extra_check=lambda x: x in radial_so2_modes,
             extra_check_errmsg="must be one of 'none', 'degree', or 'degree_channel'",
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_radial_so2_mode,
+            doc=doc_radial_so2_mode,
         ),
         Argument(
             "radial_so2_rank",
@@ -714,7 +710,7 @@ def descrpt_se_zm_args() -> list[Argument]:
             default=1,
             extra_check=lambda x: x >= 0,
             extra_check_errmsg="must be non-negative",
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_radial_so2_rank,
+            doc=doc_radial_so2_rank,
         ),
         Argument("n_focus", int, optional=True, default=1, doc=doc_n_focus),
         Argument(
@@ -732,21 +728,21 @@ def descrpt_se_zm_args() -> list[Argument]:
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_atten_f_mix,
+            doc=doc_atten_f_mix,
         ),
         Argument(
             "atten_v_proj",
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_atten_v_proj,
+            doc=doc_atten_v_proj,
         ),
         Argument(
             "atten_o_proj",
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_atten_o_proj,
+            doc=doc_atten_o_proj,
         ),
         Argument(
             "ffn_neurons",
@@ -764,7 +760,7 @@ def descrpt_se_zm_args() -> list[Argument]:
             default=False,
             extra_check=lambda x: isinstance(x, bool) or len(x) == 3,
             extra_check_errmsg="must be a boolean or a list of three booleans: [node_wise, message_node, ffn]",
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_grid_mlp,
+            doc=doc_grid_mlp,
         ),
         Argument(
             "grid_branch",
@@ -780,22 +776,20 @@ def descrpt_se_zm_args() -> list[Argument]:
                 )
             ),
             extra_check_errmsg="must be a non-negative int or a list of three non-negative ints: [node_wise, message_node, ffn]",
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_grid_branch,
+            doc=doc_grid_branch,
         ),
         Argument(
             "env_seed_embed_dim",
             int,
             optional=True,
-            doc=supported_backends("pt_expt")
-            + "Internal width of the initial environment embedding. Zero uses "
+            doc="Internal width of the initial environment embedding. Zero uses "
             "the node width capped at 128 (default).",
         ),
         Argument(
             "use_element_prior",
             bool,
             optional=True,
-            doc=supported_backends("pt_expt")
-            + "Condition the type embeddings on standardized periodic-table "
+            doc="Condition the type embeddings on standardized periodic-table "
             "properties of the elements in `type_map` (default False).",
         ),
         Argument(
@@ -803,28 +797,28 @@ def descrpt_se_zm_args() -> list[Argument]:
             [int, list[int]],
             optional=True,
             default=1,
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_ffn_blocks,
+            doc=doc_ffn_blocks,
         ),
         Argument(
             "sandwich_norm",
             list[bool],
             optional=True,
             default=[False, True, True, False],
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_sandwich_norm,
+            doc=doc_sandwich_norm,
         ),
         Argument(
             "mlp_bias",
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_mlp_bias,
+            doc=doc_mlp_bias,
         ),
         Argument(
             "layer_scale",
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_layer_scale,
+            doc=doc_layer_scale,
         ),
         Argument(
             "full_attn_res",
@@ -833,7 +827,7 @@ def descrpt_se_zm_args() -> list[Argument]:
             default="none",
             extra_check=lambda x: x in attn_res_modes,
             extra_check_errmsg="must be one of 'none', 'independent', or 'dependent'",
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_full_attn_res,
+            doc=doc_full_attn_res,
         ),
         Argument(
             "block_attn_res",
@@ -842,7 +836,7 @@ def descrpt_se_zm_args() -> list[Argument]:
             default="none",
             extra_check=lambda x: x in attn_res_modes,
             extra_check_errmsg="must be one of 'none', 'independent', or 'dependent'",
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_block_attn_res,
+            doc=doc_block_attn_res,
         ),
         Argument(
             "s2_activation",
@@ -851,42 +845,42 @@ def descrpt_se_zm_args() -> list[Argument]:
             default=[False, True],
             extra_check=lambda x: len(x) == 2,
             extra_check_errmsg="must be a list of two booleans: [so2_activation, ffn_activation]",
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_s2_activation,
+            doc=doc_s2_activation,
         ),
         Argument(
             "ffn_so3_grid",
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_ffn_so3_grid,
+            doc=doc_ffn_so3_grid,
         ),
         Argument(
             "node_wise_s2",
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_node_wise_s2,
+            doc=doc_node_wise_s2,
         ),
         Argument(
             "node_wise_so3",
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_node_wise_so3,
+            doc=doc_node_wise_so3,
         ),
         Argument(
             "message_node_s2",
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_message_node_s2,
+            doc=doc_message_node_s2,
         ),
         Argument(
             "message_node_so3",
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_message_node_so3,
+            doc=doc_message_node_so3,
         ),
         Argument(
             "so3_readout",
@@ -895,14 +889,14 @@ def descrpt_se_zm_args() -> list[Argument]:
             default="none",
             extra_check=lambda x: x in ("none", "glu", "mlp"),
             extra_check_errmsg="must be one of 'none', 'glu', or 'mlp'",
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_so3_readout,
+            doc=doc_so3_readout,
         ),
         Argument(
             "readout_kmax",
             [int, None],
             optional=True,
             default=None,
-            doc=supported_backends("jax", "pt_expt") + doc_readout_kmax,
+            doc=doc_readout_kmax,
         ),
         Argument(
             "readout_layers",
@@ -911,14 +905,14 @@ def descrpt_se_zm_args() -> list[Argument]:
             default=1,
             extra_check=lambda x: x >= 1,
             extra_check_errmsg="must be >= 1",
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_readout_layers,
+            doc=doc_readout_layers,
         ),
         Argument(
             "readout_norm",
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("jax", "pt_expt") + doc_readout_norm,
+            doc=doc_readout_norm,
         ),
         Argument(
             "lebedev_quadrature",
@@ -927,7 +921,7 @@ def descrpt_se_zm_args() -> list[Argument]:
             default=True,
             extra_check=lambda x: isinstance(x, bool) or len(x) == 2,
             extra_check_errmsg="must be a boolean or a list of two booleans: [so2_quadrature, ffn_quadrature]",
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_lebedev_quadrature,
+            doc=doc_lebedev_quadrature,
         ),
         Argument(
             "activation_function",
@@ -941,28 +935,28 @@ def descrpt_se_zm_args() -> list[Argument]:
             bool,
             optional=True,
             default=True,
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_glu_activation,
+            doc=doc_glu_activation,
         ),
         Argument(
             "use_amp",
             bool,
             optional=True,
             default=True,
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_use_amp,
+            doc=doc_use_amp,
         ),
         Argument(
             "add_chg_spin_ebd",
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_add_chg_spin_ebd,
+            doc=doc_add_chg_spin_ebd,
         ),
         Argument(
             "default_chg_spin",
             list[float],
             optional=True,
             default=None,
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_default_chg_spin,
+            doc=doc_default_chg_spin,
         ),
         Argument(
             "exclude_types",
@@ -977,7 +971,7 @@ def descrpt_se_zm_args() -> list[Argument]:
             float,
             optional=True,
             default=1e-7,
-            doc=supported_backends("pt", "jax", "pt_expt") + doc_eps,
+            doc=doc_eps,
         ),
         Argument("trainable", bool, optional=True, default=True, doc=doc_trainable),
         Argument("seed", [int, None], optional=True, default=None, doc=doc_seed),

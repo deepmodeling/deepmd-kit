@@ -33,18 +33,12 @@ from torch import (
     nn,
 )
 
-from deepmd.backend.backend import (
-    Backend,
-)
 from deepmd.config.charge_state import (
     validate_charge_state,
     validate_charge_states,
 )
 from deepmd.dpmodel.atomic_model.inner_potential import (
     ELEMENT_TO_Z,
-)
-from deepmd.pt_expt.checkpoint import (
-    CheckpointPath,
 )
 
 from .adapter import (
@@ -63,26 +57,6 @@ if TYPE_CHECKING:
     )
     from typing_extensions import (
         Self,
-    )
-
-    from .adapter import (
-        NValchemiAdapter,
-    )
-
-
-def _adapter(model: str | nn.Module) -> type[NValchemiAdapter]:
-    if isinstance(model, str) and not model.endswith(".dp"):
-        backend = Backend.detect_backend_by_model(model)
-        return backend().nvalchemi_adapter
-    # A .dp container stores portable weights, not an executable backend.
-    for backend in dict.fromkeys(
-        Backend.get_backends_by_feature(Backend.Feature.NVALCHEMI).values()
-    ):
-        adapter = backend().nvalchemi_adapter
-        if isinstance(model, str) or adapter.supports(model):
-            return adapter
-    raise NotImplementedError(
-        "nvalchemi requires a graph-native PT-expt model. Use dp convert-backend, ASE or LAMMPS."
     )
 
 
@@ -157,9 +131,9 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
     Parameters
     ----------
     model
-        An in-memory PT-expt model or a checkpoint path.
+        An in-memory model or a path to a .pt, .dp, .pte or .pt2 file.
     device
-        Inference device. The backend selects the default when omitted.
+        Inference device. Defaults to the configured device.
         Device changes preserve the loaded potential even if the source file
         changes. An existing ``.pt2`` package requires its compiled device type.
     head
@@ -202,14 +176,15 @@ class DeePMDModelWrapper(nn.Module, BaseModelMixin):
         fparam_key: str = "fparam",
         aparam_key: str = "aparam",
     ) -> None:
+        from deepmd.pt_expt.infer.nvalchemi_adapter import (
+            PTExptAdapter,
+        )
+
         super().__init__()
         if not np.isfinite(neighbor_skin) or neighbor_skin < 0:
             raise ValueError("neighbor_skin must be finite and non-negative")
-        source = os.fspath(model) if isinstance(model, os.PathLike) else model
-        if isinstance(source, str) and source.endswith(".pt"):
-            source = CheckpointPath(source)
-        self.adapter = _adapter(source)(
-            source,
+        self.adapter = PTExptAdapter(
+            os.fspath(model) if isinstance(model, os.PathLike) else model,
             device=torch.device(device) if device is not None else None,
             head=head,
             freeze=freeze,

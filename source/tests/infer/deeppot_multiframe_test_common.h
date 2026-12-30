@@ -104,85 +104,90 @@ void check_standalone(Model& dp, const ParameterBatch<T>& batch) {
   atomic.check(batch.first, batch.second, true);
 }
 
-// TensorFlow accepts a batch with a common external neighbor list. Ghost
-// contributions are folded independently for each frame and output field.
-template <typename InputNlist, typename T, typename Model>
-void check_external(Model& dp,
-                    ParameterBatch<T> batch,
-                    float cutoff,
-                    bool exclude_types) {
-  SCOPED_TRACE(cutoff);
-  SCOPED_TRACE(exclude_types ? "excluded types" : "all types");
-  auto xyz = universal::cast_values<T>(deeppot_coord());
-  auto types = fparam_aparam_atype();
-  const auto cell = universal::cast_values<T>(deeppot_box());
-  if (exclude_types) {
-    // Excluded atoms have parameter slots but no energy, force or virial.
-    const bool shared = batch.aparam.size() == types.size();
-    types.insert(types.begin(), 2, 2);
-    xyz.insert(xyz.begin(), {12.83, 2.56, 0., 0., 0., 0.});
-    batch.aparam.insert(batch.aparam.begin(), 2, 0);
-    if (!shared) {
-      batch.aparam.insert(batch.aparam.begin() + types.size(), 2, 0);
-    }
-    for (auto* ref : {&batch.first, &batch.second}) {
-      ref->atomic_energy.insert(ref->atomic_energy.begin(), 2, 0);
-      ref->force.insert(ref->force.begin(), 6, 0);
-      ref->atomic_virial.insert(ref->atomic_virial.begin(), 18, 0);
+template <typename T, typename Error, typename Model>
+void check_parameters(Model& dp) {
+  using universal::cast_values;
+  const auto ref = universal::fparam_reference();
+  for (bool share_frame : {false, true}) {
+    SCOPED_TRACE(share_frame ? "shared fparam" : "per-frame fparam");
+    for (bool share_sites : {false, true}) {
+      SCOPED_TRACE(share_sites ? "shared aparam" : "per-frame aparam");
+      const ParameterBatch<T> batch(dp, ref, share_frame, share_sites);
+      check_standalone(dp, batch);
     }
   }
 
-  std::vector<T> extended;
-  std::vector<int> extended_types, mapping;
-  std::vector<std::vector<int>> rows;
-  _build_nlist(rows, extended, extended_types, mapping, xyz, types, cell,
-               cutoff);
-  const int nloc = types.size();
-  const int nall = extended_types.size();
-  std::vector<int> ilist(nloc), counts(nloc);
-  std::vector<int*> neighbors(nloc);
-  InputNlist list(nloc, ilist.data(), counts.data(), neighbors.data());
-  convert_nlist(list, rows);
-  const auto coord = join(extended, extended);
-  const auto box = join(cell, cell);
-  const auto fold = [&](std::vector<T>& values, int width) {
-    ASSERT_EQ(values.size(), 2 * extended_types.size() * width);
-    std::vector<T> local;
-    _fold_back(local, values, mapping, nloc, nall, width, 2);
-    values.swap(local);
-  };
+  const auto coord = cast_values<T>(deeppot_coord());
+  const auto box = cast_values<T>(deeppot_box());
+  const auto fparam = cast_values<T>(fparam_value());
+  const auto aparam = cast_values<T>(aparam_value());
+  auto invalid = join(aparam, aparam);
+  invalid.push_back(0);
+  Results<T> out;
+  EXPECT_THROW(dp.compute(out.energy, out.force, out.virial, join(coord, coord),
+                          fparam_aparam_atype(), join(box, box),
+                          join(fparam, fparam), invalid),
+               Error);
+  invalid.assign(aparam.begin(), aparam.end() - 1);
+  EXPECT_THROW(
+      dp.compute(out.energy, out.force, out.virial, join(coord, coord),
+                 fparam_aparam_atype(), join(box, box), fparam, invalid),
+      Error);
+}
 
-  for (bool atomic : {false, true}) {
-    SCOPED_TRACE(atomic ? "atomic" : "totals");
-    for (int ago : {0, 1}) {
-      SCOPED_TRACE(ago);
-      Results<T> out;
-      if (atomic) {
-        dp.compute(out.energy, out.force, out.virial, out.atom_energy,
-                   out.atom_virial, coord, extended_types, box, nall - nloc,
-                   list, ago, batch.fparam, batch.aparam);
-        fold(out.atom_energy, 1);
-        fold(out.atom_virial, 9);
-      } else {
-        dp.compute(out.energy, out.force, out.virial, coord, extended_types,
-                   box, nall - nloc, list, ago, batch.fparam, batch.aparam);
-      }
-      fold(out.force, 3);
-      out.check(batch.first, batch.second, atomic);
-    }
+template <typename T, typename Model>
+void check_frames(Model& dp) {
+  const auto xyz = universal::cast_values<T>(deeppot_coord());
+  const auto coord = join(xyz, xyz);
+  const auto cell = universal::cast_values<T>(deeppot_box());
+  for (bool periodic : {true, false}) {
+    SCOPED_TRACE(periodic ? "periodic" : "nonperiodic");
+    const auto box = periodic ? join(cell, cell) : std::vector<T>{};
+    const auto& ref = periodic ? sea_deeppot_ref() : sea_deeppot_no_pbc_ref();
+    Results<T> out;
+    dp.compute(out.energy, out.force, out.virial, coord, deeppot_atype(), box);
+    out.check(ref, ref, false);
+    dp.compute(out.energy, out.force, out.virial, out.atom_energy,
+               out.atom_virial, coord, deeppot_atype(), box);
+    out.check(ref, ref, true);
   }
 }
 
-template <typename T, typename InputNlist, typename Model>
-void check_tensorflow(Model& dp) {
-  for (bool shared : {false, true}) {
-    SCOPED_TRACE(shared ? "shared parameters" : "per-frame parameters");
-    const ParameterBatch<T> batch(dp, tf_fparam_aparam_ref(), shared, shared);
-    check_standalone(dp, batch);
-    check_external<InputNlist>(dp, batch, dp.cutoff(), false);
-    check_external<InputNlist>(dp, batch, 2 * dp.cutoff(), false);
-    check_external<InputNlist>(dp, batch, dp.cutoff(), true);
+// Build both frames from the same physical system. Indices refer to atoms
+// in the independent SE-A reference, and -1 denotes an unoccupied slot.
+template <typename T, typename Model>
+void check_mixed_types(Model& dp, bool padded) {
+  const auto& ref = sea_deeppot_ref();
+  const std::vector<int> order =
+      padded ? std::vector<int>{0,  1,  2,  3, 4, 5, -1, -1, -1,
+                                -1, -1, -1, 0, 1, 2, 3,  4,  5}
+             : std::vector<int>{0, 1, 2, 3, 4, 5, 1, 2, 0, 4, 5, 3};
+  std::vector<T> coord;
+  std::vector<int> types;
+  DeepPotRef frames[2];
+  for (std::size_t i = 0; i < order.size(); ++i) {
+    const int atom = order[i];
+    auto& frame = frames[i / (order.size() / 2)];
+    types.push_back(atom < 0 ? -1 : deeppot_atype()[atom]);
+    frame.atomic_energy.push_back(atom < 0 ? 0 : ref.atomic_energy[atom]);
+    for (int j = 0; j < 3; ++j) {
+      coord.push_back(atom < 0 ? 0 : deeppot_coord()[atom * 3 + j]);
+      frame.force.push_back(atom < 0 ? 0 : ref.force[atom * 3 + j]);
+    }
+    for (int j = 0; j < 9; ++j) {
+      frame.atomic_virial.push_back(atom < 0 ? 0
+                                             : ref.atomic_virial[atom * 9 + j]);
+    }
   }
+  const auto cell = universal::cast_values<T>(deeppot_box());
+  const auto box = join(cell, cell);
+  Results<T> out;
+  dp.compute_mixed_type(out.energy, out.force, out.virial, 2, coord, types,
+                        box);
+  out.check(frames[0], frames[1], false);
+  dp.compute_mixed_type(out.energy, out.force, out.virial, out.atom_energy,
+                        out.atom_virial, 2, coord, types, box);
+  out.check(frames[0], frames[1], true);
 }
 
 }  // namespace multiframe

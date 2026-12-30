@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import warnings
 from collections.abc import (
     Callable,
 )
@@ -204,11 +203,6 @@ class DescrptBlockRepflows(NativeOP, DescriptorBlock):
         Whether the block is trainable
     """
 
-    # Internal-only switch used by backends that cannot export/trace arrays with
-    # runtime-sized edge/angle dimensions.  It is deliberately not exposed in
-    # input JSON or serialization: users still only see ``use_dynamic_sel``.
-    _use_static_dynamic_sel: bool = False
-
     def __init__(
         self,
         e_rcut: float,
@@ -280,17 +274,6 @@ class DescrptBlockRepflows(NativeOP, DescriptorBlock):
         self.edge_init_use_dist = edge_init_use_dist
         self.use_exp_switch = use_exp_switch
         self.use_dynamic_sel = use_dynamic_sel
-        # Snapshot the class-level backend choice on the instance.  This keeps
-        # descriptor/layer behavior stable even if a backend temporarily changes
-        # the class attribute while constructing a model.
-        self._use_static_dynamic_sel = type(self)._use_static_dynamic_sel
-        if self.use_dynamic_sel and self._use_static_dynamic_sel:
-            warnings.warn(
-                "The JAX exportable dynamic-selection layout materializes "
-                "fixed angle capacity nf * nloc * a_sel * a_sel. Keep a_sel "
-                "modest for exportable DPA-3 models.",
-                stacklevel=2,
-            )
         self.use_loc_mapping = use_loc_mapping
         self.sel_reduce_factor = sel_reduce_factor
         self.sequential_update = sequential_update
@@ -372,10 +355,6 @@ class DescrptBlockRepflows(NativeOP, DescriptorBlock):
                 )
             )
         self.layers = layers
-        # RepFlowLayer has the same internal switch; keep all layers in the same
-        # layout mode as the descriptor block that owns them.
-        for layer in self.layers:
-            layer._use_static_dynamic_sel = self._use_static_dynamic_sel
 
         wanted_shape = (self.ntypes, self.nnei, 4)
         self.env_mat_edge = EnvMat(
@@ -485,12 +464,8 @@ class DescrptBlockRepflows(NativeOP, DescriptorBlock):
         Parameters
         ----------
         merged : Union[Callable[[], list[dict]], list[dict]]
-            - list[dict]: A list of data samples from various data systems.
-                Each element, `merged[i]`, is a data dictionary containing `keys`: `paddle.Tensor`
-                originating from the `i`-th data system.
-            - Callable[[], list[dict]]: A lazy function that returns data samples in the above format
-                only when needed. Since the sampling process can be slow and memory-intensive,
-                the lazy function helps by only sampling once.
+            One dictionary of sampled arrays per system, or a callable that
+            loads the samples only when the statistics need to be computed.
         path : Optional[DPPath]
             The path to the stat file.
 
@@ -649,26 +624,18 @@ class DescrptBlockRepflows(NativeOP, DescriptorBlock):
         if self.use_dynamic_sel:
             edge_index, angle_index = get_graph_index(
                 nlist,
-                None if self._use_static_dynamic_sel else nlist_mask,
+                nlist_mask,
                 a_nlist_mask,
                 nall,
                 use_loc_mapping=self.use_loc_mapping,
             )
             a_sw = a_sw[:, :, :, None] * a_sw[:, :, None, :]
-            if self._use_static_dynamic_sel:
-                # Padded edges and pairs contribute zero through their switches.
-                edge_input = xp.reshape(edge_input, (-1, edge_input.shape[-1]))
-                h2 = xp.reshape(h2, (-1, h2.shape[-1]))
-                sw = xp.reshape(sw, (-1,))
-                angle_input = xp.reshape(angle_input, (-1, angle_input.shape[-1]))
-                a_sw = xp.reshape(a_sw, (-1,))
-            else:
-                edge_input = edge_input[nlist_mask]
-                h2 = h2[nlist_mask]
-                sw = sw[nlist_mask]
-                pairs = a_nlist_mask[:, :, :, None] & a_nlist_mask[:, :, None, :]
-                angle_input = angle_input[pairs]
-                a_sw = a_sw[pairs]
+            edge_input = edge_input[nlist_mask]
+            h2 = h2[nlist_mask]
+            sw = sw[nlist_mask]
+            pairs = a_nlist_mask[:, :, :, None] & a_nlist_mask[:, :, None, :]
+            angle_input = angle_input[pairs]
+            a_sw = a_sw[pairs]
 
         # nb x nloc x nnei x e_dim [OR] n_edge x e_dim
         if not self.edge_init_use_dist:
@@ -777,11 +744,6 @@ class DescrptBlockRepflows(NativeOP, DescriptorBlock):
         obj.edge_embd = edge_embd
         obj.angle_embd = angle_embd
         obj.layers = layers
-        # ``_use_static_dynamic_sel`` is intentionally not serialized.  After a
-        # backend-specific class deserializes the block, propagate the backend's
-        # class-level default to the restored layers.
-        for layer in obj.layers:
-            layer._use_static_dynamic_sel = obj._use_static_dynamic_sel
         obj.env_mat_edge = env_mat_edge
         obj.env_mat_angle = env_mat_angle
         obj.mean = davg
@@ -954,10 +916,6 @@ class RepFlowLayer(NativeOP):
 
     _gather_features = staticmethod(xp_take_rows)
 
-    # Mirrors the descriptor-block internal switch.  The owning block writes the
-    # instance value during construction/deserialization.
-    _use_static_dynamic_sel: bool = False
-
     def __init__(
         self,
         e_rcut: float,
@@ -1028,9 +986,6 @@ class RepFlowLayer(NativeOP):
         self.optim_update = optim_update
         self.smooth_edge_update = smooth_edge_update
         self.use_dynamic_sel = use_dynamic_sel
-        # Default instance value for standalone RepFlowLayer construction.
-        # DescrptBlockRepflows overwrites it for regular DPA-3 use.
-        self._use_static_dynamic_sel = type(self)._use_static_dynamic_sel
         self.sel_reduce_factor = sel_reduce_factor
         self.sequential_update = sequential_update
         factor = self.sel_reduce_factor if self.use_dynamic_sel else 1.0
@@ -1414,10 +1369,7 @@ class RepFlowLayer(NativeOP):
         if self.use_dynamic_sel:
             assert edge_index is not None and angle_index is not None
             owner = edge_index[0, :]
-            n_edge = (
-                nb * nloc * nnei if self._use_static_dynamic_sel else owner.shape[0]
-            )
-            assert _statically_compatible_shape(h2.shape, (n_edge, 3))
+            assert _statically_compatible_shape(h2.shape, (owner.shape[0], 3))
             edge_rows = (owner, edge_index[1, :])
             angle_rows = (angle_index[0, :], angle_index[1, :], angle_index[2, :])
         else:

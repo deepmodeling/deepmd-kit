@@ -16,9 +16,6 @@ import urllib.request
 from pathlib import (
     Path,
 )
-from typing import (
-    Any,
-)
 
 from deepmd.pretrained.registry import (
     MODEL_REGISTRY,
@@ -45,26 +42,6 @@ def _sha256sum(path: Path) -> str:
     return hasher.hexdigest()
 
 
-def _model_download_urls(model_info: dict[str, Any]) -> list[str]:
-    """Return candidate download URLs (deduplicated and ordered)."""
-    candidates: list[str] = []
-    raw_urls = model_info.get("urls")
-    if isinstance(raw_urls, list):
-        candidates.extend(item for item in raw_urls if isinstance(item, str))
-
-    if not candidates and isinstance(model_info.get("url"), str):
-        # backward compatibility
-        candidates.append(model_info["url"])
-
-    seen: set[str] = set()
-    unique: list[str] = []
-    for url in candidates:
-        if url not in seen:
-            seen.add(url)
-            unique.append(url)
-    return unique
-
-
 def _probe_download_url(url: str) -> float | None:
     """Probe one URL and return latency seconds if reachable; else None."""
     _validate_download_url(url)
@@ -84,7 +61,8 @@ def _probe_download_url(url: str) -> float | None:
 
 
 def _rank_download_urls(urls: list[str]) -> list[str]:
-    """Rank candidate URLs by probe latency (fastest first)."""
+    """Rank distinct sources by latency, keeping unreachable mirrors last."""
+    urls = list(dict.fromkeys(urls))
     if len(urls) <= 1:
         return urls
 
@@ -137,11 +115,15 @@ def download_model(
     model_info = MODEL_REGISTRY.get(model_name)
     if model_info is None:
         available = ", ".join(sorted(MODEL_REGISTRY))
+        if not available:
+            raise ValueError(
+                "No built-in pretrained models are available. Supply a local model path."
+            )
         raise ValueError(f"Unknown model: {model_name}. Available: {available}")
 
     target_dir = cache_dir or DEFAULT_CACHE_DIR
-    output_path = target_dir / str(model_info["filename"])
-    expected_sha256 = str(model_info["sha256"])
+    output_path = target_dir / model_info["filename"]
+    expected_sha256 = model_info["sha256"]
 
     if output_path.exists():
         actual = _sha256sum(output_path)
@@ -154,7 +136,7 @@ def download_model(
         )
         output_path.unlink(missing_ok=True)
 
-    urls = _model_download_urls(model_info)
+    urls = model_info["urls"]
     if not urls:
         raise RuntimeError(f"No download URL configured for model '{model_name}'")
 
@@ -191,19 +173,3 @@ def download_model(
         return output_path
 
     raise RuntimeError(f"Failed to download model '{model_name}' from all sources")
-
-
-def resolve_model_path(
-    model_name: str,
-    *,
-    cache_dir: Path | None = None,
-    logger: logging.Logger | None = None,
-) -> Path:
-    """Resolve model alias to verified local file, downloading if needed."""
-    target_dir = cache_dir or DEFAULT_CACHE_DIR
-    model_info = MODEL_REGISTRY.get(model_name)
-    if model_info is None:
-        available = ", ".join(sorted(MODEL_REGISTRY))
-        raise ValueError(f"Unknown model: {model_name}. Available: {available}")
-
-    return download_model(model_name, cache_dir=target_dir, logger=logger)

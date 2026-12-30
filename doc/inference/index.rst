@@ -1,7 +1,8 @@
 Inference
 =========
 
-Note that the model for inference is required to be compatible with the DeePMD-kit package. See `Model compatibility <../troubleshooting/model-compatability.html>`_ for details.
+See :doc:`Model compatibility <../troubleshooting/model-compatability>`
+for supported files and deployment requirements.
 
 .. toctree::
    :maxdepth: 1

@@ -9,7 +9,6 @@
 
 class TestGelu : public ::testing::Test {
  protected:
-  // xx = tf.random.uniform([100], minval=-4, maxval=4, dtype = tf.float64)
   std::vector<double> xx = {
       -0.65412617, -0.74208893, -2.21731157, 0.42540039,  -0.20889174,
       -1.37948692, 3.36373004,  -2.51647562, -2.985111,   -0.53251562,
@@ -145,7 +144,7 @@ TEST_F(TestGelu, gelu_grad_grad_cpu) {
   }
 }
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 TEST_F(TestGelu, gelu_gpu) {
   std::vector<double> gelu(nloc, 0.0);
 
@@ -210,4 +209,4 @@ TEST_F(TestGelu, gelu_grad_grad_gpu) {
     EXPECT_LT(fabs(gelu_grad_grad[jj] - expected_gelu_grad_grad[jj]), 1e-5);
   }
 }
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#endif  // DEEPMD_USE_CUDA || DEEPMD_USE_ROCM

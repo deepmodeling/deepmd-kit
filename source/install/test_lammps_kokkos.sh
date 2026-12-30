@@ -2,7 +2,7 @@
 set -euxo pipefail
 
 # Run after test_cc_local.sh (or --build-only then --models-only=kokkos):
-# reuse its C API/backend installation, long-range fixtures, and matching
+# reuse its C API and runtime, long-range fixtures, and matching
 # LAMMPS checkout instead of rebuilding DeePMD or using the pip wheel.
 SCRIPT_PATH=$(dirname "$(realpath -s "$0")")
 REPO_ROOT=$(realpath "${SCRIPT_PATH}/../..")
@@ -55,10 +55,7 @@ cmake -S "${LAMMPS_SOURCE_ROOT}/cmake" -B "${LAMMPS_BUILD_DIR}" \
 	-D Kokkos_ENABLE_SERIAL=ON \
 	-D PKG_SPIN=ON \
 	-D PKG_PLUGIN=ON \
-	-D PKG_KSPACE=ON \
 	-D PKG_EXTRA-FIX=ON \
-	-D FFT=KISS \
-	-D FFT_KOKKOS=KISS \
 	"${MPI_ARGS[@]}"
 cmake --build "${LAMMPS_BUILD_DIR}" --target lmp
 

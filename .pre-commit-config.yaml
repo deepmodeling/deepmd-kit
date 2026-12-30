@@ -6,18 +6,12 @@ repos:
     rev: v6.0.0
     hooks:
       - id: trailing-whitespace
-        exclude: "^.+\\.pbtxt$"
       - id: end-of-file-fixer
-        exclude: "^.+\\.pbtxt$|deeppot_sea.*\\.json$"
+        exclude: "deeppot_sea.*\\.json$"
       - id: check-yaml
       - id: check-json
       - id: check-added-large-files
         args: ["--maxkb=1024", "--enforce-all"]
-        exclude: |
-          (?x)^(
-              source/tests/infer/dipolecharge_e.pbtxt|
-              source/tests/infer/deeppolar_new.pbtxt
-          )$
       - id: check-merge-conflict
       - id: check-symlinks
       - id: check-toml

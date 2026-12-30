@@ -1,17 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Assemble per-node force and virial from a per-edge gradient g_e = dE/d(edge_vec).
 
-The autograd that produces g_e (grad(E, edge_vec)) is wired in the torch/jax
-backend later; this pure-array-API assembly is shared by all backends.
-
-Conventions (see the unified edge-nlist design discussion, wanghan-iapcm/deepmd-kit#4):
-  edge_vec_e = r_src - r_dst ;  F_k = sum_{dst=k} g - sum_{src=k} g
-  per-edge virial w_e = -g_e (x) edge_vec_e
-  atom virial attributed FULL-TO-src (canonical TF==pt-legacy convention);
-  a pair set (pair_force_virial) splits its pair virial evenly between the
-  two endpoints instead
-  per-frame virial = sum over the edges of that frame of w_e  (DeePMD virials
-  are per frame; a multi-frame NeighborGraph must NOT collapse frames)
+For each directed edge, ``edge_vec = r_src - r_dst``. The force on node k is
+``F_k = sum_{dst=k} g_e - sum_{src=k} g_e``. The edge virial is the negative
+outer product ``w_e = -g_e (x) edge_vec_e``.
+Each directed edge contributes its full virial to its source atom, whereas
+``pair_force_virial`` splits an undirected pair's virial evenly between its
+endpoints. Frame virials sum only the contributions from that frame.
 Padding/guard edges (edge_mask == 0) are zeroed before any scatter.
 """
 
@@ -71,11 +66,9 @@ def edge_force_virial(
         (nf,) per-frame REAL node counts. Real nodes occupy the compact prefix
         ``[0, sum(n_node))`` frame-major; ``nf = n_node.shape[0]``.
     node_capacity
-        Size of the (possibly padded) node axis ``N``. ``None`` => ``sum(n_node)``
-        (no node padding — the torch/eager case). When set (jax static ``N_max``),
-        force/atom_virial are sized to it; padding nodes (never referenced by an
-        edge) get zero. Frame assignment is unaffected (padding nodes are not
-        ``dst`` of any real edge).
+        Size of the node axis, defaulting to ``sum(n_node)``. Padding nodes
+        receive zero force and atomic virial and leave frame assignment
+        unchanged.
     compute_virial
         Whether to assemble the per-atom and frame virials. Both are
         ``None`` when only forces are requested.

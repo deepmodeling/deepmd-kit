@@ -23,7 +23,7 @@ check_uninstall() {
 
 # Reuse the installed binaries with their final RPATHs. Only the temporary
 # build tree generates install rules and owns an uninstall manifest.
-cmake -S "$source_dir" -B "$build" -DALLOW_NO_BACKEND=ON \
+cmake -S "$source_dir" -B "$build" -DENABLE_PYTORCH=OFF \
 	-DCMAKE_INSTALL_PREFIX="$work/default" -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
 	-DCMAKE_LIBRARY_OUTPUT_DIRECTORY="$prefix/lib" \
 	-DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$prefix/bin" \

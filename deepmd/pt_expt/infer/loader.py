@@ -2,6 +2,7 @@
 """Model loading and lazy access to exportable PyTorch weights."""
 
 import io
+import json
 from collections.abc import (
     Callable,
 )
@@ -24,6 +25,10 @@ from typing import (
 
 import torch
 
+from deepmd.config.branches import (
+    CheckpointHead,
+    resolve_checkpoint_head,
+)
 from deepmd.dpmodel.model.base_model import (
     graph_model,
 )
@@ -37,6 +42,9 @@ from deepmd.dpmodel.output_def import (
 )
 from deepmd.infer.deep_eval import (
     FeatureEvaluator,
+)
+from deepmd.pt_expt.checkpoint import (
+    load_model_state,
 )
 from deepmd.pt_expt.export import (
     serialization,
@@ -196,7 +204,7 @@ class LoadedModel(FeatureEvaluator):
     def _load_model(
         self,
         model_file: str | torch.nn.Module | dict,
-        head: str | int | None,
+        head: CheckpointHead,
         device: str | torch.device | None = None,
     ) -> None:
         self.model_path = model_file if isinstance(model_file, str) else None
@@ -211,19 +219,17 @@ class LoadedModel(FeatureEvaluator):
             if head is not None:
                 raise ValueError("A head can only be selected on a checkpoint")
             self._selected_head = None
-            self._model_def_script = (
-                deepcopy(model_file.get("model_def_script") or {})
-                if isinstance(model_file, dict)
-                else {}
-            )
+            if isinstance(model_file, dict):
+                self._model_def_script = deepcopy(
+                    model_file.get("model_def_script") or {}
+                )
+            else:
+                script = model_file.get_model_def_script()
+                self._model_def_script = json.loads(script) if script else {}
             self._selected_params = self._model_def_script
             with kernel_target(self._device):
                 self._init_eager(model_file)
         elif self._is_pt2 or model_file.endswith(".pte"):
-            from deepmd.config.branches import (
-                resolve_checkpoint_head,
-            )
-
             resolve_checkpoint_head(None, head)
             # The graph may refer to custom operators during deserialization.
             from deepmd.pt_expt.kernels.utils import (
@@ -239,9 +245,8 @@ class LoadedModel(FeatureEvaluator):
             self._load_pt(model_file, head=head)
         else:
             raise ValueError(
-                f"Unsupported model file '{model_file}' for the pt_expt "
-                "backend: expected `.pt2` / `.pte` (deployable archives) or "
-                "`.pt` (training checkpoint)."
+                f"Unsupported model file '{model_file}'. Expected a .pt training "
+                "checkpoint or a .pt2 or .pte deployment archive."
             )
 
         self._is_spin = bool(self.metadata["is_spin"])
@@ -259,24 +264,23 @@ class LoadedModel(FeatureEvaluator):
             self.graph_outputs = self._model_output_def.translated(
                 self.metadata["output_kind"]
             )
-            self._OUTDEF_DP2BACKEND = {
+            self._OUTPUT_KEYS = {
                 field.name: key for key, field in self.graph_outputs.items()
             }
             for name, source in self._RAW_ALIASES.items():
-                if source in self._OUTDEF_DP2BACKEND:
-                    self._OUTDEF_DP2BACKEND.setdefault(
-                        name, self._OUTDEF_DP2BACKEND[source]
-                    )
+                if source in self._OUTPUT_KEYS:
+                    self._OUTPUT_KEYS.setdefault(name, self._OUTPUT_KEYS[source])
 
     def _restore_weights(
         self, source: torch.nn.Module | dict[str, Any]
     ) -> tuple[torch.nn.Module, str]:
         """Bind the deployment neighborhood independently of feature support."""
         if isinstance(source, torch.nn.Module):
-            # Resolve the input contract before serialization removes wrappers.
-            lower = resolve_eager_lower(source, model_uses_bounded_neighbors(source))
-            self._supports_embedding = model_supports_embedding(source)
+            # A frozen wrapper delegates predictions to the inner model, which
+            # owns the graph interface and the recorded neighborhood.
             model = graph_model(source)
+            lower = resolve_eager_lower(model, model_uses_bounded_neighbors(model))
+            self._supports_embedding = model_supports_embedding(model)
             # Only evaluation modules on the target device can be borrowed.
             # Force derivatives cannot save inference tensors for backward.
             if self.model_path is None and (
@@ -374,14 +378,14 @@ class LoadedModel(FeatureEvaluator):
         if self.metadata["lower_input_kind"] in ("graph", CANONICAL_LOWER_KIND):
             self._pt2_runner = BoxedGraph(runner, self._device, records.checkpoint)
 
-    def _load_pt(self, model_file: str, head: str | int | None = None) -> None:
+    def _load_pt(self, model_file: str, head: CheckpointHead = None) -> None:
         """Restore a training checkpoint for eager evaluation."""
         from deepmd.pt_expt.model.checkpoint import (
             restore_checkpoint,
         )
 
         with kernel_target(self._device):
-            selected = restore_checkpoint(self._take_checkpoint(model_file), head)
+            selected = restore_checkpoint(load_model_state(model_file), head)
             # The selected branch supplies the runtime interface. The complete
             # training script remains available to show/model-branch.
             self._selected_head = selected.head

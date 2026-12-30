@@ -58,25 +58,6 @@ def get_library_path(module: str, filename: str) -> list[str]:
     return libs
 
 
-def _get_tensorflow_library_paths() -> tuple[list[str], list[str]]:
-    """Get TensorFlow library and preload paths when TensorFlow is installed."""
-    try:
-        tf_env = import_module("deepmd.tf.env")
-    except ModuleNotFoundError as exc:
-        if exc.name == "tensorflow":
-            return [], []
-        raise
-
-    tf_dir = tf_env.tf.sysconfig.get_lib()
-    preload_paths = []
-    if Version(tf_env.TF_VERSION) < Version("2.12"):
-        find_libpython = import_module("find_libpython").find_libpython
-        libpython = find_libpython()
-        if libpython is not None:
-            preload_paths.append(libpython)
-    return [tf_dir, os.path.join(tf_dir, "python")], preload_paths
-
-
 def _get_pytorch_library_paths() -> list[str]:
     """Get PyTorch library paths when PyTorch is installed."""
     try:
@@ -90,15 +71,12 @@ def _get_pytorch_library_paths() -> list[str]:
 
 if platform.system() == "Linux":
     lib_env = "LD_LIBRARY_PATH"
+    preload_env = "LD_PRELOAD"
+    library_suffix = ".so"
 elif platform.system() == "Darwin":
     lib_env = "DYLD_FALLBACK_LIBRARY_PATH"
-else:
-    raise RuntimeError("Unsupported platform")
-
-if platform.system() == "Linux":
-    preload_env = "LD_PRELOAD"
-elif platform.system() == "Darwin":
     preload_env = "DYLD_INSERT_LIBRARIES"
+    library_suffix = ".dylib"
 else:
     raise RuntimeError("Unsupported platform")
 
@@ -172,37 +150,16 @@ def _get_cuda_library_paths() -> list[str]:
 
 
 def _configure_lammps_environment() -> None:
-    """Configure library paths for the native backends used by LAMMPS and i-PI."""
-    # A Python operator may be built even when its framework ABI prevents
-    # building the corresponding C++ plugin.
-    plugins = GLOBAL_CONFIG.get("backend_plugins", "").split(";")
-    cuda_library_paths: list[str] = []
-    if any(plugins) or GLOBAL_CONFIG.get("dp_variant") == "cuda":
-        cuda_library_paths = _get_cuda_library_paths()
-    tf_library_paths: list[str] = []
-    tf_preload_paths: list[str] = []
-    pt_library_paths: list[str] = []
-    if "deepmd_backend_tf" in plugins:
-        tf_library_paths, tf_preload_paths = _get_tensorflow_library_paths()
-    if "deepmd_backend_pt" in plugins or "deepmd_backend_ptexpt" in plugins:
-        pt_library_paths = _get_pytorch_library_paths()
-
-    os.environ[preload_env] = get_env(
-        [
-            os.environ.get(preload_env),
-            *cuda_library_paths,
-            *tf_preload_paths,
-        ]
-    )
-
-    os.environ[lib_env] = get_env(
-        [
-            os.environ.get(lib_env),
-            *tf_library_paths,
-            *pt_library_paths,
-            op_dir,
-        ]
-    )
+    """Configure the native libraries used by LAMMPS and i-PI."""
+    # An operator-only wheel can include PyTorch without the native SDK.
+    runtime = Path(op_dir) / f"libdeepmd_backend_ptexpt{library_suffix}"
+    has_runtime = runtime.is_file()
+    cuda_paths: list[str] = []
+    if has_runtime or GLOBAL_CONFIG.get("dp_variant") == "cuda":
+        cuda_paths = _get_cuda_library_paths()
+    torch_paths = _get_pytorch_library_paths() if has_runtime else []
+    os.environ[preload_env] = get_env([os.environ.get(preload_env), *cuda_paths])
+    os.environ[lib_env] = get_env([os.environ.get(lib_env), *torch_paths, op_dir])
 
 
 @cache

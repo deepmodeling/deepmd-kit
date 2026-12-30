@@ -15,7 +15,6 @@ from expected_ref import (
     read_expected_ref,
 )
 from lammps_test_utils import (
-    require_backend,
     requires_mpi,
 )
 from write_lmp_data import (
@@ -27,7 +26,6 @@ from write_lmp_data import (
     scope="module", params=["deeppot_dpa4_spin_graph", "deeppot_dpa4_spin_zbl_graph"]
 )
 def model(request: pytest.FixtureRequest) -> Path:
-    require_backend("ENABLE_PYTORCH", "PyTorch")
     archive = Path(__file__).parents[2] / "tests" / "infer" / f"{request.param}.pt2"
     if not archive.is_file():
         pytest.skip(f"Missing {archive.name}")

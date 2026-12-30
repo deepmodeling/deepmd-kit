@@ -1,9 +1,8 @@
 # Install with an AI agent
 
 DeePMD-kit ships an official Agent Skill, `deepmd-install`, that walks an AI
-agent through installing the package. The skill covers easy methods (conda,
-pip, Docker, offline installers, `dp1s`) and source builds of the Python
-package, the C++ interface, and LAMMPS.
+agent through installing the package. The skill covers Python packages and
+source builds of the Python interface, the native SDK and LAMMPS.
 
 The skill inspects the target machine, asks only for decisions required by the
 selected installation path, reads the official documentation matching the
@@ -24,7 +23,7 @@ commands below yourself.
 ## If you are an agent
 
 Install `deepmd-install` first, then load it and install DeePMD-kit with the
-required backend, accelerator, and optional native interfaces.
+requested device support and optional native interfaces.
 
 If this machine already has a DeePMD-kit checkout, run from the repository
 root:

@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Declared display columns match real loss outputs without sampling a model."""
 
-import importlib
 from typing import (
     Any,
 )
@@ -9,7 +8,16 @@ from typing import (
 import numpy as np
 import pytest
 
-torch = pytest.importorskip("torch")
+from deepmd.dpmodel.loss import (
+    DOSLoss,
+    EnergyLoss,
+    EnergySpinLoss,
+    PropertyLoss,
+    TensorLoss,
+)
+from deepmd.dpmodel.loss.loss import (
+    Loss,
+)
 
 
 def _data() -> tuple[dict[str, np.ndarray], dict[str, Any]]:
@@ -26,61 +34,27 @@ def _data() -> tuple[dict[str, np.ndarray], dict[str, Any]]:
         "dipole": (2, 3, 3),
         "global_dipole": (2, 3),
         "property": (2, 2),
-        "population": (2, 3, 2),
     }
     prediction = {key: rng.random(shape) for key, shape in shapes.items()}
     labels = {key: rng.random(shape) for key, shape in shapes.items()}
     labels["atom_ener"] = labels.pop("atom_energy")
     labels["atom_dipole"] = labels.pop("dipole")
     labels["dipole"] = labels.pop("global_dipole")
-    labels["atom_population"] = labels.pop("population")
     labels["atom_pref"] = np.ones((2, 3, 3))
     labels["drdq"] = np.ones((2, 9, 1))
     prediction["mask_mag"] = np.ones((2, 3, 1), dtype=bool)
     return prediction, labels
 
 
-def _check_metrics(backend: str, kind: str, options: dict, found: float) -> None:
-    class_names = {
-        "ener": "EnergyStdLoss" if backend == "pt" else "EnergyLoss",
-        "ener_spin": "EnergySpinLoss",
-        "dos": "DOSLoss",
-        "tensor": "TensorLoss",
-        "property": "PropertyLoss",
-        "population": "PopulationLoss",
-    }
-    loss_type = getattr(
-        importlib.import_module(f"deepmd.{backend}.loss.{kind}"), class_names[kind]
-    )
-    loss = loss_type(starter_learning_rate=1.0, **options)
+def _check_metrics(loss: Loss, found: float = 1.0) -> None:
     names = loss.training_metric_names
     prediction, labels = _data()
     labels.update({f"find_{name}": found for name in list(labels)})
-    if backend == "pt":
-        from deepmd.pt_expt.runtime.env import (
-            DEVICE,
-        )
-
-        prediction = {
-            key: torch.as_tensor(value, device=DEVICE)
-            for key, value in prediction.items()
-        }
-        labels = {
-            key: torch.as_tensor(value, device=DEVICE) for key, value in labels.items()
-        }
-
-        class Model(torch.nn.Module):
-            def forward(self) -> dict[str, Any]:
-                return prediction
-
-        _, _, metrics = loss({}, Model(), labels, natoms=3, learning_rate=1.0)
-    else:
-        _, metrics = loss(1.0, 3, prediction, labels)
+    _, metrics = loss(1.0, 3, prediction, labels)
     assert set(names) == {key for key in metrics if "l2_" not in key}
     assert loss.training_metric_names == names
 
 
-@pytest.mark.parametrize("backend", ["pt", "dpmodel"])
 @pytest.mark.parametrize(
     "kind,loss_func,all_terms,found",
     [
@@ -92,7 +66,7 @@ def _check_metrics(backend: str, kind: str, options: dict, found: float) -> None
     ],
 )
 def test_energy_metric_names(
-    backend: str, found: float, loss_func: str, kind: str, all_terms: bool
+    found: float, loss_func: str, kind: str, all_terms: bool
 ) -> None:
     terms = ("e", "f", "v", "ae", "pf", "gf", "h")
     if kind == "ener_spin":
@@ -103,10 +77,10 @@ def test_energy_metric_names(
             options[f"{endpoint}_pref_{term}"] = float(all_terms or term == "e")
     if kind == "ener":
         options["numb_generalized_coord"] = 1
-    _check_metrics(backend, kind, options, found)
+    loss_type = EnergyLoss if kind == "ener" else EnergySpinLoss
+    _check_metrics(loss_type(starter_learning_rate=1.0, **options), found)
 
 
-@pytest.mark.parametrize("backend", ["pt", "dpmodel"])
 @pytest.mark.parametrize(
     "kind,local,global_",
     [
@@ -116,45 +90,36 @@ def test_energy_metric_names(
         ("tensor", True, False),
     ],
 )
-def test_tensor_metric_names(
-    backend: str, local: bool, global_: bool, kind: str
-) -> None:
+def test_tensor_metric_names(local: bool, global_: bool, kind: str) -> None:
+    loss: Loss
     if kind == "tensor":
-        options = {
-            "tensor_name": "dipole",
-            "label_name": "dipole",
-            "tensor_size": 3,
-            "pref_atomic": float(local),
-            "pref": float(global_),
-        }
+        loss = TensorLoss(
+            tensor_name="dipole",
+            label_name="dipole",
+            tensor_size=3,
+            pref_atomic=float(local),
+            pref=float(global_),
+        )
     else:
-        options = {"numb_dos": 4}
+        options: dict[str, Any] = {"numb_dos": 4}
         for term in ("dos", "cdf", "ados", "acdf"):
             for endpoint in ("start", "limit"):
                 options[f"{endpoint}_pref_{term}"] = float(
                     local if term.startswith("a") else global_
                 )
-    _check_metrics(backend, kind, options, 1.0)
+        loss = DOSLoss(starter_learning_rate=1.0, **options)
+    _check_metrics(loss)
 
 
-@pytest.mark.parametrize("backend", ["pt", "dpmodel"])
 @pytest.mark.parametrize(
     "metric", [["mae"], ["smooth_mae", "mae", "mse", "rmse", "mape"]]
 )
-def test_property_metric_names(backend: str, metric: list[str]) -> None:
-    _check_metrics(
-        backend,
-        "property",
-        {
-            "task_dim": 2,
-            "var_name": "property",
-            "metric": metric,
-            "out_bias": [0.0, 0.0],
-            "out_std": [1.0, 1.0],
-        },
-        1.0,
+def test_property_metric_names(metric: list[str]) -> None:
+    loss = PropertyLoss(
+        task_dim=2,
+        var_name="property",
+        metric=metric,
+        out_bias=[0.0, 0.0],
+        out_std=[1.0, 1.0],
     )
-
-
-def test_population_metric_names() -> None:
-    _check_metrics("pt", "population", {"metric": ["rmse"]}, 1.0)
+    _check_metrics(loss)

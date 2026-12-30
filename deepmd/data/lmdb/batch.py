@@ -8,7 +8,6 @@ from typing import (
     Any,
 )
 
-import array_api_compat
 import lmdb
 import numpy as np
 
@@ -396,14 +395,11 @@ def _collate_boxes(
     cell = next((box for box in boxes if box is not None), None)
     if cell is None:
         return
-    xp = array_api_compat.array_namespace(cell)
     for index, box in enumerate(boxes):
         if box is None:
             shape = (len(parts[index]["fid"]), 9) if chunks else (9,)
-            boxes[index] = xp.zeros(
-                shape, dtype=cell.dtype, device=array_api_compat.device(cell)
-            )
-    batch["box"] = xp.concat(boxes, axis=0) if chunks else xp.stack(boxes)
+            boxes[index] = np.zeros(shape, dtype=cell.dtype)
+    batch["box"] = np.concatenate(boxes, axis=0) if chunks else np.stack(boxes)
 
 
 def _prepare_model_box(batch: dict[str, Any]) -> None:
@@ -411,9 +407,8 @@ def _prepare_model_box(batch: dict[str, Any]) -> None:
     boxes = batch.get("box")
     if boxes is None:
         return
-    xp = array_api_compat.array_namespace(boxes)
     periodic = _periodic_cells(boxes)
-    if xp.any(periodic != periodic[0]):
+    if np.any(periodic != periodic[0]):
         raise ValueError(
             "LMDB batch mixes periodic and nonperiodic boundary conditions. "
             "Store periodic and nonperiodic systems separately."
@@ -465,27 +460,19 @@ def _finalize_find_flags(
             batch[key] = np.float32(0.0)
 
 
-def _pad_atom_axis(xp: Any, array: Any, length: int, fill: int, device: Any) -> Any:
+def _pad_atom_axis(array: np.ndarray, length: int, fill: int) -> np.ndarray:
     """Widen one per-atom array's leading axis to ``length``."""
     if array.shape[0] == length:
         return array
-    tail = xp.full(
-        (length - array.shape[0], *array.shape[1:]),
-        fill,
-        dtype=array.dtype,
-        device=device,
-    )
-    return xp.concat([array, tail], axis=0)
+    tail = np.full((length - array.shape[0], *array.shape[1:]), fill, dtype=array.dtype)
+    return np.concatenate([array, tail], axis=0)
 
 
 def collate_lmdb_frames(
     frames: list[dict[str, Any]],
     per_atom_keys: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
-    """Stack a list of per-frame dicts into a single batch dict.
-
-    Backend-agnostic via ``array_api_compat``: works for numpy, torch, jax,
-    etc. The array library is inferred from the first frame's ``coord``.
+    """Stack decoded NumPy frames into a single batch dictionary.
 
     Conventions match :func:`deepmd.dpmodel.batch.normalize_batch`:
     ``fid`` is collected as a list, ``type`` is dropped in favor of
@@ -515,9 +502,6 @@ def collate_lmdb_frames(
     if not frames:
         raise ValueError("collate_lmdb_frames requires at least one frame")
 
-    xp = array_api_compat.array_namespace(frames[0]["coord"])
-    dev = array_api_compat.device(frames[0]["coord"])
-
     strides = per_atom_strides(frames[0], per_atom_keys) if per_atom_keys else {}
     pad_nloc = max(frame["coord"].shape[0] for frame in frames) if strides else 0
 
@@ -539,13 +523,11 @@ def collate_lmdb_frames(
         elif key in strides:
             length = pad_nloc * strides[key]
             fill = _pad_fill_value(key)
-            out[key] = xp.stack(
-                [_pad_atom_axis(xp, f[key], length, fill, dev) for f in frames]
-            )
+            out[key] = np.stack([_pad_atom_axis(f[key], length, fill) for f in frames])
         else:
-            out[key] = xp.stack([f[key] for f in frames])
+            out[key] = np.stack([f[key] for f in frames])
     _collate_boxes(out, frames, chunks=False)
     _prepare_model_box(out)
     _finalize_find_flags(out, frames)
-    out["sid"] = xp.asarray([0], dtype=xp.int64, device=dev)
+    out["sid"] = np.asarray([0], dtype=np.int64)
     return out

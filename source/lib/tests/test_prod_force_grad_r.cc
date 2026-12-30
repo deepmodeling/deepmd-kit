@@ -117,7 +117,7 @@ TEST_F(TestProdForceGradR, cpu) {
   // printf("\n");
 }
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 TEST_F(TestProdForceGradR, gpu) {
   std::vector<double> grad_net(nframes * nloc * ndescrpt);
   int* nlist_dev = NULL;
@@ -145,4 +145,4 @@ TEST_F(TestProdForceGradR, gpu) {
   // }
   // printf("\n");
 }
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#endif  // DEEPMD_USE_CUDA || DEEPMD_USE_ROCM

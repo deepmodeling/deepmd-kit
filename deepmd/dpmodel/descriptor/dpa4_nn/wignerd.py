@@ -4,9 +4,6 @@ Quaternion-based Wigner-D and edge-frame utilities for DPA4/SeZM.
 
 This module defines the quaternion helpers and Wigner-D evaluator used to
 construct edge-aligned SO(3) rotation blocks in SeZM.
-
-This module is the dpmodel (array-API) port of
-``deepmd.pt.model.descriptor.sezm_nn.wignerd``.
 """
 
 from __future__ import (
@@ -458,8 +455,8 @@ class WignerDCalculator(NativeOP):
         # flat ``(row, col)`` of ``D_full`` to its slot in the concatenated per-degree
         # block values (the trailing slot holds the off-block zero). Degree ``l``
         # occupies rows/cols ``[l**2, (l+1)**2)`` regardless of which kernel produced
-        # it, so the index is fully determined by ``lmax``. This replaces pt's
-        # in-place block assignment with a path safe for torch.export.
+        # it, so the index is fully determined by ``lmax``. A gather avoids
+        # in-place block assignment during export.
         dim = self.dim_full
         small_lmax = min(self.lmax, 10)
         segments = [(ell * ell, 2 * ell + 1) for ell in range(small_lmax + 1)]
@@ -1627,8 +1624,7 @@ class WignerDCalculator(NativeOP):
         # Functional scatter index: maps each flat ``(row, col)`` of the packed
         # ``(size, size)`` matrix to its source slot in
         # ``concat([primary, derived, zero])``. Off-block positions point at the
-        # trailing zero slot. This replaces pt's in-place ``D[:, row, col] = value``
-        # scatter with an export-safe gather.
+        # trailing zero slot so a single gather assembles the full matrix.
         flat_to_src = np.full(size * size, n_primary + n_derived, dtype=np.int64)
         flat_to_src[primary_row * size + primary_col] = np.arange(
             n_primary, dtype=np.int64

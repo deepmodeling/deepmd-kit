@@ -369,7 +369,7 @@ std::vector<double> se_t_tebd_grad_grad_dy(const double xx) {
   return dz_dy;
 }
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 double se_a_value_gpu(const double xx) {
   std::vector<double> out(4 * kLastLayerSize);
   const std::vector<double> em_x = {xx};
@@ -909,7 +909,7 @@ TEST(TabulateExtrapolate, SeTTebdUsesC1LinearTails) {
                      locate_se_t(kMax + 0.25));
 }
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 TEST(TabulateExtrapolate, SeAGpuUsesC1LinearTails) {
   expect_linear_tail(se_a_value_gpu, se_a_grad_gpu, kLower - 0.25,
                      locate_se_a_or_r(kLower - 0.25));

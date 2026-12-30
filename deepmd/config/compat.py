@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Module providing compatibility between `0.x.x` and `1.x.x` input versions."""
+"""Conversion of stored training inputs to the current schema."""
 
 import json
 import warnings
 from collections.abc import (
+    Iterator,
     Sequence,
 )
 from pathlib import (
@@ -20,6 +21,9 @@ from deepmd.common import (
 )
 from deepmd.config.bridging import (
     drop_retired_window_options,
+)
+from deepmd.config.model import (
+    DESCRIPTOR_TYPE_ALIASES,
 )
 from deepmd.config.output_bias import (
     resolve_preset_out_bias_tables,
@@ -48,11 +52,17 @@ def convert_input_v0_v1(
     dict[str, Any]
         converted output
     """
-    output = {}
-    output["model"] = _model(jdata, jdata["use_smooth"])
-    output["learning_rate"] = _learning_rate(jdata)
-    output["loss"] = _loss(jdata)
-    output["training"] = _training(jdata)
+    if not jdata["use_smooth"]:
+        raise ValueError("Only smooth descriptors are supported in version 0 inputs.")
+    output = {
+        "model": {
+            "descriptor": _smth_descriptor(jdata),
+            "fitting_net": _fitting_net(jdata),
+        },
+        "learning_rate": _learning_rate(jdata),
+        "loss": _loss(jdata),
+        "training": _training(jdata),
+    }
     if warning:
         _warning_input_v0_v1(dump)
     if dump is not None:
@@ -69,49 +79,6 @@ def _warning_input_v0_v1(fname: str | Path | None) -> None:
     if fname is not None:
         msg += f", and output it to file {fname}"
     warnings.warn(msg)
-
-
-def _model(jdata: dict[str, Any], smooth: bool) -> dict[str, dict[str, Any]]:
-    """Convert data to v1 input for non-smooth model.
-
-    Parameters
-    ----------
-    jdata : dict[str, Any]
-        parsed input json/yaml data
-    smooth : bool
-        whether to use smooth or non-smooth descriptor version
-
-    Returns
-    -------
-    dict[str, dict[str, Any]]
-        dictionary with model input parameters and sub-dictionaries for descriptor and
-        fitting net
-    """
-    model = {}
-    model["descriptor"] = (
-        _smth_descriptor(jdata) if smooth else _nonsmth_descriptor(jdata)
-    )
-    model["fitting_net"] = _fitting_net(jdata)
-    return model
-
-
-def _nonsmth_descriptor(jdata: dict[str, Any]) -> dict[str, Any]:
-    """Convert data to v1 input for non-smooth descriptor.
-
-    Parameters
-    ----------
-    jdata : dict[str, Any]
-        parsed input json/yaml data
-
-    Returns
-    -------
-    dict[str, Any]
-        dict with descriptor parameters
-    """
-    descriptor = {}
-    descriptor["type"] = "loc_frame"
-    _jcopy(jdata, descriptor, ("sel_a", "sel_r", "rcut", "axis_rule"))
-    return descriptor
 
 
 def _smth_descriptor(jdata: dict[str, Any]) -> dict[str, Any]:
@@ -477,7 +444,7 @@ def convert_optimizer_v31_to_v32(
 ) -> dict[str, Any]:
     """Convert optimizer format from v3.1 to v3.2.
 
-    v3.1 format: optimizer parameters (opt_type, kf_blocksize, etc.) in training section.
+    v3.1 format: optimizer parameters (opt_type, adam_beta1, etc.) in training section.
     v3.2 format: separate optimizer section with type field.
 
     Parameters
@@ -502,15 +469,12 @@ def convert_optimizer_v31_to_v32(
 
     training_cfg = jdata.get("training", {})
     optimizer_cfg = jdata.get("optimizer", {})
+    if not isinstance(optimizer_cfg, dict):
+        raise ValueError(f"optimizer must be a mapping, got {optimizer_cfg!r}.")
 
     # === Step 1. Extract legacy optimizer parameters from training ===
     optimizer_keys = [
         "opt_type",
-        "kf_blocksize",
-        "kf_start_pref_e",
-        "kf_limit_pref_e",
-        "kf_start_pref_f",
-        "kf_limit_pref_f",
         "weight_decay",
         "momentum",
         "muon_momentum",
@@ -518,8 +482,6 @@ def convert_optimizer_v31_to_v32(
         "adam_beta2",
         "lr_adjust",
         "lr_adjust_coeff",
-        "muon_2d_only",
-        "min_2d_dim",
     ]
     has_legacy_optimizer = any(key in training_cfg for key in optimizer_keys)
     if has_legacy_optimizer:
@@ -537,7 +499,7 @@ def convert_optimizer_v31_to_v32(
 
         if warning:
             warnings.warn(
-                "Placing optimizer parameters (opt_type, kf_blocksize, etc.) in the training section "
+                "Placing optimizer parameters (opt_type, adam_beta1, etc.) in the training section "
                 "is deprecated. Use a separate 'optimizer' section with 'type' field instead.",
                 DeprecationWarning,
                 stacklevel=2,
@@ -557,3 +519,45 @@ def convert_optimizer_v31_to_v32(
     jdata["optimizer"] = optimizer_cfg
 
     return jdata
+
+
+def _retired_model_options(
+    model: dict[str, Any],
+) -> Iterator[tuple[dict[str, Any], str, bool | None]]:
+    """Yield each retired option with its owning model and historical default."""
+    if "model_dict" in model:
+        for branch in model["model_dict"].values():
+            yield from _retired_model_options(branch)
+        return
+
+    yield model, "data_stat_full", False
+    yield model, "srtab_add_bias", True
+    if model.get("type") in ("dpa4", *DESCRIPTOR_TYPE_ALIASES["dpa4"]):
+        yield model, "use_compile", False
+        yield model, "enable_tf32", True
+        yield model, "lora", None
+    elif model.get("type") == "linear_ener":
+        for child in model.get("models", []):
+            yield from _retired_model_options(child)
+
+
+def drop_retired_defaults(data: dict[str, Any]) -> None:
+    """Accept defaults written to saved training inputs, keeping overrides for validation."""
+    training = data.get("training", {})
+    if type(training.get("acc_freq")) is int and training["acc_freq"] == 1:
+        del training["acc_freq"]
+    for model, key, default in _retired_model_options(data.get("model", {})):
+        if model.get(key) is default:
+            model.pop(key, None)
+
+
+def drop_inert_checkpoint_options(model: dict[str, Any]) -> None:
+    """Remove unused model settings from a checkpoint script inherited for training.
+
+    Neither value of the retired boolean flags affected the recorded model.
+    Precision and compilation follow the training section. Only a null LoRA
+    setting is inert. Other values remain subject to strict validation.
+    """
+    for section, key, default in _retired_model_options(model):
+        if isinstance(section.get(key), type(default)):
+            section.pop(key, None)

@@ -5,7 +5,7 @@ import torch
 
 from deepmd.dpmodel.model.frozen import FrozenModel as FrozenModelDP
 from deepmd.pt_expt.checkpoint import (
-    CheckpointPath,
+    load_model_state,
 )
 from deepmd.pt_expt.common import (
     torch_module,
@@ -23,33 +23,26 @@ class FrozenModel(FrozenModelDP):
 
     @staticmethod
     def _load_model(model_file: str) -> torch.nn.Module:
-        from deepmd.backend.backend import (
-            Backend,
-        )
-        from deepmd.pt_expt.export.serialization import (
-            deserialize_model,
-        )
-
-        record = None
         if model_file.endswith(".pt"):
-            # The two PyTorch backends share this suffix. A native checkpoint
-            # already restores the complete module, including its runtime flags.
-            source = CheckpointPath(model_file)
-            backend = Backend.detect_backend_by_model(source)
-            if backend is Backend.get_backend("pt-expt"):
-                from .checkpoint import (
-                    restore_checkpoint,
-                )
+            from .checkpoint import (
+                restore_checkpoint,
+            )
 
-                selected = restore_checkpoint(
-                    CheckpointPath.load(source), require_head=True
-                )
-                selected.model.model_def_script = json.dumps(selected.params)
-                return selected.model.eval()
-            if backend is Backend.get_backend("pt"):
-                record = backend().serialize_hook(source, training=False)
-        if record is None:
-            record = Backend.read_model(model_file, training=False)
-        model = deserialize_model(record)
-        model.model_def_script = json.dumps(record.get("model_def_script") or {})
+            selected = restore_checkpoint(
+                load_model_state(model_file), require_head=True
+            )
+            model = selected.model
+            params = selected.params
+        else:
+            from deepmd.infer.reader import (
+                read_model,
+            )
+            from deepmd.pt_expt.export.serialization import (
+                deserialize_model,
+            )
+
+            record = read_model(model_file)
+            model = deserialize_model(record)
+            params = record.get("model_def_script") or {}
+        model.model_def_script = json.dumps(params)
         return model.eval()

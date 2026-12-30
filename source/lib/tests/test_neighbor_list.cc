@@ -186,7 +186,7 @@ TEST_F(TestNeighborList, cpu_lessmem) {
   delete[] firstneigh;
 }
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 TEST(TestNeighborListGpuConversion, rejects_row_larger_than_capacity) {
   std::vector<int> ilist = {0};
   std::vector<int> numneigh = {GPU_MAX_NBOR_SIZE + 1};
@@ -421,4 +421,4 @@ TEST(TestNeighborListStandalone, gpu_tail_segment_prefix_scan) {
   deepmd::delete_device_memory(coord_dev);
 }
 
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#endif  // DEEPMD_USE_CUDA || DEEPMD_USE_ROCM

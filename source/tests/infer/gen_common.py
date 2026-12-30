@@ -1,13 +1,113 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Common utilities shared by model generation scripts (gen_*.py)."""
 
+import copy
 import json
 import os
 import shutil
 import zipfile
+from functools import (
+    cache,
+)
 from pathlib import (
     Path,
 )
+
+import numpy as np
+import yaml
+
+
+def model_record(config: dict) -> dict:
+    """Build NumPy weights while preserving the model definition for export."""
+    from deepmd.dpmodel.model.model import (
+        get_model,
+    )
+
+    model = get_model(copy.deepcopy(config))
+    return {"model": model.serialize(), "model_def_script": config}
+
+
+def six_atom_inputs() -> tuple[np.ndarray, np.ndarray, list[int]]:
+    """Return the six-atom coordinates, periodic cell and binary type indices."""
+    coord = np.array(
+        [
+            [12.83, 2.56, 2.18],
+            [12.09, 2.87, 2.74],
+            [0.25, 3.32, 1.68],
+            [3.36, 3.00, 1.81],
+            [3.51, 2.51, 2.60],
+            [4.27, 3.22, 1.56],
+        ],
+        dtype=np.float64,
+    )
+    return coord.ravel(), (np.eye(3) * 13.0).ravel(), [0, 1, 1, 0, 1, 1]
+
+
+def six_atom_spins() -> np.ndarray:
+    """Return the moments on the two magnetic sites of the six-atom system."""
+    spin = np.zeros((6, 3), dtype=np.float64)
+    spin[0] = [0.13, 0.02, 0.03]
+    spin[3] = [0.14, 0.10, 0.12]
+    return spin.ravel()
+
+
+@cache
+def _inference_reference() -> dict:
+    """Read independent predictions for the fixed native test systems."""
+    with Path(__file__).with_name("inference_reference.yaml").open() as stream:
+        return yaml.safe_load(stream)
+
+
+def check_reference(model: str, section: str, **outputs: np.ndarray) -> None:
+    """Validate the exported model before recording native reference arrays."""
+    reference = _inference_reference()[model][section]
+    assert outputs.keys() == reference.keys()
+    for key, values in outputs.items():
+        np.testing.assert_allclose(
+            values.ravel(),
+            reference[key],
+            rtol=0,
+            atol=1e-10,
+            equal_nan=False,
+            err_msg=f"{model} {section} {key}",
+        )
+
+
+def write_dpa_reference(archive: str, model: str) -> None:
+    """Check the dense DPA export and save its per-atom decomposition for C++."""
+    from deepmd.infer import (
+        DeepPot,
+    )
+
+    coord, box, atype = six_atom_inputs()
+    sections = {}
+    with DeepPot(archive) as potential:
+        for section, cell in (("pbc", box), ("nopbc", None)):
+            e, f, v, ae, av = potential.eval(coord, cell, atype, atomic=True)
+            check_reference(model, section, energy=e, force=f, virial=v)
+            sections[section] = {
+                "expected_e": ae[0, :, 0],
+                "expected_f": f[0],
+                "expected_v": av[0],
+            }
+
+    write_expected_ref(
+        Path(archive).with_suffix(".expected"),
+        sections,
+        source_script=f"source/tests/infer/gen_{model}.py",
+    )
+
+
+def export_yaml(source: str, target: str) -> None:
+    """Export the committed portable weights with per-atom virial support."""
+    from deepmd.dpmodel.serialization import (
+        load_dp_model,
+    )
+    from deepmd.pt_expt.export.serialization import (
+        deserialize_to_file,
+    )
+
+    deserialize_to_file(target, load_dp_model(source), do_atomic_virial=True)
 
 
 def derive_pair_exclude_pt2(src_pt2, dst_pt2, exclude_types):
@@ -32,7 +132,7 @@ def derive_pair_exclude_pt2(src_pt2, dst_pt2, exclude_types):
     baked into the exported graph, so the compiled AOTI artifact (including any
     nested with-comm ``.pt2``) is byte-identical to the baseline. Patch metadata,
     the serialized model, and the optional training config so C++, Python,
-    and subsequent backend conversions all see the same exclusion. This avoids
+    and subsequent exports all see the same exclusion. This avoids
     a second inductor compile and is bit-identical to a full recompile.
     """
     with zipfile.ZipFile(src_pt2) as zin:
@@ -63,8 +163,6 @@ def reuse_pt2(src_pt2, dst_pt2, model_data, *, lower_kind="nlist"):
     support before copying, so later fixture changes cannot silently reuse an
     incompatible model. Ignore provenance such as creation timestamps.
     """
-    import numpy as np
-
     from deepmd.pt_expt.export.serialization import (
         serialize_from_file,
     )
@@ -124,7 +222,7 @@ def _standalone_op() -> Path | None:
 
 
 def prepare_runtime() -> None:
-    """Bind operators before descriptor imports can install a border_op placeholder."""
+    """Load the native operators and configure the compiler before model export."""
     import torch
 
     from deepmd.pt_expt.runtime.cxx_op import (
@@ -151,7 +249,7 @@ def print_cpp_values(label, ae, f, av):
 
     Debug helper. Production gen scripts should write sidecar reference files
     via ``write_expected_ref`` instead; this is kept for ad-hoc inspection
-    when porting models or comparing pt/pt_expt outputs by hand.
+    when checking Python and native inference outputs by hand.
     """
     print(f"\n// ---- {label} ----")  # noqa: T201
     atom_energy = ae[0, :, 0]
@@ -245,8 +343,6 @@ def write_expected_ref(path, sections, source_script=None):
         [nopbc]
         ...
     """
-    import numpy as np
-
     lines = []
     if source_script:
         lines.append(f"# auto-generated by {source_script} -- do not edit")

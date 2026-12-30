@@ -15,9 +15,6 @@
 #include <vector>
 
 #include "DeepSpin.h"
-// Defines BUILD_PT_EXPT_NATIVE_SPIN, which says whether the class under test
-// was compiled at all, and names the class these cases reach.
-#include "NativeSpinPTExpt.h"
 #include "expected_ref.h"
 #include "test_utils.h"
 
@@ -66,9 +63,6 @@ class TestInferNativeSpinDpa4cPtExpt : public ::testing::Test {
   }
 
   void SetUp() override {
-#if !defined(BUILD_PYTORCH) || !BUILD_PT_EXPT_NATIVE_SPIN
-    GTEST_SKIP() << "Skip because native-spin PyTorch support is not enabled.";
-#endif
     std::ifstream model_file(kModelPath);
     if (!model_file.good()) {
       GTEST_SKIP() << "Skip because " << kModelPath

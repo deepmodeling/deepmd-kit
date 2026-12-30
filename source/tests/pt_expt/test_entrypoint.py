@@ -22,10 +22,12 @@ from deepmd.pt_expt.entrypoints.main import (
 
 @pytest.mark.parametrize("args", [["--init-frz-model", "model.pte"], ["--force-load"]])
 def test_unsupported_training_options_fail_before_reading_input(
-    args: list[str],
+    args: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    with pytest.raises(NotImplementedError, match=args[0]):
-        main(["--pt-expt", "train", "missing.json", *args])
+    with pytest.raises(SystemExit) as error:
+        main(["train", "missing.json", *args])
+    assert error.value.code == 2
+    assert args[0] in capsys.readouterr().err
 
 
 def test_pt_expt_train_entrypoint_normalizes_checkpoint_prefixes() -> None:

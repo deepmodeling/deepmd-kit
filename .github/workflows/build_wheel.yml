@@ -36,12 +36,7 @@ jobs:
             python: 311
             platform_id: manylinux_x86_64
             dp_variant: cuda
-            cuda_version: 12.8
-          # macos-x86-64
-          - os: macos-15-intel
-            python: 311
-            platform_id: macosx_x86_64
-            dp_variant: cpu
+            cuda_version: &cuda-version "12.8"
           # macos-arm64
           - os: macos-15
             python: 311
@@ -67,6 +62,9 @@ jobs:
         with:
           version: "0.12.0"
         if: runner.os != 'Linux'
+      - name: Install OpenMP for the AOTInductor wheel test
+        if: runner.os == 'macOS'
+        run: brew install libomp
       - name: Set the Linux wheel build budget
         if: runner.os == 'Linux'
         run: |
@@ -80,7 +78,6 @@ jobs:
           CIBW_BUILD: cp${{ matrix.python }}-${{ matrix.platform_id }}
           DP_VARIANT: ${{ matrix.dp_variant }}
           CUDA_VERSION: ${{ matrix.cuda_version }}
-          DP_PKG_NAME: ${{ matrix.dp_pkg_name }}
           CIBW_BUILD_FRONTEND: "build[uv]"
           # uv defaults to 50 concurrent downloads, which can exhaust the
           # macOS runner's socket buffers while installing wheel test extras.
@@ -125,12 +122,8 @@ jobs:
     # use the already built wheels to build docker
     needs: [build_wheels]
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - variant: ""
-            cuda_version: "12"
+    env:
+      CUDA_VERSION: *cuda-version
     steps:
       - name: Free Disk Space (Ubuntu)
         uses: insightsengineering/disk-space-reclaimer@v1
@@ -146,7 +139,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           path: source/install/docker/dist
-          pattern: cibw-*-manylinux_x86_64-cu${{ matrix.cuda_version }}*
+          pattern: cibw-*-manylinux_x86_64-cu${{ env.CUDA_VERSION }}*
           merge-multiple: true
       - name: Log in to the Container registry
         uses: docker/login-action@v4
@@ -166,11 +159,10 @@ jobs:
         with:
           context: source/install/docker
           push: ${{ github.repository_owner == 'deepmodeling' && github.event_name == 'push' && github.actor != 'dependabot[bot]' }}
-          tags: ${{ steps.meta.outputs.tags }}${{ matrix.variant }}
+          tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            VARIANT=${{ matrix.variant }}
-            CUDA_VERSION=${{ matrix.cuda_version }}
+            CUDA_VERSION=${{ env.CUDA_VERSION }}
 
   build_pypi_index:
     needs: [build_wheels, build_sdist]

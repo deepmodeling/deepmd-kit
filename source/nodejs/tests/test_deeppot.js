@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 const deepmd = require('deepmd-kit');
 
-deepmd.convert_pbtxt_to_pb(
-    __dirname + '/../../tests/infer/deeppot.pbtxt',
-    'deeppot.pb',
-);
-
-const dp = new deepmd.DeepPot('deeppot.pb');
+const model =
+    process.argv[2] || __dirname + '/../../tests/infer/deeppot_sea.pt2';
+const dp = new deepmd.DeepPot(model);
 
 const coord = [1, 0, 0, 0, 0, 1.5, 1, 0, 3];
 const atype = [1, 0, 1];

@@ -6,9 +6,6 @@ The projectors in this module only handle basis transforms.  They do not apply
 channel mixing or nonlinearities.  A projector maps coefficient tensors to a
 fixed quadrature grid, and maps grid fields back to coefficients with the
 matching quadrature rule.
-
-This module is the dpmodel (array-API) port of
-``deepmd.pt.model.descriptor.sezm_nn.projection``.
 """
 
 from __future__ import (

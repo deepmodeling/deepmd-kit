@@ -30,12 +30,12 @@ from deepmd.infer import (
     DeepPot,
 )
 from deepmd.main import (
+    main,
     parse_args,
 )
 from deepmd.pt_expt.entrypoints.main import (
     change_bias,
     freeze,
-    main,
 )
 from deepmd.pt_expt.entrypoints.moe_merge import (
     moe_merge,

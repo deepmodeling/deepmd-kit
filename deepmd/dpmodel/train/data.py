@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Shared training-data helpers for backend entrypoints."""
+"""Training task data, label requirements and batch selection."""
 
 from __future__ import (
     annotations,
 )
 
-import inspect
 from dataclasses import (
     dataclass,
 )
@@ -120,7 +119,6 @@ def add_training_data_requirements(
     data: Any,
     config: DataConfig,
     requirements: list[DataRequirementItem],
-    register: Callable[[Any, list[DataRequirementItem]], None],
 ) -> bool:
     """Register each group's labels and its own derived pair-clearance margin.
 
@@ -133,7 +131,8 @@ def add_training_data_requirements(
     filter_enabled = []
     for dataset, group in zip(datasets, groups, strict=True):
         pair_filter = min_pair_dist_requirement(float(group.get("min_pair_dist", 0.0)))
-        register(dataset, requirements + ([] if pair_filter is None else [pair_filter]))
+        fields = requirements if pair_filter is None else [*requirements, pair_filter]
+        dataset.add_data_requirements(fields)
         filter_enabled.append(pair_filter is not None)
     if len(groups) > 1:
         data.set_filter_enabled(filter_enabled)
@@ -201,36 +200,28 @@ def register_task_data(
     training_data: Mapping[str, Any],
     validation_data: Mapping[str, Any | None],
     *,
-    requirements: Mapping[str, list[DataRequirementItem]] | None = None,
     mandatory_labels: frozenset[str] = frozenset(),
 ) -> dict[str, bool]:
     """Bind each task's model inputs, labels and transforms to its data.
 
-    A trainer that resolves labels before model setup can supply those lists
-    in ``requirements``. Model inputs extend them in place without replacing
-    label policies. Labels in ``mandatory_labels`` must exist on every frame
+    Model inputs extend the objective's requirements without replacing label
+    policies. Labels in ``mandatory_labels`` must exist on every frame
     of tasks requesting them. Only training groups receive pair-clearance filters.
     The return value records which tasks use such a filter.
     """
     filters: dict[str, bool] = {}
     for key, model in models.items():
         loss = losses[key]
-        items = (
-            list(loss.label_requirement) if requirements is None else requirements[key]
-        )
-        by_key = {field.key: field for field in items}
+        by_key = {field.key: field for field in loss.label_requirement}
         for name in mandatory_labels.intersection(by_key):
             by_key[name] = DataRequirementItem(**(by_key[name].dict | {"must": True}))
         for field in get_additional_data_requirement(model):
             by_key.setdefault(field.key, field)
-        items[:] = by_key.values()
+        items = list(by_key.values())
         params = _task_data_params(training_params, key)
         train, valid = training_data[key], validation_data[key]
         filters[key] = add_training_data_requirements(
-            train,
-            params.get("training_data", {}),
-            items,
-            lambda data, fields: data.add_data_requirements(fields),
+            train, params.get("training_data", {}), items
         )
         if valid is not None:
             valid.add_data_requirements(items)
@@ -255,18 +246,16 @@ def register_task_data(
 def print_data_summaries(
     training_data: Mapping[str, Any],
     validation_data: Mapping[str, Any | None],
-    *,
-    probabilities: Mapping[str, float] | None = None,
 ) -> None:
     """Print train/validation data summaries for one or more tasks."""
     multi_task = len(training_data) > 1
     for task_key, data in training_data.items():
         name = f"training data({task_key})" if multi_task else "training"
-        _print_summary(data, name, _task_probability(probabilities, task_key))
+        data.print_summary(name)
         valid_data = validation_data.get(task_key)
         if valid_data is not None:
             name = f"validation data({task_key})" if multi_task else "validation"
-            _print_summary(valid_data, name, None)
+            valid_data.print_summary(name)
 
 
 def _valid_numb_batch(validation_data_params: Mapping[str, Any] | None) -> int:
@@ -323,31 +312,3 @@ def next_training_batch(
                 f"{discarded} consecutive batches; lower "
                 "`training_data.min_pair_dist` or clean the dataset."
             )
-
-
-def _task_probability(
-    probabilities: Mapping[str, float] | None,
-    task_key: str,
-) -> list[float] | None:
-    if probabilities is None or task_key not in probabilities:
-        return None
-    return [float(probabilities[task_key])]
-
-
-def _print_summary(data: Any, name: str, prob: list[float] | None) -> None:
-    printer = data.print_summary
-    try:
-        signature = inspect.signature(printer)
-    except (TypeError, ValueError):
-        printer(name, prob)
-        return
-    try:
-        signature.bind(name, prob)
-    except TypeError as exc:
-        try:
-            signature.bind(name)
-        except TypeError:
-            raise exc from None
-        printer(name)
-    else:
-        printer(name, prob)

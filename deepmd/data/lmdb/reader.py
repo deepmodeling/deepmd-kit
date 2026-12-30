@@ -2,7 +2,6 @@
 """Random-access LMDB reader and retained frame indices."""
 
 import logging
-import warnings
 from collections.abc import (
     Callable,
     Sequence,
@@ -48,9 +47,6 @@ from deepmd.data.lmdb.layout import (
 from deepmd.data.lmdb.legacy import (
     _scalar_group_index,
 )
-from deepmd.data.lmdb.sampling import (
-    LmdbBatchSampler,
-)
 from deepmd.data.lmdb.storage import (
     _close_lmdb,
     _frame_nlocs,
@@ -74,11 +70,6 @@ def _compute_batch_size(nloc: int, rule: int) -> int:
     if bsi * nloc < rule:
         bsi += 1
     return max(bsi, 1)
-
-
-#: Seed of the representative shuffle behind :attr:`LmdbDataReader.total_batch`.
-#: Fixed so that the reported count is reproducible across calls and processes.
-_TOTAL_BATCH_SEED = 0
 
 
 def _parse_positive_rule(spec: str, prefix: str) -> int:
@@ -105,10 +96,8 @@ def _parse_positive_rule(spec: str, prefix: str) -> int:
 
 
 class LmdbDataReader:
-    """Framework-agnostic LMDB dataset reader.
+    """Read LMDB frames as dictionaries of NumPy arrays.
 
-    Reads LMDB frames and returns dicts of numpy arrays.
-    Backend-specific Dataset classes (PyTorch, JAX, etc.) wrap this.
     Element compatibility is checked on decoded real atoms, not on unused
     entries in the dataset's element table.
 
@@ -128,8 +117,8 @@ class LmdbDataReader:
     ----------
     lmdb_path : str
         Path to the LMDB directory.
-    type_map : list[str]
-        Global type map from model config.
+    type_map : list[str] or None
+        Model element names. A missing map preserves the stored type indices.
     batch_size : int or str
         Batch size rule used to derive per-nloc batch sizes. Supports:
 
@@ -704,7 +693,7 @@ class LmdbDataReader:
         """Monotonic revision used to invalidate dependent sampling plans."""
         return self._data_requirements_revision
 
-    def print_summary(self, name: str, prob: Any) -> None:
+    def print_summary(self, name: str) -> None:
         """Print basic dataset info."""
         n_groups = len(self._nloc_groups)
         if self._auto_rule is not None:
@@ -732,21 +721,6 @@ class LmdbDataReader:
         for i in range(0, len(items), per_row):
             row = ", ".join(items[i : i + per_row])
             log.info(f"  nloc groups: {row}")
-
-    def set_noise(self, noise_settings: dict[str, Any]) -> None:
-        """Deprecated no-op kept for backward compatibility.
-
-        The denoising pipeline this hook belonged to was removed; the method
-        never did anything and is retained only so that existing callers do
-        not break. It will be removed in a future release.
-        """
-        warnings.warn(
-            "LmdbDataReader.set_noise() is deprecated and does nothing. "
-            "The denoising data pipeline it belonged to has been removed; "
-            "drop the call. This shim will be removed in a future release.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
 
     def set_frame_transform(
         self, transform: Callable[[dict[str, Any], int], dict[str, Any]] | None
@@ -794,28 +768,6 @@ class LmdbDataReader:
         return self._test_views
 
     @property
-    def index(self) -> list[int]:
-        """Number of batches per system (single system)."""
-        return [self.total_batch]
-
-    @property
-    def total_batch(self) -> int:
-        """Number of batches in one pass over the dataset.
-
-        Every batching rule but ``mix:N`` fixes the count independently of the
-        order frames are visited in. ``mix:N`` fills batches to an atom budget
-        instead, so its count follows the shuffle: a pass in dataset order
-        groups frames of one original system together, which are already close
-        in atom count, and needs measurably fewer batches than the shuffled
-        pass training actually performs. The count is therefore taken from a
-        shuffled pass under a fixed seed, which is drawn from the same
-        distribution as a training pass while staying reproducible. It remains
-        an estimate: consult the sampler that will actually be iterated when
-        the exact count matters, as the trainers do to derive an epoch length.
-        """
-        return len(LmdbBatchSampler(self, shuffle=True, seed=_TOTAL_BATCH_SEED))
-
-    @property
     def batch_sizes(self) -> list[int]:
         return [self.batch_size]
 
@@ -832,11 +784,6 @@ class LmdbDataReader:
         atoms when the frames are concatenated, padded slots when they are not.
         """
         return self._mix_rule
-
-    @property
-    def mixed_type(self) -> bool:
-        """LMDB datasets are always mixed_type (frames may have different compositions)."""
-        return True
 
     @property
     def type_map(self) -> list[str]:

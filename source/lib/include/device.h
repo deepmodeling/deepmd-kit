@@ -11,10 +11,10 @@
 typedef long long int_64;
 typedef unsigned long long uint_64;
 
-#if GOOGLE_CUDA
+#if DEEPMD_USE_CUDA
 #include "gpu_cuda.h"
 #endif
 
-#if TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_ROCM
 #include "gpu_rocm.h"
 #endif

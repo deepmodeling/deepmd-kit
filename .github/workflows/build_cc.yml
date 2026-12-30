@@ -76,7 +76,7 @@ jobs:
           python-version: "3.11"
       - uses: lukka/get-cmake@latest
       - run: python -m pip install uv
-      - run: source/install/uv_with_retry.sh pip install --system --group pin_tensorflow_cpu --group pin_pytorch_cpu --torch-backend cpu
+      - run: source/install/uv_with_retry.sh pip install --system --group pin_pytorch_cpu --torch-backend cpu
       - run: |
           wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.0-1_all.deb \
           && sudo dpkg -i cuda-keyring_1.0-1_all.deb \
@@ -134,7 +134,6 @@ jobs:
           source/install/build_cc.sh
         env:
           DP_VARIANT: ${{ matrix.dp_variant }}
-          DOWNLOAD_TENSORFLOW: "FALSE"
           CMAKE_GENERATOR: Ninja
           CMAKE_ARGS: "-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON"
           LAMMPS_SOURCE_ROOT: ${{ env.LAMMPS_SOURCE_DIR }}
@@ -145,15 +144,12 @@ jobs:
       - name: Show ccache statistics
         if: always()
         run: ccache --show-stats
-      - name: Test files exist
+      - name: Check the installed SDK
         run: |
-          test -f dp/bin/dp_ipi &&
-          test -f dp/lib/libdeepmd_cc.so &&
-          test -f dp/lib/libdeepmd_c.so &&
-          test -f dp/lib/libdeepmd_op.so &&
-          test -f dp/lib/libdeepmd_ipi.so &&
-          test -f dp/lib/libdeepmd_lmp.so &&
-          test -f dp/lib/libdeepmd.so
+          test -x dp/bin/dp_ipi
+          for library in deepmd deepmd_cc deepmd_c deepmd_backend_ptexpt deepmd_op_pt deepmd_ipi deepmd_lmp; do
+            test -f "dp/lib/lib$library.so"
+          done
   pass:
     name: Pass building C++
     needs: [changes, lammps_headers, buildcc]

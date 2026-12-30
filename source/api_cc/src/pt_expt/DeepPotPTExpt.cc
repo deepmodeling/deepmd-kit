@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "DeepPotPTExpt.h"
 
-#if defined(BUILD_PYTORCH) && BUILD_PT_EXPT
 #include <ATen/core/dispatch/Dispatcher.h>
 #include <c10/core/DeviceGuard.h>
 #include <torch/csrc/inductor/aoti_package/model_package_loader.h>
@@ -29,26 +28,7 @@ using deepmd::ptexpt::translate_error;
 
 using namespace deepmd;
 
-DeepPotPTExpt::DeepPotPTExpt() : inited(false) {}
-
-DeepPotPTExpt::DeepPotPTExpt(const std::string& model,
-                             const int& gpu_rank,
-                             const std::string& file_content)
-    : inited(false) {
-  translate_error([&] { init(model, gpu_rank, file_content); });
-}
-
-void DeepPotPTExpt::init(const std::string& model,
-                         const int& gpu_rank,
-                         const std::string& file_content) {
-  if (inited) {
-    std::cerr << "WARNING: deepmd-kit should not be initialized twice, do "
-                 "nothing at the second call of initializer"
-              << std::endl;
-    return;
-  }
-
-  ptexpt::ModelPackage package(model, gpu_rank, file_content);
+DeepPotPTExpt::DeepPotPTExpt(ptexpt::ModelPackage& package) {
   const auto& metadata = package.metadata;
   if (package.program.spin_scheme != ptexpt::SpinScheme::None) {
     throw deepmd::deepmd_exception("Spin models require DeepSpin.");
@@ -91,10 +71,9 @@ void DeepPotPTExpt::init(const std::string& model,
   package.load(*this, /*single_threaded=*/true);
   package.load_comm(*this);
   package.load_graph(*this);
-  inited = true;
 }
 
-DeepPotPTExpt::~DeepPotPTExpt() {}
+DeepPotPTExpt::~DeepPotPTExpt() = default;
 
 bool DeepPotPTExpt::requires_global_natoms() const {
   const std::lock_guard<std::recursive_mutex> evaluation(evaluation_mutex_);
@@ -561,77 +540,6 @@ void DeepPotPTExpt::get_type_map(std::string& type_map_str) {
   }
 }
 
-// forward to template method (no runtime charge_spin — uses default_chg_spin_)
-void DeepPotPTExpt::computew(std::vector<double>& ener,
-                             std::vector<double>& force,
-                             std::vector<double>& virial,
-                             std::vector<double>& atom_energy,
-                             std::vector<double>& atom_virial,
-                             const std::vector<double>& coord,
-                             const std::vector<int>& atype,
-                             const std::vector<double>& box,
-                             const std::vector<double>& fparam,
-                             const std::vector<double>& aparam,
-                             const bool atomic) {
-  translate_error([&] {
-    compute(ener, force, virial, atom_energy, atom_virial, coord, atype, box,
-            fparam, aparam, {}, atomic);
-  });
-}
-void DeepPotPTExpt::computew(std::vector<double>& ener,
-                             std::vector<float>& force,
-                             std::vector<float>& virial,
-                             std::vector<float>& atom_energy,
-                             std::vector<float>& atom_virial,
-                             const std::vector<float>& coord,
-                             const std::vector<int>& atype,
-                             const std::vector<float>& box,
-                             const std::vector<float>& fparam,
-                             const std::vector<float>& aparam,
-                             const bool atomic) {
-  translate_error([&] {
-    compute(ener, force, virial, atom_energy, atom_virial, coord, atype, box,
-            fparam, aparam, {}, atomic);
-  });
-}
-void DeepPotPTExpt::computew(std::vector<double>& ener,
-                             std::vector<double>& force,
-                             std::vector<double>& virial,
-                             std::vector<double>& atom_energy,
-                             std::vector<double>& atom_virial,
-                             const std::vector<double>& coord,
-                             const std::vector<int>& atype,
-                             const std::vector<double>& box,
-                             const int nghost,
-                             const InputNlist& inlist,
-                             const int& ago,
-                             const std::vector<double>& fparam,
-                             const std::vector<double>& aparam,
-                             const bool atomic) {
-  translate_error([&] {
-    compute(ener, force, virial, atom_energy, atom_virial, coord, atype, box,
-            nghost, inlist, ago, fparam, aparam, {}, atomic);
-  });
-}
-void DeepPotPTExpt::computew(std::vector<double>& ener,
-                             std::vector<float>& force,
-                             std::vector<float>& virial,
-                             std::vector<float>& atom_energy,
-                             std::vector<float>& atom_virial,
-                             const std::vector<float>& coord,
-                             const std::vector<int>& atype,
-                             const std::vector<float>& box,
-                             const int nghost,
-                             const InputNlist& inlist,
-                             const int& ago,
-                             const std::vector<float>& fparam,
-                             const std::vector<float>& aparam,
-                             const bool atomic) {
-  translate_error([&] {
-    compute(ener, force, virial, atom_energy, atom_virial, coord, atype, box,
-            nghost, inlist, ago, fparam, aparam, {}, atomic);
-  });
-}
 template <typename VALUETYPE>
 void DeepPotPTExpt::compute_mixed_type_impl(
     std::vector<double>& ener,
@@ -662,44 +570,6 @@ void DeepPotPTExpt::compute_mixed_type_impl(
                   atype, box, fparam, aparam, charge_spin, atomic);
 }
 
-void DeepPotPTExpt::computew_mixed_type(std::vector<double>& ener,
-                                        std::vector<double>& force,
-                                        std::vector<double>& virial,
-                                        std::vector<double>& atom_energy,
-                                        std::vector<double>& atom_virial,
-                                        const int& nframes,
-                                        const std::vector<double>& coord,
-                                        const std::vector<int>& atype,
-                                        const std::vector<double>& box,
-                                        const std::vector<double>& fparam,
-                                        const std::vector<double>& aparam,
-                                        const bool atomic) {
-  translate_error([&] {
-    compute_mixed_type_impl(ener, force, virial, atom_energy, atom_virial,
-                            nframes, coord, atype, box, fparam, aparam, {},
-                            atomic);
-  });
-}
-void DeepPotPTExpt::computew_mixed_type(std::vector<double>& ener,
-                                        std::vector<float>& force,
-                                        std::vector<float>& virial,
-                                        std::vector<float>& atom_energy,
-                                        std::vector<float>& atom_virial,
-                                        const int& nframes,
-                                        const std::vector<float>& coord,
-                                        const std::vector<int>& atype,
-                                        const std::vector<float>& box,
-                                        const std::vector<float>& fparam,
-                                        const std::vector<float>& aparam,
-                                        const bool atomic) {
-  translate_error([&] {
-    compute_mixed_type_impl(ener, force, virial, atom_energy, atom_virial,
-                            nframes, coord, atype, box, fparam, aparam, {},
-                            atomic);
-  });
-}
-
-// charge_spin overloads — pass runtime charge/spin value through to compute()
 void DeepPotPTExpt::computew(std::vector<double>& ener,
                              std::vector<double>& force,
                              std::vector<double>& virial,
@@ -1113,5 +983,3 @@ bool DeepPotPTExpt::canonical_graph_requires_halo() const {
 }
 
 bool DeepPotPTExpt::has_long_range() const { return long_range_; }
-
-#endif

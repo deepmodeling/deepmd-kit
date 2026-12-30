@@ -4,40 +4,21 @@ from typing import (
     Any,
 )
 
-from dargs import (
-    Argument,
-)
-
 from deepmd.dpmodel.descriptor.dpa2 import DescrptDPA2 as DescrptDPA2DP
+from deepmd.dpmodel.descriptor.dpa2 import (
+    RepformerArgs,
+    RepinitArgs,
+)
 
 from ..common import (
     INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_JAX,
-    INSTALLED_PD,
-    INSTALLED_PT,
     INSTALLED_PT_EXPT,
-    INSTALLED_TF2,
     parameterized_cases,
 )
 from .common import (
     DescriptorAPITest,
     DescriptorTest,
 )
-
-if INSTALLED_PT:
-    from deepmd.pt.model.descriptor.dpa2 import DescrptDPA2 as DescrptDPA2PT
-else:
-    DescrptDPA2PT = None
-
-if INSTALLED_JAX:
-    from deepmd.jax.descriptor.dpa2 import DescrptDPA2 as DescrptDPA2JAX
-else:
-    DescrptDPA2JAX = None
-
-if INSTALLED_PD:
-    from deepmd.pd.model.descriptor.dpa2 import DescrptDPA2 as DescrptDPA2PD
-else:
-    DescrptDPA2PD = None
 
 if INSTALLED_PT_EXPT:
     from deepmd.pt_expt.descriptor.dpa2 import DescrptDPA2 as DescrptDPA2PTExpt
@@ -48,20 +29,6 @@ if INSTALLED_ARRAY_API_STRICT:
 else:
     DescrptDPA2Strict = None
 
-# not implemented
-DescrptDPA2TF = None
-if INSTALLED_TF2:
-    from deepmd.tf2.descriptor.dpa2 import DescrptDPA2 as DescrptDPA2TF2
-else:
-    DescrptDPA2TF2 = None
-
-from deepmd.dpmodel.descriptor.dpa2 import (
-    RepformerArgs,
-    RepinitArgs,
-)
-from deepmd.utils.argcheck import (
-    descrpt_dpa2_args,
-)
 
 DPA2_CASE_FIELDS = (
     "repinit_tebd_input_mode",
@@ -166,25 +133,10 @@ DPA2_CURATED_CASES = (
 class TestDPA2(DescriptorAPITest, DescriptorTest, unittest.TestCase):
     mixed_types = True
     atol = 1e-6
-    skip_tf = True
 
-    skip_jax = not INSTALLED_JAX
-    skip_array_api_strict = not INSTALLED_ARRAY_API_STRICT
-    skip_pt_expt = not INSTALLED_PT_EXPT
-    skip_tf2 = not INSTALLED_TF2
-    tf_class = DescrptDPA2TF
-    tf2_class = DescrptDPA2TF2
     dp_class = DescrptDPA2DP
-    pt_class = DescrptDPA2PT
     pt_expt_class = DescrptDPA2PTExpt
-    pd_class = DescrptDPA2PD
-    jax_class = DescrptDPA2JAX
     array_api_strict_class = DescrptDPA2Strict
-    args = descrpt_dpa2_args().append(Argument("ntypes", int, optional=False))
-
-    @property
-    def skip_pd(self) -> bool:
-        return not INSTALLED_PD or self.data["precision"] == "bfloat16"
 
     @property
     def data(self) -> dict:

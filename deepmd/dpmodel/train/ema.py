@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Backend-independent naming of exponential-moving-average artifacts."""
+"""Naming of exponential-moving-average artifacts."""
 
 from pathlib import (
     Path,

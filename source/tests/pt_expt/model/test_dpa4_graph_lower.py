@@ -153,7 +153,7 @@ class TestDpa4GraphLower:
     ) -> None:
         """A checkpoint's selection count and legacy flag cannot truncate edges."""
         from deepmd.pt_expt.checkpoint import (
-            CheckpointPath,
+            load_model_state,
         )
         from deepmd.pt_expt.model.checkpoint import (
             restore_checkpoint,
@@ -175,7 +175,7 @@ class TestDpa4GraphLower:
             state[key] = torch.tensor(disabled)
         path = tmp_path / "model.pt"
         torch.save({"model": state}, path)
-        selected = restore_checkpoint(CheckpointPath.load(str(path)))
+        selected = restore_checkpoint(load_model_state(str(path)))
         restored = selected.model.to(self.device).eval()
         assert model_uses_graph_lower(restored)
         assert restored.get_sel() == [1]

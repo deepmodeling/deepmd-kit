@@ -74,10 +74,7 @@ class TestInferDeepSpinModelDeviC : public ::testing::Test {
   DP_DeepSpinModelDevi* dp_md = nullptr;
 
   void SetUp() override {
-#ifndef BUILD_PYTORCH
-    GTEST_SKIP() << "Skip because PyTorch support is not enabled.";
-#endif
-    const char* model = "../../tests/infer/deeppot_dpa_spin.pth";
+    const char* model = "../../tests/infer/deeppot_dpa_spin.pt2";
     const char* models[] = {model, model};
     dp = DP_NewDeepSpin(model);
     dp_md = DP_NewDeepSpinModelDevi(models, 2);

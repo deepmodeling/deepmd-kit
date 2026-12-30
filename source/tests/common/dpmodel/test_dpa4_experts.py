@@ -882,10 +882,8 @@ def test_energy_fitting_network_has_moe(resnet_dt) -> None:
         EnergyFittingNet(**options, moe={"element": False})
 
 
-def test_plain_records_load_in_pt() -> None:
-    """A DPA4 record without MoE loads in pt."""
-    from deepmd.pt.model.atomic_model import DPAtomicModel as DPAtomicModelPT
-
+def test_plain_record_omits_expert_configuration() -> None:
+    """A plain DPA4 record restores a model without experts."""
     model = expand_model_preset({"preset": "dpa4-nano-v20260911", "type_map": TYPE_MAP})
     model["descriptor"].update(sel=40, seed=1)
     config = normalize(
@@ -900,7 +898,7 @@ def test_plain_records_load_in_pt() -> None:
     data["type"] = "standard"
     record = get_model(data).atomic_model.serialize()
     assert "moe" not in record["fitting"]
-    DPAtomicModelPT.deserialize(record)
+    assert not DPAtomicModel.deserialize(record).has_experts()
 
 
 def test_native_spin_merge_keeps_the_moment_input() -> None:

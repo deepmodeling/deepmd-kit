@@ -15,8 +15,17 @@ all | --build-only | --models-only=kokkos) ;;
 	exit 2
 	;;
 esac
+ENABLE_PYTORCH=${ENABLE_PYTORCH:-TRUE}
+case "${ENABLE_PYTORCH^^}" in
+TRUE | ON | YES | 1) ENABLE_PYTORCH=TRUE ;;
+FALSE | OFF | NO | 0) ENABLE_PYTORCH=FALSE ;;
+*)
+	echo "ENABLE_PYTORCH must be TRUE or FALSE." >&2
+	exit 2
+	;;
+esac
 if [ "$MODE" = "--models-only=kokkos" ]; then
-	if [ "${DP_VARIANT:-}" != "cuda" ] || [ "${ENABLE_PYTORCH:-TRUE}" != "TRUE" ]; then
+	if [ "${DP_VARIANT:-}" != "cuda" ] || [ "$ENABLE_PYTORCH" != "TRUE" ]; then
 		echo "Kokkos fixtures require DP_VARIANT=cuda and ENABLE_PYTORCH=TRUE." >&2
 		exit 1
 	fi
@@ -34,23 +43,20 @@ if [ "$MODE" != "--models-only=kokkos" ]; then
 		BUILD_TESTING=FALSE
 	fi
 	build_native_sdk -ULAMMPS_SOURCE_ROOT \
-		-D ENABLE_TENSORFLOW=${ENABLE_TENSORFLOW:-TRUE} \
-		-D ENABLE_PYTORCH=${ENABLE_PYTORCH:-TRUE} \
-		-D ENABLE_PADDLE=${ENABLE_PADDLE:-TRUE} \
-		-D INSTALL_TENSORFLOW=FALSE \
-		-D USE_TF_PYTHON_LIBS=${ENABLE_TENSORFLOW:-TRUE} \
-		-D USE_PT_PYTHON_LIBS=${ENABLE_PYTORCH:-TRUE} \
+		-D ENABLE_PYTORCH=$ENABLE_PYTORCH \
+		-D USE_PT_PYTHON_LIBS=$ENABLE_PYTORCH \
 		-D BUILD_TESTING:BOOL=${BUILD_TESTING} \
 		-D LAMMPS_VERSION="${LAMMPS_VERSION:-stable_22Jul2025_update2}"
 fi
 test -f "${INSTALL_PREFIX}/lib/libdeepmd_c.so"
-if [ "${ENABLE_PYTORCH:-TRUE}" == "TRUE" ]; then
+if [ "$ENABLE_PYTORCH" == "TRUE" ]; then
 	test -f "${INSTALL_PREFIX}/lib/libdeepmd_op_pt.so"
+	test -f "${INSTALL_PREFIX}/lib/libdeepmd_backend_ptexpt.so"
 fi
 if [ "$MODE" = "--build-only" ]; then
 	exit 0
 fi
-if [ "${ENABLE_PYTORCH:-TRUE}" == "TRUE" ]; then
+if [ "$ENABLE_PYTORCH" == "TRUE" ]; then
 	# Keep one timing record per generator, including successful runs. Each
 	# invocation owns its directory and each parallel script owns its file.
 	mkdir -p "${BUILD_TMP_DIR}/generator-reports"
@@ -90,8 +96,9 @@ if [ "${ENABLE_PYTORCH:-TRUE}" == "TRUE" ]; then
 	fi
 	env "${generator_env[@]}" python -c '
 from deepmd.pt_expt.runtime.cxx_op import has_op
-if not has_op("border_op"):
-    raise RuntimeError("C++ fixtures require a Python installation with the PyTorch operators")
+for name in ("border_op", "border_op_backward"):
+    if not has_op(name, namespace="deepmd_export"):
+        raise RuntimeError(f"C++ fixtures require deepmd_export::{name} in the Python installation")
 '
 	if [ "$MODE" = "--models-only=kokkos" ]; then
 		# Targeted regeneration invalidates the previous full fixture manifest.
@@ -172,42 +179,26 @@ if not has_op("border_op"):
 		wait $PID7
 		wait $PID8
 		run_generator_named gen_spin_reuse ${INFER_SCRIPT_PATH}/gen_spin.py --reuse-model-devi
-		# Copies of the multi-rank DPA3 archives of gen_dpa3.py and gen_spin.py
-		# whose nested with-comm artifact is corrupt; without them the load-failure
-		# cases of the pt_expt backends (test_with_comm_load_failure_ptexpt.cc)
-		# skip.
+		# Both DPA3 producers must finish before corrupting copies of their
+		# nested communication programs for the load-failure cases.
 		run_generator ${INFER_SCRIPT_PATH}/gen_corrupt_with_comm.py
 
-		# Native-spin DPA4 graph archives (baseline + model-level pair
-		# exclusion). Without this the whole native-spin graph C++ suite
-		# GTEST_SKIPs on the missing fixture, and a dead applyPairExclusion
-		# seam of the native-spin backend goes unnoticed.
+		# Cover native spin with and without model-level pair exclusion.
 		run_generator ${INFER_SCRIPT_PATH}/gen_dpa4_spin.py &
 		PID11=$!
-		# DPA4 + analytical ZBL bridging: a linear COMPOSITION on the graph
-		# lower, which no other C++ fixture covers.
+		# Exercise a linear composition with analytical ZBL repulsion.
 		run_generator ${INFER_SCRIPT_PATH}/gen_dpa4_zbl.py &
 		PID12=$!
-		# Native-spin DPA4 + charge-spin FiLM: the ONLY fixture with both
-		# is_spin=true and dim_chg_spin>0, i.e. the only one on which the
-		# runtime charge_spin argument of DeepSpin::compute is not inert.
+		# The charge-conditioned model consumes DeepSpin::compute's charge_spin.
 		run_generator ${INFER_SCRIPT_PATH}/gen_dpa4_spin_chgspin.py &
 		PID13=$!
-		# Native-spin DPA4 + ZBL bridging COMBINED: spin reaching a linear
-		# composition, including the source-freeze gate's cross-rank exchange
-		# through the border plan of the graph lower.
+		# Cross-rank exchange also traverses the native-spin ZBL composition.
 		run_generator ${INFER_SCRIPT_PATH}/gen_dpa4_spin_zbl.py &
 		PID14=$!
-		# Minimal native-spin DPA4C for LAMMPS pair_style dpa4spin (no
-		# fparam/aparam/chg_spin). CPU-safe; used by the magnetic-force
-		# convention behavioral tests.
+		# The LAMMPS magnetic-force tests use a CPU-compatible DPA4C model.
 		run_generator ${INFER_SCRIPT_PATH}/gen_dpa4c_spin_lmp.py &
 		PID14B=$!
-		# Native-spin DPA4C with frame and atomic parameters and a charge
-		# state, served by NativeSpinPTExpt like every native-spin archive.
-		# The compiled graph calls CUDA-only operators, so the fixture is
-		# generated only where the C++ suite has a GPU; the tests built on it
-		# skip when it is absent.
+		# The parameterized native-spin graph calls CUDA-only operators.
 		if [ "${DP_VARIANT}" = "cuda" ]; then
 			run_generator ${INFER_SCRIPT_PATH}/gen_dpa4c_spin.py &
 			PID15=$!
@@ -246,14 +237,10 @@ if not has_op("border_op"):
 fi
 # CTest exercises the SDK, including its coverage and sanitizer settings.
 export LD_LIBRARY_PATH="${INSTALL_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-if [ "${ENABLE_PADDLE:-TRUE}" == "TRUE" ]; then
-	PADDLE_INFERENCE_DIR=${BUILD_TMP_DIR}/paddle_inference_install_dir
-	export LD_LIBRARY_PATH=${LD_LIBRARY_PATH}:${PADDLE_INFERENCE_DIR}/third_party/install/onednn/lib:${PADDLE_INFERENCE_DIR}/third_party/install/mklml/lib
-fi
 # CTest otherwise hides every successful gtest's per-case time. Passing a
 # directory makes GoogleTest use each executable's name (lib, cc, c), so even
 # a parallel CTest run cannot overwrite another executable's JSON report.
 mkdir -p "${BUILD_TMP_DIR}/gtest-reports"
 GTEST_REPORT_DIR=$(mktemp -d "${BUILD_TMP_DIR}/gtest-reports/run.XXXXXX")
 export GTEST_OUTPUT=${GTEST_OUTPUT:-json:${GTEST_REPORT_DIR}/}
-ctest --output-on-failure --output-junit "${GTEST_REPORT_DIR}/ctest.xml"
+ctest --output-on-failure --output-junit "${GTEST_REPORT_DIR}/ctest.xml" --no-tests=error

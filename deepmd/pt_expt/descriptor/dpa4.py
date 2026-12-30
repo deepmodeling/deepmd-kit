@@ -92,15 +92,11 @@ register_dpmodel_mapping(GridProductDP, lambda v: GridProduct())
 # ``dpmodel_setattr`` registers every numpy attribute as a torch *buffer*, so
 # the auto-wrapped dpa4_nn sub-modules would otherwise expose their trainable
 # weights as non-trainable buffers (no autograd, invisible to the optimizer).
-# The table below lists, per dpmodel class name, the attributes that are
-# ``torch.nn.Parameter`` in the reference pt SeZM implementation
-# (deepmd/pt/model/descriptor/sezm_nn).  ``promote_trainable_tree`` walks the
-# fully-built module tree and re-registers those buffers as Parameters.
-#
-# Constant float buffers (e.g. ``balance_weight``, ``rotate_inv_rescale_full``,
-# ``mean``/``stddev``) are intentionally NOT listed: they are buffers in pt
-# too.  Lists of weights (e.g. ``SO2Linear.weight_m``) are already converted
-# to trainable ``ParameterList`` by ``_try_convert_list``.
+# ``promote_trainable_tree`` promotes the listed attributes of each dpmodel
+# class to Parameters after construction. Fixed arrays such as
+# ``balance_weight``, ``rotate_inv_rescale_full``, ``mean`` and ``stddev``
+# remain buffers. ``_try_convert_list`` handles lists of weights such as
+# ``SO2Linear.weight_m`` as trainable ``ParameterList`` instances.
 # ---------------------------------------------------------------------------
 # Element increments and routed experts of an expert map.
 _EXPERT_ATTRS = MAP_EXPERT_ATTRS
@@ -439,13 +435,10 @@ class DescrptDPA4(DescrptDPA4DP):
         return None
 
     def _in_training_mode(self) -> bool:
-        """Torch runtime hook for the training-only random local-Z roll.
+        """Allow random local-Z rotations only during training.
 
-        Overrides the dpmodel default (``False``) with the torch module's
-        ``training`` flag, restoring pt's ``random_gamma=self.random_gamma
-        and self.training`` semantics: train-mode forwards draw a fresh
-        gamma per call, eval/export forwards fix gamma (the export path calls
-        ``model.eval()`` before tracing).
+        Evaluation and export use a fixed frame because the exporter calls
+        ``model.eval()`` before tracing.
         """
         return bool(self.training)
 

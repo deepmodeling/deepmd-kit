@@ -10,7 +10,6 @@ from .common import (
     ACTIVATION_FN_DICT,
     PRECISION_DICT,
     list_to_doc,
-    supported_backends,
 )
 from .plugin import (
     ArgsPlugin,
@@ -330,5 +329,5 @@ def long_range_args() -> Argument:
             )
         ],
         optional=True,
-        doc=supported_backends("pt_expt") + doc_long_range,
+        doc=doc_long_range,
     )

@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from functools import (
+    cached_property,
+)
 from typing import (
     Any,
 )
@@ -35,27 +38,16 @@ class DeepProperty(DeepEval):
         Keyword arguments.
     """
 
-    def __init__(self, model_file: str, *args: Any, **kwargs: Any) -> None:
-        # The fitted quantity and its width become available at model load.
-        self._output_def = ModelOutputDef(FittingOutputDef([]))
-        super().__init__(model_file, *args, **kwargs)
+    @cached_property
+    def output_def(self) -> ModelOutputDef:
+        """Output definitions for the selected property head."""
         field = OutputVariableDef(
             self.get_var_name(),
             shape=[self.get_task_dim()],
             reducible=True,
             intensive=self.get_intensive(),
         )
-        self._output_def = ModelOutputDef(FittingOutputDef([field]))
-        self.deep_eval.output_def = self._output_def
-        self.deep_eval._OUTDEF_DP2BACKEND = {
-            source: target
-            for source, (target, _) in self._output_def.public_keys("property").items()
-        }
-
-    @property
-    def output_def(self) -> ModelOutputDef:
-        """Output definitions for the selected property head."""
-        return self._output_def
+        return ModelOutputDef(FittingOutputDef([field]))
 
     @property
     def task_dim(self) -> int:

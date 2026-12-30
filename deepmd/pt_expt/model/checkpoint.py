@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Restore a single PT-expt model from training weights."""
+"""Restore a single model from training weights."""
 
 from __future__ import (
     annotations,
@@ -17,8 +17,6 @@ from typing import (
 )
 
 from deepmd.pt_expt.checkpoint import (
-    checkpoint_model_key,
-    detect_pt_checkpoint_backend,
     select_checkpoint_head,
 )
 from deepmd.pt_expt.model.get_model import (
@@ -29,6 +27,9 @@ from deepmd.pt_expt.model.state import (
 )
 
 if TYPE_CHECKING:
+    from deepmd.config.branches import (
+        CheckpointHead,
+    )
     from deepmd.pt_expt.model.model import (
         BaseModel,
     )
@@ -50,9 +51,23 @@ class CheckpointModel:
         )
 
 
-def checkpoint_weights(
-    state: dict[str, Any], *, require_dialect: bool
-) -> dict[str, Any]:
+def _checkpoint_model_key(key: str) -> str | None:
+    """Map a task weight to its model key, excluding compiled graph artifacts.
+
+    The wrapper owns only the level directly below the task. A task or a
+    submodule of its underlying model can independently use the same names.
+    """
+    if not key.startswith("model."):
+        return key
+    task, _, name = key.removeprefix("model.").partition(".")
+    if name.startswith(("compiled_forward_lower.", "_task_")):
+        return None
+    if name.startswith("original_model."):
+        return f"model.{task}.{name.removeprefix('original_model.')}"
+    return key
+
+
+def checkpoint_weights(state: dict[str, Any]) -> dict[str, Any]:
     """Resolve archived wrapper paths without modifying the supplied state."""
     if not isinstance(state, dict):
         raise ValueError("Expected a dictionary of model weights.")
@@ -60,7 +75,7 @@ def checkpoint_weights(
     for key, value in state.items():
         if not isinstance(key, str):
             raise ValueError(f"Expected a string model state key, got {key!r}.")
-        target = checkpoint_model_key(key)
+        target = _checkpoint_model_key(key)
         if target == key:
             continue
         if weights is state:
@@ -70,17 +85,6 @@ def checkpoint_weights(
             if target in weights:
                 raise ValueError(f"Duplicate checkpoint weights for {target!r}.")
             weights[target] = value
-    dialect = detect_pt_checkpoint_backend(weights)
-    if dialect == "pt":
-        raise ValueError(
-            "Checkpoint uses the regular `pt` parameter dialect. "
-            "Load it with `dp --pt`."
-        )
-    if require_dialect and dialect is None:
-        raise ValueError(
-            "Cannot determine the parameter dialect of the checkpoint. "
-            "Expected unambiguous PT-expt parameter names."
-        )
     return weights
 
 
@@ -93,7 +97,7 @@ def restore_model_state(state: dict[str, Any]) -> BaseModel:
 
 def restore_checkpoint(
     state: dict[str, Any],
-    head: str | int | None = None,
+    head: CheckpointHead = None,
     *,
     require_head: bool = False,
 ) -> CheckpointModel:
@@ -102,7 +106,7 @@ def restore_checkpoint(
     Inference accepts an implicit Default task. A CLI freeze requires an
     explicit task for a multi-task checkpoint, including one with a Default.
     """
-    state = checkpoint_weights(state, require_dialect=True)
+    state = checkpoint_weights(state)
     state, script, selected = select_checkpoint_head(
         state, head, require_head=require_head
     )

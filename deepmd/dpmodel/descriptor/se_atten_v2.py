@@ -75,9 +75,8 @@ class DescrptSeAttenV2(DescrptDPA1):
     attn_dotr: bool
             If dot the angular gate to the attention weights
     attn_mask: bool
-            (Only support False to keep consistent with other backend references.)
-            (Not used in this version. True option is not implemented.)
-            If mask the diagonal of attention weights
+            Whether to mask the diagonal of the attention weights.
+            Only ``False`` is supported.
     exclude_types : list[list[int]]
             The excluded pairs of types which have no interaction with each other.
             For example, `[[0, 1]]` means no interaction between type 0 and type 1.

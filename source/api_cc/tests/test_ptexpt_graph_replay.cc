@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include <gtest/gtest.h>
 
-#include "DeepPotPTExpt.h"
+#ifdef DEEPMD_TORCH_HAS_CUDA
+#include <torch/torch.h>
 
-#if defined(BUILD_PYTORCH) && defined(DEEPMD_TORCH_HAS_CUDA) && BUILD_PT_EXPT
 #include <stdexcept>
 
 #include "graph_replay.h"

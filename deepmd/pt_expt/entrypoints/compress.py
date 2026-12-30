@@ -20,9 +20,9 @@ def _archive_path(path: str) -> str:
     if suffix in (".pte", ".pt2"):
         return path
     raise ValueError(
-        f"dp --pt-expt compress requires .pte or .pt2 files, got {path!r}. "
+        f"dp compress requires .pte or .pt2 files, got {path!r}. "
         "To compress a training checkpoint, use "
-        "dp --pt-expt freeze --compress -c MODEL.pt."
+        "dp freeze --compress -c MODEL.pt."
     )
 
 

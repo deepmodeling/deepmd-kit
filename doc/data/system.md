@@ -1,6 +1,6 @@
 # System
 
-DeePMD-kit takes a **system** as the data structure. A snapshot of a system is called a **frame**. A system may contain multiple frames with the same atom types and numbers, i.e. the same formula (like `H2O`). To contains data with different formulas, one usually needs to divide data into multiple systems, which may sometimes result in sparse-frame systems.
+A **system** groups **frames**, each representing one atomic configuration. In a standard system, all frames share the same atom types in the same order. To group different compositions, use the [mixed type format](#mixed-type) or separate systems.
 
 A system should contain system properties, input frame properties, and labeled frame properties. The system property contains the following property:
 
@@ -50,12 +50,12 @@ In general, we always use the following convention of units:
 
 ## LMDB datasets
 
-The JAX, PyTorch and PyTorch Exportable training loaders accept DeePMD LMDB datasets in `training_data.systems` and `validation_data.systems`. For JAX, set the model’s `type_map` when using LMDB. Point each entry at the dataset itself, for example `"systems": ["water_training.lmdb"]`. The loader recognizes a `.lmdb` path or a directory containing `data.mdb`. Frames are MessagePack records, with a `__metadata__` record describing the frame count and key format. See the [runnable water example](../../examples/lmdb_downsample_data/README.md) for matching training and validation inputs.
+You can specify DeePMD LMDB datasets in `training_data.systems` and `validation_data.systems`. Point each entry at the dataset itself, for example `"systems": ["water_training.lmdb"]`. The loader recognizes a `.lmdb` path or a directory containing `data.mdb`. Frames are MessagePack records, with a `__metadata__` record describing the frame count and key format. See the [runnable water example](../../examples/lmdb_downsample_data/README.md) for matching training and validation inputs.
 
 ## Mixed type
 
 > [!NOTE]
-> Only the [DPA-1](../model/train-se-atten.md) and [DPA-2](../model/dpa2.md) descriptors support this format.
+> Use a descriptor that supports mixed types, such as [DPA-1](../model/train-se-atten.md), [DPA-2](../model/dpa2.md) or [DPA3](../model/dpa3.md).
 
 In the standard data format, only those frames with the same fingerprint (i.e. the number of atoms of different elements) can be put together as a unified system.
 This may lead to sparse frame numbers in those rare systems.
@@ -87,7 +87,7 @@ With these edited files, one can put together frames with the same `Natoms`, ins
 To put frames with different `Natoms` into the same system, one can pad systems by adding virtual atoms whose type is `-1`. Virtual atoms do not contribute to any fitting property, so the atomic property of virtual atoms (e.g. forces) should be given zero.
 
 :::{note}
-Per-atom loss terms (force, atomic energy, dos, tensor) sum over a batch's real labels and divide by their total count, so a frame counts in proportion to its real atom number. This differs from averaging each frame's own per-label mean only when the frames of one batch pad a *different* number of virtual atoms; where the padding is uniform — including the case of no padding at all — the two are identical. Writing `real_atom_types.npy` with a per-frame varying number of `-1` is therefore the one configuration whose loss values, and hence training trajectory, differ from a per-frame average. This applies to the PyTorch backend; the TensorFlow backend normalizes by the padded width regardless.
+Per-atom losses such as force and atomic energy pool the real labels across the batch. A frame with more real atoms carries more weight in these terms. With equal numbers of real atoms per frame, this gives the same result as averaging the per-frame means.
 :::
 
 The API to generate or transfer to `mixed_type` format is available on [dpdata](https://github.com/deepmodeling/dpdata) for a more convenient experience.

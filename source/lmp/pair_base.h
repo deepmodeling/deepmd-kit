@@ -23,7 +23,6 @@ namespace deepmd_compat = deepmd;
 namespace deepmd_compat = deepmd::hpp;
 #endif
 #include <iostream>
-#include <map>
 
 #include "brick_neighbor_list.h"
 #include "global_atom_count.h"
@@ -66,12 +65,8 @@ class PairDeepBaseModel : public Pair {
   double init_one(int i, int j) override;
   void print_summary(const std::string pre) const;
   int get_node_rank();
-  void cum_sum(std::map<int, int>&, std::map<int, int>&);
   int get_dim_fparam() const { return dim_fparam; }
 
-  std::string get_file_content(const std::string& model);
-  std::vector<std::string> get_file_content(
-      const std::vector<std::string>& models);
   std::vector<std::string> type_names;
   double ener_unit_cvt_factor, dist_unit_cvt_factor, force_unit_cvt_factor;
 
@@ -100,11 +95,6 @@ class PairDeepBaseModel : public Pair {
   int dim_aparam;
   int dim_chg_spin;
   bool is_restart;
-  std::vector<double> virtual_len;
-  std::vector<double> spin_norm;
-  // for spin systems, search new index of atoms by their old index
-  std::map<int, int> new_idx_map;
-  std::map<int, int> old_idx_map;
   std::vector<double> fparam;
   std::vector<double> aparam;
   std::vector<double> charge_spin;
@@ -113,8 +103,7 @@ class PairDeepBaseModel : public Pair {
   std::string compute_aparam_id, fix_aparam_id;
   int fix_fparam_index = -1;
 
-  void parse_spin_vector_option(std::vector<double>& values,
-                                const std::string& option,
+  void parse_spin_vector_option(const std::string& option,
                                 int& iarg,
                                 int narg,
                                 char** arg,

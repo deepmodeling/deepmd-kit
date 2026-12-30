@@ -51,28 +51,6 @@ def _check_dpa3_chg_spin_migration(data: dict[str, Any]) -> None:
             )
 
 
-def validate_no_multitask_lora(
-    data: dict[str, Any], multi_task: bool = False, *, backend: str | None = None
-) -> None:
-    """Reject multi-task LoRA where shared adapters are not supported.
-
-    JAX supports shared adapters and validates their rank, scaling, and freezing
-    policy while resolving shared descriptors. Other backends keep the
-    single-task constraint because their trainers do not manage shared adapters.
-    """
-    if not multi_task or backend == "jax":
-        return
-    model_dict = (data.get("model") or {}).get("model_dict") or {}
-    for branch_key, branch in model_dict.items():
-        if branch.get("lora") is not None:
-            raise ValueError(
-                f"`lora` is only supported in single-task training; found in "
-                f"branch '{branch_key}' (or inherited from the top-level "
-                f"`model` cascade). Remove the `lora` entry, or switch to a "
-                f"single-task input."
-            )
-
-
 def _apply_density_env_protection_default(model: dict[str, Any]) -> None:
     """Default env_protection to 1e-6 for density models.
 
@@ -134,9 +112,7 @@ def resolve_property_heads(model: dict[str, Any], multi_task: bool) -> dict[str,
     }
 
 
-def check_model_config(
-    data: dict[str, Any], *, multi_task: bool, backend: str | None
-) -> None:
+def check_model_config(data: dict[str, Any]) -> None:
     """Validate cross-component settings and resolve conditional defaults."""
     from deepmd.dpmodel.atomic_model.dp_atomic_model import (
         check_property_name,
@@ -148,14 +124,11 @@ def check_model_config(
 
     _check_dpa3_chg_spin_migration(data)
     validate_moe_configuration(data)
-    validate_no_multitask_lora(data, multi_task=multi_task, backend=backend)
     model = data.get("model", {})
     branches = model["model_dict"].values() if "model_dict" in model else (model,)
     for branch in branches:
         validate_descriptors(branch)
         _apply_density_env_protection_default(branch)
-        if backend not in (None, "pt_expt", "jax", "tf2"):
-            continue
         validate_srtab(branch)
         fitting = branch.get("fitting_net", {})
         if fitting.get("type") == "property":

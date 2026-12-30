@@ -78,10 +78,6 @@ type_NiO = np.array([1, 1, 2, 2])
 
 
 def setup_module() -> None:
-    if os.environ.get("ENABLE_PYTORCH", "1") != "1":
-        pytest.skip(
-            "Skip test because PyTorch support is not enabled.",
-        )
     write_lmp_data_spin(box, coord, spin, type_NiO, data_file)
     # Elongated x-axis; atoms unchanged. ``processors 2 1 1`` splits
     # at x=15 A and rank 1 owns x >= 15, which is empty.

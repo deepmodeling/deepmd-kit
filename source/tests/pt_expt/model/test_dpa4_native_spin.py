@@ -55,6 +55,9 @@ from ...dpa4_fixtures import (
 from ...seed import (
     GLOBAL_SEED,
 )
+from ..data_files import (
+    NIO_SINGLE,
+)
 from ..export_helpers import (
     graph_example,
 )
@@ -647,12 +650,8 @@ _TRAIN_MODEL_CONFIG = {
 def _make_train_config(data_dir: str, numb_steps: int = 2) -> dict:
     """Build a minimal native-spin DPA4 training config pointing at *data_dir*.
 
-    Loss prefactors mirror ``source/tests/pt/test_finetune_spin.py``'s
-    ``TestSpinFinetuneSeA.setUp`` (the reference pt spin-training config):
-    ``ener_spin`` with both real-force (``fr``) and magnetic-force (``fm``)
-    terms enabled, so a nonzero magnetic force error actually contributes to
-    the loss (and therefore to the backward pass that reaches the
-    spin-embedding parameters).
+    Both real-force (``fr``) and magnetic-force (``fm``) terms contribute to
+    ``ener_spin`` so magnetic force errors reach the spin-embedding parameters.
     """
     return {
         "model": copy.deepcopy(_TRAIN_MODEL_CONFIG),
@@ -694,16 +693,9 @@ class TestDPA4NativeSpinTrainingSmoke:
     wrapper arguments and magnetic-force parameter gradients.
     """
 
-    def setup_method(self) -> None:
-        self.data_dir = os.path.join(
-            os.path.dirname(__file__), "..", "..", "pt", "NiO", "data", "single"
-        )
-        if not os.path.isdir(self.data_dir):
-            pytest.skip(f"NiO spin data not found: {self.data_dir}")
-
     def test_training_smoke(self, tmp_path) -> None:
         """Run 2 training steps; assert finite loss and a live spin-embedding grad."""
-        config = _make_train_config(self.data_dir, numb_steps=2)
+        config = _make_train_config(NIO_SINGLE, numb_steps=2)
         config = update_deepmd_input(config, warning=False)
         config = normalize(config)
 
@@ -764,13 +756,6 @@ class TestDPA4NativeSpinFinetuneFromSpinFreePretrain:
     exactly zero, reported for every step of an otherwise healthy run.
     """
 
-    def setup_method(self) -> None:
-        self.data_dir = os.path.join(
-            os.path.dirname(__file__), "..", "..", "pt", "NiO", "data", "single"
-        )
-        if not os.path.isdir(self.data_dir):
-            pytest.skip(f"NiO spin data not found: {self.data_dir}")
-
     def _normalized(self, config: dict) -> dict:
         return normalize(update_deepmd_input(copy.deepcopy(config), warning=False))
 
@@ -786,14 +771,14 @@ class TestDPA4NativeSpinFinetuneFromSpinFreePretrain:
         os.chdir(tmp_path)
         try:
             # Phase 1: pretrain with no type declared magnetic, then checkpoint.
-            pretrain_config = _make_train_config(self.data_dir, numb_steps=1)
+            pretrain_config = _make_train_config(NIO_SINGLE, numb_steps=1)
             pretrain_config["model"]["spin"]["use_spin"] = [False, False]
             get_trainer(self._normalized(pretrain_config)).run()
             checkpoint = tmp_path / "model.ckpt.pt"
             assert checkpoint.is_file(), "pretraining wrote no checkpoint"
             # Phase 2: fine-tune with Ni magnetic, through the production rules.
             finetune_config = self._normalized(
-                _make_train_config(self.data_dir, numb_steps=1)
+                _make_train_config(NIO_SINGLE, numb_steps=1)
             )
             source = TrainingSource.load(finetune_model=str(checkpoint))
             finetune_config["model"], finetune_links = get_finetune_rules(
@@ -931,9 +916,7 @@ class TestPublicBaseModelRoundTrip:
 
 
 # =============================================================================
-# Combined native spin + charge-spin FiLM (review 3638047227): pt does not
-# reject this public configuration -- SeZMNativeSpinModel.forward accepts
-# ``charge_spin`` alongside the native ``spin`` input.
+# Combined native spin and charge-spin FiLM
 # =============================================================================
 
 COMBINED_CHG_SPIN_CONFIG = copy.deepcopy(NATIVE_SPIN_CONFIG)
@@ -1017,15 +1000,8 @@ class TestCombinedChargeSpinTrainingSmoke:
     default, and the FiLM conditions every batch on it.
     """
 
-    def setup_method(self) -> None:
-        self.data_dir = os.path.join(
-            os.path.dirname(__file__), "..", "..", "pt", "NiO", "data", "single"
-        )
-        if not os.path.isdir(self.data_dir):
-            pytest.skip(f"NiO spin data not found: {self.data_dir}")
-
     def test_training_smoke_combined(self, tmp_path) -> None:
-        config = _make_train_config(self.data_dir, numb_steps=2)
+        config = _make_train_config(NIO_SINGLE, numb_steps=2)
         config["model"]["descriptor"]["add_chg_spin_ebd"] = True
         config["model"]["descriptor"]["default_chg_spin"] = [0.0, 2.0]
         config = update_deepmd_input(config, warning=False)
@@ -1380,7 +1356,7 @@ def test_o3_spin_free_physical_symmetries(options: dict) -> None:
 
 @pytest.mark.parametrize("native", [False, True])
 def test_o3_energy_force_with_bridging(native: bool) -> None:
-    """Inversion keeps axial moments fixed with analytical bridging."""
+    """Analytical bridging preserves inversion symmetry and total torque."""
     config = copy.deepcopy(NATIVE_SPIN_CONFIG)
     if not native:
         config.pop("spin")
@@ -1414,6 +1390,11 @@ def test_o3_energy_force_with_bridging(native: bool) -> None:
             inverted[key], sign * original[key], atol=2e-9, rtol=2e-9
         )
     if native:
+        # Spin-orbit coupling exchanges torque between positions and spins.
+        orbital = torch.linalg.cross(coord, original["force"]).sum(dim=1)
+        magnetic = torch.linalg.cross(spin, original["force_mag"]).sum(dim=1)
+        assert magnetic.abs().max() > 1e-8
+        torch.testing.assert_close(orbital, -magnetic, atol=2e-8, rtol=0)
         assert original["force_mag"].abs().max() > 1e-8
         torch.testing.assert_close(
             inverted["force_mag"], original["force_mag"], atol=2e-9, rtol=2e-9

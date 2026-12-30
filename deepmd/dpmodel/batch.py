@@ -39,7 +39,7 @@ _INPUT_KEYS = {
 def _frame_flags(
     batch: dict[str, Any], key: str, values: np.ndarray
 ) -> np.ndarray | np.bool_:
-    """Check per-frame availability before dispatch to a backend."""
+    """Check per-frame label availability before training."""
     nframes = batch["n_node" if "n_node" in batch else "coord"].shape[0]
     if values.shape != (nframes,):
         raise ValueError(
@@ -71,10 +71,9 @@ def normalize_batch(batch: dict[str, Any]) -> dict[str, Any]:
       boolean arrays with shape (nframes,) for partially labeled batches.
     * Metadata keys (``default_mesh``, ``sid``, ``fid``) are dropped.
 
-    Every backend reads its batches through here, so this is also where a
-    frame condition is checked against the charge and multiplicity tables it
-    indexes. Doing it on the numpy batch keeps the check off the compiled
-    forward, where an out-of-range row would reach an unguarded gather.
+    Frame conditions index the charge and multiplicity tables. Validating
+    these indices in NumPy keeps the check out of the compiled forward,
+    where an out-of-range row would reach an unguarded gather.
 
     Parameters
     ----------

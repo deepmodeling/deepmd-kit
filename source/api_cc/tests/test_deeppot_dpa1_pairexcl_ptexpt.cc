@@ -23,7 +23,6 @@
 #include <vector>
 
 #include "DeepPot.h"
-#include "DeepPotPTExpt.h"
 #include "expected_ref.h"
 #include "neighbor_list.h"
 #include "test_utils.h"
@@ -56,23 +55,15 @@ class TestInferDpa1PairExclPtExpt : public ::testing::Test {
   static deepmd::DeepPot dp_none;
 
   static void SetUpTestSuite() {
-#if defined(BUILD_PYTORCH) && BUILD_PT_EXPT
     dp_graph.init(kGraphModel);
     dp_nlist.init(kNlistModel);
     dp_none.init(kNoneModel);
-#endif
   }
 
   static void TearDownTestSuite() {
     dp_graph = deepmd::DeepPot();
     dp_nlist = deepmd::DeepPot();
     dp_none = deepmd::DeepPot();
-  }
-
-  void SetUp() override {
-#if !defined(BUILD_PYTORCH) || !BUILD_PT_EXPT
-    GTEST_SKIP() << "Skip because PyTorch support is not enabled.";
-#endif
   }
 
   // Load per-atom reference from a .expected sidecar and reduce to totals.

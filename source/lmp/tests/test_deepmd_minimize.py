@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import os
 import shutil
 import subprocess
 from pathlib import (
@@ -8,13 +7,11 @@ from pathlib import (
 
 import pytest
 
-pth_file = Path(__file__).resolve().parents[2] / "tests/infer/fparam_aparam_default.pth"
+model = Path(__file__).resolve().parents[2] / "tests/infer/fparam_aparam_default.pt2"
 
 
 @pytest.mark.parametrize("use_compute", [False, True])
 def test_minimize_parameter_source(tmp_path, use_compute):
-    if os.environ.get("ENABLE_PYTORCH", "1") != "1":
-        pytest.skip("requires PyTorch model support")
     executable = shutil.which("lmp")
     if executable is None:
         pytest.skip("requires the LAMMPS executable")
@@ -29,7 +26,7 @@ def test_minimize_parameter_source(tmp_path, use_compute):
         "create_atoms 1 single 6 5 5",
         "mass 1 16",
         "compute temperature all temp",
-        f'pair_style deepmd "{pth_file.resolve()}" {frame} aparam 0.25852028',
+        f'pair_style deepmd "{model.resolve()}" {frame} aparam 0.25852028',
         "pair_coeff * *",
         "run 0",
         'print "RUN_COMPLETED"',

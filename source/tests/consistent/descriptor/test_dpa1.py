@@ -5,20 +5,12 @@ from typing import (
 )
 
 import numpy as np
-from dargs import (
-    Argument,
-)
 
 from deepmd.dpmodel.descriptor.dpa1 import DescrptDPA1 as DescrptDPA1DP
 
 from ..common import (
     INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_JAX,
-    INSTALLED_PD,
-    INSTALLED_PT,
     INSTALLED_PT_EXPT,
-    INSTALLED_TF,
-    INSTALLED_TF2,
     parameterized_cases,
 )
 from .common import (
@@ -26,26 +18,6 @@ from .common import (
     DescriptorTest,
 )
 
-if INSTALLED_PT:
-    from deepmd.pt.model.descriptor.dpa1 import DescrptDPA1 as DescrptDPA1PT
-else:
-    DescrptDPA1PT = None
-if INSTALLED_TF:
-    from deepmd.tf.descriptor.se_atten import DescrptDPA1Compat as DescrptDPA1TF
-else:
-    DescrptDPA1TF = None
-if INSTALLED_TF2:
-    from deepmd.tf2.descriptor.dpa1 import DescrptDPA1 as DescrptDPA1TF2
-else:
-    DescrptDPA1TF2 = None
-if INSTALLED_JAX:
-    from deepmd.jax.descriptor.dpa1 import DescrptDPA1 as DescriptorDPA1JAX
-else:
-    DescriptorDPA1JAX = None
-if INSTALLED_PD:
-    from deepmd.pd.model.descriptor.dpa1 import DescrptDPA1 as DescrptDPA1PD
-else:
-    DescrptDPA1PD = None
 if INSTALLED_PT_EXPT:
     from deepmd.pt_expt.descriptor.dpa1 import DescrptDPA1 as DescrptDPA1PTExpt
 else:
@@ -54,9 +26,6 @@ if INSTALLED_ARRAY_API_STRICT:
     from ...array_api_strict.descriptor.dpa1 import DescrptDPA1 as DescriptorDPA1Strict
 else:
     DescriptorDPA1Strict = None
-from deepmd.utils.argcheck import (
-    descrpt_se_atten_args,
-)
 
 DPA1_CASE_FIELDS = (
     "tebd_dim",
@@ -130,31 +99,10 @@ DPA1_CURATED_CASES = (
 @parameterized_cases(*DPA1_CURATED_CASES)
 class TestDPA1(DescriptorAPITest, DescriptorTest, unittest.TestCase):
     mixed_types = True
-    skip_pd = not INSTALLED_PD
-    skip_jax = not INSTALLED_JAX
-    skip_array_api_strict = not INSTALLED_ARRAY_API_STRICT
 
-    tf_class = DescrptDPA1TF
-    tf2_class = DescrptDPA1TF2
     dp_class = DescrptDPA1DP
-    pt_class = DescrptDPA1PT
     pt_expt_class = DescrptDPA1PTExpt
-    pd_class = DescrptDPA1PD
-    jax_class = DescriptorDPA1JAX
     array_api_strict_class = DescriptorDPA1Strict
-    args = descrpt_se_atten_args().append(Argument("ntypes", int, optional=False))
-
-    @property
-    def skip_tf(self) -> bool:
-        data = self.data
-        return (
-            not INSTALLED_TF
-            or data["env_protection"] != 0.0
-            or data["smooth_type_embedding"]
-            or not data["normalize"]
-            or data["temperature"] != 1.0
-            or (data["type_one_side"] and data["tebd_input_mode"] == "strip")
-        )
 
     @property
     def data(self) -> dict:
@@ -212,5 +160,5 @@ class TestDPA1(DescriptorAPITest, DescriptorTest, unittest.TestCase):
             "activation_function": "relu",
         }
 
-    def extract_ret(self, ret: Any, backend) -> tuple[np.ndarray, ...]:
+    def extract_ret(self, ret: Any) -> tuple[np.ndarray, ...]:
         return (ret[0], ret[1])

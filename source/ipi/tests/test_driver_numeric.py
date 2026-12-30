@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Compare i-PI wire results with the direct inference API."""
 
-import os
 import struct
 
 import numpy as np
@@ -20,10 +19,6 @@ BOHR = physical_constants["Bohr radius"][0] / 1e-10
 HARTREE = physical_constants["Hartree energy in eV"][0]
 
 
-@pytest.mark.skipif(
-    os.environ.get("ENABLE_PYTORCH", "1") != "1",
-    reason="PyTorch support is not enabled.",
-)
 @pytest.mark.parametrize(
     ("use_unix", "permuted"),
     [

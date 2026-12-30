@@ -7,13 +7,6 @@ DeePMD-kit
    Start from a pretrained Deep Potential model, fine-tune it for your system,
    and deploy it at simulation scale.
 
-.. important::
-
-   **A pretrained model can be your starting point, not just your end result.**
-   Download a built-in DPA checkpoint, fine-tune the full model, or use
-   `DPA-4 LoRA`_ with PyTorch single-task training, then test, export, and deploy
-   it through the same DeePMD-kit workflow.
-
 DeePMD-kit turns quantum-mechanical reference data into fast, scalable
 interatomic potentials. Use it across molecular and materials science—from
 finite molecules and covalent systems to periodic solids and metals—and scale
@@ -28,159 +21,53 @@ dynamics.
    The DPA4 model family traces a Pareto frontier across Matbench Discovery CPS
    and saturated inference throughput.
 
-Choose your path
-================
+Get started
+===========
+
+DeePMD-kit 4 uses PyTorch for training, inference and export. The
+:doc:`NumPy reference implementation <install/install-from-source>` can
+evaluate portable models independently of PyTorch.
 
 .. grid:: 1 2 3 3
    :gutter: 3
 
-   .. grid-item-card:: 🧬 Start from pretrained
-      :link: model/pretrained
+   .. grid-item-card:: Install DeePMD-kit
+      :link: install/index
       :link-type: doc
-      :shadow: md
 
-      Download a built-in DPA checkpoint or resolve its model name directly.
+      Set up Python, build the C and C++ interfaces or connect LAMMPS.
 
-   .. grid-item-card:: 🎯 Fine-tune to your data
-      :link: train/finetuning
+   .. grid-item-card:: Run the quick start
+      :link: getting-started/quick_start
       :link-type: doc
-      :shadow: md
 
-      Adapt a full pretrained model, or use DPA-4 LoRA with PyTorch single-task
-      training.
+      Prepare a dataset, train a potential and run molecular dynamics.
 
-   .. grid-item-card:: 🏗️ Train from scratch
-      :link: train/index
-      :link-type: doc
-      :shadow: md
-
-      Build a new potential with single-task, multi-task, or distributed
-      training.
-
-   .. grid-item-card:: 🧠 Choose a model
-      :link: model/index
-      :link-type: doc
-      :shadow: md
-
-      Compare DeepPot-SE, DPA-1, DPA-2, DPA-3, DPA-4, and specialized
-      physics models.
-
-   .. grid-item-card:: 🔌 Deploy and integrate
-      :link: third-party/index
-      :link-type: doc
-      :shadow: md
-
-      Move models into Python, native APIs, LAMMPS, i-PI, ASE, GROMACS, and
-      the wider simulation ecosystem.
-
-Why DeePMD-kit
-==============
-
-.. grid:: 1 2 2 3
-   :gutter: 3
-
-   .. grid-item-card:: Pretrained-first adaptation
-      :shadow: sm
-
-      Start from built-in DPA checkpoints, fine-tune full models, use
-      `DPA-4 LoRA`_ with PyTorch single-task training, and reuse learned
-      representations with DPA-ADAPT.
-
-   .. grid-item-card:: Training from scratch
-      :link: train/index
-      :link-type: doc
-      :shadow: sm
-
-      Configure new architectures and physical targets, then train with
-      single-task, multi-task, or distributed workflows.
-
-   .. grid-item-card:: Modern potential architectures
-      :shadow: sm
-
-      Use efficient DeepPot-SE descriptors, attention-based DPA models, large
-      atomic models, and SO(3)-equivariant DPA-4.
-
-   .. grid-item-card:: Broad physical targets
-      :shadow: sm
-
-      Learn energies, forces, virials, Hessians, spin, dipoles,
-      polarizabilities, density of states, atomic populations, and custom
-      properties.
-
-   .. grid-item-card:: Multi-backend framework
-      :link: backend
-      :link-type: doc
-      :shadow: sm
-
-      Work with TensorFlow, PyTorch, JAX, or Paddle and use backend-aware model
-      formats, conversion, and runtime plugins.
-
-   .. grid-item-card:: Performance at scale
-      :shadow: sm
-
-      Run on CPUs and GPUs, distribute training, compress supported models,
-      export compiled ``.pt2`` artifacts, and drive MPI-parallel simulations.
-
-   .. grid-item-card:: Open scientific ecosystem
-      :link: third-party/index
-      :link-type: doc
-      :shadow: sm
-
-      Connect to simulation engines, workflow tools, native applications, and
-      external GNN models through documented interfaces and plugins.
-
-.. tip::
-
-   On supported descriptors and workloads,
-   :doc:`model compression <freeze/compress>` can deliver more than
-   **10× inference speedup** and reduce memory usage by as much as **20×**.
-   Actual gains depend on the model, system, and hardware.
-
-Two starting points, one path to dynamics
-=========================================
-
-.. grid:: 1 2 3 3
-   :gutter: 2
-
-   .. grid-item-card:: 1 · Pretrained
+   .. grid-item-card:: Use an existing checkpoint
       :link: model/pretrained
       :link-type: doc
 
-      Select a built-in DPA model or a compatible checkpoint.
+      Check compatibility and select the weights for your system.
 
-   .. grid-item-card:: 2 · Prepare
-      :link: data/index
-      :link-type: doc
+Train and deploy a potential
+============================
 
-      Convert target structures and labels into DeePMD data.
+Prepare your :doc:`reference data <data/index>` and choose a
+:doc:`model <model/index>`. You can :doc:`train from scratch <train/index>`
+or :doc:`fine-tune <train/finetuning>` a compatible checkpoint.
+This example uses the default checkpoint name ``model.ckpt.pt`` and a
+validation dataset named ``system``.
 
-   .. grid-item-card:: 3 · Fine-tune
-      :link: train/finetuning
-      :link-type: doc
+.. code-block:: bash
 
-      Adapt the full model, or use DPA-4 LoRA with PyTorch single-task training.
+   dp train input.json
+   dp test -m model.ckpt.pt -s system
+   dp freeze -c model.ckpt.pt -o model.pt2
 
-   .. grid-item-card:: 3 · Train
-      :link: train/index
-      :link-type: doc
-
-      Build a new model from scratch when adaptation is not the right fit.
-
-   .. grid-item-card:: 4 · Validate
-      :link: test/index
-      :link-type: doc
-
-      Test accuracy, inspect deviation, freeze, and compress.
-
-   .. grid-item-card:: 5 · Simulate
-      :link: inference/index
-      :link-type: doc
-
-      Run inference directly or deploy into molecular dynamics.
-
-Fine-tuning and from-scratch training converge on the same validation, export,
-and deployment toolchain. `DPA-4 LoRA`_ is currently limited to single-task
-fine-tuning with the PyTorch and JAX backends.
+:doc:`Test <test/index>` the deployed model against the same data before
+using it in a simulation. See :doc:`model compatibility
+<troubleshooting/model-compatability>` for checkpoint and deployment formats,
+and :doc:`model compression <freeze/compress>` for supported descriptors.
 
 Choose a model family
 =====================
@@ -192,8 +79,7 @@ Choose a model family
    * - Family
      - A strong starting point when you need
    * - :doc:`DeepPot-SE <model/train-se-e2-a>`
-     - An efficient, established baseline with broad backend and deployment
-       support.
+     - An efficient local descriptor with support for model compression.
    * - :doc:`DPA-1 <model/train-se-atten>`
      - Attention-based local representations and type embedding.
    * - :doc:`DPA-2 <model/dpa2>`
@@ -203,9 +89,10 @@ Choose a model family
      - Message passing over line-graph representations and broad chemical
        coverage.
    * - :doc:`DPA-4 <model/dpa4>`
-     - SO(3)-equivariant learning, `DPA-4 LoRA`_ for PyTorch single-task
-       fine-tuning, optional ZBL bridging, spin support, and compiled ``.pt2``
-       deployment.
+     - SO(3)-equivariant message passing, optional ZBL bridging and spin
+       support.
+   * - :doc:`DPA4C <model/dpa4c>`
+     - A compact, one-hop descriptor with compressed CUDA inference.
 
 .. figure:: _static/dpa4-performance.webp
    :alt: DPA4 energy and force accuracy versus saturated throughput
@@ -228,11 +115,11 @@ More than conventional force fields
       Train spin-aware potentials with atomic and magnetic force targets.
 
    .. grid-item-card:: ⚛️ Long- and short-range physics
-      :link: model/dplr
+      :link: model/long-range
       :link-type: doc
 
-      Combine learned local interactions with DPLR electrostatics, DPRc range
-      correction, pair tables, or analytical ZBL bridging.
+      Combine local interactions with learned long-range interactions,
+      DPRc range correction, pair tables or analytical ZBL bridging.
 
    .. grid-item-card:: 📊 Properties and embeddings
       :link: inference/embedding
@@ -241,66 +128,26 @@ More than conventional force fields
       Predict electronic or structural properties and export learned
       representations for analysis or downstream models.
 
-New and noteworthy
-==================
-
-.. grid:: 1 2 2 4
-   :gutter: 3
-
-   .. grid-item-card:: Pretrained DPA models
-      :link: model/pretrained
-      :link-type: doc
-      :shadow: sm
-
-      Resolve built-in model names directly or download checkpoints to a local
-      cache.
-
-   .. grid-item-card:: DPA-4
-      :link: model/dpa4
-      :link-type: doc
-      :shadow: sm
-
-      Equivariant message passing, PyTorch single-task LoRA, ZBL, spin,
-      compiled inference, and LAMMPS deployment.
-
-   .. grid-item-card:: DPA-ADAPT
-      :link: dpa_adapt/index
-      :link-type: doc
-      :shadow: sm
-
-      Adapt pretrained DPA representations to downstream atomistic property
-      tasks.
-
-   .. grid-item-card:: Official Agent Skills
-      :link: agent-skills
-      :link-type: doc
-      :shadow: sm
-
-      Give AI agents reproducible guidance for installation, training,
-      fine-tuning, inference, and LAMMPS workflows.
-
 Documentation map
 =================
 
 * **Getting Started:** :doc:`Installation and first model
   <getting-started/index>`.
-* **User Guide:** :doc:`Backends <backend>` · :doc:`Installation
+* **User Guide:** :doc:`Installation
   <install/index>` · :doc:`Data <data/index>` · :doc:`Models <model/index>` ·
   :doc:`Training <train/index>` · :doc:`Freeze <freeze/index>` · :doc:`Test
   <test/index>` · :doc:`Inference <inference/index>` · :doc:`DPA-ADAPT
   <dpa_adapt/index>` · :doc:`CLI <cli>` · :doc:`Integrations
-  <third-party/index>` · :doc:`Agent Skills <agent-skills>` · :doc:`NVNMD
-  <nvnmd/index>` · :doc:`Environment <env>` · :doc:`Troubleshooting
-  <troubleshooting/index>`.
+  <third-party/index>` · :doc:`Agent Skills <agent-skills>` · :doc:`Environment
+  <env>` · :doc:`Troubleshooting <troubleshooting/index>`.
 * **Tutorials and Publications:** `Tutorials
   <https://tutorials.deepmodeling.com/>`_ · `Publications
   <https://blogs.deepmodeling.com/papers/deepmd-kit/>`_.
-* **Developer Guide:** :doc:`CMake <development/cmake>` · :doc:`TensorFlow
-  models <development/create-a-model-tf>` · :doc:`PyTorch models
-  <development/create-a-model-pt>` · :doc:`Type embedding
+* **Developer Guide:** :doc:`CMake <development/cmake>` · :doc:`Model development
+  <development/create-a-model>` · :doc:`Type embedding
   <development/type-embedding>` · :doc:`Coding conventions
   <development/coding-conventions>` · :doc:`CI/CD <development/cicd>` ·
-  :doc:`Python API <autoapi/deepmd/index>` · :doc:`Custom operators <api_op>` ·
+  :doc:`Python API <autoapi/deepmd/index>` ·
   :doc:`C++ API <API_CC/api_cc>` · :doc:`C API <api_c/api_c>` · :doc:`Core API
   <api_core/api_core>`.
 * **Project Details:** :doc:`License <license>` · :doc:`Authors and credits
@@ -366,7 +213,6 @@ required by the models and features used in your work.
    :caption: User Guide
    :hidden:
 
-   backend
    install/index
    data/index
    model/index
@@ -378,7 +224,6 @@ required by the models and features used in your work.
    cli
    third-party/index
    agent-skills
-   nvnmd/index
    env
    troubleshooting/index
 
@@ -400,13 +245,11 @@ required by the models and features used in your work.
    :hidden:
 
    development/cmake
-   development/create-a-model-tf
-   development/create-a-model-pt
+   development/create-a-model
    development/type-embedding
    development/coding-conventions
    development/cicd
    Python API <autoapi/deepmd/index>
-   api_op
    API_CC/api_cc
    api_c/api_c
    api_core/api_core
@@ -428,8 +271,6 @@ Indices
 * :ref:`genindex`
 * :ref:`modindex`
 * :ref:`search`
-
-.. _DPA-4 LoRA: https://docs.deepmodeling.com/projects/deepmd/en/latest/model/dpa4.html#lora-fine-tuning
 
 .. _feedback:
 .. _affiliated packages:

@@ -31,7 +31,6 @@ add_custom_command(
           "${arch_dir}/table.S.tpl" "${arch_dir}/trampoline.S.tpl"
   VERBATIM)
 
-# Both C++ ABIs share the C entry points and a single runtime handle.
 add_library(deepmd_dyn_cudart SHARED cudart_stub.cc ${stub_sources})
 deepmd_target_defaults(deepmd_dyn_cudart)
 target_compile_definitions(

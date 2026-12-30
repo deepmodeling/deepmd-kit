@@ -14,10 +14,6 @@ express how much each frame counts: frame-level terms (energy, virial) weigh
 frames equally, while per-atom terms (force, atomic energy, dos, tensor) weigh
 them by their label count, so a caller passes the frames' atom counts there.
 
-Not covered: the TF backend, which still dilutes mixed_type losses
-(deepmodeling/deepmd-kit#5760), and the pt-only ``population`` loss
-(deepmodeling/deepmd-kit#5761).
-
 Constants
 ---------
 NA = 3   # real atoms in the short frame
@@ -1182,7 +1178,7 @@ class TestDPModelEnergyLossForceGradAccum:
 class TestDPModelEnergyLossHessianGradAccum:
     """Hessian reductions exclude placeholder rows and columns."""
 
-    def _make_loss(self):
+    def _make_loss(self, loss_func: str = "mse") -> EnergyLoss:
         return EnergyLoss(
             starter_learning_rate=1.0,
             start_pref_e=0.0,
@@ -1197,6 +1193,7 @@ class TestDPModelEnergyLossHessianGradAccum:
             limit_pref_pf=0.0,
             start_pref_h=1.0,
             limit_pref_h=1.0,
+            loss_func=loss_func,
         )
 
     @staticmethod
@@ -1253,70 +1250,43 @@ class TestDPModelEnergyLossHessianGradAccum:
 
         assert_grad_accum_invariant(self._loss_fn, make_A, make_B, make_padded)
 
-    def test_placeholder_pairs_are_excluded_from_metrics(self):
-        """Ghost-touching matrix entries do not dilute or pollute MAE/RMSE."""
-        pred, label = _full_ener_dicts(
-            1,
-            NP,
-            np.zeros((1, 1)),
-            np.zeros((1, 1)),
-            mask=np.array([[1.0] * NA + [0.0] * (NP - NA)]),
-        )
-        pred_h = np.zeros((1, 3 * NP, 3 * NP), dtype=np.float64)
-        label_h = np.full_like(pred_h, 100.0)
-        label_h[:, : 3 * NA, : 3 * NA] = 2.0
-        pred, label = self._set_hessian(pred, label, pred_h, label_h)
+    @pytest.mark.parametrize("library", ["numpy", "torch"])
+    @pytest.mark.parametrize(
+        ("loss_func", "n_real", "residual"),
+        [("mse", NA, 2.0), ("mse", NP, 10.0), ("mae", NP, 10.0)],
+    )
+    def test_hessian_loss_and_metrics(
+        self, library: str, loss_func: str, n_real: int, residual: float
+    ) -> None:
+        """Only real atom pairs contribute to the objective and both metrics."""
+        mask = np.zeros((1, NP), dtype=np.float64)
+        mask[:, :n_real] = 1.0
+        prediction = np.zeros((1, 3 * NP, 3 * NP), dtype=np.float64)
+        target = np.full_like(prediction, 100.0)
+        target[:, : 3 * n_real, : 3 * n_real] = residual
+        if library == "torch":
+            torch = pytest.importorskip("torch")
+            from deepmd.pt_expt.runtime import (
+                env,
+            )
 
-        loss, more_loss = self._make_loss().call(1.0, NP, pred, label, mae=True)
+            mask = torch.as_tensor(mask, device=env.DEVICE)
+            prediction = torch.as_tensor(prediction, device=env.DEVICE)
+            target = torch.as_tensor(target, device=env.DEVICE)
+        pred, label = self._set_hessian({"mask": mask}, {}, prediction, target)
 
-        np.testing.assert_allclose(loss, 4.0)
-        np.testing.assert_allclose(more_loss["rmse_h"], 2.0)
-        np.testing.assert_allclose(more_loss["mae_h"], 2.0)
+        loss, metrics = self._make_loss(loss_func).call(1.0, NP, pred, label, mae=True)
 
-    def test_pt_placeholder_pairs_are_excluded_from_metrics(self):
-        """The PyTorch energy loss uses the same Hessian pair mask."""
-        import pytest
-
-        torch = pytest.importorskip("torch")
-        from deepmd.pt.loss.ener import EnergyStdLoss as PTEnergyStdLoss
-        from deepmd.pt_expt.runtime import (
-            env,
-        )
-
-        pred, label = _full_ener_dicts(
-            1,
-            NP,
-            np.zeros((1, 1)),
-            np.zeros((1, 1)),
-            mask=np.array([[1.0] * NA + [0.0] * (NP - NA)]),
-        )
-        pred_h = np.zeros((1, 3 * NP, 3 * NP), dtype=np.float64)
-        label_h = np.full_like(pred_h, 100.0)
-        label_h[:, : 3 * NA, : 3 * NA] = 2.0
-        pred, label = self._set_hessian(pred, label, pred_h, label_h)
-        pt_pred = {
-            key: torch.as_tensor(value, device=env.DEVICE)
-            if isinstance(value, np.ndarray)
-            else value
-            for key, value in pred.items()
-        }
-        pt_label = {
-            key: torch.as_tensor(value, device=env.DEVICE)
-            if isinstance(value, np.ndarray)
-            else value
-            for key, value in label.items()
-        }
-        loss_obj = PTEnergyStdLoss(
-            starter_learning_rate=1.0,
-            start_pref_h=1.0,
-            limit_pref_h=1.0,
-        )
-
-        _, loss, more_loss = loss_obj({}, lambda: pt_pred, pt_label, NP, 1.0, mae=True)
-
-        torch.testing.assert_close(loss, loss.new_tensor(4.0))
-        torch.testing.assert_close(more_loss["rmse_h"], loss.new_tensor(2.0))
-        torch.testing.assert_close(more_loss["mae_h"], loss.new_tensor(2.0))
+        expected = residual if loss_func == "mae" else residual**2
+        for value, reference in (
+            (loss, expected),
+            (metrics["rmse_h"], residual),
+            (metrics["mae_h"], residual),
+        ):
+            if library == "torch":
+                torch.testing.assert_close(value, prediction.new_tensor(reference))
+            else:
+                np.testing.assert_allclose(value, reference)
 
     def test_no_op_for_non_mixed(self):
         """An all-ones mask preserves the established Hessian reduction."""
@@ -1350,49 +1320,6 @@ class TestDPModelEnergyLossHessianGradAccum:
         np.testing.assert_allclose(metrics_mask["rmse_h"], metrics_plain["rmse_h"])
         np.testing.assert_allclose(metrics_mask["mae_h"], metrics_plain["mae_h"])
 
-    def _make_mae_loss(self):
-        return EnergyLoss(
-            starter_learning_rate=1.0,
-            start_pref_e=0.0,
-            limit_pref_e=0.0,
-            start_pref_f=0.0,
-            limit_pref_f=0.0,
-            start_pref_v=0.0,
-            limit_pref_v=0.0,
-            start_pref_ae=0.0,
-            limit_pref_ae=0.0,
-            start_pref_pf=0.0,
-            limit_pref_pf=0.0,
-            start_pref_h=1.0,
-            limit_pref_h=1.0,
-            loss_func="mae",
-        )
-
-    def _constant_residual_dicts(self, residual):
-        """One frame whose Hessian residual is *residual* everywhere."""
-        pred, label = _full_ener_dicts(
-            1, NP, np.zeros((1, 1)), np.zeros((1, 1)), mask=np.ones((1, NP))
-        )
-        pred_h = np.zeros((1, 3 * NP, 3 * NP), dtype=np.float64)
-        label_h = np.full_like(pred_h, residual)
-        return self._set_hessian(pred, label, pred_h, label_h)
-
-    def test_mae_loss_func_uses_l1_for_the_hessian(self):
-        """``loss_func='mae'`` must not train the Hessian term on squared error."""
-        residual = 10.0
-        pred, label = self._constant_residual_dicts(residual)
-
-        loss, more_loss = self._make_mae_loss().call(1.0, NP, pred, label, mae=True)
-
-        # L2 would give residual ** 2; the displays stay MSE-derived.
-        np.testing.assert_allclose(loss, residual)
-        np.testing.assert_allclose(more_loss["mae_h"], residual)
-        np.testing.assert_allclose(more_loss["rmse_h"], residual)
-
-        mse_pred, mse_label = self._constant_residual_dicts(residual)
-        mse_loss, _ = self._make_loss().call(1.0, NP, mse_pred, mse_label)
-        np.testing.assert_allclose(mse_loss, residual**2)
-
     def test_unknown_loss_func_is_rejected_for_the_hessian(self):
         """Any other loss_func must fail rather than silently train on MSE."""
         import pytest
@@ -1401,7 +1328,8 @@ class TestDPModelEnergyLossHessianGradAccum:
         # loss_func is validated in __init__, so set it directly to reach the
         # Hessian branch's dispatch.
         loss_obj.loss_func = "huber"
-        pred, label = self._constant_residual_dicts(1.0)
+        prediction = np.zeros((1, 3 * NP, 3 * NP))
+        pred, label = self._set_hessian({}, {}, prediction, np.ones_like(prediction))
         with pytest.raises(NotImplementedError, match="hessian loss"):
             loss_obj.call(1.0, NP, pred, label)
 
@@ -1411,60 +1339,6 @@ class TestDPModelEnergyLossHessianGradAccum:
 
         with pytest.raises(RuntimeError, match="Huber loss is not implemented"):
             EnergyLoss(
-                starter_learning_rate=1.0,
-                start_pref_h=1.0,
-                limit_pref_h=1.0,
-                use_huber=True,
-            )
-
-    def test_pt_mae_loss_func_uses_l1_for_the_hessian(self):
-        """The PyTorch loss must dispatch on loss_func for the Hessian too."""
-        import pytest
-
-        torch = pytest.importorskip("torch")
-        from deepmd.pt.loss.ener import EnergyStdLoss as PTEnergyStdLoss
-        from deepmd.pt_expt.runtime import (
-            env,
-        )
-
-        residual = 10.0
-        pred, label = self._constant_residual_dicts(residual)
-        pt_pred = {
-            key: torch.as_tensor(value, device=env.DEVICE)
-            if isinstance(value, np.ndarray)
-            else value
-            for key, value in pred.items()
-        }
-        pt_label = {
-            key: torch.as_tensor(value, device=env.DEVICE)
-            if isinstance(value, np.ndarray)
-            else value
-            for key, value in label.items()
-        }
-
-        def make_loss(loss_func):
-            return PTEnergyStdLoss(
-                starter_learning_rate=1.0,
-                start_pref_e=0.0,
-                limit_pref_e=0.0,
-                start_pref_f=0.0,
-                limit_pref_f=0.0,
-                start_pref_h=1.0,
-                limit_pref_h=1.0,
-                loss_func=loss_func,
-            )
-
-        _, mae_loss, more_loss = make_loss("mae")(
-            {}, lambda: pt_pred, pt_label, NP, 1.0, mae=True
-        )
-        _, mse_loss, _ = make_loss("mse")({}, lambda: pt_pred, pt_label, NP, 1.0)
-
-        torch.testing.assert_close(mae_loss, mae_loss.new_tensor(residual))
-        torch.testing.assert_close(mse_loss, mse_loss.new_tensor(residual**2))
-        torch.testing.assert_close(more_loss["mae_h"], mae_loss.new_tensor(residual))
-
-        with pytest.raises(RuntimeError, match="Huber loss is not implemented"):
-            PTEnergyStdLoss(
                 starter_learning_rate=1.0,
                 start_pref_h=1.0,
                 limit_pref_h=1.0,
@@ -2019,8 +1893,7 @@ class TestPropertyLossIntensiveUnaffectedByMask:
 # Leave force_mag / mask_mag (has_fm) COMPLETELY UNTOUCHED.
 # ---------------------------------------------------------------------------
 
-# Spin-specific test constants: NM magnetic atoms per frame (same count in
-# both frames so that the pt fancy-index .view(nframes,-1,3) stays valid).
+# Both frames contain the same number of magnetic atoms.
 _NM = 2
 
 _MASK_MAG_A = np.zeros((1, NA, 1), dtype=bool)  # [1, NA, 1]

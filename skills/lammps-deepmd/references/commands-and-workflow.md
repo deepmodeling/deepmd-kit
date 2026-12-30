@@ -1,52 +1,19 @@
-# LAMMPS + DeePMD-kit Reference Notes
+# Validate the simulation
 
-This reference expands the main skill with practical operating guidance.
+Keep shell environment settings separate from LAMMPS input variables. Use the verified executable, selected model archive and intended process count throughout the comparison. Preserve the source structure and perform checks in a fresh run directory.
 
-## Practical rules for agents
+## Initial configuration
 
-1. Prefer small, explicit input scripts over clever but opaque templates.
-1. Explain every command in the example script, because many users treat the example as a starting point for their own production run.
-1. If the user asks to run a simulation, always confirm the structure file and DeePMD model file before execution.
-1. Ask which exact LAMMPS command, module, container, or source-built runtime should be used instead of guessing or installing one silently.
-1. Keep shell environment variables and LAMMPS variables distinct; pass values
-   with an explicit LAMMPS mechanism instead of copying shell syntax into input.
-1. Keep a vacuum or nonperiodic slab axis fixed; do not barostat that direction
-   unless the scientific task explicitly requires changing it.
-1. If the user only asks for a template, do not overcomplicate it with advanced computes or fixes unless they are needed.
+Check the data-file title, box, tilt factors, atom and species counts, masses and [element mapping](model-deployment.md). Confirm that `pair_style` points to the intended `.pt2` file and that all required frame or atomic input values are supplied.
 
-## Suggested canary strategy
+Set `run 0` in the adapted script. Inspect the full exit status and log, confirm the model loads and check the reported potential energy, forces and atom count. Reject non-finite outputs and mismatches in the element order or box. Verify against a representative reference configuration.
 
-Before a long production run, stage validation as:
+## Short trajectories
 
-```text
-run 0 -> short NVE when physically appropriate -> short requested ensemble -> production
-```
+If suitable for the system, run a short NVE segment to identify excessive drift or unstable contacts. Then run a bounded segment with the requested ensemble. Check temperature, pressure, volume, energy and controlled variables against the initial conditions and ensemble. Inspect warnings and lost atoms even if the command exited successfully.
 
-Check the complete LAMMPS exit code and log at every stage. A canary passes only
-when the model loads, thermodynamic values are finite, the atom count is stable,
-and early temperature, pressure, and controlled variables are physically
-compatible with the initial state. Exit code zero alone is insufficient.
+Choose reporting and dump frequencies short enough to observe the test. When continuing a saved trajectory, preserve its existing velocities and integration state. Keep trial trajectories separate from production results.
 
-This catches obvious issues such as:
+## Production
 
-- unsupported model artifact or pair style in the selected runtime;
-- malformed data headers, boxes, coordinates, or triclinic tilt factors;
-- missing masses or inconsistent element/type mapping;
-- immediate numerical instability or lost atoms.
-
-## Typical files in a DeePMD-LAMMPS job
-
-- `input.lammps`: input script
-- `data.system`: atomic structure and box
-- a supported DeePMD deployment artifact such as `.pb`, `.pth`, or DPA4/SeZM `.pt2`; see `model-deployment.md`
-- `log.lammps`: main textual log
-- `traj.lammpstrj`: trajectory output
-
-## Caution points
-
-- The correct timestep depends on the physical system and the DeePMD model quality.
-- The first line of a LAMMPS data file is a skipped title; put header counts after it.
-- Ensure every atom type has a mass, either in the LAMMPS data file `Masses` section or via explicit `mass` commands after `read_data`.
-- `velocity ... create ...` should usually not be repeated when continuing from a restart.
-- NPT settings need physically sensible damping constants; avoid copying values blindly.
-- Some local LAMMPS builds may support DeePMD under slightly different package configurations. Check `lmp -h` if unsure.
+Before the requested production run, verify the step count, output paths, restart policy and available resources. Record the model identity, executable or container, MPI layout, launch command and exit status. Preserve the LAMMPS log, trajectory and restart files. Report the actual last completed step.

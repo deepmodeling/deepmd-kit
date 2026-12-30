@@ -7,14 +7,13 @@ from typing import (
 import numpy as np
 
 from deepmd.dpmodel.descriptor.se_t import DescrptSeT as DescrptSeTDP
+from deepmd.utils.argcheck import (
+    descrpt_se_t_args,
+)
 
 from ..common import (
     INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_JAX,
-    INSTALLED_PT,
     INSTALLED_PT_EXPT,
-    INSTALLED_TF,
-    INSTALLED_TF2,
     parameterized_cases,
 )
 from .common import (
@@ -22,33 +21,14 @@ from .common import (
     DescriptorTest,
 )
 
-if INSTALLED_PT:
-    from deepmd.pt.model.descriptor.se_t import DescrptSeT as DescrptSeTPT
-else:
-    DescrptSeTPT = None
 if INSTALLED_PT_EXPT:
     from deepmd.pt_expt.descriptor.se_t import DescrptSeT as DescrptSeTPTExpt
 else:
     DescrptSeTPTExpt = None
-if INSTALLED_TF:
-    from deepmd.tf.descriptor.se_t import DescrptSeT as DescrptSeTTF
-else:
-    DescrptSeTTF = None
-if INSTALLED_TF2:
-    from deepmd.tf2.descriptor.se_t import DescrptSeT as DescrptSeTTF2
-else:
-    DescrptSeTTF2 = None
-if INSTALLED_JAX:
-    from deepmd.jax.descriptor.se_t import DescrptSeT as DescrptSeTJAX
-else:
-    DescrptSeTJAX = None
 if INSTALLED_ARRAY_API_STRICT:
     from ...array_api_strict.descriptor.se_t import DescrptSeT as DescrptSeTStrict
 else:
     DescrptSeTStrict = None
-from deepmd.utils.argcheck import (
-    descrpt_se_t_args,
-)
 
 SE_T_CASE_FIELDS = (
     "resnet_dt",
@@ -82,26 +62,10 @@ SE_T_CURATED_CASES = (
 
 @parameterized_cases(*SE_T_CURATED_CASES)
 class TestSeT(DescriptorAPITest, DescriptorTest, unittest.TestCase):
-    skip_array_api_strict = not INSTALLED_ARRAY_API_STRICT
-    skip_jax = not INSTALLED_JAX
-    skip_tf2 = not INSTALLED_TF2
-    tf_class = DescrptSeTTF
-    tf2_class = DescrptSeTTF2
     dp_class = DescrptSeTDP
-    pt_class = DescrptSeTPT
     pt_expt_class = DescrptSeTPTExpt
-    jax_class = DescrptSeTJAX
     array_api_strict_class = DescrptSeTStrict
     args = descrpt_se_t_args()
-
-    @property
-    def skip_tf(self) -> bool:
-        data = self.data
-        return (
-            not INSTALLED_TF
-            or data["env_protection"] != 0.0
-            or bool(data["exclude_types"])
-        )
 
     @property
     def data(self) -> dict:

@@ -36,19 +36,11 @@ from deepmd.pt_expt.runtime import (
 from ...seed import (
     GLOBAL_SEED,
 )
+from ..data_files import (
+    WATER_TABLE,
+)
 from ..export_helpers import (
     check_nlist_export,
-)
-
-TESTS_DIR = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
-TAB_FILE = os.path.join(
-    TESTS_DIR,
-    "pt",
-    "model",
-    "water",
-    "data",
-    "zbl_tab_potential",
-    "H2O_tab_potential.txt",
 )
 
 
@@ -107,7 +99,7 @@ class TestDPZBLModel(unittest.TestCase):
         )
         dp_model = DPAtomicModel(ds, ft, type_map=self.type_map)
         zbl_model = PairTabAtomicModel(
-            tab_file=TAB_FILE,
+            tab_file=WATER_TABLE,
             rcut=self.rcut,
             sel=self.sel,
             type_map=self.type_map,

@@ -102,10 +102,8 @@ endif()
 
 if(Torch_VERSION VERSION_GREATER_EQUAL "2.14.0")
   set(_torch_standard 20)
-elseif(Torch_VERSION VERSION_GREATER_EQUAL "2.1.0")
-  set(_torch_standard 17)
 else()
-  set(_torch_standard 14)
+  set(_torch_standard 17)
 endif()
 target_compile_features(torch INTERFACE cxx_std_${_torch_standard})
 
@@ -121,7 +119,6 @@ if(USE_CUDA_TOOLKIT AND DEEPMD_TORCH_HAS_CUDA)
   set(DEEPMD_PT_CUDA TRUE)
 
   set(DEEPMD_PT_CUDA_STANDARD ${CMAKE_CUDA_STANDARD})
-  set_if_higher(DEEPMD_PT_CUDA_STANDARD 17)
   set_if_higher(DEEPMD_PT_CUDA_STANDARD ${_torch_standard})
 endif()
 unset(_torch_standard)
@@ -156,47 +153,32 @@ if(DEEPMD_PT_CUDA AND NVCC_FLAGS_EXTRA)
 endif()
 
 # Linux wheels from PyTorch 2.8 onward use the C++11 ABI without exporting the
-# flag in TORCH_CXX_FLAGS. Resolve it independently of TensorFlow's ABI.
+# flag in TORCH_CXX_FLAGS. The core and its consumers must share this ABI.
 if(TORCH_CXX_FLAGS MATCHES "_GLIBCXX_USE_CXX11_ABI=([01])")
-  set(OP_CXX_ABI_PT ${CMAKE_MATCH_1})
+  set(_torch_abi ${CMAKE_MATCH_1})
 elseif(
   UNIX
   AND NOT APPLE
   AND Torch_VERSION VERSION_GREATER_EQUAL "2.8.0")
-  set(OP_CXX_ABI_PT 1)
+  set(_torch_abi 1)
 elseif(DEFINED OP_CXX_ABI)
-  set(OP_CXX_ABI_PT ${OP_CXX_ABI})
+  set(_torch_abi ${OP_CXX_ABI})
 else()
-  set(OP_CXX_ABI_PT 0)
+  set(_torch_abi 0)
 endif()
-message(STATUS "PyTorch CXX11 ABI: ${OP_CXX_ABI_PT}")
-if(NOT DEFINED OP_CXX_ABI)
-  set(OP_CXX_ABI ${OP_CXX_ABI_PT})
-endif()
-set(DEEPMD_BUILD_COMPAT_CXXABI OFF)
-if(NOT OP_CXX_ABI_PT EQUAL OP_CXX_ABI)
-  set(_abi_mismatch
-      "PyTorch CXX11 ABI ${OP_CXX_ABI_PT} differs from the core ABI ${OP_CXX_ABI}"
+if(DEFINED OP_CXX_ABI AND NOT OP_CXX_ABI EQUAL _torch_abi)
+  message(
+    FATAL_ERROR
+      "PyTorch CXX11 ABI ${_torch_abi} differs from the requested core ABI ${OP_CXX_ABI}"
   )
-  if(NOT BUILD_PY_IF)
-    message(FATAL_ERROR "${_abi_mismatch}")
-  elseif(BUILD_CPP_IF)
-    message(
-      WARNING
-        "${_abi_mismatch}. Building Python operators with a separate core library and disabling PyTorch C++ plugins."
-    )
-  else()
-    message(STATUS "${_abi_mismatch}. Building both ABIs.")
-  endif()
-  set(DEEPMD_BUILD_COMPAT_CXXABI ON)
-  set(OP_CXX_ABI_COMPAT ${OP_CXX_ABI_PT})
-  unset(_abi_mismatch)
 endif()
+set(OP_CXX_ABI ${_torch_abi})
+message(STATUS "PyTorch CXX11 ABI: ${OP_CXX_ABI}")
 
 get_target_property(_torch_location torch LOCATION)
 get_filename_component(PyTorch_LIBRARY_PATH "${_torch_location}" DIRECTORY)
-list(APPEND BACKEND_LIBRARY_PATH "${PyTorch_LIBRARY_PATH}")
-list(APPEND BACKEND_INCLUDE_DIRS ${TORCH_INCLUDE_DIRS})
+set(BACKEND_LIBRARY_PATH "${PyTorch_LIBRARY_PATH}")
+set(BACKEND_INCLUDE_DIRS "${TORCH_INCLUDE_DIRS}")
 if((USE_PT_PYTHON_LIBS OR BUILD_PY_IF)
    AND IS_DIRECTORY "${PyTorch_LIBRARY_PATH}/../../torch.libs")
   target_link_directories(torch INTERFACE

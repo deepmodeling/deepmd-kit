@@ -2024,7 +2024,7 @@ def flash_atten_aggregate(
         Envelope-gated softmax weight with shape ``(E, F, H)``.
     order : Tensor
         Destination-sorted edge permutation with shape ``(E,)``, the segment
-        order of the forward reduction. The active descriptor backend builds
+        order of the forward reduction. The descriptor builds
         it once with ``cached_edge_csr`` and every segment consumer shares it.
     row_ptr : Tensor
         Row offsets with shape ``(N + 1,)`` matching ``order``; its length also

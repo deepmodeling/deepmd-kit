@@ -43,13 +43,11 @@ It is expected to see that data with large forces has larger errors and it is be
 
 ### Enough `sel`
 
-The [`sel`](../model/sel.md) of the descriptors must be enough for both training and test data.
-Otherwise, the model will be unreliable and give wrong results.
+For fixed-size neighbor lists, check that [`sel`](../model/sel.md) covers the neighbor counts in both the training and test data. Truncation can introduce discontinuities in predicted forces.
 
 ### Cutoff radius
 
-The model cannot fit the long-term interaction out of the cutoff radius.
-This is a designed approximation for performance, but one has to choose proper cutoff radius for the system.
+Check whether the cutoff covers the local environments needed to describe the system. For slowly decaying interactions, consider a [long-range module](../model/long-range.md).
 
 ### Neural network size
 

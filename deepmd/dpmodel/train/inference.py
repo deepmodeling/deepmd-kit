@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Backend-independent inference policy configuration."""
+"""Inference policy for training-time evaluation."""
 
 import os
 from collections.abc import (
@@ -78,7 +78,7 @@ def infer_matmul_precision() -> str:
     Returns
     -------
     str
-        A backend-independent precision level: ``"highest"`` for
+        The matrix multiplication precision level: ``"highest"`` for
         ``0`` (the default), ``"high"`` for ``1``, ``"medium"`` for ``2``.
 
     Raises

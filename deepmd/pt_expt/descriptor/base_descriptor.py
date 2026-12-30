@@ -15,9 +15,6 @@ from deepmd.dpmodel.descriptor import (
 from deepmd.dpmodel.stats.env_mat import (
     merge_env_stat,
 )
-from deepmd.pt_expt import (
-    _load_plugins,
-)
 from deepmd.pt_expt.kernels.tabulate_ops import (
     host_table_info,
     tabulate_points,
@@ -27,7 +24,6 @@ from deepmd.pt_expt.neighbor.selection import (
 )
 
 BaseDescriptor = make_base_descriptor(torch.Tensor, "forward")
-BaseDescriptor._plugin_loader = _load_plugins
 
 
 class TabulatedSE:
@@ -99,8 +95,7 @@ class SECommon(TabulatedSE):
             self,
             self.neuron,
             type_one_side=self.embeddings.ndim == 1,
-            exclude_types=self.exclude_types,
-            activation_fn_name=self.activation_function,
+            activation_fn=self.activation_function,
         )
         self.compress_data, self.compress_info = table.build_parameters(
             min_nbor_dist,

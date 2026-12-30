@@ -18,7 +18,7 @@ from deepmd.dpmodel.output_def import (
     check_var,
 )
 from deepmd.infer.deep_eval import (
-    DeepEvalBackend,
+    ModelEvaluator,
 )
 
 
@@ -44,7 +44,7 @@ class TestDef(unittest.TestCase):
         self.assertNotIn("energy_derv_c_mag", model_def.keys_derv_r())
         self.assertIn("energy_derv_c_mag_redu", model_def.keys_derv_c_redu())
         self.assertEqual(
-            DeepEvalBackend._OUTDEF_DP2BACKEND["energy_derv_c_mag_redu"],
+            ModelEvaluator._OUTPUT_KEYS["energy_derv_c_mag_redu"],
             "virial_mag",
         )
         reduced_def = model_def["energy_derv_c_mag_redu"]

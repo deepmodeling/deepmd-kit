@@ -11,7 +11,6 @@
 
 class TestTabulateSeT : public ::testing::Test {
  protected:
-  // em_x = tf.random.uniform([4, 16], minval=0, maxval=0.2, dtype = tf.float64)
   std::vector<double> info = {-2.1000000000000000e+01, 2.1000000000000000e+01,
                               1.0500000000000000e+02,  1.0000000000000000e+00,
                               1.0000000000000000e+01,  -1.0000000000000000e+00};
@@ -5261,7 +5260,7 @@ TEST_F(TestTabulateSeT, tabulate_fusion_se_t_grad_cpu) {
   }
 }
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 TEST_F(TestTabulateSeT, tabulate_fusion_se_t_gpu) {
   std::vector<double> xyz_scatter(nloc * last_layer_size, 0.0);
   double *xyz_scatter_dev = NULL, *table_dev = NULL, *em_x_dev = NULL,
@@ -5424,4 +5423,4 @@ TEST_F(TestTabulateSeT, grad_gpu_partial_neighbor_tiles) {
     deepmd::delete_device_memory(dy_dev);
   }
 }
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#endif  // DEEPMD_USE_CUDA || DEEPMD_USE_ROCM

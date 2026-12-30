@@ -1,17 +1,36 @@
 # Model compatibility
 
-When the version of DeePMD-kit used to train the model is different from the that of DeePMD-kit running MDs, one has the problem of model compatibility.
+DeePMD-kit 4 loads existing `pt_expt` checkpoints directly. Check how the
+file was produced. The older TorchScript training implementation also used
+`.pt` filenames, but those checkpoints are incompatible.
 
-DeePMD-kit guarantees that the codes with the same major and minor revisions are compatible. That is to say, v0.12.5 is compatible with v0.12.0, but is not compatible with v0.11.0 or v1.0.0.
+| File   | Purpose                                                                                                                          |
+| ------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| `.pt`  | Evaluate, fine-tune or freeze a compatible PyTorch checkpoint. Restart training from a checkpoint containing the training state. |
+| `.dp`  | Store a portable model definition and weights for the NumPy reference implementation.                                            |
+| `.pte` | Run an exported PyTorch program in Python.                                                                                       |
+| `.pt2` | Run a compiled AOTInductor package on a compatible target through Python or the native interfaces.                               |
 
-One can execute `dp convert-from` to convert an old model to a new one.
+Keep the original training checkpoint and input together. A portable model
+or an exported program cannot replace the optimizer and sampling state
+needed for a restart. For a multi-task model, select the intended task
+before comparing outputs.
 
-| Model version | v0.12 | v1.0 | v1.1 | v1.2 | v1.3 | v2.0 | v2.1 | v2.2 |
-| :-----------: | :---: | :--: | :--: | :--: | :--: | :--: | :--: | :--: |
-| Compatibility |  😊   |  😊  |  😊  |  😊  |  😊  |  😄  |  😄  |  😄  |
+## Check a deployment
 
-**Legend**:
+Test a single-task checkpoint on a known system. Freeze it for the target
+environment and repeat the evaluation with identical input.
 
-- 😄: The model is compatible with the DeePMD-kit package.
-- 😊: The model is incompatible with the DeePMD-kit package, but one can execute `dp convert-from` to convert an old model to v2.2.
-- 😢: The model is incompatible with the DeePMD-kit package, and there is no way to convert models.
+```bash
+dp test -m model.pt -s system
+dp freeze -c model.pt -o model.pt2
+dp test -m model.pt2 -s system
+```
+
+If the compiled package fails to load after a change of device, PyTorch
+version or native libraries, check the installed runtime and freeze again
+from the checkpoint. Verify the element order, precision and reported
+errors before running molecular dynamics.
+
+See [freezing](../freeze/freeze.md) for export options and the
+[native interface](../inference/cxx.md) for runtime dependencies.

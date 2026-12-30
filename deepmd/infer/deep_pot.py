@@ -23,8 +23,9 @@ class DeepPot(DeepEval):
 
     Parameters
     ----------
-    model_file : Path
-        The name of the frozen model file.
+    model_file : str, path-like, model or dict
+        A model file, registered name, live model or serialized model record.
+        See ``DeepEval`` for the supported formats.
     *args : list
         Positional arguments.
     auto_batch_size : bool or int or AutoBatchSize, default: True
@@ -40,7 +41,7 @@ class DeepPot(DeepEval):
     --------
     >>> from deepmd.infer import DeepPot
     >>> import numpy as np
-    >>> dp = DeepPot("graph.pb")
+    >>> dp = DeepPot("model.pt2")
     >>> coord = np.array([[1, 0, 0], [0, 0, 1.5], [1, 0, 3]]).reshape([1, -1])
     >>> cell = np.diag(10 * np.ones(3)).reshape([1, -1])
     >>> atype = [1, 0, 1]
@@ -68,18 +69,8 @@ class DeepPot(DeepEval):
 
     @property
     def output_def(self) -> ModelOutputDef:
-        """Return the energy and first derivatives."""
-        return self._energy_output_def()
-
-    @property
-    def output_def_mag(self) -> ModelOutputDef:
-        """Include derivatives with respect to magnetic moments."""
-        return self._energy_output_def(magnetic=True)
-
-    @property
-    def output_def_hessian(self) -> ModelOutputDef:
-        """Include the coordinate Hessian."""
-        return self._energy_output_def(hessian=True)
+        """Return the energy and derivatives provided by the selected model."""
+        return self._energy_output_def(magnetic=self.has_spin, hessian=self.has_hessian)
 
     @overload
     def eval(
@@ -172,13 +163,13 @@ class DeepPot(DeepEval):
         Returns
         -------
         energy
-            The energy of the system, in shape (nframes,).
+            The energy of the system, in shape (nframes, 1).
         force
             The force of the system, in shape (nframes, natoms, 3).
         virial
             The virial of the system, in shape (nframes, 9).
         atomic_energy
-            The atomic energy of the system, in shape (nframes, natoms). Only returned
+            The atomic energy of the system, in shape (nframes, natoms, 1). Only returned
             when atomic is True.
         atomic_virial
             The atomic virial of the system, in shape (nframes, natoms, 9). Only returned
@@ -188,13 +179,6 @@ class DeepPot(DeepEval):
             (nframes, 3 * natoms, 3 * natoms). Both axes follow atom order
             with x, y, z per atom. When present, it follows all other outputs.
         """
-        # This method has been used by:
-        # documentation python.md
-        # dp model_devi: +fparam, +aparam, +mixed_type
-        # dp test: +atomic, +fparam, +aparam, +efield, +mixed_type
-        # finetune: +mixed_type
-        # dpdata
-        # ase
         (
             coords,
             cells,
@@ -209,7 +193,7 @@ class DeepPot(DeepEval):
             if not self.supports_hessian:
                 raise NotImplementedError(
                     "This model does not support a coordinate Hessian. "
-                    "Use a differentiable pt_expt energy checkpoint or a model "
+                    "Use a differentiable energy checkpoint or a model "
                     "with a Hessian output."
                 )
             kwargs["hessian"] = True
@@ -234,17 +218,7 @@ class DeepPot(DeepEval):
         )
 
         if atomic:
-            if self.get_ntypes_spin() > 0:
-                ntypes_real = self.get_ntypes() - self.get_ntypes_spin()
-                natoms_real = sum(
-                    [
-                        np.count_nonzero(np.array(atom_types[0]) == ii)
-                        for ii in range(ntypes_real)
-                    ]
-                )
-            else:
-                natoms_real = natoms
-            atomic_energy = results["energy"].reshape(nframes, natoms_real, 1)
+            atomic_energy = results["energy"].reshape(nframes, natoms, 1)
             atomic_virial = results["energy_derv_c"].reshape(nframes, natoms, 9)
             result = (
                 energy,

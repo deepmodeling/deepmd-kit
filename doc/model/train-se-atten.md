@@ -1,16 +1,8 @@
-# Descriptor `"se_atten"` {{ tensorflow_icon }} {{ pytorch_icon }} {{ jax_icon }} {{ paddle_icon }} {{ dpmodel_icon }}
+# Descriptor `"se_atten"`
 
-> [!NOTE]
-> **Supported backends**: TensorFlow and TensorFlow 2
-> {{ tensorflow_icon }}, PyTorch-TorchScript and PyTorch-Exportable
-> {{ pytorch_icon }}, JAX {{ jax_icon }}, Paddle {{ paddle_icon }}, DP
-> {{ dpmodel_icon }}
+![DPA-1 descriptor and attention layers](../images/model_se_atten.png "model_se_atten")
 
-![ALT](../images/model_se_atten.png "model_se_atten")
-
-Here we propose DPA-1, a Deep Potential model with a novel attention mechanism, which is highly effective for representing the conformation and chemical spaces of atomic systems and learning the PES.
-
-See [this paper](https://www.nature.com/articles/s41524-024-01278-7) for more information. DPA-1 is implemented as a new descriptor `"se_atten"` for model training, which can be used after simply editing the input.json.
+[DPA-1](https://www.nature.com/articles/s41524-024-01278-7) uses attention to represent a local atomic environment. Select it with `descriptor.type` set to `"se_atten"`.
 
 ## Theory
 
@@ -23,7 +15,7 @@ Attention-based descriptor $\mathcal{D}^i \in \mathbb{R}^{M \times M_{<}}$, whic
 where $\hat{\mathcal{G}}^i$ represents the embedding matrix $\mathcal{G}^i$ after additional self-attention mechanism and $\mathcal{R}^i$ is defined by the full case in the [`se_e2_a`](./train-se-e2-a.md).
 Note that we obtain $\mathcal{G}^i$ using the type embedding method by default in this descriptor. By default, we concat $s(r_{ij})$ and the type embeddings of central and neighboring atoms $\mathcal{A}^i$ and $\mathcal{A}^j$ as input of the embedding network $\mathcal{N}_{e,2}$:
 
-The PyTorch and DP model implementations optionally extend $\mathcal{R}^i$ with
+Higher angular degrees extend $\mathcal{R}^i$ with
 norm-normalized real spherical harmonics through degree four. Setting
 {ref}`lmax <model[standard]/descriptor[se_atten]/lmax>` to `2`, `3`, or `4`
 changes the moment dimension from four to nine, sixteen, or twenty-five while
@@ -112,10 +104,10 @@ An example of the DPA-1 descriptor is provided as follows
 
 - The {ref}`type <model[standard]/descriptor/type>` of the descriptor is set to `"se_atten"`, which will use DPA-1 structures.
 - {ref}`rcut <model[standard]/descriptor[se_atten]/rcut>` is the cut-off radius for neighbor searching, and the {ref}`rcut_smth <model[standard]/descriptor[se_atten]/rcut_smth>` gives where the smoothing starts.
-- **{ref}`sel <model[standard]/descriptor[se_atten]/sel>`** gives the maximum possible number of neighbors in the cut-off radius. It is an int. Note that this number highly affects the efficiency of training, which we usually use less than 200. (We use 120 for training 56 elements in [OC2M dataset](https://github.com/Open-Catalyst-Project/ocp/blob/main/DATASET.md))
+- {ref}`sel <model[standard]/descriptor[se_atten]/sel>` limits the number of neighbors when using a fixed-size list. A graph includes all eligible neighbors inside the cutoff. See [neighbor selection](#neighbor-selection).
 - The {ref}`neuron <model[standard]/descriptor[se_atten]/neuron>` specifies the size of the embedding net. From left to right the members denote the sizes of each hidden layer from the input end to the output end, respectively. If the outer layer is twice the size of the inner layer, then the inner layer is copied and concatenated, then a [ResNet architecture](https://arxiv.org/abs/1512.03385) is built between them.
 - The {ref}`axis_neuron <model[standard]/descriptor[se_atten]/axis_neuron>` specifies the size of the submatrix of the embedding matrix, the axis matrix as explained in the [DeepPot-SE paper](https://arxiv.org/abs/1805.09003)
-- {ref}`lmax <model[standard]/descriptor[se_atten]/lmax>` selects the maximum angular degree of the moment basis from `1` through `4`. Higher values add quadrupole, octupole, and hexadecapole components with trainable degree weights. These options are currently supported by the PyTorch and DP model implementations.
+- {ref}`lmax <model[standard]/descriptor[se_atten]/lmax>` selects the maximum angular degree of the moment basis from `1` through `4`. Higher values add quadrupole, octupole, and hexadecapole components with trainable degree weights.
 - If the option {ref}`resnet_dt <model[standard]/descriptor[se_atten]/resnet_dt>` is set to `true`, then a timestep is used in the ResNet.
 - {ref}`seed <model[standard]/descriptor[se_atten]/seed>` gives the random seed that is used to generate random numbers when initializing the model parameters.
 - {ref}`attn <model[standard]/descriptor[se_atten]/attn>` sets the length of a hidden vector during scale-dot attention computation.
@@ -143,33 +135,13 @@ You can use descriptor `"se_atten_v2"` and is not allowed to set `tebd_input_mod
     (\mathcal{G}^i)_j = \mathcal{N}_{e,2}(s(r_{ij})) + \mathcal{N}_{e,2}(s(r_{ij})) \odot ({N}_{e,2}(\{\mathcal{A}^j\}) \odot s(r_{ij}))
 ```
 
-Practical evidence demonstrates that `"se_atten_v2"` offers better and more stable performance compared to `"se_atten"`.
-
-> [!NOTE]
-> Model compression support differs across backends. See [Model compression](#model-compression) for backend-specific requirements.
-
 ## Type embedding
 
-DPA-1 only supports models with type embeddings.
+DPA-1 uses [type embeddings](train-se-e2-a-tebd.md). Configure their dimension with {ref}`tebd_dim <model[standard]/descriptor[se_atten_v2]/tebd_dim>` in the descriptor.
 
-In the TensorFlow backend, the {ref}`type_embedding <model/type_embedding>` section will be used. If it is not set, the following default parameters will be used:
+## Neighbor selection
 
-```json
-"type_embedding":{
-    "neuron":           [8],
-    "resnet_dt":        false,
-    "seed":             1
-}
-```
-
-In other backends, type embedding is within this descriptor with the {ref}`tebd_dim <model[standard]/descriptor[se_atten_v2]/tebd_dim>` argument.
-
-## Difference among different backends
-
-TensorFlow and other backends have different implementations for {ref}`smooth_type_embedding <model[standard]/descriptor[se_atten_v2]/smooth_type_embedding>`.
-The results are inconsistent when `smooth_type_embedding` is `true`.
-
-PyTorch Exportable uses a graph by default for uncompressed DPA-1 energy
+The default is a graph for uncompressed DPA-1 energy
 models without spin when `tebd_input_mode` is `"concat"` or `"strip"`.
 The graph includes all neighbors inside the cutoff except pairs excluded by
 `exclude_types`. A fixed-size list limits the neighbor count to
@@ -179,12 +151,7 @@ With `smooth_type_embedding: true` and `attn_layer` greater than zero,
 padding in a fixed-size list contributes to the attention normalization.
 The graph omits these terms, so the predictions can differ even when
 `sel` covers all neighbors. To keep fixed-size lists in the frozen model,
-use [`dp --pt-expt freeze --lower-kind nlist`](../freeze/freeze.md).
-
-In the TensorFlow backend, {ref}`scaling_factor <model[standard]/descriptor[se_atten]/scaling_factor>` cannot set to a value other than `1.0`;
-{ref}`normalize <model[standard]/descriptor[se_atten]/normalize>` cannot be set to `false`;
-{ref}`temperature <model[standard]/descriptor[se_atten]/temperature>` cannot be set;
-{ref}`concat_output_tebd <model[standard]/descriptor[se_atten]/concat_output_tebd>` cannot be set to `false`.
+use [`dp freeze --lower-kind nlist`](../freeze/freeze.md).
 
 ## Type map
 
@@ -206,22 +173,6 @@ DPA-1 supports both the [standard data format](../data/system.md) and the [mixed
 
 ## Model compression
 
-### TensorFlow {{ tensorflow_icon }}
-
-Model compression is supported only when the descriptor attention depth {ref}`attn_layer <model[standard]/descriptor[se_atten]/attn_layer>` is 0 and {ref}`tebd_input_mode <model[standard]/descriptor[se_atten]/tebd_input_mode>` is `"strip"`. Attention layers higher than 0 cannot be compressed in the TensorFlow implementation because the geometric part is tabulated from the static computation graph.
-
-### PyTorch-TorchScript {{ pytorch_icon }}
-
-Model compression is supported for any {ref}`attn_layer <model[standard]/descriptor[se_atten_v2]/attn_layer>` value when {ref}`tebd_input_mode <model[standard]/descriptor[se_atten_v2]/tebd_input_mode>` is `"strip"`. When `attn_layer` is 0, both the type embedding and geometric parts are compressed. When `attn_layer` is not 0, only the type embedding is compressed while the geometric part keeps the neural network implementation (a warning is emitted during compression).
-
-In the pt_expt CUDA graph lower, automatic fused routing is limited to `lmax`
-1 for both compressed and uncompressed descriptors. The `lmax` 2, 3, and 4
-CUDA specializations are retained for experimental builds enabled with
-`DEEPMD_ENABLE_DPA1_HIGH_LMAX=ON`; the production eligibility gate continues
-to route those descriptors through the portable reference path.
-
-### PyTorch-Exportable {{ pytorch_icon }}
-
 Executable compression is limited to graph-lowered DPA-1 models with
 {ref}`attn_layer <model[standard]/descriptor[se_atten]/attn_layer>` set to `0`
 and {ref}`tebd_input_mode <model[standard]/descriptor[se_atten]/tebd_input_mode>`
@@ -230,18 +181,7 @@ pairs, float32 descriptor statistics and tables, `neuron[-1] <= 256`, and
 `axis_neuron <= min(16, neuron[-1])`. A matching `.pt2` export embeds the
 tabulated operator.
 
-For other models, `dp --pt-expt compress` records compressed state in
-`model.json` but leaves the executable inference graph unchanged, so the
-resulting `.pte` or `.pt2` file is not a deployment compression artifact. The
-export-specific entrypoint uses the same table strides and
-minimum-neighbor-distance fallback as the native-model compression helpers.
-
-### JAX {{ jax_icon }}
-
-Use `.jax` for the general lossless compressed serialization path. A compressed
-DPA-1 model can be exported to StableHLO `.hlo` only when
-{ref}`type_one_side <model[standard]/descriptor[se_atten]/type_one_side>` is
-`true`.
+For other supported DPA-1 configurations, `dp compress` stores compressed tables in the model file but leaves the executable inference graph unchanged. These exports do not accelerate the tabulated operations.
 
 ## Training example
 

@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Check single-model and ensemble DeepMD pair styles on two water molecules."""
 
-import os
 import subprocess as sp
 import sys
 from collections.abc import (
@@ -29,24 +28,13 @@ from lammps_test_utils import (
     atomic_lammps_commands,
     check_water,
     check_water_outputs,
-    require_backend,
     requires_mpi,
     run_mpi_model_deviation,
 )
-from model_convert import (
-    ensure_converted_pb,
-)
 
 INFER = Path(__file__).parents[2] / "tests" / "infer"
-MPI_MODELS = ["tf", "pt", "pt-dpa2", "pt-dpa2-nopbc", "jax"]
-MODELS = [*MPI_MODELS, "jax-dpa", "paddle"]
-
-# Mixed ensembles require the TensorFlow graph before any backend-specific
-# reference file is opened.
-requires_tensorflow = pytest.mark.skipif(
-    os.environ.get("ENABLE_TENSORFLOW", "1") != "1",
-    reason="The second model requires TensorFlow support.",
-)
+MPI_MODELS = ["sea", "dpa2", "dpa2-nopbc"]
+MODELS = [*MPI_MODELS, "sea-extra-type"]
 
 
 @dataclass(frozen=True)
@@ -55,58 +43,58 @@ class WaterModel:
     reference: dict[str, np.ndarray]
     boundary: str = "p p p"
     atom_map: str | None = None
-    centroid_atol: float = 1e-12
+    extra_type: bool = False
+
+    @property
+    def masses(self) -> tuple[float, ...]:
+        return (16, 2, 16) if self.extra_type else (16, 2)
 
 
 @pytest.fixture(scope="module")
-def data(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
-    return water.write_inputs(tmp_path_factory.mktemp("water"))
+def data(
+    model: WaterModel, tmp_path_factory: pytest.TempPathFactory
+) -> dict[str, Path]:
+    return water.write_inputs(
+        tmp_path_factory.mktemp("water"), extra_type=model.extra_type
+    )
+
+
+def _model(name: str, *, periodic: bool = True, extra_type: bool = False) -> WaterModel:
+    path = INFER / f"deeppot_{name}.pt2"
+    if name == "sea":
+        reference = water.SEA
+    else:
+        section = "pbc" if periodic else "nopbc"
+        reference = read_expected_ref(path.with_suffix(".expected"))[section]
+    if extra_type:
+        reference = {
+            key: np.pad(values.reshape(6, -1), ((0, 1), (0, 0)))
+            for key, values in reference.items()
+        }
+    return WaterModel(
+        path,
+        reference,
+        boundary="p p p" if periodic else "f f f",
+        atom_map="yes" if name == "dpa2" else None,
+        extra_type=extra_type,
+    )
 
 
 @pytest.fixture(scope="module")
-def graph_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return tmp_path_factory.mktemp("graphs")
-
-
-def _tf_graph(directory: Path, name: str) -> Path:
-    return ensure_converted_pb(INFER / f"{name}.pbtxt", directory / f"{name}.pb")
-
-
-@pytest.fixture(scope="module")
-def model(request: pytest.FixtureRequest, graph_dir: Path) -> WaterModel:
-    """Load only the selected backend's model and reference data."""
+def model(request: pytest.FixtureRequest) -> WaterModel:
     name = request.param
-    if name == "tf":
-        require_backend("ENABLE_TENSORFLOW", "TensorFlow")
-        return WaterModel(_tf_graph(graph_dir, "deeppot"), water.DEEPPOT)
-    if name == "paddle":
-        require_backend("ENABLE_PADDLE", "Paddle")
-        return WaterModel(INFER / "deeppot_sea.json", water.SEA, centroid_atol=1e-7)
-    if name in ("jax", "jax-dpa"):
-        require_backend("ENABLE_JAX", "JAX")
-        if name == "jax-dpa":
-            return WaterModel(
-                INFER / "deeppot_dpa.savedmodel", water.DPA_JAX, atom_map="yes"
-            )
-        return WaterModel(INFER / "deeppot_sea.savedmodel", water.SEA)
-
-    require_backend("ENABLE_PYTORCH", "PyTorch")
-    if name == "pt":
-        return WaterModel(INFER / "deeppot_sea.pth", water.SEA)
-    path = INFER / "deeppot_dpa2.pth"
-    ref = read_expected_ref(path.with_suffix(".expected"))
-    if name == "pt-dpa2-nopbc":
-        return WaterModel(path, ref["nopbc"], boundary="f f f")
-    return WaterModel(path, ref["pbc"])
+    return _model(
+        name.split("-")[0],
+        periodic=name != "dpa2-nopbc",
+        extra_type=name == "sea-extra-type",
+    )
 
 
 @pytest.fixture(scope="module")
-def second_model(model: WaterModel, graph_dir: Path) -> WaterModel:
-    if model.boundary == "f f f":
-        return WaterModel(
-            _tf_graph(graph_dir, "deeppot"), water.DEEPPOT_NOPBC, boundary="f f f"
-        )
-    return WaterModel(_tf_graph(graph_dir, "deeppot-1"), water.DEEPPOT_1)
+def second_model(model: WaterModel) -> WaterModel:
+    return _model(
+        "dpa1", periodic=model.boundary == "p p p", extra_type=model.extra_type
+    )
 
 
 @pytest.fixture
@@ -114,16 +102,20 @@ def lmp(model: WaterModel, data: dict[str, Path], units: str) -> Iterator[Lammps
     with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as instance:
         instance.commands_list(
             atomic_lammps_commands(
-                data[units], units, boundary=model.boundary, atom_map=model.atom_map
+                data[units],
+                units,
+                boundary=model.boundary,
+                atom_map=model.atom_map,
+                masses=model.masses,
             )
         )
         yield instance
 
 
-def _check_centroid(lmp: Lammps, model: WaterModel, units: str, *, atol: float) -> None:
-    """Check atomic virials and the TensorFlow pair-energy and pressure computes."""
+def _check_centroid(lmp: Lammps, model: WaterModel, units: str) -> None:
+    """Check atomic virials, pair energies and pressure."""
     lmp.commands_list(CENTROID_COMMANDS)
-    pressure = model.path.suffix == ".pb" and units == "metal"
+    pressure = units == "metal"
     if pressure:
         lmp.commands_list(
             [
@@ -134,17 +126,10 @@ def _check_centroid(lmp: Lammps, model: WaterModel, units: str, *, atol: float) 
             ]
         )
     lmp.command("run 0")
-    check_water_outputs(
-        lmp,
-        model.reference,
-        units,
-        centroid=True,
-        atol=atol,
-        virial_atol=model.centroid_atol,
-    )
+    check_water_outputs(lmp, model.reference, units, centroid=True)
     if pressure:
         energy = np.array(lmp.gather("c_eatom", 1, 1))
-        assert energy == pytest.approx(model.reference["expected_e"])
+        assert energy == pytest.approx(model.reference["expected_e"].reshape(-1))
         tensor = lmp.numpy.extract_compute("p", 0, 1)[:6]
         virial = model.reference["expected_v"].reshape(-1, 9)[:, CENTROID_ORDER[:6]]
         volume = np.prod(water.BOX[[1, 3, 5]])
@@ -157,8 +142,6 @@ def _check_deviation(
     second: WaterModel,
     units: str,
     mode: str,
-    *,
-    atol: float = 1e-12,
 ) -> None:
     """Compute deviations independently from both models' atomic references."""
     energy_scale, force_scale, _ = WATER_UNITS[units]
@@ -181,9 +164,9 @@ def _check_deviation(
     md = np.loadtxt(output)
     virial_stats = np.array([std_v.max(), std_v.min(), np.sqrt(np.mean(std_v**2))])
     force_stats = np.array([std_f.max(), std_f.min(), std_f.mean()])
-    assert md[1:4] == pytest.approx(virial_stats * energy_scale, rel=1e-6, abs=atol)
-    assert md[4:7] == pytest.approx(force_stats * force_scale, rel=1e-6, abs=atol)
-    assert md[7:] == pytest.approx(std_f * force_scale, rel=1e-6, abs=atol)
+    assert md[1:4] == pytest.approx(virial_stats * energy_scale, rel=1e-6, abs=1e-12)
+    assert md[4:7] == pytest.approx(force_stats * force_scale, rel=1e-6, abs=1e-12)
+    assert md[7:] == pytest.approx(std_f * force_scale, rel=1e-6, abs=1e-12)
 
 
 @pytest.mark.parametrize("model", MODELS, indirect=True)
@@ -199,6 +182,7 @@ def test_pair_deepmd(
         coeff=coeff,
         boundary=model.boundary,
         atom_map=model.atom_map,
+        masses=model.masses,
         centroid=False,
     )
 
@@ -208,12 +192,9 @@ def test_pair_deepmd(
 def test_pair_deepmd_virial(model: WaterModel, lmp: Lammps, units: str) -> None:
     lmp.command(f"pair_style deepmd {model.path}")
     lmp.command("pair_coeff * *")
-    # In metal units only Paddle's atomic virial needs its centroid tolerance.
-    atol = model.centroid_atol if units == "real" else 1e-12
-    _check_centroid(lmp, model, units, atol=atol)
+    _check_centroid(lmp, model, units)
 
 
-@requires_tensorflow
 @pytest.mark.parametrize("model", MODELS, indirect=True)
 @pytest.mark.parametrize("units", ["metal", "real"])
 @pytest.mark.parametrize("mode", ["absolute", "centroid", "relative", "relative_v"])
@@ -239,34 +220,31 @@ def test_pair_deepmd_model_devi(
     )
     lmp.command("pair_coeff * *")
     if mode == "centroid":
-        atol = model.centroid_atol
-        _check_centroid(lmp, model, units, atol=atol)
+        _check_centroid(lmp, model, units)
     else:
-        atol = 1e-12
         lmp.command("run 0")
         check_water_outputs(lmp, model.reference, units, centroid=False)
-    _check_deviation(output, model, second_model, units, mode, atol=atol)
+    _check_deviation(output, model, second_model, units, mode)
 
 
-@pytest.mark.parametrize(
-    ("model", "advance"), [("tf", False), ("pt-dpa2", True)], indirect=["model"]
-)
+@pytest.mark.parametrize("model", ["sea", "dpa2"], indirect=True)
 def test_pair_deepmd_type_map_with_null(
-    model: WaterModel, data: dict[str, Path], advance: bool
+    model: WaterModel, data: dict[str, Path]
 ) -> None:
     with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as lmp:
-        lmp.commands_list(atomic_lammps_commands(data["type-map"]))
+        lmp.commands_list(
+            atomic_lammps_commands(data["type-map"], atom_map=model.atom_map)
+        )
         lmp.command(
             f"pair_style hybrid/scaled 0.5 deepmd {model.path} 0.5 deepmd {model.path}"
         )
         lmp.command("pair_coeff * * deepmd 1 H NULL")
         lmp.command("pair_coeff * * deepmd 2 NULL O")
         lmp.command("run 0")
-        if advance:
-            lmp.command("run 1")
+        lmp.command("run 1")
 
 
-@pytest.mark.parametrize("model", ["tf"], indirect=True)
+@pytest.mark.parametrize("model", ["sea"], indirect=True)
 def test_pair_deepmd_model_devi_atomic_reinit_clear(
     model: WaterModel, second_model: WaterModel, data: dict[str, Path], tmp_path: Path
 ) -> None:
@@ -284,7 +262,6 @@ def test_pair_deepmd_model_devi_atomic_reinit_clear(
 
 
 @requires_mpi
-@requires_tensorflow
 @pytest.mark.parametrize("model", MPI_MODELS, indirect=True)
 @pytest.mark.parametrize("balance", [True, False], ids=["balanced", "empty-rank"])
 def test_pair_deepmd_mpi(
@@ -311,7 +288,7 @@ def test_pair_deepmd_mpi(
 
 
 @requires_mpi
-@pytest.mark.parametrize("model", ["tf"], indirect=True)
+@pytest.mark.parametrize("model", ["sea"], indirect=True)
 def test_pair_deepmd_mpi_subcommunicators(
     model: WaterModel, second_model: WaterModel, data: dict[str, Path], tmp_path: Path
 ) -> None:
@@ -335,5 +312,5 @@ def test_pair_deepmd_mpi_subcommunicators(
     )
     np.testing.assert_allclose(np.loadtxt(output_a), model.reference["expected_f"])
     np.testing.assert_allclose(
-        np.loadtxt(output_b), second_model.reference["expected_f"]
+        np.loadtxt(output_b), second_model.reference["expected_f"].reshape(-1, 3)
     )

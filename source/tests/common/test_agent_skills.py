@@ -59,7 +59,7 @@ touch "${detail_prefix}.e.out" "${detail_prefix}.e_peratom.out" \
 
     assert first.returncode == 0
     assert second.returncode != 0
-    assert (tmp_path / "details" / "selected-SHA256" / "system_000.e.out").is_file()
+    assert (tmp_path / "details" / "selected" / "system_000.e.out").is_file()
 
 
 def test_real_detail_writer_keeps_two_system_outputs(tmp_path: Path) -> None:

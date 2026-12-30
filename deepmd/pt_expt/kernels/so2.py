@@ -14,8 +14,14 @@ from torch import (
     Tensor,
 )
 
+from deepmd.dpmodel.descriptor.dpa4_nn.activation import (
+    GatedActivation,
+)
 from deepmd.dpmodel.descriptor.dpa4_nn.so2 import (
     compact_degree_kernel_layout,
+)
+from deepmd.dpmodel.nn.network import (
+    Identity,
 )
 
 if TYPE_CHECKING:
@@ -52,7 +58,7 @@ def mixing_stack_supported(conv: SO2Convolution) -> bool:
     """Check the fixed-width gated stack with an identity final layer."""
     if conv.mixing_layers < 2 or conv.use_so2_attn_res or conv.layer_scale:
         return False
-    if any(type(norm).__name__ != "Identity" for norm in conv.so2_inter_norms):
+    if any(not isinstance(norm, Identity) for norm in conv.so2_inter_norms):
         return False
     if any(linear.bias0 is not None for linear in conv.so2_linears):
         return False
@@ -62,18 +68,11 @@ def mixing_stack_supported(conv: SO2Convolution) -> bool:
         for linear in conv.so2_linears
     ):
         return False
-    non_linears = conv.non_linearities
-    if any(
-        type(non_linears[layer]).__name__ != "GatedActivation"
-        or (
-            getattr(non_linears[layer].scalar_act, "activation", None)
-            or getattr(non_linears[layer], "activation_function", None)
-        )
-        != "silu"
-        for layer in range(conv.mixing_layers - 1)
-    ):
-        return False
-    return type(non_linears[conv.mixing_layers - 1]).__name__ == "Identity"
+    for layer in range(conv.mixing_layers - 1):
+        gate = conv.non_linearities[layer]
+        if not isinstance(gate, GatedActivation) or gate.activation_function != "silu":
+            return False
+    return isinstance(conv.non_linearities[-1], Identity)
 
 
 def value_path_supported(conv: SO2Convolution) -> bool:
@@ -103,7 +102,7 @@ def mixing_weights(
         w0_list.append(weight[:, :m0, :m0])
         w1_list.append(weight[:, m0 : m0 + m1, m0 : m0 + m1])
         non_linear = conv.non_linearities[layer]
-        if type(non_linear).__name__ == "GatedActivation":
+        if isinstance(non_linear, GatedActivation):
             gate = non_linear.gate_linear.weight
             if not differentiable:
                 gate = gate.detach()

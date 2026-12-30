@@ -12,7 +12,7 @@ pip install 'deepmd-kit[torch,nvalchemi]' ase
 
 The default installation targets CUDA 13 (NVIDIA driver R580+). On CUDA 12 drivers (R525–R575), install with `uv pip install --torch-backend=cu126 'deepmd-kit[torch,nvalchemi]' 'warp-lang<1.18' ase`, or use a `+cu12` wheel from NVIDIA Warp GitHub Releases.
 
-Use a PyTorch Exportable (PT-expt) energy model with graph input. For a supported PyTorch DPA4/SeZM checkpoint, [freeze it to `.pt2`](../model/dpa4.md#freeze-to-pt2) first. For models that require fixed-size neighbor lists, use [ASE](ase.md) or [LAMMPS](lammps-command.md).
+Use an energy model with a full neighbor graph. You can load a checkpoint directly or [freeze it to `.pt2`](../freeze/freeze.md). For models that require fixed-size neighbor lists, use [ASE](ase.md) or [LAMMPS](lammps-command.md).
 
 | Model source            | How to load it                                                                        |
 | ----------------------- | ------------------------------------------------------------------------------------- |
@@ -20,7 +20,7 @@ Use a PyTorch Exportable (PT-expt) energy model with graph input. For a supporte
 | Training checkpoint     | `DeePMDModelWrapper.from_checkpoint("model.pt", freeze=True)`                         |
 | Multi-task checkpoint   | `DeePMDModelWrapper("multitask.pt", head="water", freeze=True)`                       |
 | Portable weights        | `DeePMDModelWrapper("model.dp")`                                                      |
-| In-memory PT-expt model | `DeePMDModelWrapper(model)`                                                           |
+| In-memory PyTorch model | `DeePMDModelWrapper(model)`                                                           |
 
 Use `freeze=True` to compile a checkpoint for repeated evaluations. Replace `water` with the branch name in your checkpoint. Select a CPU with `device="cpu"` or a specific GPU with `device="cuda:1"`. A `.pt2` file requires the device type used at freeze time.
 

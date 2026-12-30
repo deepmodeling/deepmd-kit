@@ -43,8 +43,6 @@
       "precision": "float32",
       "seed": 42
     },
-    "use_compile": false,
-    "enable_tf32": true,
     "bridging_method": "zbl"
   },
   "learning_rate": {

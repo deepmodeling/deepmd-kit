@@ -17,7 +17,6 @@ from deepmd.dpmodel.descriptor.base_descriptor import (
 )
 from deepmd.dpmodel.model.model_factory import (
     DPA4_TYPES,
-    model_type_for_fitting,
 )
 from deepmd.utils.plugin import (
     PluginVariant,
@@ -66,7 +65,6 @@ def model_output_kind(model: Any) -> str:
         ("dipole", "dipole"),
         ("polar", "polar"),
         ("polarizability", "polar"),
-        ("wfc", "wfc"),
     ):
         if name in names:
             return kind
@@ -318,9 +316,8 @@ def make_base_model() -> type[object]:
             # fitting and are only interpreted by deserialize.
             model_type = local_jdata.get("type", "standard")
             if model_type == "standard":
-                fitting_type = local_jdata.get("fitting_net", {}).get("type", "ener")
-                model_type = model_type_for_fitting(fitting_type)
-            elif model_type in DPA4_TYPES and model_type not in cls.get_plugins():
+                model_type = local_jdata.get("fitting_net", {}).get("type", "ener")
+            elif model_type in DPA4_TYPES:
                 model_type = "dpa4_ener"
             cls = cls.get_class_by_type(model_type)
             return cls.update_sel(train_data, type_map, local_jdata)

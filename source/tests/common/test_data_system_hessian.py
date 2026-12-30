@@ -4,9 +4,7 @@
 ``DeepmdDataSystem.get_batch()`` merges frames from systems with different
 atom counts.  A Hessian is a ``(3 * natoms, 3 * natoms)`` matrix, so neither
 the non-atomic concatenate nor the atomic flat-prefix copy can pad it: the
-former raises on ragged systems and the latter would scatter the rows.  The
-JAX trainer calls ``get_batch()`` directly, so this is reachable from a
-``batch_size: "mixed:N"`` run with Hessian supervision.
+former raises on ragged systems and the latter would scatter the rows.
 """
 
 import shutil

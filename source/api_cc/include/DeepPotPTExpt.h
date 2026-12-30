@@ -1,17 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
-#ifdef BUILD_PYTORCH
-// AOTInductor package loader requires a header that may not exist on all
-// platforms (e.g. macOS x86_64).  Disable pt_expt support when missing.
-#if __has_include(<torch/csrc/inductor/aoti_package/model_package_loader.h>)
-#define BUILD_PT_EXPT 1
-#else
-#define BUILD_PT_EXPT 0
-#endif
-
-#if BUILD_PT_EXPT
-
 #include <torch/torch.h>
 
 #include <array>
@@ -22,7 +11,6 @@
 #include "DeepPot.h"
 #include "graph_assembly.h"
 
-// Backend implementation types remain private to the plugin.
 namespace deepmd::ptexpt {
 class ModelPackage;
 struct CanonicalInputs;
@@ -45,31 +33,10 @@ namespace deepmd {
  * @brief PyTorch Exportable (AOTInductor .pt2) implementation for Deep
  *Potential.
  **/
-class DeepPotPTExpt : public DeepPotBackend, public ModelCitations {
+class DeepPotPTExpt : public DeepPotBackend {
  public:
-  /**
-   * @brief DP constructor without initialization.
-   **/
-  DeepPotPTExpt();
-  virtual ~DeepPotPTExpt();
-  /**
-   * @brief DP constructor with initialization.
-   * @param[in] model The name of the .pt2 model file.
-   * @param[in] gpu_rank The GPU rank. Default is 0.
-   * @param[in] file_content Unsupported for .pt2 files. Must be empty.
-   **/
-  DeepPotPTExpt(const std::string& model,
-                const int& gpu_rank = 0,
-                const std::string& file_content = "");
-  /**
-   * @brief Initialize the DP.
-   * @param[in] model The name of the .pt2 model file.
-   * @param[in] gpu_rank The GPU rank. Default is 0.
-   * @param[in] file_content Unsupported for .pt2 files. Must be empty.
-   **/
-  void init(const std::string& model,
-            const int& gpu_rank = 0,
-            const std::string& file_content = "");
+  explicit DeepPotPTExpt(ptexpt::ModelPackage& package);
+  ~DeepPotPTExpt() override;
 
  private:
   friend class ptexpt::ModelPackage;
@@ -113,26 +80,11 @@ class DeepPotPTExpt : public DeepPotBackend, public ModelCitations {
                const bool atomic);
 
  public:
-  double cutoff() const {
-    assert(inited);
-    return rcut;
-  };
-  int numb_types() const {
-    assert(inited);
-    return ntypes;
-  };
-  int numb_types_spin() const {
-    assert(inited);
-    return 0;
-  };
-  int dim_fparam() const {
-    assert(inited);
-    return dfparam;
-  };
-  int dim_aparam() const {
-    assert(inited);
-    return daparam;
-  };
+  double cutoff() const override { return rcut; }
+  int numb_types() const override { return ntypes; }
+  int numb_types_spin() const override { return 0; }
+  int dim_fparam() const override { return dfparam; }
+  int dim_aparam() const override { return daparam; }
   /**
    * @brief The width of a charge/spin condition this model accepts.
    *
@@ -142,10 +94,7 @@ class DeepPotPTExpt : public DeepPotBackend, public ModelCitations {
    * the argument list, leaving a model that still serves a condition through
    * the fold shipped beside the inference lower.
    **/
-  int dim_chg_spin() const override {
-    assert(inited);
-    return settable_chgspin;
-  };
+  int dim_chg_spin() const override { return settable_chgspin; }
   /**
    * @brief Fix the charge/spin condition served for the rest of the run.
    *
@@ -167,94 +116,10 @@ class DeepPotPTExpt : public DeepPotBackend, public ModelCitations {
 
   bool requires_global_natoms() const override;
   void set_global_natoms(std::int64_t count) override;
-  void get_type_map(std::string& type_map);
-  bool is_aparam_nall() const {
-    assert(inited);
-    return aparam_nall;
-  };
-  bool has_default_fparam() const {
-    assert(inited);
-    return has_default_fparam_;
-  };
+  void get_type_map(std::string& type_map) override;
+  bool is_aparam_nall() const override { return aparam_nall; }
+  bool has_default_fparam() const override { return has_default_fparam_; }
 
-  // forward to template class (no charge_spin — uses default_chg_spin_
-  // fallback)
-  void computew(std::vector<double>& ener,
-                std::vector<double>& force,
-                std::vector<double>& virial,
-                std::vector<double>& atom_energy,
-                std::vector<double>& atom_virial,
-                const std::vector<double>& coord,
-                const std::vector<int>& atype,
-                const std::vector<double>& box,
-                const std::vector<double>& fparam,
-                const std::vector<double>& aparam,
-                const bool atomic);
-  void computew(std::vector<double>& ener,
-                std::vector<float>& force,
-                std::vector<float>& virial,
-                std::vector<float>& atom_energy,
-                std::vector<float>& atom_virial,
-                const std::vector<float>& coord,
-                const std::vector<int>& atype,
-                const std::vector<float>& box,
-                const std::vector<float>& fparam,
-                const std::vector<float>& aparam,
-                const bool atomic);
-  void computew(std::vector<double>& ener,
-                std::vector<double>& force,
-                std::vector<double>& virial,
-                std::vector<double>& atom_energy,
-                std::vector<double>& atom_virial,
-                const std::vector<double>& coord,
-                const std::vector<int>& atype,
-                const std::vector<double>& box,
-                const int nghost,
-                const InputNlist& inlist,
-                const int& ago,
-                const std::vector<double>& fparam,
-                const std::vector<double>& aparam,
-                const bool atomic);
-  void computew(std::vector<double>& ener,
-                std::vector<float>& force,
-                std::vector<float>& virial,
-                std::vector<float>& atom_energy,
-                std::vector<float>& atom_virial,
-                const std::vector<float>& coord,
-                const std::vector<int>& atype,
-                const std::vector<float>& box,
-                const int nghost,
-                const InputNlist& inlist,
-                const int& ago,
-                const std::vector<float>& fparam,
-                const std::vector<float>& aparam,
-                const bool atomic);
-  void computew_mixed_type(std::vector<double>& ener,
-                           std::vector<double>& force,
-                           std::vector<double>& virial,
-                           std::vector<double>& atom_energy,
-                           std::vector<double>& atom_virial,
-                           const int& nframes,
-                           const std::vector<double>& coord,
-                           const std::vector<int>& atype,
-                           const std::vector<double>& box,
-                           const std::vector<double>& fparam,
-                           const std::vector<double>& aparam,
-                           const bool atomic);
-  void computew_mixed_type(std::vector<double>& ener,
-                           std::vector<float>& force,
-                           std::vector<float>& virial,
-                           std::vector<float>& atom_energy,
-                           std::vector<float>& atom_virial,
-                           const int& nframes,
-                           const std::vector<float>& coord,
-                           const std::vector<int>& atype,
-                           const std::vector<float>& box,
-                           const std::vector<float>& fparam,
-                           const std::vector<float>& aparam,
-                           const bool atomic);
-
-  // charge_spin overloads — pass runtime charge/spin per call
   void computew(std::vector<double>& ener,
                 std::vector<double>& force,
                 std::vector<double>& virial,
@@ -457,10 +322,6 @@ class DeepPotPTExpt : public DeepPotBackend, public ModelCitations {
                               const std::vector<double>& aparam,
                               const int nall_nodes,
                               const InputNlist* comm_nlist);
-  bool inited;
-  // Every width below is a property of the loaded archive.  They read as zero
-  // until ``init`` has run, so that a query on an uninitialised backend
-  // answers "none" rather than whatever the allocation happened to hold.
   int ntypes = 0;
   int dfparam = 0;
   int daparam = 0;
@@ -485,8 +346,6 @@ class DeepPotPTExpt : public DeepPotBackend, public ModelCitations {
   std::vector<std::string> output_keys;  // sorted internal output key names
   bool do_atomic_virial;  // whether model was exported with atomic virial corr
   int nnei;               // expected nlist nnei dimension (= sum(sel))
-  // Preserve the offsets of graph fields in the installed plugin ABI.
-  bool reserved_ = false;
   bool lower_input_is_graph_ = false;
   bool lower_input_is_canonical_ = false;
   // Whether the canonical force assembly groups edges by source, which makes
@@ -637,6 +496,3 @@ class DeepPotPTExpt : public DeepPotBackend, public ModelCitations {
 };
 
 }  // namespace deepmd
-
-#endif  // BUILD_PT_EXPT
-#endif  // BUILD_PYTORCH

@@ -36,7 +36,7 @@ def test_standalone_operator_selection(
     first.parent.mkdir(parents=True)
     first.touch()
     assert gen_common._standalone_op() == first
-    wheel = tmp_path / "build/py37-none-linux_x86_64"
+    wheel = tmp_path / "build/py310-none-linux_x86_64"
     second = wheel / name
     second.parent.mkdir(parents=True)
     second.touch()

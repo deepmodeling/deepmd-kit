@@ -17,7 +17,6 @@ from lammps_test_utils import (
     check_empty_graph_rank,
     check_graph_mpi,
     remove_test_files,
-    require_backend,
     requires_mpi,
 )
 from write_lmp_data import (
@@ -55,7 +54,6 @@ data_file_close_pair = Path(__file__).parent / "data_dpa4_zbl_close_pair_pt2.lmp
 
 
 def setup_module() -> None:
-    require_backend("ENABLE_PYTORCH", "PyTorch")
     if not pb_file.is_file():
         pytest.skip(f"Missing {pb_file.name}")
     write_lmp_data(box, coord, type_NiO, data_file)

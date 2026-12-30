@@ -1,12 +1,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Test global-DOS-only inference on the dpmodel backend.
+"""Global DOS evaluation on a portable model.
 
-``DeepDOS.eval`` used to read the atomic ``dos`` output unconditionally and sum
-it to obtain the global DOS.  The dpmodel (and JAX) backends only return the
-atomic ``OUT`` variables when ``atomic=True``; for ``atomic=False`` they return
-the reduced ``dos_redu`` instead, so reading ``results["dos"]`` raised
-``KeyError``.  A global-DOS-only path (e.g. ``dp test`` without atomic DOS
-labels) must use the reduced output.
+With ``atomic=False``, the model returns only the reduced ``dos_redu`` output.
+The result must equal the sum of atomic DOS values requested separately.
 """
 
 import tempfile

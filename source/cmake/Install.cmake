@@ -23,11 +23,8 @@ function(deepmd_delivery_paths output)
 endfunction()
 
 function(deepmd_install_runtime target)
-  cmake_parse_arguments(PARSE_ARGV 1 install "EXPORT;PLUGIN;SDK_ONLY" "" "")
+  cmake_parse_arguments(PARSE_ARGV 1 install "EXPORT" "" "")
   set_property(GLOBAL APPEND PROPERTY DEEPMD_RUNTIME_TARGETS ${target})
-  if(install_PLUGIN AND NOT install_SDK_ONLY)
-    set_property(GLOBAL APPEND PROPERTY DEEPMD_BACKEND_PLUGIN_TARGETS ${target})
-  endif()
   # MPI wrappers can inject a search path before the target's own origin.
   # Resolve colocated libraries first and retain MPI as an external dependency
   # for installations that do not bundle it.
@@ -51,7 +48,7 @@ function(deepmd_install_runtime target)
     deepmd_delivery_paths(paths ${paths})
     set_property(TARGET ${target} PROPERTY INSTALL_RPATH "${paths}")
   endif()
-  if(BUILD_PY_IF AND NOT install_SDK_ONLY)
+  if(BUILD_PY_IF)
     install(
       TARGETS ${target}
       DESTINATION deepmd/lib

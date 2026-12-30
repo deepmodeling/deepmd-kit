@@ -22,7 +22,6 @@ from deepmd.data.distance import (
 from deepmd.data.group import (
     _get_stat_batch,
     _get_stat_nsystems,
-    _get_stat_numb_batches,
     _get_stat_pass_length,
 )
 from deepmd.dpmodel.batch import (
@@ -50,65 +49,6 @@ def _read_stat_batch(
             batch.pop(key, None)
             del batch[flag]
     return batch
-
-
-def _make_all_stat_ref(data: Any, nbatches: int) -> dict[str, list[Any]]:
-    all_stat = defaultdict(list)
-    for ii in range(_get_stat_nsystems(data)):
-        for jj in range(_get_stat_numb_batches(data, ii, nbatches)):
-            stat_data = _get_stat_batch(data, ii)
-            for dd in stat_data:
-                if dd == "natoms_vec":
-                    stat_data[dd] = stat_data[dd].astype(np.int32)
-                all_stat[dd].append(stat_data[dd])
-    return all_stat
-
-
-def collect_batches(
-    data: Any, nbatches: int, merge_sys: bool = True
-) -> dict[str, list[Any]]:
-    """Collect batches from a DeepmdDataSystem into a dict of lists.
-
-    This is a low-level helper used by the TF backend.
-
-    Parameters
-    ----------
-    data
-        The data source. It must support ``get_nsystems()`` and
-        ``get_batch(sys_idx=)``. Optional ``get_stat_nsystems()``,
-        ``get_stat_numb_batches(sys_idx)``, and ``get_stat_batch(sys_idx)``
-        hooks may expose shape-compatible logical systems and their available
-        batches specifically for statistics.
-    nbatches : int
-        The number of batches per system
-    merge_sys : bool (True)
-        Merge system data
-
-    Returns
-    -------
-    all_stat:
-        A dictionary of list of list storing data for stat.
-        if merge_sys == False data can be accessed by
-            all_stat[key][sys_idx][batch_idx][frame_idx]
-        else merge_sys == True can be accessed by
-            all_stat[key][batch_idx][frame_idx]
-    """
-    all_stat = defaultdict(list)
-    for ii in range(_get_stat_nsystems(data)):
-        sys_stat = defaultdict(list)
-        for jj in range(_get_stat_numb_batches(data, ii, nbatches)):
-            stat_data = _get_stat_batch(data, ii)
-            for dd in stat_data:
-                if dd == "natoms_vec":
-                    stat_data[dd] = stat_data[dd].astype(np.int32)
-                sys_stat[dd].append(stat_data[dd])
-        for dd in sys_stat:
-            if merge_sys:
-                for bb in sys_stat[dd]:
-                    all_stat[dd].append(bb)
-            else:
-                all_stat[dd].append(sys_stat[dd])
-    return all_stat
 
 
 def _stat_groups(batch: dict[str, Any]) -> Iterator[dict[str, Any]]:
@@ -180,7 +120,7 @@ class StatSample(list[dict]):
 def map_stat_sampler(
     sampler: Callable[[], list[dict]], transform: Callable[[dict], dict]
 ) -> Callable[[], list[dict]]:
-    """Apply a model or backend transform to ordinary and supplemental rows."""
+    """Transform both ordinary and supplemental rows."""
 
     @cache
     def sample() -> list[dict]:
@@ -309,9 +249,8 @@ def make_stat_input(
     Collects up to *nbatches* batches from each shape-compatible statistical
     system and concatenates frames of equal shape and label availability.
     Data sources with variable atom counts may expose dedicated statistical
-    systems so incompatible ``nloc`` groups remain separate. The returned format
-    (``list[dict[str, np.ndarray]]``) is backend-agnostic and can be
-    consumed by ``compute_or_load_stat`` in dpmodel, pt_expt, and jax.
+    systems so incompatible ``nloc`` groups remain separate. NumPy and PyTorch
+    models consume the same samples through ``compute_or_load_stat``.
 
     Training statistics keep the original sample for descriptor and fitting
     inputs. If a fitted output has no labels in that sample, its statistics
@@ -403,14 +342,3 @@ def make_stat_input(
     if not pending:
         return lst
     return StatSample(lst, _supplemental_rows(data, consumed, filter_enabled, pending))
-
-
-def merge_sys_stat(all_stat: dict[str, list[Any]]) -> dict[str, list[Any]]:
-    first_key = next(iter(all_stat.keys()))
-    nsys = len(all_stat[first_key])
-    ret = defaultdict(list)
-    for ii in range(nsys):
-        for dd in all_stat:
-            for bb in all_stat[dd][ii]:
-                ret[dd].append(bb)
-    return ret

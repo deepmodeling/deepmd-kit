@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Backend-independent helpers for full validation during training."""
+"""Full validation during training and retention of the best checkpoints."""
 
 from __future__ import (
     annotations,
@@ -47,7 +47,6 @@ from deepmd.dpmodel.loss.ener import (
     weighted_energy,
 )
 from deepmd.dpmodel.train.checkpoint import (
-    _DIRECTORY_CHECKPOINTS,
     _check_destination,
     _checkpoint_transaction,
     _CheckpointTransaction,
@@ -290,7 +289,7 @@ def record_virial_convention(
 
 
 class FullValidatorBase(ABC):
-    """Run independent full validation during backend-specific training."""
+    """Run independent full validation during training."""
 
     stage = ValidationStage
     collective_checkpoint = False
@@ -400,7 +399,7 @@ class FullValidatorBase(ABC):
         Every rank prepares a selected checkpoint. The callback may return
         rank-local keyword arguments for the writer, such as sampler progress.
         The writer receives proposed ranking metadata separately from the live
-        state and writes a file or a directory with the final basename.
+        state and writes a file with the final basename.
         """
         if not self.should_run(display_step):
             return None
@@ -509,19 +508,15 @@ class FullValidatorBase(ABC):
     def _iter_validation_data_systems(self) -> Iterator[Any]:
         """Visit each underlying system in a composite validation dataset."""
         for source in iter_data_sources(self.validation_data):
-            yield from self._iter_source_systems(source)
-
-    def _iter_source_systems(self, data: Any) -> Iterator[Any]:
-        systems = getattr(data, "data_systems", None)
-        if systems is not None:
-            yield from systems
-        elif hasattr(data, "iter_test"):
-            yield data
-        elif hasattr(data, "systems"):
-            for dataset in data.systems:
-                yield getattr(dataset, "data_system", dataset)
-        else:
-            raise TypeError(f"Unsupported full validation data source: {type(data)!r}.")
+            systems = getattr(source, "data_systems", None)
+            if systems is not None:
+                yield from systems
+            elif hasattr(source, "iter_test"):
+                yield source
+            else:
+                raise TypeError(
+                    f"Unsupported full validation data source: {type(source)!r}."
+                )
 
     def _evaluate_system(self, data_system: Any) -> dict[str, tuple[float, float]]:
         """Keep scalar availability flags local to each bounded batch."""
@@ -580,7 +575,7 @@ class FullValidatorBase(ABC):
 
     @abstractmethod
     def _predict_outputs(self, **inputs: Any) -> dict[str, np.ndarray]:
-        """Predict one validation chunk with the backend's device batch limit."""
+        """Predict one validation chunk within the device batch limit."""
 
     def _select_checkpoint(
         self,
@@ -603,9 +598,8 @@ class FullValidatorBase(ABC):
         selection.records = records
         if self.save_best:
             ranked = self._ranked_paths(records)
-            is_directory = self.best_checkpoint_suffix in _DIRECTORY_CHECKPOINTS
             for destination in ranked.values():
-                _check_destination(destination, directory=is_directory)
+                _check_destination(destination)
             directory = workspace.enter_context(
                 TemporaryDirectory(dir=self.checkpoint_dir, prefix=".validation-")
             )
@@ -648,7 +642,7 @@ class FullValidatorBase(ABC):
         return stem + self.best_checkpoint_suffix
 
     def _best_checkpoint_paths(self) -> dict[Path, int]:
-        """Index managed files and directories by their step, independent of rank."""
+        """Index managed files by their step, independent of rank."""
         paths = {}
         for path in sorted(self.checkpoint_dir.iterdir()):
             match = self.best_checkpoint_pattern.fullmatch(path.name)

@@ -23,16 +23,14 @@ from ...common.cases.descriptor.descriptor import (
     DescriptorParamDPA1,
     DescriptorParamDPA2,
 )
-from ..backend import (
-    DPTestCase,
+from ...common.module import (
+    ModuleTest,
 )
 
 
-@parameterized_cases(
-    *atomic_cases(descriptor, fitting, fitting.DipoleFitting, fitting.PolarFitting)
-)
+@parameterized_cases(*atomic_cases(descriptor, fitting))
 @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
-class TestAtomicModelDP(AtomicModelTest, DPTestCase, unittest.TestCase):
+class TestAtomicModelDP(AtomicModelTest, ModuleTest, unittest.TestCase):
     model_class = atomic_model.DPAtomicModel
 
 
@@ -41,6 +39,8 @@ class TestAtomicModelDP(AtomicModelTest, DPTestCase, unittest.TestCase):
     (descriptor.DescrptDPA2, DescriptorParamDPA2, 2),
 )
 @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
-class TestZBLAtomicModelDP(ZBLAtomicModelTest, DPTestCase, unittest.TestCase):
-    atomic_model = atomic_model
+class TestZBLAtomicModelDP(ZBLAtomicModelTest, ModuleTest, unittest.TestCase):
+    model_class = atomic_model.DPAtomicModel
+    pair_class = atomic_model.PairTabAtomicModel
+    zbl_class = atomic_model.DPZBLLinearEnergyAtomicModel
     fitting_class = fitting.EnergyFittingNet

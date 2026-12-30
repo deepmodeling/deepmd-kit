@@ -369,14 +369,10 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
                         )
 
     def test_random_gamma_train_eval_gate(self) -> None:
-        """``random_gamma`` mirrors pt: rolled in train mode, fixed otherwise.
+        """Only a training forward pass enables random local rotations.
 
-        The ``_in_training_mode`` runtime hook must forward
-        ``random_gamma=True`` to the edge-cache builder only for a
-        train-mode pt_expt forward; eval-mode forwards and the dpmodel
-        reference (no training mode) always forward ``False``. Spy-based:
-        the model is roll-equivariant, so an output-difference check would
-        have no deterministic teeth.
+        The descriptor is roll-equivariant, so the edge-cache builder's
+        argument exposes the augmentation even when the output is unchanged.
         """
         import deepmd.dpmodel.descriptor.dpa4 as dpa4_mod
 
@@ -399,8 +395,6 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
             return orig(*args, **kwargs)
 
         with mock.patch.object(dpa4_mod, "_edge_cache_from_arrays", spy):
-            # Train mode: the augmentation is on (and the numpy gamma draw
-            # runs against torch tensors -- eager smoke).
             dd0.train()
             dd0(coord_ext, atype_ext, nlist)
             assert captured[-1] is True
@@ -420,10 +414,8 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
     def test_random_gamma_draw_obeys_torch_rng_state(self) -> None:
         """The train-mode roll must be drawn by torch, on the edge device.
 
-        pt draws it with ``torch.rand``, so ``torch.manual_seed`` replays it.
-        A host numpy draw would answer to no seed and freeze to a constant
-        under tracing. Replay is the only property separating the two: the
-        descriptor is roll-equivariant, so comparing outputs has no teeth.
+        Replaying the seed must reproduce the edge quaternions. The
+        roll-equivariant descriptor output alone cannot detect a frozen draw.
         """
         import deepmd.dpmodel.descriptor.dpa4_nn.edge_cache as ec_mod
 
@@ -587,7 +579,7 @@ class TestDescrptDPA4(TestCaseSingleFrameWithNlist):
         ):
             assert name in param_names, f"{name} not promoted to Parameter"
             assert param_names[name].requires_grad
-        # spot-check constants stay buffers (pt registers them as buffers)
+        # Constants must remain buffers when parameters are promoted.
         for name in (
             "mean",
             "stddev",

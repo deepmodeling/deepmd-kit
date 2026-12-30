@@ -58,15 +58,15 @@ def test_shared_components_keep_first_use_order() -> None:
 def test_freeze_reports_the_selected_papers_once(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Property models retain the descriptor and fitting citations through wrappers."""
-    atomic = {
-        "type": "sezm_atomic",
-        "descriptor": {"type": "SeZM"},
-        "fitting": {"type": "property"},
-    }
-    for kind in ("SeZMProperty", "sezm_property", "DPA4Property", "dpa4_property"):
-        keys = model_citation_keys({"type": kind, "atomic_model": atomic})
-        assert keys == ["Li_2026_DPA4", "Zhang_2026_multitaskfinetuning"]
+    """A serialized property model identifies its descriptor and fitting papers."""
+    keys = model_citation_keys(
+        {
+            "type": "standard",
+            "descriptor": {"type": "SeZM"},
+            "fitting": {"type": "property"},
+        }
+    )
+    assert keys == ["Li_2026_DPA4", "Zhang_2026_multitaskfinetuning"]
     with caplog.at_level("INFO", logger="deepmd.utils.bibliography"):
         log_citations([*keys, *keys])
     (message,) = caplog.messages

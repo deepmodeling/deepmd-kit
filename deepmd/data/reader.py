@@ -5,7 +5,6 @@ import bisect
 import copy
 import functools
 import hashlib
-import logging
 from collections.abc import (
     Iterator,
 )
@@ -45,8 +44,6 @@ from deepmd.utils.path import (
     DPPath,
 )
 
-log = logging.getLogger(__name__)
-
 # Bound both HDF5 point-selection work and decoded storage per active set.
 _MAX_BLOCK_FRAMES = 128
 _MAX_BLOCK_BYTES = 1 << 20
@@ -67,10 +64,8 @@ class DeepmdData:
             Gives the name of different atom types
     optional_type_map
             If the type_map.raw in each system is optional
-    modifier
-            Data modifier that has the method `modify_data`
     trn_all_set
-            [DEPRECATED] Deprecated. Now all sets are trained and tested.
+            All sets participate in training and testing regardless of this value.
     sort_atoms : bool
             Sort atoms by atom types. Required to enable when the data is directly fed to
             descriptors except mixed types.
@@ -83,7 +78,7 @@ class DeepmdData:
         shuffle_test: bool = True,
         type_map: list[str] | None = None,
         optional_type_map: bool = True,
-        modifier: Any | None = None,
+        *,
         trn_all_set: bool = False,
         sort_atoms: bool = True,
     ) -> None:
@@ -155,18 +150,9 @@ class DeepmdData:
         self._batch_set_size = 0
         self._batch_shuffle_state = None
         self.shuffle_test = shuffle_test
-        # set modifier
-        self.modifier = modifier
         self._set_sizes = {path: frame_count(path) for path in self.dirs}
         self.prefix_sum = np.cumsum(list(self._set_sizes.values())).tolist()
         self.nframes = self.prefix_sum[-1]
-
-        self.use_modifier_cache = True
-        if self.modifier is not None:
-            if hasattr(self.modifier, "use_cache"):
-                self.use_modifier_cache = self.modifier.use_cache
-            # Cache for modified frames when use_modifier_cache is True
-            self._modified_frame_cache = {}
 
     def add(
         self,
@@ -307,8 +293,6 @@ class DeepmdData:
             "_sampling_set_nframes",
         ):
             self.__dict__.pop(key, None)
-        if hasattr(self, "_modified_frame_cache"):
-            self._modified_frame_cache.clear()
 
     def get_data_dict(self) -> dict:
         """Get the `data_dict`."""
@@ -324,22 +308,6 @@ class DeepmdData:
     def check_test_size(self, test_size: int) -> tuple[DPPath, int] | None:
         """Return the first set smaller than the requested test size, if any."""
         return self.check_batch_size(test_size)
-
-    def get_item_torch(
-        self,
-        index: int,
-        num_worker: int = 1,
-    ) -> dict:
-        """Return the PyTorch loader frame at a system-wide index."""
-        return self.get_single_frame(index, num_worker)
-
-    def get_item_paddle(
-        self,
-        index: int,
-        num_worker: int = 1,
-    ) -> dict:
-        """Return the Paddle loader frame at a system-wide index."""
-        return self.get_single_frame(index, num_worker)
 
     def _columns(self, directory: DPPath) -> SetColumns:
         return SetColumns(directory, self._set_sizes[directory], self._column_names)
@@ -418,8 +386,6 @@ class DeepmdData:
         """Gather one set in draw order, then derive fields for these rows only."""
         if directory != self._batch_columns.directory:
             batch = self._load_set(directory, rows)
-            if self.modifier is not None:
-                self.modifier.modify_data(batch, self)
         elif hasattr(self, "batch_set"):
             batch = self._get_subdata(self.batch_set, rows)
         else:
@@ -640,8 +606,6 @@ class DeepmdData:
     ) -> dict[str, Any]:
         data = self._load_set(directory, rows, include_missing=include_missing)
         self._resolve_derived_fields(data)
-        if self.modifier is not None:
-            self.modifier.modify_data(data, self)
         return data
 
     def get_ntypes(self) -> int:
@@ -702,42 +666,26 @@ class DeepmdData:
         tmp = np.append(tmp, natoms_vec)
         return tmp.astype(np.int32)
 
-    def get_single_frame(self, index: int, num_worker: int) -> dict:
-        """Read one frame in atom-major layout for a native data loader."""
+    def get_single_frame(self, index: int) -> dict[str, Any]:
+        """Read one frame by system-wide index with explicit atomic component axes."""
         if index < 0 or index >= self.nframes:
             raise IndexError(f"Frame index {index} out of range [0, {self.nframes})")
-        cache = self.modifier is not None and self.use_modifier_cache
-        if cache and index in self._modified_frame_cache:
-            return self._modified_frame_cache[index]
-
         source = bisect.bisect_right(self.prefix_sum, index)
         row = index - (self.prefix_sum[source - 1] if source else 0)
         batch = self._load_set(self.dirs[source], np.asarray([row], dtype=np.int64))
         self._resolve_derived_fields(batch)
-        frame = self.reformat_data_torch(self._get_subdata(batch, 0))
+        frame = self._get_subdata(batch, 0)
+        for key, options in self.data_dict.items():
+            if key in ("type", "hessian") or options.get("special_shape") == "hessian":
+                continue
+            if options["atomic"] and key in frame:
+                width = options["ndof"] * options["repeat"]
+                frame[key] = frame[key].reshape(-1, width)
+        frame["atype"] = frame["type"]
+        if not self.pbc:
+            frame["box"] = None
         frame["fid"] = index
-        if self.modifier is not None:
-            self.modifier.modify_data(frame, self)
-            if cache:
-                self._modified_frame_cache[index] = copy.deepcopy(frame)
         return frame
-
-    def preload_and_modify_all_data_torch(self, num_worker: int) -> None:
-        """Preload all frames and apply modifier to cache them.
-
-        This method is useful when use_modifier_cache is True and you want to
-        avoid applying the modifier repeatedly during training.
-        """
-        if not self.use_modifier_cache or self.modifier is None:
-            return
-
-        log.info("Preloading and modifying all data frames...")
-        for i in range(self.nframes):
-            if i not in self._modified_frame_cache:
-                self.get_single_frame(i, num_worker)
-                if (i + 1) % 100 == 0:
-                    log.info(f"Processed {i + 1}/{self.nframes} frames")
-        log.info("All frames preloaded and modified.")
 
     def avg(self, key: str) -> np.ndarray:
         """Average available observations, excluding missing tracked labels."""
@@ -791,7 +739,7 @@ class DeepmdData:
     ) -> None:
         """Plan the next pass in canonical source order.
 
-        Fixed-width multi-frame batches and set modifiers use a full array.
+        Fixed-width multi-frame batches use a full array.
         Single-frame draws decode bounded blocks in shuffle order and retain
         small sets in source order on subsequent passes. Compact selections
         of mixed types are decoded at the requested batch width.
@@ -804,13 +752,12 @@ class DeepmdData:
             self.__dict__.pop("batch_set", None)
             self._batch_columns = self._columns(set_name)
             self._cache_capacity = 0
-        if not hasattr(self, "batch_set") and (
-            (batch_size > 1 and not self._compact_mixed) or self.modifier is not None
+        if (
+            batch_size > 1
+            and not self._compact_mixed
+            and not hasattr(self, "batch_set")
         ):
-            batch = self._load_set(set_name)
-            if self.modifier is not None:
-                self.modifier.modify_data(batch, self)
-            self.batch_set = batch
+            self.batch_set = self._load_set(set_name)
         if hasattr(self, "batch_set"):
             copies = self.batch_set["numb_copy"]
         else:
@@ -882,19 +829,6 @@ class DeepmdData:
 
         sets, rows = self._sample_test_rows()
         return FrameSelection(sets, rows, flags, extent)
-
-    def reformat_data_torch(self, data: dict[str, Any]) -> dict[str, Any]:
-        """Expose the atom and component axes of one decoded frame."""
-        for key, options in self.data_dict.items():
-            if key in ("type", "hessian") or options.get("special_shape") == "hessian":
-                continue
-            if options["atomic"] and key in data:
-                width = options["ndof"] * options["repeat"]
-                data[key] = data[key].reshape(-1, width)
-        data["atype"] = data["type"]
-        if not self.pbc:
-            data["box"] = None
-        return data
 
     def _load_set(
         self,

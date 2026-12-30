@@ -8,33 +8,28 @@
 // compressed archives on the compact canonical lower, which reads the
 // positions of the atoms and the cell.
 #include <gtest/gtest.h>
+#include <torch/torch.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
+#include <limits>
+#include <string>
 #include <vector>
 
+#include "../src/pt_expt/longRangePTExpt.h"
 #include "DeepPot.h"
 #include "DeepPotPTExpt.h"
+#include "commonPT.h"
 #include "expected_ref.h"
 #include "neighbor_list.h"
 #include "test_utils.h"
-
-#if defined(BUILD_PYTORCH) && BUILD_PT_EXPT
-#include <torch/torch.h>
-
-#include <cstdint>
-#include <limits>
-#include <string>
-
-#include "../src/pt_expt/longRangePTExpt.h"
-#include "commonPT.h"
 #ifdef DEEPMD_TORCH_HAS_CUDA
 #include <ATen/cuda/Sleep.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
-#endif
 #endif
 
 namespace {
@@ -131,16 +126,9 @@ class TestInferDeepPotDpa4cLongRangePtExpt : public ::testing::Test {
 
   static deepmd::DeepPot dp;
 
-  static void SetUpTestSuite() {
-#if defined(BUILD_PYTORCH) && BUILD_PT_EXPT
-    dp.init(kModelPath);
-#endif
-  }
+  static void SetUpTestSuite() { dp.init(kModelPath); }
 
   void SetUp() override {
-#if !defined(BUILD_PYTORCH) || !BUILD_PT_EXPT
-    GTEST_SKIP() << "Skip because PyTorch support is not enabled.";
-#endif
     deepmd_test::ExpectedRef ref;
     ref.load(kRefPath);
     ref_default.load(ref, "default");
@@ -255,9 +243,6 @@ class TestInferDeepPotDpa4cLongRangeCompressedPtExpt : public ::testing::Test {
   deepmd::DeepPot dp;
 
   void SetUp() override {
-#if !defined(BUILD_PYTORCH) || !BUILD_PT_EXPT
-    GTEST_SKIP() << "Skip because PyTorch support is not enabled.";
-#endif
     std::ifstream model_file(kCompressedModelPath);
     if (!model_file.good()) {
       GTEST_SKIP() << "Skip because " << kCompressedModelPath
@@ -324,9 +309,6 @@ class TestInferDeepPotDpa4cLongRangePeriodicPtExpt : public ::testing::Test {
   deepmd::DeepPot dp;
 
   void load(const char* model_path, const char* ref_path) {
-#if !defined(BUILD_PYTORCH) || !BUILD_PT_EXPT
-    GTEST_SKIP() << "Skip because PyTorch support is not enabled.";
-#endif
     std::ifstream model_file(model_path);
     if (!model_file.good()) {
       GTEST_SKIP() << "Skip because " << model_path
@@ -431,9 +413,6 @@ TYPED_TEST(TestInferDeepPotDpa4cLongRangePeriodicPtExpt,
 // the cell and without a cell. The reference needs no archive, so the test
 // runs whatever PyTorch release generated the fixtures.
 TEST(TestInferDeepPotDpa4cLongRangeMeshPtExpt, matches_python_builder) {
-#if !defined(BUILD_PYTORCH) || !BUILD_PT_EXPT
-  GTEST_SKIP() << "Skip because PyTorch support is not enabled.";
-#else
   deepmd_test::ExpectedRef ref;
   ref.load(kPeriodicMeshRefPath);
   // The fields in the order of the topology inputs of the graph lower.
@@ -465,10 +444,9 @@ TEST(TestInferDeepPotDpa4cLongRangeMeshPtExpt, matches_python_builder) {
       }
     }
   }
-#endif
 }
 
-#if defined(BUILD_PYTORCH) && BUILD_PT_EXPT && defined(DEEPMD_TORCH_HAS_CUDA)
+#ifdef DEEPMD_TORCH_HAS_CUDA
 // The device-resident entry point of the compressed archives, which reads the
 // positions of the nodes and the cell of a periodic system besides the compact
 // canonical graph. A graph without halo nodes is evaluated eagerly, captured

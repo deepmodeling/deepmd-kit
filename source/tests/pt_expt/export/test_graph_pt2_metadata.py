@@ -23,9 +23,6 @@ from deepmd.dpmodel.serialization import (
     load_dp_model,
     save_dp_model,
 )
-from deepmd.entrypoints.convert_backend import (
-    convert_backend,
-)
 from deepmd.pt_expt.execution.capabilities import (
     check_graph_trace_torch_version,
 )
@@ -85,7 +82,6 @@ def _build_dpa1_data(config: dict | None = None) -> dict:
     return {
         "model": model.serialize(),
         "model_def_script": copy.deepcopy(config),
-        "backend": "dpmodel",
         "software": "deepmd-kit",
         "version": "3.0.0",
     }
@@ -217,8 +213,8 @@ def test_mesh_graph_signature_preserves_static_inputs() -> None:
     assert lower.metadata["graph_source_csr"] is True
 
 
-def test_convert_checkpoint_over_existing_pt(tmp_path: Path) -> None:
-    """Replacing a PT-expt checkpoint still writes a regular PyTorch checkpoint."""
+def test_checkpoint_export_through_portable_record(tmp_path: Path) -> None:
+    """Preserve the model definition, neighbor statistic and physical outputs."""
     from deepmd.infer import (
         DeepPot,
     )
@@ -234,17 +230,18 @@ def test_convert_checkpoint_over_existing_pt(tmp_path: Path) -> None:
     model.min_nbor_dist = 0.625
     model.atomic_model.out_bias.fill_(1.75)
     source = tmp_path / "source.pt"
-    target = tmp_path / "target.pt"
+    portable = tmp_path / "model.dp"
+    target = tmp_path / "target.pte"
     wrapper = ModelState(model, model_params=params)
     torch.save({"model": wrapper.state_dict()}, source)
-    target.write_bytes(source.read_bytes())
 
     with mock.patch("torch.load", wraps=torch.load) as read:
-        convert_backend(INPUT=str(source), OUTPUT=str(target))
+        save_dp_model(str(portable), serialize_from_file(str(source)))
     read.assert_called_once_with(str(source), map_location="cpu", weights_only=True)
-    checkpoint = torch.load(target, map_location="cpu", weights_only=True)
-    assert checkpoint["model"]["_extra_state"]["model_params"] == params
-    assert checkpoint["model"]["model.Default.min_nbor_dist"].item() == 0.625
+    deserialize_to_file(str(target), load_dp_model(str(portable)))
+    record = serialize_from_file(str(target))
+    assert record["model_def_script"] == params
+    assert record["min_nbor_dist"] == 0.625
 
     coords = np.array([[0.0, 0.0, 0.0], [0.8, 0.1, 0.3]])
     expected = DeepPot(str(source)).eval(coords, None, [0, 1])
@@ -253,25 +250,20 @@ def test_convert_checkpoint_over_existing_pt(tmp_path: Path) -> None:
         np.testing.assert_allclose(result, reference, rtol=1e-10, atol=1e-10)
 
 
-def test_convert_regular_pt_dpa1_preserves_dense_semantics(tmp_path) -> None:
-    """A nonzero-davg PT artifact remains numerically dense after conversion."""
+def test_dpa1_preserves_dense_semantics(tmp_path: Path) -> None:
+    """A nonzero descriptor mean makes vacant neighbor slots observable."""
     from deepmd.infer import (
         DeepPot,
     )
-    from deepmd.pt.utils.serialization import deserialize_to_file as deserialize_to_pt
-    from deepmd.pt.utils.serialization import serialize_from_file as serialize_from_pt
 
     data = _build_dpa1_data()
     descriptor_variables = data["model"]["descriptor"]["@variables"]
     descriptor_variables["davg"] = np.full_like(descriptor_variables["davg"], 0.01)
-    source_model = tmp_path / "model.pth"
+    data["lower_input_kind"] = "nlist"
+    source_model = tmp_path / "model.dp"
     converted_model = tmp_path / "model.pt2"
-    deserialize_to_pt(str(source_model), copy.deepcopy(data))
-
-    source_data = serialize_from_pt(str(source_model))
-    assert source_data["lower_input_kind"] == "nlist"
-
-    convert_backend(INPUT=str(source_model), OUTPUT=str(converted_model))
+    save_dp_model(str(source_model), data)
+    deserialize_to_file(str(converted_model), load_dp_model(str(source_model)))
     meta = _read_metadata(str(converted_model))
     assert meta["lower_input_kind"] == "nlist"
     assert meta["graph_edge_dtype"] == "float64"
@@ -289,26 +281,28 @@ def test_convert_regular_pt_dpa1_preserves_dense_semantics(tmp_path) -> None:
         dtype=np.float64,
     )[None, ...]
     atype = np.array([[0, 1, 0, 1]], dtype=np.int32)
-    source_result = DeepPot(str(source_model), auto_batch_size=False).eval(
+    # Independent float64 predictions of the dense evaluator at ff78ea256
+    # with these weights, including all vacant slots in the 30-entry list.
+    expected_force = np.array(
+        [
+            [3.434456206422431e-4, 2.200376698474902e-4, 9.663950427386581e-5],
+            [-3.035772596977370e-4, 3.408999377999817e-4, 1.683629802328932e-4],
+            [2.871934934074673e-4, -3.210429674064164e-4, 1.069537988413378e-4],
+            [-3.270618543519733e-4, -2.398946402410556e-4, -3.719562833480968e-4],
+        ]
+    )
+    energy, force, _ = DeepPot(str(converted_model), auto_batch_size=False).eval(
         coord, None, atype
     )
-    converted_result = DeepPot(str(converted_model), auto_batch_size=False).eval(
-        coord, None, atype
-    )
-    np.testing.assert_allclose(
-        converted_result[0], source_result[0], rtol=1e-10, atol=1e-10
-    )
-    np.testing.assert_allclose(
-        converted_result[1], source_result[1], rtol=1e-10, atol=1e-10
-    )
+    np.testing.assert_allclose(energy, [[0.7202994662849]], rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(force, expected_force[None], rtol=1e-10, atol=1e-10)
 
 
-def test_convert_pt_dpa4_through_dp_preserves_graph(tmp_path: Path) -> None:
-    """An ordinary FP32 PT DPA4 checkpoint keeps graph semantics through DPModel."""
+def test_dpa4_through_dp_preserves_graph(tmp_path: Path) -> None:
+    """An FP32 DPA4 checkpoint retains all neighbors through a portable record."""
     from deepmd.infer import (
         DeepPot,
     )
-    from deepmd.pt.utils.serialization import serialize_from_file as serialize_from_pt
 
     from ..test_calculator import (
         _write_checkpoint,
@@ -317,28 +311,28 @@ def test_convert_pt_dpa4_through_dp_preserves_graph(tmp_path: Path) -> None:
     config = dpa4_model_config()
     config["descriptor"].update(precision="float32", sel=1)
     config["fitting_net"]["precision"] = "float32"
-    source_model = _write_checkpoint(tmp_path / "model.pt", "pt-dpa4", config=config)
+    source_model = _write_checkpoint(tmp_path / "model.pt", "dpa4", config=config)
     intermediate_model = tmp_path / "model.dp"
     converted_model = tmp_path / "model.pte"
 
-    source_data = serialize_from_pt(str(source_model))
+    source_data = serialize_from_file(str(source_model))
     assert source_data["lower_input_kind"] == "graph"
 
-    convert_backend(INPUT=str(source_model), OUTPUT=str(intermediate_model))
+    save_dp_model(str(intermediate_model), source_data)
     assert load_dp_model(str(intermediate_model))["lower_input_kind"] == "graph"
 
-    # Portable records from the PT edge-vector evaluator carry the same graph.
+    # Portable records using the edge-vector label carry the same graph.
     legacy_model = tmp_path / "legacy.dp"
     save_dp_model(str(legacy_model), {**source_data, "lower_input_kind": "edge_vec"})
     assert load_dp_model(str(legacy_model))["lower_input_kind"] == "graph"
 
-    convert_backend(INPUT=str(intermediate_model), OUTPUT=str(converted_model))
+    deserialize_to_file(str(converted_model), load_dp_model(str(intermediate_model)))
     converted_data = serialize_from_file(str(converted_model))
     assert converted_data["lower_input_kind"] == "graph"
     assert converted_data["do_atomic_virial"] is True
 
     # Each atom has three neighbors. The same weights with non-binding sel
-    # distinguish full-graph inference from a truncation in either backend.
+    # distinguish full-graph inference from a truncation at the saved limit.
     wide = torch.load(source_model, map_location="cpu", weights_only=True)
     wide["model"]["_extra_state"]["model_params"]["descriptor"]["sel"] = 8
     wide_path = tmp_path / "wide.pt"
@@ -374,11 +368,11 @@ def test_property_auto_export(tmp_path: Path, descriptor: str) -> None:
         with pytest.raises(
             ValueError, match="requires all neighbors within the cutoff"
         ):
-            convert_backend(INPUT=str(source_model), OUTPUT=str(converted_model))
+            deserialize_to_file(str(converted_model), load_dp_model(str(source_model)))
         assert not converted_model.exists()
         return
 
-    convert_backend(INPUT=str(source_model), OUTPUT=str(converted_model))
+    deserialize_to_file(str(converted_model), load_dp_model(str(source_model)))
 
     assert serialize_from_file(str(converted_model))["lower_input_kind"] == "nlist"
 
@@ -417,7 +411,7 @@ def test_native_spin_auto_pte_preserves_full_graph(tmp_path: Path) -> None:
     source_model = tmp_path / "native_spin.dp"
     converted_model = tmp_path / "native_spin.pte"
     save_dp_model(str(source_model), data)
-    convert_backend(INPUT=str(source_model), OUTPUT=str(converted_model))
+    deserialize_to_file(str(converted_model), load_dp_model(str(source_model)))
     converted_data = serialize_from_file(str(converted_model))
     assert converted_data["lower_input_kind"] == "graph"
     assert converted_data["do_atomic_virial"] is True

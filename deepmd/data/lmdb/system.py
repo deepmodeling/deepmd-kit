@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Framework-independent LMDB data-system adapter for NumPy batch consumers."""
+"""LMDB data system for training and statistics."""
 
 from collections.abc import (
     Callable,
@@ -58,7 +58,7 @@ class LmdbDataSystem:
     lmdb_path
         Path to the LMDB directory.
     type_map
-        Global type map from the model config.
+        Model element names. Without a map, the LMDB atom counts define the type count.
     batch_size
         Batch size spec; ``int``, ``"auto"``, ``"auto:N"``, ``"max:N"``,
         ``"filter:N"``, or ``"mix:N"`` for mixed-nloc batching.
@@ -74,24 +74,20 @@ class LmdbDataSystem:
         Rank of this process in distributed training.
     world_size
         Number of distributed training processes. Values greater than one
-        select :class:`DistributedLmdbBatchSampler`.
-    batch_multiple
-        Pad each local sampling pass to this multiple of batches. Padding
-        repeats batches from the start of the epoch; it never draws from the
-        following epoch. Pass lengths include these repeated batches.
+        select :class:`DistributedLmdbBatchSampler`, which pads incomplete
+        steps with batches from the beginning of the same epoch.
     """
 
     def __init__(
         self,
         lmdb_path: str,
-        type_map: list[str],
+        type_map: list[str] | None,
         batch_size: int | str = "auto",
         auto_prob_style: str | None = None,
         seed: int | None = None,
         num_workers: int | None = None,
         rank: int = 0,
         world_size: int = 1,
-        batch_multiple: int = 1,
     ) -> None:
         self._reader = LmdbDataReader(lmdb_path, type_map, batch_size)
 
@@ -112,7 +108,6 @@ class LmdbDataSystem:
                     shuffle=True,
                     seed=seed,
                     block_targets=block_targets,
-                    pad_to_multiple=batch_multiple,
                 )
             )
         else:
@@ -121,7 +116,6 @@ class LmdbDataSystem:
                 shuffle=True,
                 seed=seed,
                 block_targets=block_targets,
-                pad_to_multiple=batch_multiple,
             )
         self._refresh_stat_groups()
         num_workers = (
@@ -194,7 +188,7 @@ class LmdbDataSystem:
             self._refresh_stat_groups()
 
     def get_model_sampling_size(self) -> int:
-        """Count retained frames, matching native PyTorch LMDB task weights."""
+        """Count retained frames for multi-task sampling weights."""
         return len(self._reader)
 
     @property
@@ -302,8 +296,8 @@ class LmdbDataSystem:
         return self._reader.batch_sizes
 
     def get_ntypes(self) -> int:
-        """Return the number of types in the model-side type map."""
-        return len(self.type_map)
+        """Return the type count used to decode frames."""
+        return self._reader.decode_config.ntypes
 
     @property
     def nbatches(self) -> list[int]:
@@ -332,5 +326,5 @@ class LmdbDataSystem:
         """Share the reader's bounded, label-aware validation views."""
         return self._reader.data_systems
 
-    def print_summary(self, name: str, prob: Any = None) -> None:
-        self._reader.print_summary(name, prob)
+    def print_summary(self, name: str) -> None:
+        self._reader.print_summary(name)

@@ -9,10 +9,6 @@ from dargs import (
     Argument,
 )
 
-from .common import (
-    supported_backends,
-)
-
 
 def moe_argument(doc: str) -> Argument:
     """
@@ -44,7 +40,7 @@ def moe_argument(doc: str) -> Argument:
         "training frames that are computed as the model merged without "
         "`--elements` computes them, with the weights shared by all elements. "
         "MAT makes that merged model accurate for every element. With `0`, "
-        "`dp --pt-expt moe-merge` cannot merge the model without the weights of "
+        "`dp moe-merge` cannot merge the model without the weights of "
         "its elements."
     )
     doc_router = "Shape of the router."
@@ -89,7 +85,7 @@ def moe_argument(doc: str) -> Argument:
         ],
         optional=True,
         default=None,
-        doc=supported_backends("pt_expt") + doc,
+        doc=doc,
     )
 
 

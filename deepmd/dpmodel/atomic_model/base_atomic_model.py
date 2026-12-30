@@ -94,7 +94,7 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
 
     @property
     def observed_type(self) -> list[str] | None:
-        """Get the observed element type list from data statistics."""
+        """Return the declared model elements or those found during statistics."""
         return self._observed_type
 
     def _collect_and_set_observed_type(
@@ -102,18 +102,9 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         sampled_func: Callable[[], list[dict]],
         stat_file_path: DPPath | None,
         preset_observed_type: list[str] | None,
-    ) -> None:
-        """Collect observed types with priority: preset > stat_file > compute.
-
-        Parameters
-        ----------
-        sampled_func
-            The lazy sampled function to get data frames.
-        stat_file_path
-            The path to the statistics files (should already include type_map suffix).
-        preset_observed_type
-            User-specified observed types that take highest priority.
-        """
+        compute_or_load_out_stat: bool,
+    ) -> list[str] | None:
+        """Set the displayed elements and return the current sample's bias coverage."""
         from deepmd.dpmodel.stats.bias import (
             _restore_observed_type_from_file,
             _save_observed_type_to_file,
@@ -121,20 +112,26 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
             observed_types_from_counts,
         )
 
-        if preset_observed_type is not None:
-            self._observed_type = preset_observed_type
-        else:
-            observed = _restore_observed_type_from_file(stat_file_path)
-            if observed is None:
-                scanner = get_redu_stat_scanner(sampled_func)
-                if scanner is not None:
-                    observed = observed_types_from_counts(
-                        scanner.natoms_total(len(self.type_map)), self.type_map
-                    )
-                else:
-                    observed = collect_observed_types(sampled_func(), self.type_map)
-                _save_observed_type_to_file(stat_file_path, observed)
+        # A composition passes its metadata to input-only children. Only the
+        # model assigning the bias needs independent evidence of its coverage.
+        self._observed_type = preset_observed_type
+        if preset_observed_type is not None and not (
+            compute_or_load_out_stat and self.preset_out_bias
+        ):
+            return None
+        observed = _restore_observed_type_from_file(stat_file_path)
+        if observed is None:
+            scanner = get_redu_stat_scanner(sampled_func)
+            if scanner is not None:
+                observed = observed_types_from_counts(
+                    scanner.natoms_total(len(self.type_map)), self.type_map
+                )
+            else:
+                observed = collect_observed_types(sampled_func(), self.type_map)
+            _save_observed_type_to_file(stat_file_path, observed)
+        if preset_observed_type is None:
             self._observed_type = observed
+        return observed
 
     def init_out_stat(self) -> None:
         """Initialize the output bias."""
@@ -899,18 +896,12 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         )
 
     def _assert_nlist_pair_excluded(self, nlist: Array, extended_atype: Array) -> None:
-        """Fail-safe: assert the nlist reaching the dense seam is pre-excluded.
+        """Check that the neighbor list omits all excluded type pairs.
 
-        Decision #18/A4 makes the build seam the SOLE owner of model-level
-        ``pair_exclude_types``; this method no longer re-applies it. A caller
-        that skips the build seam would therefore silently INCLUDE excluded
-        pairs (fail-open) -- the dangerous direction for an exclusion feature.
-        This guard turns that into a loud error.
-
-        Eager (numpy) only: it is a data-dependent check, so it is skipped under
-        ``torch.export`` / jax ``jit`` (where it cannot be traced) and in
-        compiled production. The C++ / exported-``.pt2`` ingestion paths are
-        covered by their own ingestion-site regression tests instead.
+        The builder applies model-level ``pair_exclude_types`` once. A caller
+        that bypasses the builder may otherwise include forbidden pairs.
+        This data-dependent check runs only on NumPy inputs, outside traced
+        and compiled programs.
 
         Parameters
         ----------
@@ -1084,6 +1075,8 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
         self,
         merged: Callable[[], list[dict]] | list[dict],
         stat_file_path: DPPath | None = None,
+        *,
+        data_types: list[str] | None = None,
     ) -> None:
         """
         Compute the output statistics (e.g. energy bias) for the fitting net from packed data.
@@ -1099,13 +1092,15 @@ class BaseAtomicModel(BaseAtomicModel_, NativeOP):
                 the lazy function helps by only sampling once.
         stat_file_path : Optional[DPPath]
             The path to the stat file.
-
+        data_types
+            Elements measured for this sample. If omitted, a preset is checked
+            against the elements of ``merged`` itself.
         """
         self.change_out_bias(
             merged,
             stat_file_path=stat_file_path,
             bias_adjust_mode="set-by-statistic",
-            observed_type=self.observed_type,
+            observed_type=data_types,
         )
 
     def _make_wrapped_sampler(

@@ -252,7 +252,7 @@ def main():
     prepare_runtime()
 
     from deepmd.pt_expt.export.serialization import (
-        deserialize_to_file as pt_expt_deserialize_to_file,
+        deserialize_to_file,
     )
 
     base_dir = os.path.dirname(__file__)
@@ -261,17 +261,12 @@ def main():
     data = {
         "model": _build_model_dict(),
         "model_def_script": NATIVE_SPIN_CONFIG,
-        "backend": "dpmodel",
-        "software": "deepmd-kit",
-        "version": "3.0.0",
     }
 
     # Native spin has no dense lower; spin rides the NeighborGraph lower
     # exclusively, which is what "auto" resolves to. Pinned for clarity.
     print(f"Exporting to {pt2_path} (lower_kind='graph') ...")  # noqa: T201
-    pt_expt_deserialize_to_file(
-        pt2_path, data, do_atomic_virial=True, lower_kind="graph"
-    )
+    deserialize_to_file(pt2_path, data, do_atomic_virial=True, lower_kind="graph")
     print("Export done.")  # noqa: T201
 
     _check_metadata(pt2_path)

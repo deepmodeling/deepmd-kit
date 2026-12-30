@@ -91,8 +91,7 @@ class DescrptSeTTebd(TabulatedSE, DescrptSeTTebdDP):
         table = DPTabulate(
             self,
             self.se_ttebd.neuron,
-            exclude_types=self.se_ttebd.exclude_types,
-            activation_fn_name=self.se_ttebd.activation_function,
+            activation_fn=self.se_ttebd.activation_function,
         )
         self.compress_data, self.compress_info = table.build_parameters(
             min_nbor_dist,

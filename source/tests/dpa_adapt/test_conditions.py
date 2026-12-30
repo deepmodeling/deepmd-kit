@@ -1,45 +1,15 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Tests for ConditionManager and conditions integration — no real DPA checkpoint needed."""
 
-import pickle
-import sys
 from pathlib import (
     Path,
 )
 from unittest.mock import (
-    MagicMock,
     patch,
 )
 
 import numpy as np
 import pytest
-
-# ---- mock torch (same pattern as test_predictor.py) ----
-
-
-def _pickle_save(obj, path, **kwargs):
-    with open(path, "wb") as f:
-        pickle.dump(obj, f)
-
-
-def _pickle_load(path, **kwargs):
-    with open(path, "rb") as f:
-        return pickle.load(f)
-
-
-# Only stub torch when it is genuinely absent; injecting a MagicMock into
-# sys.modules unconditionally leaks into other test modules during a full
-# pytest run (the stub wins the import race and stays session-wide).  Same
-# guard as test_predictor.py.
-try:
-    import torch  # noqa: F401
-except Exception:
-    _mock_torch = MagicMock()
-    _mock_torch.save = _pickle_save
-    _mock_torch.load = _pickle_load
-    _mock_torch.cuda.is_available.return_value = False
-    _mock_torch.Tensor = type("Tensor", (), {})
-    sys.modules.setdefault("torch", _mock_torch)
 
 from dpa_adapt import (
     DPAFineTuner,

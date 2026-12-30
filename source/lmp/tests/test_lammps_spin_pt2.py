@@ -1,5 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import os
+"""LAMMPS virtual-spin forces and deviations for periodic and isolated NiO."""
+
+from collections.abc import (
+    Iterator,
+)
+from dataclasses import (
+    dataclass,
+)
 from pathlib import (
     Path,
 )
@@ -7,24 +14,19 @@ from pathlib import (
 import constants
 import numpy as np
 import pytest
-from lammps import (
-    PyLammps,
-)
+from lammps import lammps as Lammps
 from lammps_test_utils import (
-    make_spin_lammps,
+    CENTROID_ORDER,
+    requires_mpi,
+    run_mpi_model_deviation,
 )
 from write_lmp_data import (
     write_lmp_data_spin,
 )
 
-pb_file = (
-    Path(__file__).parent.parent.parent / "tests" / "infer" / "deeppot_dpa_spin.pt2"
-)
-pb_file2 = (
-    Path(__file__).parent.parent.parent / "tests" / "infer" / "deeppot_dpa_spin_md1.pt2"
-)
-data_file = Path(__file__).parent / "data.lmp"
-md_file = Path(__file__).parent / "md.out"
+INFER = Path(__file__).parents[2] / "tests" / "infer"
+MODEL = INFER / "deeppot_dpa_spin.pt2"
+SECOND_MODEL = INFER / "deeppot_dpa_spin_md1.pt2"
 
 # Reference values from the seed=1 .pt2 model (PBC, Model 0)
 expected_e = 3.5053686886040974e-01
@@ -58,7 +60,7 @@ expected_f2 = np.array(
     [
         [-3.0262814573947916e-02, 1.3107838688513508e-02, 2.7456572609621283e-02],
         [3.2096308278552410e-02, -1.3110841000027918e-02, -2.7788457969008994e-02],
-        [-8.0682873449542990e-04, 5.2993401057113383e-04, -4.9511667664325060e-04],
+        [-8.0682873449542990e-04, 5.2994010571133857e-04, -4.9511667664325060e-04],
         [-1.0266649701090702e-03, -5.2693779419693080e-04, 8.2700203603093960e-04],
     ]
 )
@@ -113,7 +115,85 @@ expected_v = -np.array(
     ]
 ).reshape(4, 9)
 
-box = np.array([0, 13, 0, 13, 0, 13, 0, 0, 0])
+# Reference values from the seed=1 .pt2 model (NoPBC, Model 0)
+cluster_e = 3.5101080091096860e-01
+cluster_f = np.array(
+    [
+        [3.9007324220254663e-03, -1.6340906092268837e-03, 2.4784543132550553e-03],
+        [-3.9007324220254660e-03, 1.6340906092268837e-03, -2.4784543132550550e-03],
+        [1.0879565176984952e-04, 1.0163804310078055e-04, -1.4887826031663627e-04],
+        [-1.0879565176984952e-04, -1.0163804310078055e-04, 1.4887826031663627e-04],
+    ]
+)
+cluster_fm = np.array(
+    [
+        [3.4589594972289518e-03, -1.4490235731634794e-03, 2.3561281037953720e-03],
+        [-3.0400436796538990e-04, 1.2735318117469008e-04, -1.4949786028183132e-03],
+        [0.0000000000000000e00, 0.0000000000000000e00, 0.0000000000000000e00],
+        [0.0000000000000000e00, 0.0000000000000000e00, 0.0000000000000000e00],
+    ]
+)
+
+# Reference values from the seed=2 .pt2 model (NoPBC, Model 1)
+cluster_f2 = np.array(
+    [
+        [-3.0870239868329980e-02, 1.2932127512408504e-02, 2.7561357633479750e-02],
+        [3.0870239868329978e-02, -1.2932127512408506e-02, -2.7561357633479742e-02],
+        [4.5712656471395960e-04, 4.2705244861435744e-04, -6.2554161487173430e-04],
+        [-4.5712656471395960e-04, -4.2705244861435744e-04, 6.2554161487173430e-04],
+    ]
+)
+
+cluster_fm2 = np.array(
+    [
+        [-7.2838456252868870e-03, 3.0513407349174793e-03, -1.9672009896273334e-02],
+        [9.7240358761389140e-03, -4.0735825967608950e-03, -1.7012161861151297e-02],
+        [0.0000000000000000e00, 0.0000000000000000e00, 0.0000000000000000e00],
+        [0.0000000000000000e00, 0.0000000000000000e00, 0.0000000000000000e00],
+    ]
+)
+
+# Total virials for the four-atom frame from the two eager spin models.
+expected_total_v2 = np.array(
+    [
+        -3.1278790336356325e-02,
+        9.3125981228040396e-03,
+        1.8271596848968879e-02,
+        9.3125981228040187e-03,
+        -4.4386366594641961e-03,
+        -6.7927946832147734e-03,
+        2.2413318566996982e-02,
+        -8.0438447927801797e-03,
+        -1.6282226729174364e-02,
+    ]
+)
+cluster_total_v = np.array(
+    [
+        2.8038572969537713e-03,
+        -1.2864719635844865e-03,
+        -2.0712626784936093e-03,
+        -1.2864719635844839e-03,
+        4.3440507825877615e-04,
+        1.0207943059918623e-03,
+        1.9472036696493763e-03,
+        -6.6261727228425537e-04,
+        -1.5427678061521359e-03,
+    ]
+)
+cluster_total_v2 = np.array(
+    [
+        -2.3191393691746810e-02,
+        9.2452144982353816e-03,
+        1.7762745953567298e-02,
+        9.2452144982353591e-03,
+        -4.3121667673628331e-03,
+        -6.7978568603898311e-03,
+        2.0870816276077613e-02,
+        -8.0998863198197442e-03,
+        -1.6084923554215241e-02,
+    ]
+)
+
 coord = np.array(
     [
         [12.83, 2.56, 2.18],
@@ -133,132 +213,163 @@ spin = np.array(
 type_NiO = np.array([1, 1, 2, 2])
 
 
-def setup_module() -> None:
-    if os.environ.get("ENABLE_PYTORCH", "1") != "1":
-        pytest.skip(
-            "Skip test because PyTorch support is not enabled.",
-        )
-    write_lmp_data_spin(box, coord, spin, type_NiO, data_file)
+@dataclass(frozen=True)
+class SpinReference:
+    boundary: str
+    energy: float
+    forces: np.ndarray
+    magnetic: np.ndarray
+    virials: np.ndarray
 
 
-def teardown_module() -> None:
-    os.remove(data_file)
-    if md_file.exists():
-        os.remove(md_file)
+PERIODIC = SpinReference(
+    "p p p",
+    expected_e,
+    np.stack([expected_f, expected_f2]),
+    np.stack([expected_fm, expected_fm2]),
+    np.stack([-expected_v.sum(axis=0), expected_total_v2]),
+)
+CLUSTER = SpinReference(
+    "f f f",
+    cluster_e,
+    np.stack([cluster_f, cluster_f2]),
+    np.stack([cluster_fm, cluster_fm2]),
+    np.stack([cluster_total_v, cluster_total_v2]),
+)
 
 
-def _lammps(data_file, units="metal") -> PyLammps:
-    return make_spin_lammps(data_file, units)
+@pytest.fixture(scope="module", params=[PERIODIC, CLUSTER], ids=["pbc", "nopbc"])
+def reference(request: pytest.FixtureRequest) -> SpinReference:
+    return request.param
+
+
+@pytest.fixture(scope="module")
+def data_file(
+    reference: SpinReference, tmp_path_factory: pytest.TempPathFactory
+) -> Path:
+    data = tmp_path_factory.mktemp("spin") / "nio.lmp"
+    width = 13 if reference is PERIODIC else 100
+    box = np.array([0, width, 0, width, 0, width, 0, 0, 0])
+    write_lmp_data_spin(box, coord, spin, type_NiO, data)
+    return data
 
 
 @pytest.fixture
-def lammps():
-    lmp = _lammps(data_file=data_file)
-    yield lmp
-    lmp.close()
-
-
-def test_pair_deepmd(lammps) -> None:
-    lammps.pair_style(f"deepspin {pb_file.resolve()}")
-    lammps.pair_coeff("* *")
-    lammps.run(0)
-    assert lammps.eval("pe") == pytest.approx(expected_e)
-    for ii in range(4):
-        assert lammps.atoms[ii].force == pytest.approx(
-            expected_f[lammps.atoms[ii].id - 1]
+def lmp(reference: SpinReference, data_file: Path) -> Iterator[Lammps]:
+    with Lammps(cmdargs=["-log", "none", "-screen", "none"]) as instance:
+        instance.commands_list(
+            [
+                "units metal",
+                f"boundary {reference.boundary}",
+                "atom_style spin",
+                "neighbor 2.0 bin",
+                "neigh_modify every 10 delay 0 check no",
+                f"read_data {data_file}",
+                "mass 1 58",
+                "mass 2 16",
+                "timestep 0.0005",
+                "fix 1 all nve",
+            ]
         )
-    lammps.run(1)
+        yield instance
 
 
-def test_pair_deepmd_virial(lammps) -> None:
-    lammps.pair_style(f"deepspin {pb_file.resolve()}")
-    lammps.pair_coeff("* *")
-    lammps.compute("peatom all pe/atom pair")
-    lammps.compute("pressure all pressure NULL pair")
-    lammps.compute("virial all centroid/stress/atom NULL pair")
-    lammps.variable("eatom atom c_peatom")
-    for ii in range(9):
-        jj = [0, 4, 8, 3, 6, 7, 1, 2, 5][ii]
-        lammps.variable(f"pressure{jj} equal c_pressure[{ii + 1}]")
-    for ii in range(9):
-        jj = [0, 4, 8, 3, 6, 7, 1, 2, 5][ii]
-        lammps.variable(f"virial{jj} atom c_virial[{ii + 1}]")
-    lammps.dump(
-        "1 all custom 1 dump id " + " ".join([f"v_virial{ii}" for ii in range(9)])
+def _check_driving_model(lmp: Lammps, reference: SpinReference) -> None:
+    assert lmp.get_thermo("pe") == pytest.approx(reference.energy)
+    forces = np.array(lmp.gather_atoms("f", 1, 3)).reshape(-1, 3)
+    assert forces == pytest.approx(reference.forces[0])
+
+
+def test_pair_deepmd(lmp: Lammps, reference: SpinReference) -> None:
+    lmp.commands_list([f"pair_style deepspin {MODEL}", "pair_coeff * *", "run 0"])
+    _check_driving_model(lmp, reference)
+    lmp.command("run 1")
+
+
+@pytest.mark.parametrize("reference", [PERIODIC], ids=["pbc"], scope="module")
+def test_pair_deepmd_virial(lmp: Lammps, reference: SpinReference) -> None:
+    lmp.commands_list(
+        [
+            f"pair_style deepspin {MODEL}",
+            "pair_coeff * *",
+            "compute eatom all pe/atom pair",
+            "compute p all pressure NULL pair",
+            "compute v all centroid/stress/atom NULL pair",
+            "compute totals all reduce sum c_eatom c_v[1]",
+            "thermo_style custom step pe c_totals[1] c_totals[2] c_p[*]",
+            "run 0",
+        ]
     )
-    lammps.run(0)
-    assert lammps.eval("pe") == pytest.approx(expected_e)
-    for ii in range(4):
-        assert lammps.atoms[ii].force == pytest.approx(
-            expected_f[lammps.atoms[ii].id - 1]
-        )
-    idx_map = lammps.lmp.numpy.extract_atom("id")[: coord.shape[0]] - 1
-    assert np.array(lammps.variables["eatom"].value) == pytest.approx(
-        expected_ae[idx_map]
+    _check_driving_model(lmp, reference)
+    assert np.array(lmp.gather("c_eatom", 1, 1)) == pytest.approx(expected_ae)
+    pressure = lmp.numpy.extract_compute("p", 0, 1)[:6] / constants.nktv2p
+    stress = expected_v[:, CENTROID_ORDER]
+    assert pressure == pytest.approx(-stress[:, :6].sum(axis=0) / lmp.get_thermo("vol"))
+    atomic = np.array(lmp.gather("c_v", 1, 9)).reshape(-1, 9)
+    assert atomic / constants.nktv2p == pytest.approx(stress)
+
+
+@pytest.mark.parametrize("reference", [PERIODIC], ids=["pbc"], scope="module")
+def test_model_deviation_requires_the_selected_elements(lmp: Lammps) -> None:
+    """Only the first model defines H in addition to Ni and O."""
+    other = INFER / "deeppot_dpa4_spin_graph.pt2"
+    lmp.command(f"pair_style deepspin {MODEL} {other} out_freq 0")
+    with pytest.raises(Exception, match="must designate the same element"):
+        lmp.command("pair_coeff * * H O")
+
+
+def _check_deviation(output: Path, reference: SpinReference, mode: str) -> None:
+    md = np.loadtxt(output)
+    for offset, field in [(4, reference.forces), (7, reference.magnetic)]:
+        deviation = np.linalg.norm(field.std(axis=0), axis=1)
+        if mode == "relative":
+            deviation /= np.linalg.norm(field.mean(axis=0), axis=1) + 1.0
+        stats = np.array([deviation.max(), deviation.min(), deviation.mean()])
+        assert md[offset : offset + 3] == pytest.approx(stats)
+        if offset == 4 and mode != "absolute":
+            assert md[10:] == pytest.approx(deviation)
+    virials = reference.virials / len(coord)
+    std_v = virials.std(axis=0)
+    if mode == "relative_v":
+        std_v /= np.abs(virials.mean(axis=0)) + 1.0
+    stats = np.array([std_v.max(), std_v.min(), np.sqrt(np.mean(std_v**2))])
+    assert md[1:4] == pytest.approx(stats)
+
+
+@pytest.mark.parametrize("mode", ["absolute", "relative", "relative_v"])
+def test_pair_deepmd_model_devi(
+    lmp: Lammps, reference: SpinReference, tmp_path: Path, mode: str
+) -> None:
+    output = tmp_path / "md.out"
+    options = "" if mode == "absolute" else f"atomic {mode} 1.0"
+    lmp.commands_list(
+        [
+            f"pair_style deepspin {MODEL} {SECOND_MODEL} out_file {output} "
+            f"out_freq 1 {options}",
+            "pair_coeff * *",
+            "run 0",
+        ]
     )
-    vol = box[1] * box[3] * box[5]
-    for ii in range(6):
-        jj = [0, 4, 8, 3, 6, 7, 1, 2, 5][ii]
-        assert np.array(
-            lammps.variables[f"pressure{jj}"].value
-        ) / constants.nktv2p == pytest.approx(
-            -expected_v[idx_map, jj].sum(axis=0) / vol
-        )
-    for ii in range(9):
-        jj = [0, 4, 8, 3, 6, 7, 1, 2, 5][ii]
-        assert np.array(
-            lammps.variables[f"virial{jj}"].value
-        ) / constants.nktv2p == pytest.approx(expected_v[idx_map, jj])
+    _check_driving_model(lmp, reference)
+    _check_deviation(output, reference, mode)
 
 
-def test_pair_deepmd_model_devi(lammps) -> None:
-    lammps.pair_style(
-        f"deepspin {pb_file.resolve()} {pb_file2.resolve()} out_file {md_file.resolve()} out_freq 1"
+@requires_mpi
+@pytest.mark.parametrize("balance", [True, False], ids=["balanced", "empty-rank"])
+def test_pair_deepmd_mpi(
+    reference: SpinReference, data_file: Path, tmp_path: Path, balance: bool
+) -> None:
+    output = tmp_path / "md.out"
+    args = ["--balance"] if balance else []
+    if reference is CLUSTER:
+        args.append("--nopbc")
+    pe = run_mpi_model_deviation(
+        Path(__file__).with_name("run_mpi_pair_deepmd_spin.py"),
+        data_file,
+        MODEL,
+        SECOND_MODEL,
+        output,
+        extra_args=args,
     )
-    lammps.pair_coeff("* *")
-    lammps.run(0)
-    assert lammps.eval("pe") == pytest.approx(expected_e)
-    for ii in range(4):
-        assert lammps.atoms[ii].force == pytest.approx(
-            expected_f[lammps.atoms[ii].id - 1]
-        )
-    # load model devi
-    md = np.loadtxt(md_file.resolve())
-    expected_md_f = np.linalg.norm(np.std([expected_f, expected_f2], axis=0), axis=1)
-    expected_md_fm = np.linalg.norm(np.std([expected_fm, expected_fm2], axis=0), axis=1)
-    # rel=1e-4: md.out is written with default scientific format (~6 significant digits)
-    assert md[4] == pytest.approx(np.max(expected_md_f), rel=1e-4)
-    assert md[5] == pytest.approx(np.min(expected_md_f), rel=1e-4)
-    assert md[6] == pytest.approx(np.mean(expected_md_f), rel=1e-4)
-    assert md[7] == pytest.approx(np.max(expected_md_fm), rel=1e-4)
-    assert md[8] == pytest.approx(np.min(expected_md_fm), rel=1e-4)
-    assert md[9] == pytest.approx(np.mean(expected_md_fm), rel=1e-4)
-
-
-def test_pair_deepmd_model_devi_atomic_relative(lammps) -> None:
-    relative = 1.0
-    lammps.pair_style(
-        f"deepspin {pb_file.resolve()} {pb_file2.resolve()} out_file {md_file.resolve()} out_freq 1 atomic relative {relative}"
-    )
-    lammps.pair_coeff("* *")
-    lammps.run(0)
-    assert lammps.eval("pe") == pytest.approx(expected_e)
-    for ii in range(4):
-        assert lammps.atoms[ii].force == pytest.approx(
-            expected_f[lammps.atoms[ii].id - 1]
-        )
-    # load model devi
-    md = np.loadtxt(md_file.resolve())
-    norm = np.linalg.norm(np.mean([expected_f, expected_f2], axis=0), axis=1)
-    norm_spin = np.linalg.norm(np.mean([expected_fm, expected_fm2], axis=0), axis=1)
-    expected_md_f = np.linalg.norm(np.std([expected_f, expected_f2], axis=0), axis=1)
-    expected_md_f /= norm + relative
-    expected_md_fm = np.linalg.norm(np.std([expected_fm, expected_fm2], axis=0), axis=1)
-    expected_md_fm /= norm_spin + relative
-    # rel=1e-4: md.out is written with default scientific format (~6 significant digits)
-    assert md[4] == pytest.approx(np.max(expected_md_f), rel=1e-4)
-    assert md[5] == pytest.approx(np.min(expected_md_f), rel=1e-4)
-    assert md[6] == pytest.approx(np.mean(expected_md_f), rel=1e-4)
-    assert md[7] == pytest.approx(np.max(expected_md_fm), rel=1e-4)
-    assert md[8] == pytest.approx(np.min(expected_md_fm), rel=1e-4)
-    assert md[9] == pytest.approx(np.mean(expected_md_fm), rel=1e-4)
+    assert pe == pytest.approx(reference.energy)
+    _check_deviation(output, reference, "relative")

@@ -18,7 +18,7 @@ void format_nlist_cpu(int* nlist,
                       const float rcut,
                       const std::vector<int> sec);
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 template <typename FPTYPE>
 void format_nbor_list_gpu(int* nlist,
                           const FPTYPE* coord,
@@ -57,7 +57,7 @@ void test_encoding_decoding_nbor_info_gpu(uint_64* key,
                                           const FPTYPE* in_dist,
                                           const int* in_index,
                                           const int size_of_array);
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#endif  // DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 
 }  // namespace deepmd
 

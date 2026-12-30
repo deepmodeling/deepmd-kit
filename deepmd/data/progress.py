@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Small, backend-independent checkpoints of the next training batches.
+"""Checkpoints of the next training batches.
 
 Data sources own their cursors and deterministic sampler state. This module
 adds task names and the shared data-source RNG, not decoded data or permutations.

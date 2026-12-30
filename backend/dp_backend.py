@@ -15,10 +15,6 @@ from .config import (
     resolve_build_config,
     scikit_build_settings,
 )
-from .frameworks import (
-    pt_build_requires,
-    tf_build_requires,
-)
 
 __all__ = [
     "build_editable",
@@ -40,13 +36,9 @@ build_sdist = _orig.build_sdist
 get_requires_for_build_sdist = _orig.get_requires_for_build_sdist
 
 
-def _build_requires() -> list[str]:
+def _build_requires() -> tuple[str, ...]:
     resolve_build_config.cache_clear()
-    config = resolve_build_config()
-    requires = tf_build_requires(config) + pt_build_requires(config)
-    if config.cibuildwheel and "mpich" not in requires:
-        requires.append("mpich")
-    return requires
+    return resolve_build_config().build_requires
 
 
 def get_requires_for_build_wheel(
@@ -69,7 +61,8 @@ def prepare_metadata_for_build_wheel(
 ) -> str:
     """Configure CMake arguments and generate wheel metadata."""
     return _orig.prepare_metadata_for_build_wheel(
-        metadata_directory, scikit_build_settings(config_settings)
+        metadata_directory,
+        scikit_build_settings(config_settings, state="metadata_wheel"),
     )
 
 
@@ -79,7 +72,8 @@ def prepare_metadata_for_build_editable(
 ) -> str:
     """Configure CMake arguments and generate editable-install metadata."""
     return _orig.prepare_metadata_for_build_editable(
-        metadata_directory, scikit_build_settings(config_settings)
+        metadata_directory,
+        scikit_build_settings(config_settings, state="metadata_editable"),
     )
 
 
@@ -101,5 +95,7 @@ def build_editable(
 ) -> str:
     """Configure CMake arguments and build an editable wheel."""
     return _orig.build_editable(
-        wheel_directory, scikit_build_settings(config_settings), metadata_directory
+        wheel_directory,
+        scikit_build_settings(config_settings, state="editable"),
+        metadata_directory,
     )

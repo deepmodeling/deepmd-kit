@@ -12,13 +12,13 @@ from ....utils import (
 from ...common.cases.utils.type_embed import (
     TypeEmbdTest,
 )
-from ..backend import (
-    DPTestCase,
+from ...common.module import (
+    ModuleTest,
 )
 
 
 @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
-class TestTypeEmbd(unittest.TestCase, TypeEmbdTest, DPTestCase):
+class TestTypeEmbd(unittest.TestCase, TypeEmbdTest, ModuleTest):
     def setUp(self) -> None:
         TypeEmbdTest.setUp(self)
         self.module_class = TypeEmbedNet

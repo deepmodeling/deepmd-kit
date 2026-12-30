@@ -1,24 +1,27 @@
 # The host library and its device kernels share a C++ ABI. Only the host library
 # owns the thread-local bindings used by plugins and operators.
-function(deepmd_configure_numerics target abi)
+function(deepmd_configure_numerics target)
   target_include_directories(
     ${target}
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include>
            $<INSTALL_INTERFACE:include>)
   target_compile_definitions(
     ${target}
-    PUBLIC "$<$<COMPILE_LANGUAGE:CXX,CUDA,HIP>:_GLIBCXX_USE_CXX11_ABI=${abi}>")
+    PUBLIC
+      "$<$<COMPILE_LANGUAGE:CXX,CUDA,HIP>:_GLIBCXX_USE_CXX11_ABI=${OP_CXX_ABI}>"
+  )
   if(MSVC)
     # Both ewald.cc and the public switcher.h use the constants from <cmath>.
     target_compile_definitions(${target} PUBLIC _USE_MATH_DEFINES)
   endif()
   if(USE_CUDA_TOOLKIT)
-    target_compile_definitions(${target} PUBLIC $<BUILD_INTERFACE:GOOGLE_CUDA>)
+    target_compile_definitions(${target}
+                               PUBLIC $<BUILD_INTERFACE:DEEPMD_USE_CUDA>)
     target_link_libraries(${target} PUBLIC deepmd_dyn_cudart
                                            $<BUILD_INTERFACE:CUDA::toolkit>)
   elseif(USE_ROCM_TOOLKIT)
     target_compile_definitions(${target}
-                               PUBLIC $<BUILD_INTERFACE:TENSORFLOW_USE_ROCM>)
+                               PUBLIC $<BUILD_INTERFACE:DEEPMD_USE_ROCM>)
   endif()
 
   if(APPLE)
@@ -31,65 +34,53 @@ function(deepmd_configure_numerics target abi)
 endfunction()
 
 if(USE_CUDA_TOOLKIT OR USE_ROCM_TOOLKIT)
+  set(LIB_DEEPMD_GPU "deepmd_op_${DP_VARIANT}")
   add_subdirectory(src/gpu)
 endif()
 
-function(deepmd_add_core suffix abi)
-  set(target "${LIB_DEEPMD}${suffix}")
-  add_library(
-    ${target} SHARED
-    src/SimulationRegion.cpp
-    src/coord.cc
-    src/env_mat.cc
-    src/env_mat_nvnmd.cc
-    src/ewald.cc
-    src/fmt_nlist.cc
-    src/gelu.cc
-    src/local_node_extent.cc
-    src/map_aparam.cc
-    src/neighbor_list.cc
-    src/pair_tab.cc
-    src/pairwise.cc
-    src/prod_env_mat.cc
-    src/prod_env_mat_nvnmd.cc
-    src/prod_force.cc
-    src/prod_force_grad.cc
-    src/prod_virial.cc
-    src/prod_virial_grad.cc
-    src/region.cc
-    src/soft_min_switch.cc
-    src/soft_min_switch_force.cc
-    src/soft_min_switch_force_grad.cc
-    src/soft_min_switch_virial.cc
-    src/soft_min_switch_virial_grad.cc
-    src/tabulate.cc
-    src/utilities.cc)
-  deepmd_configure_numerics(${target} ${abi} OPENMP)
-  if(USE_ROCM_TOOLKIT)
-    target_link_libraries(${target} PUBLIC $<BUILD_INTERFACE:hip::host>)
-  endif()
-  if(USE_CUDA_TOOLKIT OR USE_ROCM_TOOLKIT)
-    target_link_libraries(${target} INTERFACE deepmd_op_${DP_VARIANT}${suffix})
-  endif()
-endfunction()
-
-deepmd_add_core("" ${OP_CXX_ABI})
-if(DEEPMD_BUILD_COMPAT_CXXABI)
-  deepmd_add_core(_compat_cxxabi ${OP_CXX_ABI_COMPAT})
+add_library(
+  ${LIB_DEEPMD} SHARED
+  src/SimulationRegion.cpp
+  src/coord.cc
+  src/env_mat.cc
+  src/ewald.cc
+  src/fmt_nlist.cc
+  src/gelu.cc
+  src/local_node_extent.cc
+  src/map_aparam.cc
+  src/neighbor_list.cc
+  src/pair_tab.cc
+  src/pairwise.cc
+  src/prod_env_mat.cc
+  src/prod_force.cc
+  src/prod_force_grad.cc
+  src/prod_virial.cc
+  src/prod_virial_grad.cc
+  src/region.cc
+  src/soft_min_switch.cc
+  src/soft_min_switch_force.cc
+  src/soft_min_switch_force_grad.cc
+  src/soft_min_switch_virial.cc
+  src/soft_min_switch_virial_grad.cc
+  src/tabulate.cc
+  src/utilities.cc)
+deepmd_configure_numerics(${LIB_DEEPMD} OPENMP)
+if(USE_ROCM_TOOLKIT)
+  target_link_libraries(${LIB_DEEPMD} PUBLIC $<BUILD_INTERFACE:hip::host>)
+endif()
+if(USE_CUDA_TOOLKIT OR USE_ROCM_TOOLKIT)
+  target_link_libraries(${LIB_DEEPMD} INTERFACE ${LIB_DEEPMD_GPU})
 endif()
 
 if(DEEPMD_INSTALL_SDK)
   install(
-    FILES include/ComputeDescriptor.h
-          include/DeviceFunctor.h
-          include/SimulationRegion.h
+    FILES include/SimulationRegion.h
           include/SimulationRegion_Impl.h
           include/canonical_binding.h
           include/canonical_profile.h
           include/coord.h
           include/device.h
           include/env_mat.h
-          include/env_mat_nvnmd.h
           include/errors.h
           include/ewald.h
           include/fmt_nlist.h
@@ -102,7 +93,6 @@ if(DEEPMD_INSTALL_SDK)
           include/pair_tab.h
           include/pairwise.h
           include/prod_env_mat.h
-          include/prod_env_mat_nvnmd.h
           include/prod_force.h
           include/prod_force_grad.h
           include/prod_virial.h

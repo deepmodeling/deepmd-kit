@@ -7,9 +7,6 @@ from typing import (
 
 import numpy as np
 
-from deepmd.dpmodel.common import (
-    to_numpy_array,
-)
 from deepmd.dpmodel.model.model import get_model as get_model_dp
 from deepmd.dpmodel.model.spin_model import SpinModel as SpinModelDP
 from deepmd.dpmodel.neighbor.nlist import (
@@ -22,12 +19,12 @@ from deepmd.dpmodel.neighbor.region import (
 from deepmd.env import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
+from deepmd.utils.argcheck import (
+    model_args,
+)
 
 from ..common import (
-    INSTALLED_ARRAY_API_STRICT,
-    INSTALLED_PT,
     INSTALLED_PT_EXPT,
-    CommonTest,
 )
 from .common import (
     ModelAPITest,
@@ -37,26 +34,16 @@ from .common import (
     _water_inputs,
 )
 
-if INSTALLED_PT:
-    from deepmd.pt.model.model import get_model as get_model_pt
-    from deepmd.pt.model.model.spin_model import SpinEnergyModel as SpinEnergyModelPT
-    from deepmd.pt.utils.utils import to_numpy_array as torch_to_numpy
-    from deepmd.pt_expt.runtime.tensor import to_torch_tensor as numpy_to_torch
-else:
-    SpinEnergyModelPT = None
 if INSTALLED_PT_EXPT:
-    from deepmd.pt_expt.common import to_torch_array as pt_expt_numpy_to_torch
+    from deepmd.pt_expt.common import (
+        to_torch_array,
+    )
     from deepmd.pt_expt.model.spin_ener_model import (
         SpinEnergyModel as SpinEnergyModelPTExpt,
     )
 else:
     SpinEnergyModelPTExpt = None
-if INSTALLED_ARRAY_API_STRICT:
-    import array_api_strict
 
-from deepmd.utils.argcheck import (
-    model_args,
-)
 
 SPIN_DATA = {
     "type_map": ["O", "H", "B"],
@@ -93,85 +80,19 @@ SPIN_DATA = {
 }
 
 
-class TestSpinEner(CommonTest, ModelTest, unittest.TestCase):
+class TestSpinEner(ModelTest, unittest.TestCase):
     @property
     def data(self) -> dict:
         return SPIN_DATA
 
-    tf_class = None
     dp_class = SpinModelDP
-    pt_class = SpinEnergyModelPT
-    pd_class = None
     pt_expt_class = SpinEnergyModelPTExpt
-    jax_class = None
     args = model_args()
 
-    skip_tf = True
-    skip_jax = True
-    skip_pd = True
-
-    @property
-    def skip_pt_expt(self):
-        return not INSTALLED_PT_EXPT
-
-    def get_reference_backend(self):
-        """Get the reference backend.
-
-        We need a reference backend that can reproduce forces.
-        """
-        if not self.skip_pt:
-            return self.RefBackend.PT
-        if not self.skip_pt_expt:
-            return self.RefBackend.PT_EXPT
-        if not self.skip_dp:
-            return self.RefBackend.DP
-        raise ValueError("No available reference")
-
-    def pass_data_to_cls(self, cls, data) -> Any:
-        """Pass data to the class."""
-        data = copy.deepcopy(data)
-        if cls is SpinModelDP:
-            return get_model_dp(data)
-        elif cls is SpinEnergyModelPT:
-            return get_model_pt(data)
-        elif cls is SpinEnergyModelPTExpt:
-            dp_model = get_model_dp(data)
-            return SpinEnergyModelPTExpt.deserialize(dp_model.serialize())
-        return cls(**data, **self.additional_data)
-
     def setUp(self) -> None:
-        CommonTest.setUp(self)
-
         self.ntypes = 3
-        self.coords = np.array(
-            [
-                12.83,
-                2.56,
-                2.18,
-                12.09,
-                2.87,
-                2.74,
-                00.25,
-                3.32,
-                1.68,
-                3.36,
-                3.00,
-                1.81,
-                3.51,
-                2.51,
-                2.60,
-                4.27,
-                3.22,
-                1.56,
-            ],
-            dtype=GLOBAL_NP_FLOAT_PRECISION,
-        ).reshape(1, -1, 3)
-        self.atype = np.array([0, 0, 1, 0, 1, 1], dtype=np.int32).reshape(1, -1)
-        self.box = np.array(
-            [13.0, 0.0, 0.0, 0.0, 13.0, 0.0, 0.0, 0.0, 13.0],
-            dtype=GLOBAL_NP_FLOAT_PRECISION,
-        ).reshape(1, 9)
-        self.natoms = np.array([6, 6, 3, 3, 0], dtype=np.int32)
+        self.coords, _, self.box = _water_inputs()
+        self.atype = np.array([[0, 0, 1, 0, 1, 1]], dtype=np.int32)
         self.spin = np.array(
             [
                 0.50,
@@ -207,9 +128,6 @@ class TestSpinEner(CommonTest, ModelTest, unittest.TestCase):
             GLOBAL_NP_FLOAT_PRECISION
         )
 
-    def build_tf(self, obj: Any, suffix: str) -> tuple[list, dict]:
-        raise NotImplementedError("no TF in this test")
-
     def eval_dp(self, dp_obj: Any) -> Any:
         return dp_obj(
             self.coords,
@@ -220,152 +138,37 @@ class TestSpinEner(CommonTest, ModelTest, unittest.TestCase):
             aparam=self.aparam,
         )
 
-    def eval_pt(self, pt_obj: Any) -> Any:
-        return {
-            kk: torch_to_numpy(vv)
-            for kk, vv in pt_obj(
-                numpy_to_torch(self.coords),
-                numpy_to_torch(self.atype),
-                numpy_to_torch(self.spin),
-                box=numpy_to_torch(self.box),
-                fparam=numpy_to_torch(self.fparam),
-                aparam=numpy_to_torch(self.aparam),
-            ).items()
-        }
-
     def eval_pt_expt(self, pt_expt_obj: Any) -> Any:
-        coord_tensor = pt_expt_numpy_to_torch(self.coords)
+        coord_tensor = to_torch_array(self.coords)
         coord_tensor.requires_grad_(True)
         return {
             kk: vv.detach().cpu().numpy()
             for kk, vv in pt_expt_obj(
                 coord_tensor,
-                pt_expt_numpy_to_torch(self.atype),
-                pt_expt_numpy_to_torch(self.spin),
-                box=pt_expt_numpy_to_torch(self.box),
-                fparam=pt_expt_numpy_to_torch(self.fparam),
-                aparam=pt_expt_numpy_to_torch(self.aparam),
+                to_torch_array(self.atype),
+                to_torch_array(self.spin),
+                box=to_torch_array(self.box),
+                fparam=to_torch_array(self.fparam),
+                aparam=to_torch_array(self.aparam),
             ).items()
         }
 
-    def extract_ret(self, ret: Any, backend) -> tuple[np.ndarray, ...]:
-        # shape not matched. ravel...
-        from ..common import (
-            SKIP_FLAG,
-        )
-
-        if backend is self.RefBackend.DP:
-            return (
-                ret["energy"].ravel(),
-                ret["atom_energy"].ravel(),
-                ret["mask_mag"].ravel(),
-                SKIP_FLAG,
-                SKIP_FLAG,
-                SKIP_FLAG,
-            )
-        elif backend is self.RefBackend.PT:
-            return (
-                ret["energy"].ravel(),
-                ret["atom_energy"].ravel(),
-                ret["mask_mag"].ravel(),
-                ret["force"].ravel(),
-                ret["force_mag"].ravel(),
-                ret["virial"].ravel(),
-            )
-        elif backend is self.RefBackend.PT_EXPT:
-            return (
-                ret["energy"].ravel(),
-                ret["atom_energy"].ravel(),
-                ret["mask_mag"].ravel(),
-                ret["force"].ravel(),
-                ret["force_mag"].ravel(),
-                ret["virial"].ravel(),
-            )
-        raise ValueError(f"Unknown backend: {backend}")
+    output_keys = ("energy", "atom_energy", "mask_mag")
 
 
-class TestSpinEnerLower(CommonTest, ModelTest, unittest.TestCase):
+class TestSpinEnerLower(ModelTest, unittest.TestCase):
     @property
     def data(self) -> dict:
         return SPIN_DATA
 
-    tf_class = None
     dp_class = SpinModelDP
-    pt_class = SpinEnergyModelPT
-    pd_class = None
     pt_expt_class = SpinEnergyModelPTExpt
-    jax_class = None
-    array_api_strict_class = SpinModelDP
     args = model_args()
 
-    skip_tf = True
-    skip_jax = True
-    skip_pd = True
-    # The backbone model (make_model) is not yet array_api_strict compatible
-    # at the full model call_lower level (indexing issues in descriptor/fitting).
-    skip_array_api_strict = True
-
-    @property
-    def skip_pt_expt(self):
-        return not INSTALLED_PT_EXPT
-
-    def get_reference_backend(self):
-        """Get the reference backend.
-
-        We need a reference backend that can reproduce forces.
-        """
-        if not self.skip_pt:
-            return self.RefBackend.PT
-        if not self.skip_pt_expt:
-            return self.RefBackend.PT_EXPT
-        if not self.skip_dp:
-            return self.RefBackend.DP
-        raise ValueError("No available reference")
-
-    def pass_data_to_cls(self, cls, data) -> Any:
-        """Pass data to the class."""
-        data = copy.deepcopy(data)
-        if cls is SpinModelDP:
-            return get_model_dp(data)
-        elif cls is SpinEnergyModelPT:
-            return get_model_pt(data)
-        elif cls is SpinEnergyModelPTExpt:
-            dp_model = get_model_dp(data)
-            return SpinEnergyModelPTExpt.deserialize(dp_model.serialize())
-        return cls(**data, **self.additional_data)
-
     def setUp(self) -> None:
-        CommonTest.setUp(self)
-
         self.ntypes = 3
-        coords = np.array(
-            [
-                12.83,
-                2.56,
-                2.18,
-                12.09,
-                2.87,
-                2.74,
-                00.25,
-                3.32,
-                1.68,
-                3.36,
-                3.00,
-                1.81,
-                3.51,
-                2.51,
-                2.60,
-                4.27,
-                3.22,
-                1.56,
-            ],
-            dtype=GLOBAL_NP_FLOAT_PRECISION,
-        ).reshape(1, -1, 3)
-        atype = np.array([0, 0, 1, 0, 1, 1], dtype=np.int32).reshape(1, -1)
-        box = np.array(
-            [13.0, 0.0, 0.0, 0.0, 13.0, 0.0, 0.0, 0.0, 13.0],
-            dtype=GLOBAL_NP_FLOAT_PRECISION,
-        ).reshape(1, 9)
+        coords, _, box = _water_inputs()
+        atype = np.array([[0, 0, 1, 0, 1, 1]], dtype=np.int32)
         self.spin = np.array(
             [
                 0.50,
@@ -432,9 +235,6 @@ class TestSpinEnerLower(CommonTest, ModelTest, unittest.TestCase):
             GLOBAL_NP_FLOAT_PRECISION
         )
 
-    def build_tf(self, obj: Any, suffix: str) -> tuple[list, dict]:
-        raise NotImplementedError("no TF in this test")
-
     def eval_dp(self, dp_obj: Any) -> Any:
         return dp_obj.call_lower(
             self.extended_coord,
@@ -446,100 +246,28 @@ class TestSpinEnerLower(CommonTest, ModelTest, unittest.TestCase):
             aparam=self.aparam,
         )
 
-    def eval_pt(self, pt_obj: Any) -> Any:
-        return {
-            kk: torch_to_numpy(vv)
-            for kk, vv in pt_obj.forward_lower(
-                numpy_to_torch(self.extended_coord),
-                numpy_to_torch(self.extended_atype),
-                numpy_to_torch(self.extended_spin),
-                numpy_to_torch(self.nlist),
-                numpy_to_torch(self.mapping),
-                fparam=numpy_to_torch(self.fparam),
-                aparam=numpy_to_torch(self.aparam),
-            ).items()
-        }
-
     def eval_pt_expt(self, pt_expt_obj: Any) -> Any:
-        extended_coord_tensor = pt_expt_numpy_to_torch(self.extended_coord)
+        extended_coord_tensor = to_torch_array(self.extended_coord)
         extended_coord_tensor.requires_grad_(True)
         return {
             kk: vv.detach().cpu().numpy()
             for kk, vv in pt_expt_obj.forward_lower(
                 extended_coord_tensor,
-                pt_expt_numpy_to_torch(self.extended_atype),
-                pt_expt_numpy_to_torch(self.extended_spin),
-                pt_expt_numpy_to_torch(self.nlist),
-                pt_expt_numpy_to_torch(self.mapping),
-                fparam=pt_expt_numpy_to_torch(self.fparam),
-                aparam=pt_expt_numpy_to_torch(self.aparam),
+                to_torch_array(self.extended_atype),
+                to_torch_array(self.extended_spin),
+                to_torch_array(self.nlist),
+                to_torch_array(self.mapping),
+                fparam=to_torch_array(self.fparam),
+                aparam=to_torch_array(self.aparam),
             ).items()
         }
 
-    def eval_array_api_strict(self, array_api_strict_obj: Any) -> Any:
-        return {
-            kk: to_numpy_array(vv) if hasattr(vv, "__array_namespace__") else vv
-            for kk, vv in array_api_strict_obj.call_lower(
-                array_api_strict.asarray(self.extended_coord),
-                array_api_strict.asarray(self.extended_atype),
-                array_api_strict.asarray(self.extended_spin),
-                array_api_strict.asarray(self.nlist),
-                array_api_strict.asarray(self.mapping),
-                fparam=array_api_strict.asarray(self.fparam),
-                aparam=array_api_strict.asarray(self.aparam),
-            ).items()
-        }
-
-    def extract_ret(self, ret: Any, backend) -> tuple[np.ndarray, ...]:
-        # shape not matched. ravel...
-        from ..common import (
-            SKIP_FLAG,
-        )
-
-        if backend is self.RefBackend.DP:
-            return (
-                ret["energy"].ravel(),
-                ret["atom_energy"].ravel(),
-                ret["extended_mask_mag"].ravel(),
-                SKIP_FLAG,
-                SKIP_FLAG,
-                SKIP_FLAG,
-            )
-        elif backend is self.RefBackend.PT:
-            return (
-                ret["energy"].ravel(),
-                ret["atom_energy"].ravel(),
-                ret["extended_mask_mag"].ravel(),
-                ret["extended_force"].ravel(),
-                ret["extended_force_mag"].ravel(),
-                ret["virial"].ravel(),
-            )
-        elif backend is self.RefBackend.PT_EXPT:
-            return (
-                ret["energy"].ravel(),
-                ret["atom_energy"].ravel(),
-                ret["extended_mask_mag"].ravel(),
-                ret["extended_force"].ravel(),
-                ret["extended_force_mag"].ravel(),
-                ret["virial"].ravel(),
-            )
-        elif backend is self.RefBackend.ARRAY_API_STRICT:
-            return (
-                ret["energy"].ravel(),
-                ret["atom_energy"].ravel(),
-                ret["extended_mask_mag"].ravel(),
-                SKIP_FLAG,
-                SKIP_FLAG,
-                SKIP_FLAG,
-            )
-        raise ValueError(f"Unknown backend: {backend}")
+    output_keys = ("energy", "atom_energy", "extended_mask_mag")
 
 
-@unittest.skipUnless(INSTALLED_PT and INSTALLED_PT_EXPT, "PT and PT_EXPT are required")
+@unittest.skipUnless(INSTALLED_PT_EXPT, "PyTorch is not installed")
 class TestSpinEnerComputeOrLoadStat(ModelStatTest, unittest.TestCase):
-    """Test that compute_or_load_stat produces identical statistics on dp, pt, and pt_expt
-    for spin models.
-    """
+    """Check saved statistics for spin models with frame and atom parameters."""
 
     def setUp(self) -> None:
         data = model_args().normalize_value(
@@ -547,7 +275,7 @@ class TestSpinEnerComputeOrLoadStat(ModelStatTest, unittest.TestCase):
             trim_pattern="_*",
         )
 
-        self._build_models(data, SpinEnergyModelPT, SpinEnergyModelPTExpt)
+        self._build_models(data, SpinEnergyModelPTExpt)
 
         self.coords, _, self.box = _water_inputs()
         self.atype = np.array([[0, 0, 1, 0, 1, 1]], dtype=np.int32)
@@ -639,46 +367,28 @@ class TestSpinEnerComputeOrLoadStat(ModelStatTest, unittest.TestCase):
             aparam=self.aparam,
         )
 
-    def _eval_pt(self) -> dict:
-        return {
-            kk: torch_to_numpy(vv)
-            for kk, vv in self.pt_model(
-                numpy_to_torch(self.coords),
-                numpy_to_torch(self.atype),
-                numpy_to_torch(self.spin),
-                box=numpy_to_torch(self.box),
-                fparam=numpy_to_torch(self.fparam),
-                aparam=numpy_to_torch(self.aparam),
-            ).items()
-        }
-
     def _eval_pt_expt(self) -> dict:
-        coord_t = pt_expt_numpy_to_torch(self.coords)
+        coord_t = to_torch_array(self.coords)
         coord_t.requires_grad_(True)
         return {
             k: v.detach().cpu().numpy()
             for k, v in self.pt_expt_model(
                 coord_t,
-                pt_expt_numpy_to_torch(self.atype),
-                pt_expt_numpy_to_torch(self.spin),
-                box=pt_expt_numpy_to_torch(self.box),
-                fparam=pt_expt_numpy_to_torch(self.fparam),
-                aparam=pt_expt_numpy_to_torch(self.aparam),
+                to_torch_array(self.atype),
+                to_torch_array(self.spin),
+                box=to_torch_array(self.box),
+                fparam=to_torch_array(self.fparam),
+                aparam=to_torch_array(self.aparam),
             ).items()
         }
 
     def test_compute_stat(self) -> None:
-        self._check_statistics(self.np_sample, self.pt_sample, self.pt_sample)
+        self._check_statistics(self.np_sample, self.pt_sample)
 
 
-@unittest.skipUnless(INSTALLED_PT and INSTALLED_PT_EXPT, "PT and PT_EXPT are required")
+@unittest.skipUnless(INSTALLED_PT_EXPT, "PyTorch is not installed")
 class TestSpinEnerModelAPIs(ModelAPITest, unittest.TestCase):
-    """Test consistency of model-level APIs between dp, pt, and pt_expt for spin models.
-
-    Both models are constructed from the same serialized weights
-    (dpmodel -> serialize -> pt/pt_expt deserialize) so that numerical outputs
-    can be compared directly.
-    """
+    """Check metadata for a magnetic model restored from NumPy weights."""
 
     def setUp(self) -> None:
         data = model_args().normalize_value(
@@ -687,29 +397,32 @@ class TestSpinEnerModelAPIs(ModelAPITest, unittest.TestCase):
         )
         self.dp_model = get_model_dp(data)
         serialized = self.dp_model.serialize()
-        self.pt_model = SpinEnergyModelPT.deserialize(serialized)
         self.pt_expt_model = SpinEnergyModelPTExpt.deserialize(serialized)
 
     def test_model_metadata(self) -> None:
-        self.assertEqual(self.dp_model.get_rcut(), self.pt_model.get_rcut())
         self.assertEqual(self.dp_model.get_rcut(), self.pt_expt_model.get_rcut())
         self.assertAlmostEqual(self.dp_model.get_rcut(), 4.0)
-        self.assertEqual(self.dp_model.get_type_map(), self.pt_model.get_type_map())
         self.assertEqual(
             self.dp_model.get_type_map(), self.pt_expt_model.get_type_map()
         )
         self.assertEqual(self.dp_model.get_type_map(), ["O", "H", "B"])
-        self.assertEqual(self.dp_model.get_ntypes(), self.pt_model.get_ntypes())
         self.assertEqual(self.dp_model.get_ntypes(), self.pt_expt_model.get_ntypes())
         self.assertEqual(self.dp_model.get_ntypes(), 3)
-        self.assertEqual(self.dp_model.get_sel_type(), self.pt_model.get_sel_type())
-        self.assertEqual(self.dp_model.get_dim_fparam(), self.pt_model.get_dim_fparam())
+        self.assertEqual(
+            self.dp_model.get_sel_type(), self.pt_expt_model.get_sel_type()
+        )
+        self.assertEqual(
+            self.dp_model.get_dim_fparam(), self.pt_expt_model.get_dim_fparam()
+        )
         self.assertEqual(self.dp_model.get_dim_fparam(), 2)
-        self.assertEqual(self.dp_model.get_dim_aparam(), self.pt_model.get_dim_aparam())
+        self.assertEqual(
+            self.dp_model.get_dim_aparam(), self.pt_expt_model.get_dim_aparam()
+        )
         self.assertEqual(self.dp_model.get_dim_aparam(), 3)
-        self.assertEqual(self.dp_model.get_nnei(), self.pt_model.get_nnei())
-        self.assertEqual(self.dp_model.get_nsel(), self.pt_model.get_nsel())
-        self.assertEqual(self.dp_model.is_aparam_nall(), self.pt_model.is_aparam_nall())
+        self.assertEqual(self.dp_model.get_nnei(), self.pt_expt_model.get_nnei())
+        self.assertEqual(self.dp_model.get_nsel(), self.pt_expt_model.get_nsel())
+        self.assertEqual(
+            self.dp_model.is_aparam_nall(), self.pt_expt_model.is_aparam_nall()
+        )
         self.assertTrue(self.dp_model.has_spin())
-        self.assertTrue(self.pt_model.has_spin())
         self.assertTrue(self.pt_expt_model.has_spin())

@@ -40,7 +40,7 @@ class AtomicModelTestCase:
     """Class wrapper for forward method."""
 
     def test_metadata(self) -> None:
-        """Model metadata survives serialization and supported JIT conversion."""
+        """Model metadata survives serialization."""
         for module in self.modules_to_test:
             self.assertEqual(module.get_type_map(), self.expected_type_map)
             self.assertAlmostEqual(module.get_rcut(), self.expected_rcut)
@@ -76,38 +76,23 @@ class AtomicModelTestCase:
             mixed_types=self.module.mixed_types(),
             box=cell,
         )
-        ret_lower = []
         aparam = None
         fparam = None
         if self.module.get_dim_aparam() > 0:
             aparam = rng.random([nf, 3, self.module.get_dim_aparam()])
         if self.module.get_dim_fparam() > 0:
             fparam = rng.random([nf, self.module.get_dim_fparam()])
-        for module in self.modules_to_test:
-            module = self.forward_wrapper(module)
-            ret_lower.append(
-                module(
-                    coord_ext,
-                    atype_ext,
-                    nlist,
-                    mapping=mapping,
-                    fparam=fparam,
-                    aparam=aparam,
-                )
-            )
-        for kk in ret_lower[0].keys():
-            subret = []
-            for rr in ret_lower:
-                if rr is not None:
-                    subret.append(rr[kk])
-            if len(subret):
-                for ii, rr in enumerate(subret[1:]):
-                    if subret[0] is None:
-                        assert rr is None
-                    else:
-                        np.testing.assert_allclose(
-                            subret[0], rr, err_msg=f"compare {kk} between 0 and {ii}"
-                        )
-
-
-#  other properties are tested in the model level
+        result = self.assert_round_trip(
+            coord_ext,
+            atype_ext,
+            nlist,
+            mapping=mapping,
+            fparam=fparam,
+            aparam=aparam,
+        )
+        selected = self.expected_sel_type or range(len(self.expected_type_map))
+        mask = np.isin(atype, selected)
+        np.testing.assert_array_equal(result["mask"], mask)
+        for value in result.values():
+            self.assertEqual(value.shape[:2], atype.shape)
+            np.testing.assert_array_equal(value[~mask], 0)

@@ -381,41 +381,6 @@ Then the decay-phase formulas are:
 
 For steps beyond the end of the decay phase, the learning rate stays at $\gamma^{\text{stop}}$.
 
-## Migration from versions before 3.1.3
-
-In version 3.1.2 and earlier, {ref}`start_lr <learning_rate/start_lr>` and {ref}`stop_lr <learning_rate/stop_lr>` / {ref}`stop_lr_ratio <learning_rate/stop_lr_ratio>` had default values and could be omitted. Starting from version 3.1.3, these parameters are **required** and must be explicitly specified.
-
-**Configuration in version 3.1.2:**
-
-```json
-"learning_rate": {
-    "type": "exp",
-    "decay_steps": 5000
-}
-```
-
-**Updated configuration (version 3.1.3+):**
-
-```json
-"learning_rate": {
-    "type": "exp",
-    "start_lr": 0.001,
-    "stop_lr": 1e-6,
-    "decay_steps": 5000
-}
-```
-
-Or using `stop_lr_ratio`:
-
-```json
-"learning_rate": {
-    "type": "exp",
-    "start_lr": 0.001,
-    "stop_lr_ratio": 1e-3,
-    "decay_steps": 5000
-}
-```
-
 ## References
 
 This section is built upon Jinzhe Zeng, Duo Zhang, Denghui Lu, Pinghui Mo, Zeyu Li, Yixiao Chen, Marián Rynik, Li'ang Huang, Ziyao Li, Shaochen Shi, Yingze Wang, Haotian Ye, Ping Tuo, Jiabin Yang, Ye Ding, Yifan Li, Davide Tisi, Qiyu Zeng, Han Bao, Yu Xia, Jiameng Huang, Koki Muraoka, Yibo Wang, Junhan Chang, Fengbo Yuan, Sigbjørn Løland Bore, Chun Cai, Yinnian Lin, Bo Wang, Jiayan Xu, Jia-Xin Zhu, Chenxing Luo, Yuzhi Zhang, Rhys E. A. Goodall, Wenshuo Liang, Anurag Kumar Singh, Sikai Yao, Jingchao Zhang, Renata Wentzcovitch, Jiequn Han, Jie Liu, Weile Jia, Darrin M. York, Weinan E, Roberto Car, Linfeng Zhang, Han Wang, [J. Chem. Phys. 159, 054801 (2023)](https://doi.org/10.1063/5.0155600) licensed under a [Creative Commons Attribution (CC BY) license](http://creativecommons.org/licenses/by/4.0/).

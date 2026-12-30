@@ -1,15 +1,7 @@
 # Floating-point precision of the model
 
-The following options control the precision of the model:
+Set {envvar}`DP_INTERFACE_PREC` before importing DeePMD-kit or running `dp`. The default, `high`, selects `float64` for the model interface. Use `low` for `float32`. Total energy uses `float64` in both cases.
 
-- The environment variable {envvar}`DP_INTERFACE_PREC` controls the interface precision of the model, the descriptor, and the fitting, the precision of the environmental matrix, and the precision of the normalized parameters for the environmental matrix and the fitting output.
-- The training parameters {ref}`precision <model[standard]/fitting_net[ener]/precision>` in the descriptor, the fitting, and the type embedding control the precision of neural networks in those components, and the subsequent operations after the output of neural networks.
-- The reduced output (e.g. total energy) is always `float64`.
+The descriptor and [fitting network](train-energy.md#the-fitting-network) can each specify their parameter precision. For components that accept `"precision": "default"`, this value follows the interface precision. Check the selected model or preset for its defaults. For example, the DPA4 descriptor defaults to `float32`.
 
-Usually, the following two combinations of options are recommended:
-
-- Setting {envvar}`DP_INTERFACE_PREC` to `high` (default) and all {ref}`precision <model[standard]/fitting_net[ener]/precision>` options to `float64` (default).
-- Setting {envvar}`DP_INTERFACE_PREC` to `high` (default) and all {ref}`precision <model[standard]/fitting_net[ener]/precision>` options to `float32`.
-
-The Python and C++ inference interfaces accept both `float64` and `float32` as the input and output arguments, whatever the floating-point precision of the model interface is.
-Usually, the MD programs (such as LAMMPS) only use `float64` in their interfaces.
+To use single-precision networks with a double-precision interface, keep `DP_INTERFACE_PREC=high` and set `precision` to `"float32"` in both components. Check errors on the same validation frames after changing precision. See [mixed-precision training](../train/training-advanced.md#mixed-precision) and [inference settings](dpa4.md#inference-precision-and-performance) for controls that affect individual operations.

@@ -22,8 +22,6 @@ import zipfile
 
 import numpy as np
 
-# Ensure the source tree is on the path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 # Ensure source/tests is on the path for dpa4_fixtures (this script runs
 # standalone, outside pytest's package machinery, so the usual `from
 # ...dpa4_fixtures import ...` relative import used by the test suite does
@@ -420,7 +418,7 @@ def main():
     prepare_runtime()
 
     from deepmd.pt_expt.export.serialization import (
-        deserialize_to_file as pt_expt_deserialize_to_file,
+        deserialize_to_file,
     )
 
     base_dir = os.path.dirname(__file__)
@@ -438,9 +436,6 @@ def main():
     data = {
         "model": model_dict,
         "model_def_script": SPIN_ZBL_CONFIG,
-        "backend": "dpmodel",
-        "software": "deepmd-kit",
-        "version": "3.0.0",
     }
 
     # ---- 3. Freeze directly to graph-kind .pt2 ----
@@ -449,9 +444,7 @@ def main():
     # graph-route only, so ``lower_kind="auto"`` would resolve to "graph"
     # anyway; pinned explicitly here for clarity.
     print(f"\nExporting to {pt2_path} (lower_kind='graph') ...")  # noqa: T201
-    pt_expt_deserialize_to_file(
-        pt2_path, data, do_atomic_virial=True, lower_kind="graph"
-    )
+    deserialize_to_file(pt2_path, data, do_atomic_virial=True, lower_kind="graph")
     print("Export done.")  # noqa: T201
     _check_metadata(pt2_path)
 
@@ -472,7 +465,7 @@ def main():
     # here rather than becoming the "reference" every downstream C++/LAMMPS
     # test then agrees with.  Gas phase, to compare against the same eager
     # evaluation the ZBL identity above used.  1e-10 is the project's
-    # cross-backend fp64 bound (dpmodel/NumPy vs the compiled torch artifact);
+    # fp64 bound for NumPy and the compiled Torch artifact,
     # the observed gap is ~1e-13 relative.
     e_gas_frozen = float(np.sum(nopbc["expected_e"]))
     np.testing.assert_allclose(

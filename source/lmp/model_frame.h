@@ -305,10 +305,7 @@ class PairModelHost : public PairDeepBaseModel {
         paths, primary, ensemble,
         [&](Model& model, const std::string& path) {
           try {
-            const auto content = model_style == ModelStyle::DPA4Spin
-                                     ? std::string()
-                                     : get_file_content(path);
-            model.init(path, device, content);
+            model.init(path, device);
           } catch (deepmd_compat::deepmd_exception& e) {
             error->one(FLERR, e.what());
           }

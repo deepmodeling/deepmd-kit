@@ -17,7 +17,6 @@ from lammps_test_utils import (
     check_graph_mpi,
     check_water,
     remove_test_files,
-    require_backend,
     requires_mpi,
 )
 from write_lmp_data import (
@@ -49,7 +48,6 @@ type_OH = np.array([1, 2, 2, 1, 2, 2])
 
 
 def setup_module() -> None:
-    require_backend("ENABLE_PYTORCH", "PyTorch")
     assert pb_file.is_file(), f"Missing graph archive from gen_dpa2.py: {pb_file}"
     for path, width in (
         (data_file, 13),

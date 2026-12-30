@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import os
 import struct
 import unittest
 
@@ -8,10 +7,6 @@ from driver_session import (
 )
 
 
-@unittest.skipIf(
-    os.environ.get("ENABLE_PYTORCH", "1") != "1",
-    reason="Skip test because PyTorch support is not enabled.",
-)
 class TestDPIPIProtocolValidation(unittest.TestCase):
     def test_posdata_atom_count_must_match_configuration(self) -> None:
         with driver_session() as session:

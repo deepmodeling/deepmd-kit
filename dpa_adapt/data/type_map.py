@@ -13,67 +13,19 @@ def read_checkpoint_type_map(
     pretrained: str,
     branch: str | None = None,
 ) -> list[str]:
-    """Read the global type_map from a DPA checkpoint.
-
-    For multi-task checkpoints the type_map lives in
-    ``shared_dict.<descriptor>.type_map`` or falls back to the branch's
-    own ``type_map``.  For single-task checkpoints it is at the model root.
-
-    Parameters
-    ----------
-    pretrained : str
-        Path to the ``.pt`` checkpoint.
-    branch : str, optional
-        Branch name for multi-task checkpoints.  If not given the first
-        available branch is used.
-
-    Returns
-    -------
-    list[str]
-        Element symbols.
-    """
-    from dpa_adapt._backend import (
-        load_torch_file,
-        resolve_pretrained_path,
+    """Read the selected task's element order, inspecting the first task by default."""
+    from deepmd.pretrained.registry import (
+        resolve_model_source,
+    )
+    from deepmd.pt_expt.checkpoint import (
+        load_model_state,
+        select_checkpoint_head,
     )
 
-    pretrained = resolve_pretrained_path(pretrained)
-    sd = load_torch_file(pretrained)
-    if "model" in sd:
-        sd = sd["model"]
-
-    params = sd["_extra_state"]["model_params"]
-
-    # Multi-task: type_map is in shared_dict or per-branch
-    model_dict = params.get("model_dict", {})
-    if model_dict:
-        shared = params.get("shared_dict", {})
-        # shared_dict values are descriptor/fitting_net dicts; some may
-        # contain a type_map list directly, some use a "type_map" key that
-        # points to a name in shared_dict.
-        for v in shared.values():
-            if isinstance(v, list) and len(v) > 0 and isinstance(v[0], str):
-                return v
-        # Fall back to the branch's own type_map
-        if branch and branch in model_dict:
-            tm = model_dict[branch].get("type_map")
-        else:
-            first = next(iter(model_dict.values()))
-            tm = first.get("type_map")
-        if isinstance(tm, str):
-            tm = shared.get(tm)
-        if isinstance(tm, list):
-            return tm
-
-    # Single-task: type_map at model root
-    tm = params.get("type_map")
-    if isinstance(tm, list):
-        return tm
-
-    raise ValueError(
-        f"Could not locate type_map in checkpoint {pretrained}. "
-        "Pass type_map=[...] explicitly."
-    )
+    state = load_model_state(resolve_model_source(str(pretrained)))
+    _, script, name = select_checkpoint_head(state, branch if branch else 0)
+    params = script if name is None else script["model_dict"][name]
+    return list(params["type_map"])
 
 
 def _is_placeholder_type_map(names: list[str] | tuple[str, ...]) -> bool:

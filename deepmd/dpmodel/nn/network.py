@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Native DP model format for multiple backends.
-
-See issue #2982 for more information.
-"""
+"""Array API neural network layers and portable model records."""
 
 import itertools
 from collections.abc import (
@@ -133,10 +130,9 @@ class NativeLayer(NativeOP):
         # only use_timestep when skip connection is established.
         use_timestep = use_timestep and (num_out == num_in or num_out == num_in * 2)
         rng = np.random.default_rng(seed)
-        # Match deepmd/pt MLPLayer._default_normal_init: w uses Glorot scaling,
-        # but b is N(0, 1) (unscaled) and idt is N(0.1, 0.001). Using Glorot
-        # scaling for b/idt empirically slows convergence on ResNet-style
-        # fitting nets because residual layers start near identity (idt~0).
+        # Weights have variance 1 / (num_in + num_out), biases have unit
+        # variance, and residual steps have mean 0.1 and standard deviation
+        # 0.001. Near-zero residual steps slow convergence in fitting nets.
         self.w = rng.normal(
             size=(num_in, num_out), scale=1.0 / np.sqrt(num_out + num_in)
         ).astype(prec)
@@ -330,8 +326,7 @@ class NativeLayer(NativeOP):
         xp = array_api_compat.array_namespace(x)
         fn = get_activation_fn(self.activation_function)
         if y.dtype != x.dtype:
-            # workaround for bfloat16
-            # https://github.com/jax-ml/ml_dtypes/issues/235
+            # NumPy matrix multiplication can promote bfloat16 inputs.
             y = xp.astype(y, x.dtype)
         y = fn(y)
         if self.idt is not None:
@@ -509,7 +504,6 @@ class LayerNorm(NativeLayer):
         if self.uni_init:
             self.w = xp.ones_like(self.w)
             self.b = xp.zeros_like(self.b)
-        # only to keep consistent with other backends
         self.trainable = trainable
 
     def serialize(self) -> dict:
@@ -729,10 +723,8 @@ def make_multilayer_network(T_NetworkLayer: type, ModuleBase: type) -> type:
             np.ndarray
                 The output before last layer.
             """
-            # avoid slice (self.layers[:-1]) for jit
-            for ii, layer in enumerate(self.layers):
-                if ii < len(self.layers) - 1:
-                    x = layer(x)
+            for index in range(len(self.layers) - 1):
+                x = self.layers[index](x)
             return x
 
         def call_last(self, x):  # noqa: ANN001, ANN202
@@ -1563,8 +1555,6 @@ def aggregate(  # noqa: ANN201
     else:
         # Sum-reduction with a known owner count only needs:
         #   out[o] = sum_{r: owners[r] = o} data[r].
-        # Skipping bincount here is mathematically identical and avoids JAX
-        # tracing failures where jnp.bincount requires concrete owner values.
         bin_count = None
 
     output = xp.zeros((num_owner, data.shape[1]), dtype=data.dtype, device=dev)
@@ -1579,7 +1569,7 @@ def aggregate(  # noqa: ANN201
 
 def get_graph_index(
     nlist: Array,
-    nlist_mask: Array | None,
+    nlist_mask: Array,
     a_nlist_mask: Array,
     nall: int,
     use_loc_mapping: bool = True,
@@ -1592,8 +1582,7 @@ def get_graph_index(
         Neighbor indices with shape (nf, nloc, nnei). Padding addresses
         atom zero. With local mapping, indices already address local owners.
     nlist_mask
-        Valid edge slots with shape (nf, nloc, nnei). Pass None to retain
-        fixed edge and angle capacities for shape-static backends.
+        Valid edge slots with shape (nf, nloc, nnei).
     a_nlist_mask
         Angular eligibility within the edge prefix, with shape (nf, nloc, na).
     nall
@@ -1610,7 +1599,7 @@ def get_graph_index(
         and the diagonal participate in the angular reduction.
     """
     xp = array_api_compat.array_namespace(nlist, a_nlist_mask)
-    nf, nloc, nnei = nlist.shape
+    nf, nloc, _ = nlist.shape
     na = a_nlist_mask.shape[2]
     dev = array_api_compat.device(nlist)
     centers = xp.arange(nf * nloc, dtype=nlist.dtype, device=dev)
@@ -1620,25 +1609,17 @@ def get_graph_index(
     )
     owner = xp.broadcast_to(centers[:, :, None], nlist.shape)
     neighbor = nlist + offset[:, None, None]
-    if nlist_mask is None:
-        slots = xp.arange(nf * nloc * nnei, dtype=nlist.dtype, device=dev)
-    else:
-        # The prefix count gives the compact edge ID of every valid slot,
-        # including when exclusions leave holes in the angular prefix.
-        valid = xp.astype(nlist_mask, xp.bool, copy=False)
-        owner = owner[valid]
-        neighbor = neighbor[valid]
-        flags = xp.astype(xp.reshape(valid, (-1,)), nlist.dtype)
-        slots = xp.cumulative_sum(flags, dtype=nlist.dtype) - 1
-    edge_index = xp.stack([xp.reshape(x, (-1,)) for x in (owner, neighbor)])
-
+    valid = xp.astype(nlist_mask, xp.bool, copy=False)
+    edge_index = xp.stack([owner[valid], neighbor[valid]])
+    # The prefix count gives the compact edge ID of every valid slot,
+    # including when exclusions leave holes in the angular prefix.
+    flags = xp.astype(xp.reshape(valid, (-1,)), nlist.dtype)
+    slots = xp.cumulative_sum(flags, dtype=nlist.dtype) - 1
     prefix = xp.reshape(slots, nlist.shape)[:, :, :na]
     shape = (nf, nloc, na, na)
     center = xp.broadcast_to(centers[:, :, None, None], shape)
     ij = xp.broadcast_to(prefix[:, :, :, None], shape)
     ik = xp.broadcast_to(prefix[:, :, None, :], shape)
-    if nlist_mask is not None:
-        pairs = xp.logical_and(a_nlist_mask[:, :, :, None], a_nlist_mask[:, :, None, :])
-        center, ij, ik = center[pairs], ij[pairs], ik[pairs]
-    angle_index = xp.stack([xp.reshape(x, (-1,)) for x in (center, ij, ik)])
+    pairs = xp.logical_and(a_nlist_mask[:, :, :, None], a_nlist_mask[:, :, None, :])
+    angle_index = xp.stack([center[pairs], ij[pairs], ik[pairs]])
     return edge_index, angle_index

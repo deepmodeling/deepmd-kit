@@ -1,16 +1,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""dpmodel counterpart of the pt ``test_format_nlist_overcut`` regression.
+"""Padded neighbor lists exclude neighbors beyond the model cutoff.
 
-``_format_nlist`` exists in both backends (``deepmd/pt`` and ``deepmd/dpmodel``;
-the latter is shared by ``pt_expt``). The pad branch previously did not drop
-out-of-``rcut`` neighbors, so an over-``rcut`` neighbor list (what the C++/LAMMPS
-path passes, unfiltered) leaked into the descriptor and made ``call_lower``
-order-dependent. This test exercises the **dpmodel** (numpy) path directly --
-the pt test only covers ``deepmd/pt``.
-
-An over-``rcut`` nlist (``rcut + 2``, pad branch) is fed to ``call_lower`` both
-as-is and reversed; both must match the canonical ``rcut``-bounded evaluation
-(reduced + per-atom energy). Without the fix the reversed case diverges.
+A simulator may supply an unfiltered neighbor list built at ``rcut + 2``.
+In either order, the total and atomic energies from ``call_lower`` must
+match the evaluation with the list built at ``rcut``.
 """
 
 import unittest

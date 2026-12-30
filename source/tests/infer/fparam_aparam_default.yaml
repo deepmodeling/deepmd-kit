@@ -5,7 +5,6 @@
     "@version": 1
     dtype: float64
     value: 2.353743796396622
-backend: PyTorch
 model:
   "@class": Model
   "@variables":
@@ -2024,6 +2023,7 @@ model_def_script:
     type_one_side: true
   fitting_net:
     activation_function: tanh
+    default_fparam: [0.25852028]
     atom_ener: *id004
     neuron: *id005
     numb_aparam: 1
@@ -2037,6 +2037,5 @@ model_def_script:
     use_aparam_as_mask: false
   type_map: *id001
 software: deepmd-kit
-tf_version: 2.15.0
 time: "2024-07-27 04:31:02.669792"
 version: 3.0.0b3.dev27+gfda408f1c.d20240726

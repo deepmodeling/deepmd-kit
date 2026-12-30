@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Self-exchange and adjoint checks for native and exported border operators."""
+"""Self-exchange and adjoint checks for exported border operators."""
 
 import pytest
 import torch
@@ -27,7 +27,7 @@ def _build_self_swap(nloc: int, owners: torch.Tensor) -> tuple[torch.Tensor, ...
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_border_op_backward_direct(dtype: torch.dtype) -> None:
-    """Reverse exchange accumulates ghost gradients into their owners in place."""
+    """Repeated ghost owners receive every contribution without modifying the input."""
     owners = torch.tensor([2, 0, 2], dtype=torch.int32)
     comm = _build_self_swap(5, owners)
     grad = torch.arange(32, dtype=dtype).reshape(8, 4)
@@ -35,8 +35,10 @@ def test_border_op_backward_direct(dtype: torch.dtype) -> None:
     expected[2] += grad[5] + grad[7]
     expected[0] += grad[6]
     expected[5:] = 0
-    actual = torch.ops.deepmd.border_op_backward(*comm[:5], grad, *comm[5:])
-    assert actual.data_ptr() == grad.data_ptr()
+    original = grad.clone()
+    actual = torch.ops.deepmd_export.border_op_backward(*comm[:5], grad, *comm[5:])
+    assert actual.data_ptr() != grad.data_ptr()
+    torch.testing.assert_close(grad, original, atol=0, rtol=0)
     torch.testing.assert_close(actual, expected, atol=1e-12, rtol=0)
 
 

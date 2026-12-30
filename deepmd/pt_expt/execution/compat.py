@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""PyTorch ``torch.compile`` support for the deepmd backend.
+"""PyTorch compiler support for DeePMD-kit.
 
-The deepmd PyTorch backend traces selected compute functions with ``make_fx``
-and lowers them through Inductor while preserving the second-order autograd
-graph that force training requires. This module gathers the helpers that
-support that pipeline together with the PyTorch defect workarounds it needs, so
-the model code stays free of compiler plumbing.
+DeePMD-kit traces selected functions with ``make_fx`` and lowers them through
+Inductor while preserving the second-order autograd graph required for
+force training. This module keeps compiler configuration and version-specific
+workarounds separate from model definitions.
 
 The contents fall into two kinds:
 

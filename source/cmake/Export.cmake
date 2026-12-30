@@ -83,6 +83,14 @@ if(PACKAGE_C)
       ""
       CACHE STRING
             "Additional runtime dependency paths to exclude from the C package")
+  # LibTorch and the accelerator libraries are installed separately.
+  set(external_runtime_names
+      "lib(torch|c10|caffe2).*[.]so.*"
+      "lib(shm|kineto|backend_with_compiler)[.]so.*"
+      "lib(cuda|cublas|cufft|cufile|cupti|curand|cusolver|cusparse|nv|cudnn|nccl).*[.]so.*"
+  )
+  list(TRANSFORM external_runtime_names PREPEND ".*/" OUTPUT_VARIABLE
+                                                      external_runtime_paths)
   set(package_root "${PROJECT_BINARY_DIR}/libdeepmd_c")
   set(packaged_targets
       "${generated_dir}/libdeepmd_c/${targets_export_name}.cmake")
@@ -116,8 +124,10 @@ if(PACKAGE_C)
     "libstdc[+][+][.]so.*"
     "lib(m|dl|rt|pthread|c|gomp)[.]so.*"
     "ld-.*[.]so.*"
+    ${external_runtime_names}
     ${PACKAGE_C_RUNTIME_DEPENDENCY_PRE_EXCLUDE_REGEXES}
     POST_EXCLUDE_REGEXES
+    ${external_runtime_paths}
     ${PACKAGE_C_RUNTIME_DEPENDENCY_POST_EXCLUDE_REGEXES}
     DESTINATION
     "${package_root}/lib"

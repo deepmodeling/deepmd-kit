@@ -28,14 +28,14 @@ from ...common.cases.model.model import (
     energy_cases,
     spin_cases,
 )
-from ..backend import (
-    DPTestCase,
+from ...common.module import (
+    ModuleTest,
 )
 
 
 @parameterized_cases(*energy_cases(descriptor))
 @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
-class TestEnergyModelDP(ModelTest, DPTestCase, unittest.TestCase):
+class TestEnergyModelDP(ModelTest, ModuleTest, unittest.TestCase):
     fitting_class = EnergyFittingNet
     model_class = EnergyModel
 
@@ -55,7 +55,7 @@ class TestEnergyModelDP(ModelTest, DPTestCase, unittest.TestCase):
     (descriptor.DescrptDPA3, DescriptorParamDPA3, {}, {}),
 )
 @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
-class TestSpinEnergyModelDP(SpinEnerModelTest, DPTestCase, unittest.TestCase):
+class TestSpinEnergyModelDP(SpinEnerModelTest, ModuleTest, unittest.TestCase):
     fitting_class = EnergyFittingNet
     model_class = EnergyModel
     spin_class = SpinModel

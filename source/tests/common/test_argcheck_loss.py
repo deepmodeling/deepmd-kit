@@ -3,7 +3,6 @@ import pytest
 
 from deepmd.utils.argcheck import (
     loss_args,
-    normalize,
 )
 
 
@@ -48,5 +47,3 @@ def test_hvp_options() -> None:
     ):
         with pytest.raises(ValueError, match="hvp"):
             schema.check_value({**loss, "hvp": invalid}, strict=True)
-    with pytest.raises(ValueError, match=r"loss\.hvp"):
-        normalize({"loss": loss}, backend="pt")

@@ -22,35 +22,23 @@ input_files = (
     p_examples / "water" / "se_e2_a" / "input.json",
     p_examples / "water" / "se_e2_r" / "input.json",
     p_examples / "water" / "se_e3" / "input.json",
-    p_examples / "water" / "se_e2_a_tebd" / "input.json",
-    p_examples / "water" / "se_e2_a_mixed_prec" / "input.json",
     p_examples / "water" / "se_atten" / "input.json",
     p_examples / "water" / "se_atten_compressible" / "input.json",
     p_examples / "water" / "se_atten_dpa1_compat" / "input.json",
     p_examples / "water" / "zbl" / "input.json",
     p_examples / "water" / "hybrid" / "input.json",
-    p_examples / "water" / "dplr" / "train" / "dw.json",
-    p_examples / "water" / "dplr" / "train" / "ener.json",
-    p_examples / "water" / "d3" / "input_pt.json",
+    p_examples / "water" / "d3" / "input.json",
     p_examples / "water" / "linear" / "input.json",
-    p_examples / "water" / "linear" / "input_pt.json",
     p_examples / "nopbc" / "train" / "input.json",
     p_examples / "water_tensor" / "dipole" / "dipole_input.json",
     p_examples / "water_tensor" / "polar" / "polar_input.json",
-    p_examples / "water_tensor" / "dipole" / "dipole_input_torch.json",
-    p_examples / "water_tensor" / "polar" / "polar_input_torch.json",
     p_examples / "fparam" / "train" / "input.json",
     p_examples / "fparam" / "train" / "input_aparam.json",
-    p_examples / "zinc_protein" / "zinc_se_a_mask.json",
     p_examples / "dos" / "train" / "input.json",
     p_examples / "dos" / "train" / "input_torch.json",
-    p_examples / "spin" / "se_e2_a" / "input_tf.json",
     p_examples / "spin" / "se_e2_a" / "input_torch.json",
     p_examples / "spin" / "dpa4" / "input.json",
     p_examples / "spin" / "dpa4c" / "input.json",
-    p_examples / "dprc" / "normal" / "input.json",
-    p_examples / "dprc" / "pairwise" / "input.json",
-    p_examples / "dprc" / "generalized_force" / "input.json",
     p_examples / "water" / "se_e2_a" / "input_torch.json",
     p_examples / "water" / "se_atten" / "input_torch.json",
     p_examples / "water" / "dpa2" / "input_torch_small.json",
@@ -68,6 +56,7 @@ input_files = (
     p_examples / "water" / "dpa4c" / "input.json",
     p_examples / "water" / "dpa4c" / "input-zbl.json",
     p_examples / "property" / "train" / "input_torch.json",
+    p_examples / "property" / "train" / "input_dpa4.json",
     p_examples / "water" / "se_e3_tebd" / "input_torch.json",
     p_examples / "hessian" / "single_task" / "input.json",
     p_examples / "water" / "se_e2_a" / "input_torch_num_epoch.json",
@@ -101,31 +90,20 @@ class TestExamples(unittest.TestCase):
                 normalize(config)
 
     def test_multitask_arguments(self) -> None:
-        from deepmd.pt.utils.multi_task import (
+        from deepmd.pt_expt.train.multi_task import (
             preprocess_shared_params,
         )
-        from deepmd.pt_expt.train.multi_task import (
-            preprocess_shared_params as preprocess_pt_expt,
-        )
 
-        # PT and PT-expt propagate different model options into task branches.
         for path in input_files_multi:
-            for preprocess in (preprocess_shared_params, preprocess_pt_expt):
-                with self.subTest(path=path, backend=preprocess.__module__):
-                    config = j_loader(str(path))
-                    model = expand_model_preset(config["model"])
-                    config["model"], _ = preprocess(model)
-                    config = normalize(config, multi_task=True)
-                    if preprocess is preprocess_pt_expt:
-                        self._check_tf32(config)
-
-    def _check_tf32(self, config: dict) -> None:
-        """PT-expt applies TF32 at training scope for every task."""
-        for branch in config["model"]["model_dict"].values():
-            if "enable_tf32" in branch:
-                self.assertEqual(
-                    branch["enable_tf32"], config["training"].get("enable_tf32", False)
-                )
+            with self.subTest(path=path):
+                config = j_loader(str(path))
+                tf32 = config["training"].get("enable_tf32", False)
+                model = expand_model_preset(config["model"])
+                config["model"], _ = preprocess_shared_params(model)
+                normalized = normalize(config, multi_task=True)
+                self.assertEqual(normalized["training"]["enable_tf32"], tf32)
+                for branch in normalized["model"]["model_dict"].values():
+                    self.assertNotIn("enable_tf32", branch)
 
     def test_data_paths_exist(self) -> None:
         """Each example's data ``systems`` must resolve relative to the example's

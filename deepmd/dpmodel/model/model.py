@@ -28,14 +28,14 @@ from deepmd.dpmodel.model.dp_zbl_model import (
 )
 from deepmd.dpmodel.model.model_factory import (
     DPA4_DESCRIPTOR_TYPES,
-    BackendModelFactory,
+    ModelFactory,
 )
 from deepmd.dpmodel.model.spin_model import (
     SpinModel,
 )
 
 
-class _DPModelFactory(BackendModelFactory):
+class _DPModelFactory(ModelFactory):
     def _spin_model(self, data: dict) -> SpinModel:
         if data["descriptor"]["type"] in DPA4_DESCRIPTOR_TYPES:
             raise NotImplementedError(
@@ -48,7 +48,6 @@ get_model = _DPModelFactory(
     descriptor_base=BaseDescriptor,
     fitting_base=BaseFitting,
     model_base=BaseModel,
-    backend_name="DP",
     atomic_model=DPAtomicModel,
     pairtab_model=PairTabAtomicModel,
     linear_atomic_model=LinearEnergyAtomicModel,

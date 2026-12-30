@@ -26,9 +26,6 @@ Layout notes
 - Edge-level SO(2) internal operators keep m-major reduced layout
   `(E, F, D_m_trunc, Cf)` with `F=n_focus` and `Cf=focus_dim` inside the
   SO(2) branch only.
-
-This module is the dpmodel (array-API) port of
-``deepmd.pt.model.descriptor.sezm``.
 """
 
 from __future__ import (
@@ -255,35 +252,6 @@ def _graph_from_padded_nlist(
         valid, nl_safe, xp.full(nlist.shape, -1, dtype=xp.int64, device=device)
     )
     return graph_from_dense_quartet(coord_ext, atype_ext, nlist_sane, mapping)
-
-
-# DPA4 options implemented by the ``pt_expt`` backend only, paired with their
-# neutral defaults. Non-``pt_expt`` backends call the helpers below so they
-# accept normalized configs at neutral defaults and reject enabled options.
-PT_EXPT_ONLY_DPA4_DEFAULTS: dict[str, Any] = {
-    "env_seed_embed_dim": 0,
-    "use_element_prior": False,
-}
-
-
-def unsupported_pt_expt_only_dpa4_options(options: Mapping[str, Any]) -> list[str]:
-    """Return ``pt_expt``-only DPA4 option names enabled in ``options``."""
-    refused = [
-        name
-        for name, default in PT_EXPT_ONLY_DPA4_DEFAULTS.items()
-        if name in options and options[name] != default
-    ]
-    return refused
-
-
-def reject_pt_expt_only_dpa4_options(options: Mapping[str, Any]) -> None:
-    """Raise ``NotImplementedError`` if any ``pt_expt``-only DPA4 option is enabled."""
-    refused = unsupported_pt_expt_only_dpa4_options(options)
-    if refused:
-        raise NotImplementedError(
-            f"The DPA4 options {refused} are implemented by the pt_expt backend "
-            "only; train with `dp --pt-expt`"
-        )
 
 
 @BaseDescriptor.register("SeZM")
@@ -2921,21 +2889,14 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         return self.compute_precision == "float32"
 
     def _rotation_angles(self, edge_vec: Array) -> Array | None:
-        """Supply explicit random rolls for backends with functional RNGs.
-
-        A ``None`` result delegates sampling to the edge-cache backend.
-        """
+        """Return fixed local rolls or delegate sampling to the edge cache."""
         return None
 
     def _in_training_mode(self) -> bool:
-        """Whether the descriptor is currently in training mode.
+        """Enable random local-Z rolls only during training.
 
-        Gates the training-only random local-Z roll (``random_gamma``): the
-        roll is applied only when the descriptor is training, mirroring pt's
-        ``self.random_gamma and self.training``. dpmodel is an
-        inference/reference backend with no training mode, so this returns
-        ``False`` (deterministic, fixed gamma); the pt_expt wrapper overrides
-        it with the torch module's ``training`` flag.
+        The NumPy reference is deterministic. The PyTorch module supplies
+        its training flag.
         """
         return False
 
@@ -3212,7 +3173,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         self._init_null_masses()
 
     def _variables(self) -> dict[str, np.ndarray]:
-        """Variables keyed by the pt ``state_dict`` key names."""
+        """Variables keyed by PyTorch state-dict names."""
         variables: dict[str, np.ndarray] = {}
         # === Descriptor-level version and statistics buffers ===
         variables["version_tensor"] = np.asarray(self.version, dtype=np.float64)
@@ -3279,7 +3240,7 @@ class DescrptDPA4(ExpertComponent, NativeOP, BaseDescriptor):
         return variables
 
     def _load_variables(self, variables: dict[str, np.ndarray]) -> None:
-        """Load variables keyed by the pt ``state_dict`` key names."""
+        """Load variables keyed by PyTorch state-dict names."""
         prec = PRECISION_DICT[self.precision]
         compute_prec = PRECISION_DICT[self.compute_precision]
         # === Descriptor-level statistics buffers ===

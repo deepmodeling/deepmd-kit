@@ -14,7 +14,10 @@ from deepmd.data.fields import (
 )
 from deepmd.data.group import (
     GroupedDataSystem,
-    epoch_pass_length,
+    epoch_batch_counts,
+)
+from deepmd.data.sampling import (
+    compute_total_numb_batch,
 )
 from deepmd.data.system import (
     DeepmdDataSystem,
@@ -70,14 +73,16 @@ def test_filter_reaches_last_copy_weighted_draw(
     np.testing.assert_array_equal(data.get_epoch_batch_counts(1), [epoch])
 
 
-def test_group_pass_rounds_each_child_before_weighting(tmp_path: Path) -> None:
-    """The schedule and the filter use the same hierarchy with different counts."""
+def test_group_epoch_and_reader_pass_lengths(tmp_path: Path) -> None:
+    """Epochs use source probabilities. Reader passes also include copy weights."""
     path = _write_system(tmp_path, hdf5=False)
     first = DeepmdDataSystem([path, path], [1, 2], 1, sys_probs=[0.6, 0.4])
     second = DeepmdDataSystem([path], 1, 1)
     group = GroupedDataSystem([first, second], [0.45, 0.55], seed=0)
 
-    # The first child contributes ceil(2 / 0.6) nominal batches and 6 / 0.6
-    # sampled batches. Its group probability applies to each integer count.
-    assert epoch_pass_length(group) == 9
+    # The first source dominates both counts. Scheduling rounds 2 / (0.6 * 0.45)
+    # once. Reading takes 6 / 0.6 draws in the first group, sampled at rate 0.45.
+    counts = epoch_batch_counts(group, world_size=1)
+    np.testing.assert_array_equal(counts, [2, 1, 2])
+    assert compute_total_numb_batch(counts, group.sys_probs) == 8
     assert group.get_batch_pass_length() == 23

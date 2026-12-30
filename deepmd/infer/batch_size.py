@@ -265,35 +265,20 @@ class AutoBatchSize(ABC):
             batch_size: int, start_index: int
         ) -> tuple[int, Any]:
             end_index = start_index + batch_size
-            return (end_index - start_index), callable(
-                *[
-                    (
-                        vv[start_index:end_index, ...]
-                        if (
-                            (array_api_compat.is_array_api_obj(vv) and vv.ndim > 1)
-                            or str(vv.__class__) == "<class 'paddle.Tensor'>"
-                        )
-                        else vv
-                    )
-                    for vv in args
-                ],
-                **{
-                    kk: (
-                        vv[start_index:end_index, ...]
-                        if (
-                            (array_api_compat.is_array_api_obj(vv) and vv.ndim > 1)
-                            or str(vv.__class__) == "<class 'paddle.Tensor'>"
-                        )
-                        else vv
-                    )
-                    for kk, vv in kwargs.items()
-                },
+
+            def select(value: Any) -> Any:
+                if array_api_compat.is_array_api_obj(value) and value.ndim > 1:
+                    return value[start_index:end_index, ...]
+                return value
+
+            return batch_size, callable(
+                *(select(value) for value in args),
+                **{key: select(value) for key, value in kwargs.items()},
             )
 
         self._deferred_probe = None
         index = 0
-        results = None
-        returned_dict = None
+        results: list[Any] = []
         while index < total_size:
             n_batch, result = self.execute(
                 execute_with_batch_size,
@@ -301,55 +286,32 @@ class AutoBatchSize(ABC):
                 natoms,
                 max_nframes=total_size - index,
             )
-            if n_batch == 0:
-                continue
-            returned_dict = (
-                isinstance(result, dict) if returned_dict is None else returned_dict
+            if n_batch:
+                results.append(result)
+                index += n_batch
+        if not results:
+            raise ValueError("At least one frame is required for evaluation.")
+
+        def concatenate(values: tuple[Any, ...]) -> Any:
+            first = values[0]
+            if len(values) == 1:
+                return first
+            if not array_api_compat.is_array_api_obj(first):
+                raise RuntimeError(f"Unexpected result type {type(first)}")
+            return array_api_compat.array_namespace(first).concat(values, axis=0)
+
+        if isinstance(results[0], dict):
+            r = {
+                key: concatenate(tuple(batch[key] for batch in results))
+                for key in results[0]
+            }
+        elif isinstance(results[0], tuple):
+            columns = tuple(
+                concatenate(column) for column in zip(*results, strict=True)
             )
-            if not returned_dict:
-                result = (result,) if not isinstance(result, tuple) else result
-            index += n_batch
-
-            def append_to_list(res_list: list[Any], res: Any) -> list[Any]:
-                if n_batch:
-                    res_list.append(res)
-                return res_list
-
-            if not returned_dict:
-                results = [] if results is None else results
-                results = append_to_list(results, result)
-            else:
-                results = {kk: [] for kk in result} if results is None else results
-                results = {kk: append_to_list(results[kk], result[kk]) for kk in result}
-        assert results is not None
-        assert returned_dict is not None
-
-        def concate_result(r: list[Any]) -> Any:
-            if len(r) == 1:
-                return r[0]
-            if array_api_compat.is_array_api_obj(r[0]):
-                xp = array_api_compat.array_namespace(r[0])
-                ret = xp.concat(r, axis=0)
-            elif str(r[0].__class__) == "<class 'paddle.Tensor'>":
-                try:
-                    import paddle
-                except ModuleNotFoundError as e:
-                    raise ModuleNotFoundError(
-                        "The 'paddlepaddle' is required but not installed."
-                    ) from e
-                ret = paddle.concat(r, axis=0)
-            else:
-                raise RuntimeError(f"Unexpected result type {type(r[0])}")
-            return ret
-
-        if not returned_dict:
-            r_list = [concate_result(r) for r in zip(*results, strict=True)]
-            r = tuple(r_list)
-            if len(r) == 1:
-                # avoid returning tuple if callable doesn't return tuple
-                r = r[0]
+            r = columns[0] if len(columns) == 1 else columns
         else:
-            r = {kk: concate_result(vv) for kk, vv in results.items()}
+            r = concatenate(tuple(results))
         # Retry-mode callers discard all hook outputs on OOM and restart this
         # entire input. Probing a known failure mid-pass could restart forever.
         # Defer that probe until the pass is complete, for the next invocation.

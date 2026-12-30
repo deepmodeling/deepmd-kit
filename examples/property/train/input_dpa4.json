@@ -1,7 +1,6 @@
 {
   "_comment": "DPA4/SeZM invariant-property training example on the QM9 property subset in ../data (band_prop holds HOMO/LUMO/band gap, task_dim=3, intensive).",
   "model": {
-    "type": "DPA4",
     "type_map": [
       "H",
       "C",
@@ -9,6 +8,7 @@
       "O"
     ],
     "descriptor": {
+      "type": "dpa4",
       "rcut": 6.0,
       "channels": 32,
       "n_radial": 16,
@@ -53,13 +53,11 @@
       "task_dim": 3,
       "intensive": true,
       "neuron": [
-        0
+        96
       ],
       "precision": "float32",
       "seed": 42
-    },
-    "use_compile": false,
-    "enable_tf32": true
+    }
   },
   "learning_rate": {
     "type": "wsd",

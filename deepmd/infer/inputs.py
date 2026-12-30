@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     )
 
 
-def _conditions(dp: DeepEval) -> Iterator[tuple[str, int, bool, bool]]:
+def model_conditions(dp: DeepEval) -> Iterator[tuple[str, int, bool, bool]]:
     """Yield the name, width, atomic layout and required status of each input."""
     fdim = dp.get_dim_fparam()
     if fdim > 0:
@@ -45,7 +45,7 @@ def add_model_conditions(
     dp: DeepEval, data: DeepmdData | LmdbTestData | LmdbTestDataNlocView
 ) -> None:
     """Register only conditions the model accepts, preserving its defaults."""
-    for key, width, atomic, required in _conditions(dp):
+    for key, width, atomic, required in model_conditions(dp):
         data.add(key, width, atomic=atomic, must=required)
 
 
@@ -66,7 +66,7 @@ def evaluate_batch(
     types = batch["type"]
     conditions = {
         key: batch[key] if required or batch[f"find_{key}"] else None
-        for key, _, _, required in _conditions(dp)
+        for key, _, _, required in model_conditions(dp)
     }
     return evaluate(
         batch["coord"].reshape(len(types), -1),

@@ -242,7 +242,7 @@ class TestGetModelDPA4(unittest.TestCase):
 
         model = _make_raw_model_config(bridging_method="ZBL")
         model["descriptor"]["exclude_types"] = [[0, 1]]
-        data = Path(__file__).resolve().parents[2] / "tf" / "init_frz_model" / "data"
+        data = Path(__file__).resolve().parents[2] / "data" / "init_frz_model"
         config = {
             "model": model,
             "training": {
@@ -257,7 +257,7 @@ class TestGetModelDPA4(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             (Path(folder) / "input.json").write_text(json.dumps(config))
             result = subprocess.run(
-                [sys.executable, "-m", "deepmd", "--pt-expt", "train", "input.json"],
+                [sys.executable, "-m", "deepmd", "train", "input.json"],
                 cwd=folder,
                 env=env,
                 text=True,
@@ -343,21 +343,9 @@ class TestGetModelDPA4(unittest.TestCase):
         self.assertEqual(model.atomic_model.descriptor.exclude_types, [[0, 1]])
 
     def test_unsupported_keys_raise(self) -> None:
-        """pt-only SeZM model-level features fail fast with NotImplementedError.
-
-        ``bridging_method`` is no longer in this list: it is supported as an
-        atomic-model composition (see ``test_zbl_bridging.py``). Neither is
-        ``use_compile``, which pt_expt relocated to ``training.enable_compile``
-        and merely warns about.
-        """
-        cases = {
-            "lora": ({"rank": 4}, "`lora` is not supported"),
-        }
-        for key, (value, msg_regex) in cases.items():
-            raw = _make_raw_model_config()
-            raw[key] = value
-            with self.assertRaisesRegex(NotImplementedError, msg_regex):
-                get_model(raw)
+        """Model construction rejects unsupported LoRA parameters."""
+        with self.assertRaisesRegex(NotImplementedError, "`lora` is not supported"):
+            get_model(_make_raw_model_config(lora={"rank": 4}))
 
     def test_preset_out_bias_accepted(self) -> None:
         """A model-level ``preset_out_bias`` reaches the atomic model."""
@@ -428,12 +416,7 @@ class TestNativeSpinErrorTranslation(unittest.TestCase):
 
 
 class TestUseAmpSurvivesAssembly(unittest.TestCase):
-    """``use_amp`` is runtime policy: it must survive model ASSEMBLY without
-    entering the portable serialization record (which the JAX deserializer
-    rejects for ``use_amp: true``). The wrapping of the atomic model must
-    therefore not round-trip the constructed descriptor through
-    ``serialize()``/``deserialize()``.
-    """
+    """Runtime AMP settings survive assembly and stay outside portable weights."""
 
     def test_get_model_keeps_use_amp_false(self) -> None:
         model = get_model(

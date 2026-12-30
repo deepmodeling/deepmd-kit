@@ -4,9 +4,6 @@ Normalization layers for the DPA4/SeZM descriptor.
 
 This module defines the packed-layout, reduced-layout, generic, and scalar
 RMS normalization layers used throughout SeZM.
-
-This module is the dpmodel (array-API) port of
-``deepmd.pt.model.descriptor.sezm_nn.norm``.
 """
 
 from __future__ import (

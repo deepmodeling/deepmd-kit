@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-#include <fcntl.h>
 #include <gtest/gtest.h>
-#include <sys/stat.h>
-#include <sys/types.h>
 
 #include <algorithm>
 #include <cmath>
-#include <fstream>
+#include <string>
 #include <vector>
 
 #include "deepmd.hpp"
@@ -23,36 +20,18 @@ class TestInferDeepPotModeDeviFparamAparam : public ::testing::Test {
   std::vector<VALUETYPE> fparam = {0.25852028};
   std::vector<VALUETYPE> aparam = {0.25852028, 0.25852028, 0.25852028,
                                    0.25852028, 0.25852028, 0.25852028};
-  int natoms;
 
   deepmd::hpp::DeepPot dp0;
   deepmd::hpp::DeepPot dp1;
   deepmd::hpp::DeepPotModelDevi dp_md;
 
   void SetUp() override {
-#ifndef BUILD_TENSORFLOW
-    GTEST_SKIP() << "Skip because TensorFlow support is not enabled.";
-#endif
-    {
-      std::string file_name = "../../tests/infer/fparam_aparam.pbtxt";
-      deepmd::hpp::convert_pbtxt_to_pb("../../tests/infer/fparam_aparam.pbtxt",
-                                       "fparam_aparam.pb");
-      dp0.init("fparam_aparam.pb");
-    }
-    {
-      // std::string file_name = "../../tests/infer/fparam_aparam.pbtxt";
-      // deepmd::hpp::convert_pbtxt_to_pb("../../tests/infer/fparam_aparam.pbtxt",
-      //                             "fparam_aparam.pb");
-      dp1.init("fparam_aparam.pb");
-    }
-    dp_md.init(
-        std::vector<std::string>({"fparam_aparam.pb", "fparam_aparam.pb"}));
-  };
-
-  void TearDown() override {
-    remove("fparam_aparam.pb");
-    // remove("fparam_aparam.pb");
-  };
+    const std::string model0 = "../../tests/infer/model_devi_md0.pt2";
+    const std::string model1 = "../../tests/infer/model_devi_md1.pt2";
+    dp0.init(model0);
+    dp1.init(model1);
+    dp_md.init({model0, model1});
+  }
 };
 
 TYPED_TEST_SUITE(TestInferDeepPotModeDeviFparamAparam, ValueTypes);
@@ -64,7 +43,6 @@ TYPED_TEST(TestInferDeepPotModeDeviFparamAparam, attrs) {
   std::vector<VALUETYPE>& box = this->box;
   std::vector<VALUETYPE>& fparam = this->fparam;
   std::vector<VALUETYPE>& aparam = this->aparam;
-  int& natoms = this->natoms;
   deepmd::hpp::DeepPot& dp0 = this->dp0;
   deepmd::hpp::DeepPot& dp1 = this->dp1;
   deepmd::hpp::DeepPotModelDevi& dp_md = this->dp_md;
@@ -85,7 +63,6 @@ TYPED_TEST(TestInferDeepPotModeDeviFparamAparam, cpu_build_nlist) {
   std::vector<VALUETYPE>& box = this->box;
   std::vector<VALUETYPE>& fparam = this->fparam;
   std::vector<VALUETYPE>& aparam = this->aparam;
-  int& natoms = this->natoms;
   deepmd::hpp::DeepPot& dp0 = this->dp0;
   deepmd::hpp::DeepPot& dp1 = this->dp1;
   deepmd::hpp::DeepPotModelDevi& dp_md = this->dp_md;
@@ -125,7 +102,6 @@ TYPED_TEST(TestInferDeepPotModeDeviFparamAparam, cpu_build_nlist_atomic) {
   std::vector<VALUETYPE>& box = this->box;
   std::vector<VALUETYPE>& fparam = this->fparam;
   std::vector<VALUETYPE>& aparam = this->aparam;
-  int& natoms = this->natoms;
   deepmd::hpp::DeepPot& dp0 = this->dp0;
   deepmd::hpp::DeepPot& dp1 = this->dp1;
   deepmd::hpp::DeepPotModelDevi& dp_md = this->dp_md;
@@ -175,7 +151,6 @@ TYPED_TEST(TestInferDeepPotModeDeviFparamAparam, cpu_lmp_list) {
   std::vector<VALUETYPE>& box = this->box;
   std::vector<VALUETYPE>& fparam = this->fparam;
   std::vector<VALUETYPE>& aparam = this->aparam;
-  int& natoms = this->natoms;
   deepmd::hpp::DeepPot& dp0 = this->dp0;
   deepmd::hpp::DeepPot& dp1 = this->dp1;
   deepmd::hpp::DeepPotModelDevi& dp_md = this->dp_md;
@@ -232,7 +207,6 @@ TYPED_TEST(TestInferDeepPotModeDeviFparamAparam, cpu_lmp_list_atomic) {
   std::vector<VALUETYPE>& box = this->box;
   std::vector<VALUETYPE>& fparam = this->fparam;
   std::vector<VALUETYPE>& aparam = this->aparam;
-  int& natoms = this->natoms;
   deepmd::hpp::DeepPot& dp0 = this->dp0;
   deepmd::hpp::DeepPot& dp1 = this->dp1;
   deepmd::hpp::DeepPotModelDevi& dp_md = this->dp_md;
@@ -302,7 +276,6 @@ TYPED_TEST(TestInferDeepPotModeDeviFparamAparam, cpu_lmp_list_std) {
   std::vector<VALUETYPE>& box = this->box;
   std::vector<VALUETYPE>& fparam = this->fparam;
   std::vector<VALUETYPE>& aparam = this->aparam;
-  int& natoms = this->natoms;
   deepmd::hpp::DeepPot& dp0 = this->dp0;
   deepmd::hpp::DeepPot& dp1 = this->dp1;
   deepmd::hpp::DeepPotModelDevi& dp_md = this->dp_md;

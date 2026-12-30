@@ -26,5 +26,5 @@ body:
     attributes:
       label: Version and environment
       description: |
-        Include the version (`dp --version` if available) or commit, installation method, backend and device if known.
+        Include the version (`dp --version` if available) or commit, installation method, model format, PyTorch version and device if known.
         For exported models, include the export command. For LAMMPS, include the pair style and MPI rank count.

@@ -4,9 +4,6 @@ Attention-residual layers for the DPA4/SeZM descriptor.
 
 This module defines the depth-wise attention residual aggregator used to
 combine equivariant states across descriptor and block histories.
-
-This module is the dpmodel (array-API) port of
-``deepmd.pt.model.descriptor.sezm_nn.attn_res``.
 """
 
 from __future__ import (

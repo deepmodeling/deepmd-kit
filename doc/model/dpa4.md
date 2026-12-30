@@ -1,7 +1,4 @@
-# Descriptor DPA4 {{ pytorch_icon }} {{ jax_icon }}
-
-> [!NOTE]
-> Supported backends: PyTorch Exportable (`dp --pt-expt`, recommended), PyTorch (`dp --pt`) and JAX (`dp --jax`).
+# Descriptor DPA4
 
 DPA4 implements the SeZM (Smooth Equivariant Zone-bridging Model) architecture
 for interatomic potentials. It learns atomic environments from the positions
@@ -9,9 +6,7 @@ and types of neighboring atoms, then predicts the energy. Forces and virials
 are derivatives of that energy. Rotating the structure leaves the energy
 unchanged and rotates the forces with it.
 
-Choose DPA4 when accuracy matters most. It supports energy, property and spin
-training. Export an energy model to `.pt2` for inference and molecular dynamics.
-For a faster model that also supports compression, see [DPA4C](dpa4c.md).
+DPA4 supports energy, property and spin training. Export an energy model to `.pt2` for inference and molecular dynamics. For a compact descriptor that supports compression, see [DPA4C](dpa4c.md).
 
 This guide follows a first project: train a model from a preset, export it and
 run it. [Zone bridging](#zone-bridging), [spin](#spin) and a
@@ -20,18 +15,17 @@ sections of their own.
 
 ## Quick start
 
-From the DeePMD-kit source directory, train the water example with the
-PyTorch Exportable backend:
+From the DeePMD-kit source directory, train the water example.
 
 ```bash
 cd examples/water/dpa4
-dp --pt-expt train input_preset.json
+dp train input_preset.json
 ```
 
 After training, export a checkpoint and test it on the validation data:
 
 ```bash
-dp --pt-expt freeze -c model.ckpt.pt -o frozen_model.pt2
+dp freeze -c model.ckpt.pt -o frozen_model.pt2
 dp test -m frozen_model.pt2 -s ../data/data_3
 ```
 
@@ -48,14 +42,6 @@ see [training precision](#training-precision).
 
 The JSON examples below show sections to put in a complete input; they are not
 standalone training files.
-
-### Backends
-
-| Backend            | Command        | Use                                                                                                    |
-| ------------------ | -------------- | ------------------------------------------------------------------------------------------------------ |
-| PyTorch Exportable | `dp --pt-expt` | Recommended. Needed for MoE.                                                                           |
-| PyTorch            | `dp --pt`      | Property fitting, LoRA fine-tuning and direct-force denoising.                                         |
-| JAX                | `dp --jax`     | Training, including property fitting and LoRA fine-tuning, and Python inference with `.jax` or `.hlo`. |
 
 ## Choosing a model
 
@@ -96,7 +82,7 @@ Two families of presets are available. Sizes are listed from smaller to larger
 models; compare validation errors and runtime on your data when choosing one.
 Use the latest version of a family unless you reproduce an older model.
 
-DPA4 presets are named `dpa4-<size>-<version>` and work with every backend:
+DPA4 presets are named `dpa4-<size>-<version>`.
 
 | Version     | Available sizes                                             |
 | ----------- | ----------------------------------------------------------- |
@@ -104,8 +90,7 @@ DPA4 presets are named `dpa4-<size>-<version>` and work with every backend:
 | `v20260820` | `nano`, `mini`, `neo`, `air`, `plus`, `pro`                 |
 
 DPA4.5 presets are named `dpa4.5-<size>-<version>`. They define
-O(3)-equivariant DPA4 models, run on the PyTorch Exportable backend, and can
-be trained with the JAX backend:
+O(3)-equivariant DPA4 models.
 
 | Version     | Available sizes                                    |
 | ----------- | -------------------------------------------------- |
@@ -200,7 +185,7 @@ includes every neighbor within `rcut`. Changing `sel` has no effect on
 normalization, energies, forces or virials. Keep `--lower-kind auto` when
 freezing. These models do not support `--lower-kind nlist`.
 
-`so3_readout` controls how the final scalar descriptor uses angular information. `none` uses only the degree-zero channels. `glu` and `mlp` combine all degrees on the SO(3) grid before extracting the scalar, using a quadratic grid product or a pointwise polynomial MLP, respectively. Both grid modes use the final block’s degree. Their frame order is `readout_kmax` (default `kmax`, configurable on JAX and PyTorch Exportable only), capped at the readout degree.
+`so3_readout` controls how the final scalar descriptor uses angular information. `none` uses only the degree-zero channels. `glu` and `mlp` combine all degrees on the SO(3) grid before extracting the scalar, using a quadratic grid product or a pointwise polynomial MLP, respectively. Both grid modes use the final block’s degree. Their frame order is `readout_kmax` (default `kmax`), capped at the readout degree.
 
 ## Training
 
@@ -214,20 +199,12 @@ To fine-tune a pretrained DPA4 checkpoint, prepare an input for the target data
 and pass the checkpoint to training:
 
 ```bash
-dp --pt-expt train input_finetune.json --finetune pretrained.pt
+dp train input_finetune.json --finetune pretrained.pt
 ```
 
 Keep the pretrained model's architecture when transferring its weights. See
 [fine-tuning](../train/finetuning.md) for choosing fitting networks and
 multi-task branches.
-
-### LoRA fine-tuning
-
-The PyTorch (`dp --pt`) and JAX (`dp --jax`) backends fine-tune a single-task
-model with LoRA through `model.lora.rank` and `model.lora.alpha`. Use the
-[LoRA input](../../examples/water/dpa4/lora_ft.json) with the `--finetune`
-command. Best checkpoints include the trained adapters and can be deployed
-without a separate adapter file.
 
 ### Training precision
 
@@ -235,12 +212,7 @@ without a separate adapter file.
 precision during CUDA training and can reduce memory use. Set it to `false` on
 a GPU without native bfloat16 support. It has no effect on a CPU.
 
-Compilation and TF32 settings depend on the backend:
-
-| Setting                    | PyTorch             | PyTorch Exportable        | JAX                    |
-| -------------------------- | ------------------- | ------------------------- | ---------------------- |
-| Compile training           | `model.use_compile` | `training.enable_compile` | Not needed             |
-| Allow TF32 during training | `model.enable_tf32` | `training.enable_tf32`    | `training.enable_tf32` |
+Use `training.enable_compile` to compile training and `training.enable_tf32` to allow TF32. See [mixed precision](../train/training-advanced.md#mixed-precision) for the interaction between `training.enable_amp` and `descriptor.use_amp`.
 
 Training precision and inference precision are configured separately. Check
 validation errors when changing precision settings.
@@ -251,18 +223,13 @@ For multi-task training, see the
 [multi-task guide](../train/multi-task-training.md) and the
 [DPA4 example](../../examples/water/dpa4/input_multitask.json).
 
-The following tasks, like [LoRA fine-tuning](#lora-fine-tuning), use another
-backend than PyTorch Exportable:
+For [property fitting](train-fitting-property.md), use a standard model with `descriptor.type` set to `dpa4`. Set `fitting_net.type` and `loss.type` to `property`. The [property example](../../examples/property/train/input_dpa4.json) trains three properties from `band_prop.npy`. Set `property_name`, `task_dim` and `intensive` to match your labels.
 
-- **Property fitting**, with the PyTorch or the JAX backend. Set
-  `fitting_net.type` and `loss.type` to `property`. The
-  [property example](../../examples/property/train/input_dpa4.json) trains
-  three properties from `band_prop.npy`; set `property_name`, `task_dim` and
-  `intensive` to match your labels.
-- **Direct-force denoising** (experimental), with the PyTorch backend and
-  `loss.type: "dens"`. In this training mode, `sel` limits the neighbor list.
-  Use `auto` or choose a value that covers the maximum neighbor count. See
-  [the denoising example](../../examples/water/dpa4/input_dens.json).
+### Direct-force denoising (DeNS)
+
+The [DeNS input](../../examples/water/dpa4/input_dens.json) documents the `dens` loss for direct forces and coordinate denoising. This task is unavailable in the training and inference commands. It is distinct from [electron density on a grid](train-fitting-density.md).
+
+The `dens` task combines energy supervision with two vector targets. Clean atoms use normalized direct forces. With probability `dens_prob`, a batch also contains corrupted atoms. Each real atom in that batch is selected with probability `dens_corrupt_ratio` and displaced by Gaussian noise $\epsilon$ with standard deviation $\sigma =$ `dens_std`. The target for a displaced atom is $\epsilon/\sigma$. Both terms use the number of real atoms in the batch as the denominator. `dens_denoising_pos_coefficient` weights the noise term. The `sel` setting limits the neighbor count for this task.
 
 ## Zone bridging
 
@@ -314,18 +281,12 @@ To add bridging to a trained model, keep its architecture, add the bridging
 settings and fine-tune; the data edges start at the covalent bond lengths and
 follow the fine-tuning data.
 
-A checkpoint fitted with the earlier switching window does not contain a
-contact record and cannot reproduce its energies and forces with the truncated
-potential. In the PyTorch backend, `--force-load` can initialize the missing
-buffers, or a target with `bridging_clamp: null` can reuse the weights without
-a clamp. Both start from a different energy function and require retraining;
-neither restores the original potential.
+A checkpoint without the contact record cannot reproduce the truncated potential from the network weights alone. Validate the energies and forces after fine-tuning.
 
 Recalibrate an existing model's energy bias with
 `dp change-bias --mode change`, which accounts for the model's complete energy,
 including the analytical term. See [changing the energy bias](change-bias.md).
 
-Use PyTorch Exportable to train and freeze a bridged model for LAMMPS.
 Bridging works with native spin and multi-rank runs.
 
 The shipped NLH coefficients are this project's refit of the
@@ -339,9 +300,7 @@ Pairs containing elements heavier than uranium use normalized ZBL coefficients.
 
 The [long-range latent-charge module](./long-range.md) adds the electrostatic
 interaction between every pair of atoms of a frame, including the pairs beyond
-the cutoff that the short-range model cannot see. It is available with DPA4 in
-the pt-expt backend. Set `long_range` beside the descriptor and the fitting
-network:
+the cutoff of the short-range model. Set `long_range` beside the descriptor and the fitting network.
 
 ```json
 {
@@ -371,10 +330,7 @@ constraint and the deployment rules.
 
 DPA4 can take the magnetic moment of every atom as an input. Use it for
 magnetic materials whose training data carry moments. Spin models train with
-the PyTorch Exportable and PyTorch backends and the `ener_spin` loss; see
-[training spin energy models](train-energy-spin.md) for the `spin` and
-`force_mag` data formats and loss weights. Spin training cannot be combined
-with `dens` mode.
+the `ener_spin` loss. See [training spin energy models](train-energy-spin.md) for the `spin` and `force_mag` data formats and loss weights.
 
 Choose `model.spin.scheme` based on whether spin–orbit coupling (SOC) was
 enabled in the DFT calculations that generated your training labels:
@@ -445,10 +401,10 @@ and the same elements in the same `type_map` order, add the `spin` section,
 change the loss to `ener_spin`, and fine-tune:
 
 ```bash
-dp --pt-expt train input_spin.json --finetune pretrained.pt
+dp train input_spin.json --finetune pretrained.pt
 ```
 
-The same procedure works with `--pt`. Initial predictions can differ from
+Initial predictions can differ from
 the spin-free model, so train and validate the resulting spin model before
 using it.
 
@@ -469,8 +425,7 @@ a single-task model is one task. Consider MoE when you train
   states.
 
 MoE is used in training. Before deployment you merge the model, which gives an
-ordinary DPA4.5 model. Training takes longer with MoE, and it needs the
-PyTorch Exportable backend.
+ordinary DPA4.5 model.
 
 To enable MoE, add an empty `moe` section to the descriptor, to the fitting
 network, or to both, of a DPA4.5 preset:
@@ -507,8 +462,8 @@ for a complete input.
 After training, merge the model and freeze the merged checkpoint:
 
 ```bash
-dp --pt-expt moe-merge model.ckpt.pt -o merged.pt
-dp --pt-expt freeze -c merged.pt -o frozen_model.pt2
+dp moe-merge model.ckpt.pt -o merged.pt
+dp freeze -c merged.pt -o frozen_model.pt2
 ```
 
 `moe-merge` takes the following options:
@@ -555,24 +510,13 @@ for a model that will always keep its element weights: without MAT,
 
 ### Freeze to `.pt2`
 
-For a PyTorch Exportable checkpoint, including a native-spin or bridged
-energy model, run
+To export a DPA4 energy checkpoint, including one with native spin or zone bridging, run
 
 ```bash
-dp --pt-expt freeze -c model.ckpt.pt -o frozen_model.pt2
+dp freeze -c model.ckpt.pt -o frozen_model.pt2
 ```
 
-For a single-precision DPA4/SeZM energy checkpoint trained with `dp --pt`
-without spin, zone bridging or a denoising head, run
-
-```bash
-dp --pt freeze -c model.ckpt.pt -o frozen_model.pt2
-```
-
-Both commands use PyTorch Exportable to write a `.pt2` file for ASE or
-LAMMPS. For a multi-task model, add `--task BRANCH_NAME` (aliases `--head`
-and `--model-branch`) to export one branch. After PyTorch LoRA fine-tuning,
-use a best checkpoint with the adapters merged into the weights.
+Use the resulting `.pt2` file with ASE or LAMMPS. For a multi-task model, add `--task BRANCH_NAME` (aliases `--head` and `--model-branch`) to export one branch.
 DPA4 does not support model compression.
 
 For repeated [ASE calculations](../third-party/ase.md#freeze-a-pytorch-checkpoint), use
@@ -583,18 +527,17 @@ Export on the device type that will run the model. For a CPU archive, hide
 GPUs during export:
 
 ```bash
-CUDA_VISIBLE_DEVICES="" dp --pt-expt freeze -c model.ckpt.pt -o frozen_cpu.pt2
+CUDA_VISIBLE_DEVICES="" dp freeze -c model.ckpt.pt -o frozen_cpu.pt2
 ```
 
 ### Inference precision and performance
 
-Both freeze commands default to `DP_TRITON_INFER=2` and `DP_CUDA_INFER=2`
-on CUDA. These settings use optimized float32 operations.
+On CUDA, `dp freeze` defaults to `DP_TRITON_INFER=2` and `DP_CUDA_INFER=2`. These settings use optimized float32 operations.
 Keep `DP_TF32_INFER=0` and `DP_AMP_INFER=0` when force smoothness matters,
 including molecular dynamics.
 
 ```bash
-DP_TF32_INFER=0 DP_AMP_INFER=0 dp --pt-expt freeze -c model.ckpt.pt -o frozen_model.pt2
+DP_TF32_INFER=0 DP_AMP_INFER=0 dp freeze -c model.ckpt.pt -o frozen_model.pt2
 ```
 
 Set inference options before exporting. A `.pt2` file keeps the settings used
@@ -630,7 +573,7 @@ The element names in `pair_coeff` map LAMMPS atom types to model elements.
 See [the water example](../../examples/water/dpa4/lmp/) and
 [the LAMMPS interface](../third-party/lammps-command.md) for complete inputs.
 
-For a DPA4 spin model frozen with `dp --pt-expt freeze`, use `atom_style spin`
+For a DPA4 spin model frozen with `dp freeze`, use `atom_style spin`
 and the `dpa4spin` pair style:
 
 ```lammps
@@ -677,12 +620,11 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 mpirun -np 4 lmp -in in.lammps
 With KOKKOS, run `mpirun -np 4 lmp -k on g 4 -sf kk -in in.lammps` on one node.
 The number after `-k on g` is the number of GPUs per node.
 Keep the default communication settings when freezing a model for multiple
-MPI ranks. For native spin or zone bridging, train and freeze with
-`dp --pt-expt`. A DPA4 model with a [long-range module](long-range.md)
+MPI ranks. A DPA4 model with a [long-range module](long-range.md)
 requires a single MPI rank.
 
 Use CUDA-aware MPI and keep the default `comm_style brick`.
-For PyTorch Exportable message-passing models running with the host pair
+For message-passing models running with the host pair
 style, keep at least one local or ghost atom on each rank.
 Set `processors Px Py Pz` before `read_data` to keep each subdomain at least
 as wide as the model cutoff plus the neighbor skin when possible.

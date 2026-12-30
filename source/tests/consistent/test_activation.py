@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import sys
 import unittest
 
 import numpy as np
@@ -16,21 +15,11 @@ from ..seed import (
     GLOBAL_SEED,
 )
 from .common import (
-    INSTALLED_JAX,
-    INSTALLED_PD,
-    INSTALLED_PT,
+    INSTALLED_ARRAY_API_STRICT,
     INSTALLED_PT_EXPT,
-    INSTALLED_TF,
-    INSTALLED_TF2,
     parameterized_cases,
 )
 
-if INSTALLED_PT:
-    from deepmd.pt.utils.utils import ActivationFn as ActivationFn_pt
-    from deepmd.pt.utils.utils import to_numpy_array as torch_to_numpy
-    from deepmd.pt_expt.runtime.tensor import (
-        to_torch_tensor,
-    )
 if INSTALLED_PT_EXPT:
     import torch
 
@@ -38,21 +27,6 @@ if INSTALLED_PT_EXPT:
         _torch_activation,
     )
     from deepmd.pt_expt.runtime.env import DEVICE as PT_EXPT_DEVICE
-if INSTALLED_TF:
-    from deepmd.tf.common import get_activation_func as get_activation_fn_tf
-    from deepmd.tf.env import (
-        tf,
-    )
-if INSTALLED_JAX:
-    from deepmd.jax.env import (
-        jnp,
-    )
-if INSTALLED_PD:
-    from deepmd.pd.utils.utils import ActivationFn as ActivationFn_pd
-    from deepmd.pd.utils.utils import to_numpy_array as paddle_to_numpy
-    from deepmd.pd.utils.utils import (
-        to_paddle_tensor,
-    )
 
 
 ACTIVATION_FUNCTION_CURATED_CASES = tuple(
@@ -63,18 +37,22 @@ ACTIVATION_FUNCTION_CURATED_CASES = tuple(
 class TorchActivationTest:
     """Compare PyTorch activation implementations with the dpmodel values."""
 
-    @unittest.skipUnless(INSTALLED_PT, "PyTorch is not installed")
-    def test_pt_consistent_with_ref(self) -> None:
-        test = torch_to_numpy(
-            ActivationFn_pt(self.activation)(to_torch_tensor(self.random_input))
-        )
-        np.testing.assert_allclose(self.ref, test, atol=1e-10)
-
-    @unittest.skipUnless(INSTALLED_PT_EXPT, "PyTorch Exportable is not installed")
+    @unittest.skipUnless(INSTALLED_PT_EXPT, "PyTorch is not installed")
     def test_pt_expt_consistent_with_ref(self) -> None:
         x = torch.tensor(self.random_input, dtype=torch.float64, device=PT_EXPT_DEVICE)
         test = _torch_activation(x, self.activation).detach().cpu().numpy()
         np.testing.assert_allclose(self.ref, test, atol=1e-10)
+
+    @unittest.skipUnless(INSTALLED_PT_EXPT, "PyTorch is not installed")
+    def test_activation_gradient(self) -> None:
+        """Avoid the ReLU kink at zero when taking central differences."""
+        probe = np.linspace(-3.0, 3.0, 24)
+        x = torch.tensor(probe, device=PT_EXPT_DEVICE, requires_grad=True)
+        (grad,) = torch.autograd.grad(_torch_activation(x, self.activation).sum(), x)
+        eps = 1e-6
+        ref = get_activation_fn_dp(self.activation)
+        expected = (ref(probe + eps) - ref(probe - eps)) / (2 * eps)
+        np.testing.assert_allclose(to_numpy_array(grad), expected, rtol=1e-5, atol=1e-6)
 
 
 @parameterized_cases(*ACTIVATION_FUNCTION_CURATED_CASES)
@@ -86,17 +64,8 @@ class TestActivationFunctionConsistent(TorchActivationTest, unittest.TestCase):
         )
         self.ref = get_activation_fn_dp(self.activation)(self.random_input)
 
-    @unittest.skipUnless(INSTALLED_TF, "TensorFlow is not installed")
-    def test_tf_consistent_with_ref(self) -> None:
-        if INSTALLED_TF:
-            place_holder = tf.placeholder(tf.float64, self.random_input.shape)
-            t_test = get_activation_fn_tf(self.activation)(place_holder)
-            with tf.Session() as sess:
-                test = sess.run(t_test, feed_dict={place_holder: self.random_input})
-            np.testing.assert_allclose(self.ref, test, atol=1e-10)
-
     @unittest.skipUnless(
-        sys.version_info >= (3, 9), "array_api_strict doesn't support Python<=3.8"
+        INSTALLED_ARRAY_API_STRICT, "array_api_strict is not installed"
     )
     def test_array_api_strict(self) -> None:
         import array_api_strict as xp
@@ -104,94 +73,6 @@ class TestActivationFunctionConsistent(TorchActivationTest, unittest.TestCase):
         input = xp.asarray(self.random_input)
         test = get_activation_fn_dp(self.activation)(input)
         np.testing.assert_allclose(self.ref, to_numpy_array(test), atol=1e-10)
-
-    @unittest.skipUnless(INSTALLED_JAX, "JAX is not installed")
-    def test_jax_consistent_with_ref(self) -> None:
-        input = jnp.from_dlpack(self.random_input)
-        test = get_activation_fn_dp(self.activation)(input)
-        self.assertTrue(isinstance(test, jnp.ndarray))
-        np.testing.assert_allclose(self.ref, np.from_dlpack(test), atol=1e-10)
-
-    @unittest.skipUnless(INSTALLED_TF2, "TensorFlow 2 is not installed")
-    def test_tf2_consistent_with_ref(self) -> None:
-        from deepmd.tf2.common import (
-            to_tensorflow_array,
-        )
-
-        input = to_tensorflow_array(self.random_input)
-        test = get_activation_fn_dp(self.activation)(input)
-        np.testing.assert_allclose(self.ref, to_numpy_array(test), atol=1e-7)
-
-    @unittest.skipUnless(INSTALLED_TF2, "TensorFlow 2 is not installed")
-    def test_tf2_gradient_consistent_with_ref(self) -> None:
-        """The derivative has to survive the dispatch, not only the value.
-
-        A backend that falls through to a NumPy conversion still returns the
-        right number, because the conversion happens after the value is
-        computed -- but it detaches the term from the tape, so the derivative
-        comes out wrong with nothing to show for it. Comparing forward values
-        alone cannot see that, which is why this compares the gradient.
-
-        The input is deliberately a narrow range rather than the wide random
-        sample the value tests use: for the exact GELU the missing term is
-        ``x * phi(x)``, which vanishes for large ``|x|`` and would hide the
-        very defect this pins.
-
-        The point count is even so that the grid straddles zero without
-        landing on it. ``relu`` and ``relu6`` have a kink there, where the
-        derivative does not exist: autodiff reports the subgradient 0 while a
-        central difference reports 0.5, and neither is wrong. Comparing them
-        at that point tests nothing about dispatch, which is what this is for.
-        """
-        from deepmd._vendors import ndtensorflow as ndtf
-        from deepmd.tf2.env import (
-            tf,
-        )
-
-        probe = np.linspace(-3.0, 3.0, 24)
-        raw = tf.constant(probe, dtype=tf.float64)
-        with tf.GradientTape() as tape:
-            tape.watch(raw)
-            out = get_activation_fn_dp(self.activation)(ndtf.asarray(raw))
-            total = tf.reduce_sum(out.unwrap())
-        grad = tape.gradient(total, raw)
-        self.assertIsNotNone(
-            grad, f"{self.activation} left no gradient path on the tf2 backend"
-        )
-        # central differences on the reference implementation
-        eps = 1e-6
-        ref = get_activation_fn_dp(self.activation)
-        expected = (ref(probe + eps) - ref(probe - eps)) / (2 * eps)
-        np.testing.assert_allclose(to_numpy_array(grad), expected, rtol=1e-5, atol=1e-6)
-
-    @unittest.skipUnless(INSTALLED_TF2, "TensorFlow 2 is not installed")
-    def test_tf2_activation_is_traceable_in_graph_mode(self) -> None:
-        """Every activation must survive ``tf.function``.
-
-        A NumPy conversion is refused outright on a graph tensor, so an
-        activation that reaches one cannot be trained or frozen on tf2 at all.
-        """
-        from deepmd._vendors import ndtensorflow as ndtf
-        from deepmd.tf2.env import (
-            tf,
-        )
-
-        activation = self.activation
-
-        @tf.function
-        def traced(values):
-            return get_activation_fn_dp(activation)(ndtf.asarray(values)).unwrap()
-
-        traced_out = traced(tf.constant(self.random_input, dtype=tf.float64))
-        np.testing.assert_allclose(self.ref, traced_out.numpy(), atol=1e-7)
-
-    @unittest.skipUnless(INSTALLED_PD, "Paddle is not installed")
-    def test_pd_consistent_with_ref(self):
-        if INSTALLED_PD:
-            test = paddle_to_numpy(
-                ActivationFn_pd(self.activation)(to_paddle_tensor(self.random_input))
-            )
-            np.testing.assert_allclose(self.ref, test, atol=1e-10)
 
 
 SILUT_VARIANT_CURATED_CASES = (
@@ -204,7 +85,7 @@ SILUT_VARIANT_CURATED_CASES = (
 
 @parameterized_cases(*SILUT_VARIANT_CURATED_CASES)
 class TestSilutVariantsConsistent(TorchActivationTest, unittest.TestCase):
-    """Cross-backend consistency for silut with different thresholds."""
+    """Check both activation branches for each silut threshold."""
 
     def setUp(self) -> None:
         (self.activation,) = self.param

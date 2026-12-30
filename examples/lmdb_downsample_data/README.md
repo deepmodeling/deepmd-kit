@@ -14,5 +14,5 @@ comparisons with the standard npy data format.**
 
 ```bash
 cd examples/lmdb_downsample_data
-dp --pt train input_lmdb.json
+dp train input_lmdb.json
 ```

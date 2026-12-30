@@ -460,7 +460,7 @@ def get_parser() -> argparse.ArgumentParser:
         "--valid-data", default=None, nargs="+", help="Validation system directories."
     )
     parser_fit.add_argument(
-        "--pretrained", default="DPA-3.1-3M", help="Path to DPA checkpoint (.pt)."
+        "--pretrained", required=True, help="Path to DPA checkpoint (.pt)."
     )
     parser_fit.add_argument("--model-branch", default=None)
     parser_fit.add_argument(
@@ -481,7 +481,9 @@ def get_parser() -> argparse.ArgumentParser:
         default=None,
         help="Label key under set.*/ (e.g. energy, homo, bandgap).",
     )
-    parser_fit.add_argument("--output", default="frozen_model.pth")
+    parser_fit.add_argument(
+        "--output", default="frozen_model.pth", help="Scikit-learn predictor bundle."
+    )
     parser_fit.add_argument("--type-map", default=None)
     parser_fit.add_argument("--task-dim", type=int, default=1)
     parser_fit.add_argument(
@@ -504,7 +506,7 @@ def get_parser() -> argparse.ArgumentParser:
     )
     parser_fit.add_argument(
         "--aux-branch",
-        default="MP_traj_v024_alldata_mixu",
+        default="Default",
         help="(mft) Aux branch name in checkpoint.",
     )
     parser_fit.add_argument(
@@ -558,7 +560,7 @@ def get_parser() -> argparse.ArgumentParser:
     )
     parser_cv.add_argument("--label-key", default="energy")
     parser_cv.add_argument(
-        "--pretrained", default="DPA-3.1-3M", help="Path to DPA checkpoint (.pt)."
+        "--pretrained", required=True, help="Path to DPA checkpoint (.pt)."
     )
     parser_cv.add_argument("--model-branch", default=None)
     parser_cv.add_argument(
@@ -579,10 +581,12 @@ def get_parser() -> argparse.ArgumentParser:
     # -- predict -------------------------------------------------------------
     parser_predict = subparsers.add_parser(
         "predict",
-        help="Predict with a frozen .pth bundle",
+        help="Predict with a scikit-learn predictor bundle",
         parents=[parser_log],
     )
-    parser_predict.add_argument("--model", required=True, help="Path to frozen .pth.")
+    parser_predict.add_argument(
+        "--model", required=True, help="Path to a trusted predictor bundle (.pth)."
+    )
     parser_predict.add_argument(
         "--data", required=True, nargs="+", help="System directories."
     )
@@ -591,10 +595,12 @@ def get_parser() -> argparse.ArgumentParser:
     # -- evaluate ------------------------------------------------------------
     parser_evaluate = subparsers.add_parser(
         "evaluate",
-        help="Evaluate a frozen .pth against stored labels",
+        help="Evaluate a scikit-learn predictor bundle against stored labels",
         parents=[parser_log],
     )
-    parser_evaluate.add_argument("--model", required=True, help="Path to frozen .pth.")
+    parser_evaluate.add_argument(
+        "--model", required=True, help="Path to a trusted predictor bundle (.pth)."
+    )
     parser_evaluate.add_argument(
         "--data", required=True, nargs="+", help="System directories."
     )
@@ -701,6 +707,10 @@ def main(args: Sequence[str] | None = None) -> None:
     log_level = _get_ll(getattr(parsed_args, "log_level", "INFO"))
     _set_log_handles(log_level, getattr(parsed_args, "log_path", None))
 
+    from dpa_adapt.data.errors import (
+        DPADataError,
+    )
+
     try:
         if parsed_args.command == "data":
             handler = _DATA_DISPATCH.get(parsed_args.data_command)
@@ -714,13 +724,6 @@ def main(args: Sequence[str] | None = None) -> None:
                 _LOG.error("Unknown dpa-adapt command: %s", parsed_args.command)
                 sys.exit(1)
             sys.exit(handler(parsed_args))
-    except Exception as exc:
-        # Lazy-import DPADataError so that --help doesn't trigger heavy imports.
-        from dpa_adapt.data.errors import (
-            DPADataError,
-        )
-
-        if isinstance(exc, DPADataError):
-            _LOG.error("%s", exc)
-            sys.exit(1)
-        raise
+    except DPADataError as exc:
+        _LOG.error("%s", exc)
+        sys.exit(1)

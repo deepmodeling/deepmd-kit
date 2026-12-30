@@ -36,11 +36,9 @@ class NeighborStatOP(NeighborStatOPDP):
 class NeighborStat(BaseNeighborStat):
     """Neighbor statistics using torch on env.DEVICE.
 
-    The statistics are evaluated one frame batch at a time. The intermediate
-    tensor is of shape ``[nframes, nloc, nall, 3]``, so processing a whole set
-    at once needs hundreds of GiB for a large set; :class:`AutoBatchSize`
-    keeps the batch within the available device memory, as the PyTorch,
-    Paddle, JAX and TensorFlow backends already do.
+    The displacement tensor has shape ``(nframes, nloc, nall, 3)``.
+    :class:`AutoBatchSize` limits the number of frames processed together
+    to fit the available device memory.
 
     Parameters
     ----------

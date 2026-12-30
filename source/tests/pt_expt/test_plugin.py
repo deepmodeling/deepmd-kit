@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Model plugins are independent of backend discovery and shared utilities."""
+"""A component is discovered by its requested type and registers its own schema."""
 
 import json
 import subprocess
@@ -16,12 +16,12 @@ from unittest.mock import (
 )
 
 
-def test_pt_expt_loads_plugin_entry_points() -> None:
+def test_descriptor_loads_selected_component() -> None:
     """Use a fresh interpreter to exercise first use without resetting modules."""
     subprocess.run([sys.executable, __file__, "descriptor"], check=True)
 
 
-def test_pt_expt_training_plugin(tmp_path: Path) -> None:
+def test_training_loads_selected_component(tmp_path: Path) -> None:
     """An entry point can supply both a descriptor and its training schema."""
     from .test_training import (
         EXAMPLE_DIR,
@@ -30,6 +30,7 @@ def test_pt_expt_training_plugin(tmp_path: Path) -> None:
 
     config = _make_config(str(Path(EXAMPLE_DIR) / "data"), numb_steps=1)
     config["model"]["descriptor"]["type"] = "external"
+    config["model"]["info"] = {"type": "unused"}
     (tmp_path / "input.json").write_text(json.dumps(config))
     subprocess.run([sys.executable, __file__, "train"], cwd=tmp_path, check=True)
     assert (tmp_path / "model.ckpt-1.pt").is_file()
@@ -71,21 +72,29 @@ def _check_descriptor(plugin: Mock) -> None:
 
 if __name__ == "__main__":
     plugin = Mock()
+    plugin.name = "external"
     plugin.load.side_effect = _register_descriptor
+    unused = Mock()
+    unused.name = "unused"
     entry_points = metadata.entry_points
 
     def _discover(**kwargs: str) -> object:
-        if kwargs.get("group") == "deepmd.pt_expt":
-            return [plugin]
+        if kwargs.get("group") == "deepmd.components":
+            return [plugin, unused]
         return entry_points(**kwargs)
 
     with patch.object(metadata, "entry_points", _discover):
         import deepmd.pt_expt.runtime  # noqa: F401
-        from deepmd.backend.backend import (
-            Backend,
+        from deepmd.dpmodel.descriptor import DescrptSeA as NumPySeA
+        from deepmd.dpmodel.descriptor.base_descriptor import (
+            BaseDescriptor as NumPyDescriptor,
+        )
+        from deepmd.utils.argcheck import (
+            gen_json,
         )
 
-        assert "pt-expt" in Backend.get_backends()
+        assert NumPyDescriptor.get_class_by_type("se_e2_a") is NumPySeA
+        gen_json()
         assert "torch" not in sys.modules
         plugin.load.assert_not_called()
 
@@ -94,7 +103,7 @@ if __name__ == "__main__":
                 main,
             )
 
-            main(["--pt-expt", "train", "input.json"])
+            main(["train", "input.json"])
         else:
             _check_descriptor(plugin)
 
@@ -105,3 +114,4 @@ if __name__ == "__main__":
 
         assert BaseModel.get_plugins()["ener"] is EnergyModel
         plugin.load.assert_called_once_with()
+        unused.load.assert_not_called()

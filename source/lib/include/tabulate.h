@@ -171,7 +171,7 @@ void tabulate_fusion_se_t_tebd_grad_grad_cpu(FPTYPE* dz_dy,
                                              const int nnei_j,
                                              const int last_layer_size);
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 template <typename FPTYPE>
 void tabulate_fusion_se_a_gpu(FPTYPE* out,
                               const FPTYPE* table,
@@ -317,5 +317,5 @@ void tabulate_fusion_se_t_tebd_grad_grad_gpu(FPTYPE* dz_dy,
                                              const int nnei_i,
                                              const int nnei_j,
                                              const int last_layer_size);
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#endif  // DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 }  // namespace deepmd

@@ -44,7 +44,7 @@ void compute_cell_info(int* cell_info,
                        const float& rcut,
                        const deepmd::Region<FPTYPE>& region);
 
-#if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#if DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 // normalize coords
 // output:
 // coord
@@ -83,6 +83,6 @@ int copy_coord_gpu(FPTYPE* out_c,
                    const int& total_cellnum,
                    const int* cell_info,
                    const deepmd::Region<FPTYPE>& region);
-#endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM
+#endif  // DEEPMD_USE_CUDA || DEEPMD_USE_ROCM
 
 }  // namespace deepmd

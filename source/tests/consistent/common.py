@@ -1,18 +1,14 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+"""Portable model records and array execution checks."""
+
 import itertools
-import os
 import re
 import sys
-import unittest
-from abc import (
-    ABC,
-    abstractmethod,
-)
 from collections.abc import (
     Callable,
 )
-from enum import (
-    Enum,
+from copy import (
+    deepcopy,
 )
 from importlib.util import (
     find_spec,
@@ -21,9 +17,6 @@ from typing import (
     Any,
     ClassVar,
 )
-from uuid import (
-    uuid4,
-)
 
 import numpy as np
 import pytest
@@ -31,588 +24,122 @@ from dargs import (
     Argument,
 )
 
-from deepmd.backend.tensorflow import (
-    Backend,
-)
-
-from ..utils import (
-    CI,
-    DP_TEST_TF2_ONLY,
-    TEST_DEVICE,
-)
-
-RUN_TF2_BACKEND_TESTS = os.environ.get("DEEPMD_TEST_TF2") == "1" or DP_TEST_TF2_ONLY
-
-INSTALLED_TF = (
-    not RUN_TF2_BACKEND_TESTS and Backend.get_backend("tensorflow")().is_available()
-)
-try:
-    _TF2_BACKEND = Backend.get_backend("tf2")
-except (KeyError, RuntimeError):
-    _TF2_BACKEND = None
-INSTALLED_TF2 = (
-    RUN_TF2_BACKEND_TESTS and _TF2_BACKEND is not None and _TF2_BACKEND().is_available()
-)
-INSTALLED_PT = Backend.get_backend("pytorch")().is_available()
-try:
-    _PT_EXPT_BACKEND = Backend.get_backend("pytorch-exportable")
-except (KeyError, RuntimeError):
-    _PT_EXPT_BACKEND = None
-INSTALLED_PT_EXPT = _PT_EXPT_BACKEND is not None and _PT_EXPT_BACKEND().is_available()
-INSTALLED_JAX = Backend.get_backend("jax")().is_available()
-INSTALLED_PD = Backend.get_backend("paddle")().is_available()
+INSTALLED_PT_EXPT = find_spec("torch") is not None
 INSTALLED_ARRAY_API_STRICT = find_spec("array_api_strict") is not None
-# CUDA CI may explicitly omit Paddle while its external artifacts are
-# unavailable, without disabling the remaining cross-backend checks.
-CI_ALLOW_MISSING_PADDLE = os.environ.get("DP_CI_ALLOW_MISSING_PADDLE") == "1"
-
-if (
-    os.environ.get("CI")
-    and not RUN_TF2_BACKEND_TESTS
-    and not (
-        INSTALLED_TF and INSTALLED_PT and (INSTALLED_PD or CI_ALLOW_MISSING_PADDLE)
-    )
-):
-    raise ImportError("TensorFlow, PyTorch or Paddle should be tested in the CI")
 
 
-if INSTALLED_TF:
-    from deepmd.tf.common import (
-        clear_session,
-    )
-    from deepmd.tf.env import (
-        default_tf_session_config,
-        tf,
-    )
-    from deepmd.tf.utils.sess import (
-        run_sess,
-    )
+class NumPyTest:
+    """Check reconstruction of a portable model and all predicted outputs."""
 
-
-__all__ = [
-    "INSTALLED_ARRAY_API_STRICT",
-    "INSTALLED_JAX",
-    "INSTALLED_PD",
-    "INSTALLED_PT",
-    "INSTALLED_PT_EXPT",
-    "INSTALLED_TF",
-    "INSTALLED_TF2",
-    "RUN_TF2_BACKEND_TESTS",
-    "CommonTest",
-    "parameterized",
-    "parameterized_cases",
-]
-
-SKIP_FLAG = object()
-
-
-class CommonTest(ABC):
     data: ClassVar[dict]
-    """Arguments data."""
     additional_data: ClassVar[dict] = {}
-    """Additional data that will not be checked."""
-    tf_class: ClassVar[type | None]
-    """TensorFlow model class."""
-    tf2_class: ClassVar[type | None] = None
-    """TensorFlow 2 model class."""
-    dp_class: ClassVar[type | None]
-    """Native DP model class."""
-    pt_class: ClassVar[type | None]
-    """PyTorch model class."""
-    pt_expt_class: ClassVar[type | None] = None
-    """PyTorch exportable model class."""
-    jax_class: ClassVar[type | None]
-    """JAX model class."""
-    pd_class: ClassVar[type | None]
-    """Paddle model class."""
-    array_api_strict_class: ClassVar[type | None]
-    args: ClassVar[Argument | list[Argument] | None]
-    """Arguments that maps to the `data`."""
-    skip_dp: ClassVar[bool] = False
-    """Whether to skip the native DP model."""
-    skip_tf: ClassVar[bool] = not INSTALLED_TF
-    """Whether to skip the TensorFlow model."""
-    skip_tf2: ClassVar[bool] = not INSTALLED_TF2
-    """Whether to skip the TensorFlow 2 model."""
-    skip_pt: ClassVar[bool] = not INSTALLED_PT
-    """Whether to skip the PyTorch model."""
-    skip_pt_expt: ClassVar[bool] = not INSTALLED_PT_EXPT
-    """Whether to skip the PyTorch exportable model."""
-    # we may usually skip jax before jax is fully supported
-    skip_jax: ClassVar[bool] = True
-    """Whether to skip the JAX model."""
-    skip_pd: ClassVar[bool] = True
-    """Whether to skip the Paddle model."""
-    skip_array_api_strict: ClassVar[bool] = True
-    """Whether to skip the array_api_strict model."""
+    dp_class: ClassVar[type]
+    args: ClassVar[Argument | list[Argument] | None] = None
     rtol = 1e-10
-    """Relative tolerance for comparing the return value. Override for float32."""
     atol = 1e-10
-    """Absolute tolerance for comparing the return value. Override for float32."""
 
-    def setUp(self) -> None:
-        self.unique_id = uuid4().hex
+    def eval_dp(self, model: Any) -> Any:
+        return self.evaluate(model, np.asarray)
 
-    def reset_unique_id(self) -> None:
-        self.unique_id = uuid4().hex
-
-    def init_backend_cls(self, cls) -> Any:
-        """Initialize a backend model."""
-        assert self.data is not None
-        if self.args is None:
-            data = self.data
-        else:
-            if isinstance(self.args, list):
-                base = Argument("arg", dict, sub_fields=self.args)
-            elif isinstance(self.args, Argument):
-                base = self.args
-            else:
-                raise ValueError("Invalid type for args")
-            data = base.normalize_value(self.data, trim_pattern="_*")
+    def init_model(self, cls: type) -> Any:
+        data = self.data
+        if self.args is not None:
+            base = self.args
+            if isinstance(base, list):
+                base = Argument("arg", dict, sub_fields=base)
+            data = base.normalize_value(data, trim_pattern="_*")
             base.check_value(data, strict=True)
         return self.pass_data_to_cls(cls, data)
 
-    def pass_data_to_cls(self, cls, data) -> Any:
-        """Pass data to the class."""
+    def pass_data_to_cls(self, cls: type, data: dict) -> Any:
         return cls(**data, **self.additional_data)
 
-    @abstractmethod
-    def build_tf(self, obj: Any, suffix: str) -> tuple[list, dict]:
-        """Build the TF graph.
-
-        Parameters
-        ----------
-        obj : Any
-            The object of TF
-        suffix : str
-            The suffix of the scope
-
-        Returns
-        -------
-        list of tf.Tensor
-            The list of tensors
-        dict
-            The feed_dict
-        """
-
-    @abstractmethod
-    def eval_dp(self, dp_obj: Any) -> Any:
-        """Evaluate the return value of DP.
-
-        Parameters
-        ----------
-        dp_obj : Any
-            The object of DP
-        """
-
-    @abstractmethod
-    def eval_pt(self, pt_obj: Any) -> Any:
-        """Evaluate the return value of PT.
-
-        Parameters
-        ----------
-        pt_obj : Any
-            The object of PT
-        """
-
-    def eval_pt_expt(self, pt_expt_obj: Any) -> Any:
-        """Evaluate the return value of PT exportable.
-
-        Parameters
-        ----------
-        pt_expt_obj : Any
-            The object of PT exportable
-        """
-        raise NotImplementedError("Not implemented")
-
-    def eval_tf2(self, tf2_obj: Any) -> Any:
-        """Evaluate the return value of TensorFlow 2.
-
-        Parameters
-        ----------
-        tf2_obj : Any
-            The object of TensorFlow 2
-        """
-        raise NotImplementedError("Not implemented")
-
-    def eval_jax(self, jax_obj: Any) -> Any:
-        """Evaluate the return value of JAX.
-
-        Parameters
-        ----------
-        jax_obj : Any
-            The object of JAX
-        """
-        raise NotImplementedError("Not implemented")
-
-    def eval_pd(self, pd_obj: Any) -> Any:
-        """Evaluate the return value of PD.
-
-        Parameters
-        ----------
-        pd_obj : Any
-            The object of PD
-        """
-        raise NotImplementedError("Not implemented")
-
-    def eval_array_api_strict(self, array_api_strict_obj: Any) -> Any:
-        """Evaluate the return value of array_api_strict.
-
-        Parameters
-        ----------
-        array_api_strict_obj : Any
-            The object of array_api_strict
-        """
-        raise NotImplementedError("Not implemented")
-
-    class RefBackend(Enum):
-        """Reference backend."""
-
-        TF = 1
-        DP = 2
-        PT = 3
-        PT_EXPT = 4
-        PD = 5
-        JAX = 6
-        ARRAY_API_STRICT = 7
-        TF2 = 8
-
-    @abstractmethod
-    def extract_ret(
-        self, ret: Any, backend: RefBackend
-    ) -> tuple[np.ndarray, ...] | dict[str, np.ndarray]:
-        """Extract the return value when comparing with other backends.
-
-        Parameters
-        ----------
-        ret : Any
-            The return value
-        backend : RefBackend
-            The backend
-
-        Returns
-        -------
-        tuple[np.ndarray, ...] | dict[str, np.ndarray]
-            The extracted return value. If a dict is returned, keys are used
-            in error messages to identify which value mismatches.
-        """
-
-    def _compare_ret(self, ret1, ret2) -> None:
-        """Compare two extracted return values (tuple or dict).
-
-        For dicts, keys must match exactly unless one dict contains only
-        ``"loss"`` (e.g. TF backend), in which case only ``"loss"`` is compared.
-        """
-        if isinstance(ret1, dict) and isinstance(ret2, dict):
-            keys1, keys2 = sorted(ret1.keys()), sorted(ret2.keys())
-            if keys1 == ["loss"] or keys2 == ["loss"]:
-                compare_keys = ["loss"]
-            else:
-                self.assertEqual(
-                    keys1,
-                    keys2,
-                    f"Keys mismatch: {keys1} vs {keys2}",
-                )
-                compare_keys = keys1
-            for key in compare_keys:
-                rr1, rr2 = ret1[key], ret2[key]
-                if rr1 is SKIP_FLAG or rr2 is SKIP_FLAG:
-                    continue
-                np.testing.assert_allclose(
-                    rr1, rr2, rtol=self.rtol, atol=self.atol, err_msg=f"key: {key}"
-                )
-                assert rr1.dtype == rr2.dtype, f"key {key}: {rr1.dtype} != {rr2.dtype}"
-        else:
-            for rr1, rr2 in zip(ret1, ret2, strict=True):
-                if rr1 is SKIP_FLAG or rr2 is SKIP_FLAG:
-                    continue
-                np.testing.assert_allclose(
-                    rr1.ravel(), rr2.ravel(), rtol=self.rtol, atol=self.atol
-                )
-                assert rr1.dtype == rr2.dtype, f"{rr1.dtype} != {rr2.dtype}"
-
-    def build_eval_tf(
-        self, sess: "tf.Session", obj: Any, suffix: str
-    ) -> list[np.ndarray]:
-        """Build and evaluate the TF graph."""
-        t_out, feed_dict = self.build_tf(obj, suffix)
-
-        t_out_indentity = [
-            tf.identity(tt, name=f"o_{ii}_{suffix}") for ii, tt in enumerate(t_out)
-        ]
-        run_sess(sess, tf.global_variables_initializer())
-        return run_sess(
-            sess,
-            t_out_indentity,
-            feed_dict=feed_dict,
-        )
-
-    def get_tf_ret_serialization_from_cls(self, obj):
-        with tf.Session(config=default_tf_session_config) as sess:
-            graph = tf.get_default_graph()
-            ret = self.build_eval_tf(sess, obj, suffix=self.unique_id)
-            output_graph_def = tf.graph_util.convert_variables_to_constants(
-                sess,
-                graph.as_graph_def(),
-                [f"o_{ii}_{self.unique_id}" for ii, _ in enumerate(ret)],
-            )
-            with tf.Graph().as_default() as new_graph:
-                tf.import_graph_def(output_graph_def, name="")
-            obj.init_variables(new_graph, output_graph_def, suffix=self.unique_id)
-
-            data = obj.serialize(suffix=self.unique_id)
-        return ret, data
-
-    def get_reference_backend(self):
-        """Get the reference backend.
-
-        Order of checking for ref: DP, TF, PT.
-        """
-        if not self.skip_dp:
-            return self.RefBackend.DP
-        if not self.skip_tf:
-            return self.RefBackend.TF
-        if not self.skip_pt:
-            return self.RefBackend.PT
-        if not self.skip_pt_expt and self.pt_expt_class is not None:
-            return self.RefBackend.PT_EXPT
-        if not self.skip_jax:
-            return self.RefBackend.JAX
-        if not self.skip_pd:
-            return self.RefBackend.PD
-        if not self.skip_array_api_strict:
-            return self.RefBackend.ARRAY_API_STRICT
-        if not self.skip_tf2 and self.tf2_class is not None:
-            return self.RefBackend.TF2
-        raise ValueError("No available reference")
-
-    def get_reference_ret_serialization(self, ref: RefBackend):
-        if ref == self.RefBackend.DP:
-            obj = self.init_backend_cls(self.dp_class)
-            return self.eval_dp(obj), obj.serialize()
-        if ref == self.RefBackend.TF:
-            obj = self.init_backend_cls(self.tf_class)
-            self.reset_unique_id()
-            return self.get_tf_ret_serialization_from_cls(obj)
-        if ref == self.RefBackend.PT:
-            obj = self.init_backend_cls(self.pt_class)
-            return self.eval_pt(obj), obj.serialize()
-        if ref == self.RefBackend.PT_EXPT:
-            if self.pt_expt_class is None:
-                raise ValueError("PT exportable class is not set")
-            obj = self.init_backend_cls(self.pt_expt_class)
-            return self.eval_pt_expt(obj), obj.serialize()
-        if ref == self.RefBackend.JAX:
-            obj = self.init_backend_cls(self.jax_class)
-            return self.eval_jax(obj), obj.serialize()
-        if ref == self.RefBackend.PD:
-            obj = self.init_backend_cls(self.pd_class)
-            return self.eval_pd(obj), obj.serialize()
-        if ref == self.RefBackend.ARRAY_API_STRICT:
-            obj = self.init_backend_cls(self.array_api_strict_class)
-            return self.eval_array_api_strict(obj), obj.serialize()
-        if ref == self.RefBackend.TF2:
-            if self.tf2_class is None:
-                raise ValueError("TF2 class is not set")
-            obj = self.init_backend_cls(self.tf2_class)
-            return self.eval_tf2(obj), obj.serialize()
-        raise ValueError("No available reference")
-
-    def _check_reference(
-        self, backend: RefBackend, cls: type, evaluate: Callable
-    ) -> None:
-        """Compare the target backend with a serialized reference model."""
-        reference = self.get_reference_backend()
-        if reference == backend:
-            self.skipTest("Reference is self")
-        expected, data = self.get_reference_ret_serialization(reference)
-        expected = self.extract_ret(expected, reference)
-        obj = cls.deserialize(data)
-        actual = self.extract_ret(evaluate(obj), backend)
-        serialized = obj.serialize()
-        if backend in (
-            self.RefBackend.PT,
-            self.RefBackend.PT_EXPT,
-            self.RefBackend.PD,
-            self.RefBackend.TF2,
-        ) and obj.__class__.__name__.startswith(("Polar", "Dipole", "DOS")):
-            # Tensor fitting metadata differs across backends.
-            keys = data.keys() & serialized.keys()
-            data = {k: data[k] for k in keys}
-            serialized = {k: serialized[k] for k in keys}
-        if backend not in (self.RefBackend.DP, self.RefBackend.ARRAY_API_STRICT):
-            data.pop("@variables", None)
-            serialized.pop("@variables", None)
-        np.testing.assert_equal(data, serialized)
-        self._compare_ret(expected, actual)
-
-    def _check_round_trip(self, cls: type, evaluate: Callable) -> None:
-        """Compare all outputs and their dtypes before and after deserialization."""
-        model = self.init_backend_cls(cls)
-        expected = evaluate(model)
-        data = model.serialize()
-        restored = cls.deserialize(data)
-        actual = evaluate(restored)
-        np.testing.assert_equal(data, restored.serialize())
+    def _compare(self, expected: Any, actual: Any) -> None:
+        """Preserve the shape and dtype of each output, including optional terms."""
         if isinstance(expected, dict):
             self.assertEqual(expected.keys(), actual.keys())
-            actual = [actual[key] for key in expected]
-            expected = expected.values()
-        for left, right in zip(expected, actual, strict=True):
-            if isinstance(left, np.ndarray) and isinstance(right, np.ndarray):
-                np.testing.assert_allclose(left, right, rtol=self.rtol, atol=self.atol)
-                self.assertEqual(left.dtype, right.dtype)
-            else:
-                self.assertEqual(left, right)
+            for key, value in expected.items():
+                with self.subTest(output=key):
+                    self._compare(value, actual[key])
+        elif isinstance(expected, (tuple, list)):
+            for left, right in zip(expected, actual, strict=True):
+                self._compare(left, right)
+        elif isinstance(expected, (np.ndarray, np.generic)):
+            self.assertEqual(expected.dtype, actual.dtype)
+            self.assertEqual(expected.shape, actual.shape)
+            np.testing.assert_allclose(expected, actual, rtol=self.rtol, atol=self.atol)
+        else:
+            self.assertEqual(expected, actual)
 
-    if INSTALLED_TF:
+    def extract_ret(self, ret: Any) -> Any:
+        return ret
 
-        def test_tf_consistent_with_ref(self) -> None:
-            """Test whether TF and reference are consistent."""
-            if self.skip_tf:
-                self.skipTest("Unsupported backend")
-            ref_backend = self.get_reference_backend()
-            if ref_backend == self.RefBackend.TF:
-                self.skipTest("Reference is self")
-            ret1, data1 = self.get_reference_ret_serialization(ref_backend)
-            ret1 = self.extract_ret(ret1, ref_backend)
-            self.reset_unique_id()
-            tf_obj = self.tf_class.deserialize(data1, suffix=self.unique_id)
-            ret2, data2 = self.get_tf_ret_serialization_from_cls(tf_obj)
-            ret2 = self.extract_ret(ret2, self.RefBackend.TF)
-            if tf_obj.__class__.__name__.startswith(("Polar", "Dipole", "DOS")):
-                # tf, pt serialization mismatch
-                common_keys = set(data1.keys()) & set(data2.keys())
-                data1 = {k: data1[k] for k in common_keys}
-                data2 = {k: data2[k] for k in common_keys}
+    def _check_reference(self, cls: type, evaluate: Callable) -> None:
+        model = self.init_model(self.dp_class)
+        expected = self.extract_ret(self.eval_dp(model))
+        record = model.serialize()
+        target = cls.deserialize(deepcopy(record))
+        np.testing.assert_equal(record, target.serialize())
+        actual = self.extract_ret(evaluate(target))
+        self._compare(expected, actual)
 
-            # not comparing version
-            data1.pop("@version")
-            data2.pop("@version")
+    def _check_round_trip(self, cls: type, evaluate: Callable) -> None:
+        model = self.init_model(cls)
+        expected = evaluate(model)
+        record = model.serialize()
+        restored = cls.deserialize(deepcopy(record))
+        actual = evaluate(restored)
+        np.testing.assert_equal(record, restored.serialize())
+        self._compare(expected, actual)
 
-            np.testing.assert_equal(data1, data2)
-            self._compare_ret(ret1, ret2)
-
-        def test_tf_self_consistent(self) -> None:
-            """Test whether TF is self consistent."""
-            if self.skip_tf:
-                self.skipTest("Unsupported backend")
-            obj1 = self.init_backend_cls(self.tf_class)
-            self.reset_unique_id()
-            ret1, data1 = self.get_tf_ret_serialization_from_cls(obj1)
-            self.reset_unique_id()
-            obj2 = self.tf_class.deserialize(data1, suffix=self.unique_id)
-            ret2, data2 = self.get_tf_ret_serialization_from_cls(obj2)
-            np.testing.assert_equal(data1, data2)
-            for rr1, rr2 in zip(ret1, ret2, strict=True):
-                np.testing.assert_allclose(rr1, rr2, rtol=self.rtol, atol=self.atol)
-                assert rr1.dtype == rr2.dtype, f"{rr1.dtype} != {rr2.dtype}"
-
-    @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
-    def test_dp_self_consistent(self) -> None:
-        if self.skip_dp:
-            self.skipTest("Unsupported backend")
+    def test_numpy_round_trip(self) -> None:
         self._check_round_trip(self.dp_class, self.eval_dp)
 
-    if INSTALLED_PT:
 
-        def test_pt_consistent_with_ref(self) -> None:
-            if self.skip_pt:
-                self.skipTest("Unsupported backend")
-            self._check_reference(self.RefBackend.PT, self.pt_class, self.eval_pt)
+class CommonTest(NumPyTest):
+    """Compare NumPy and PyTorch on the same portable weights."""
 
-        @pytest.mark.cpu_ci
-        def test_pt_self_consistent(self) -> None:
-            if self.skip_pt:
-                self.skipTest("Unsupported backend")
-            self._check_round_trip(self.pt_class, self.eval_pt)
+    pt_expt_class: ClassVar[type]
+
+    def eval_pt_expt(self, model: Any) -> Any:
+        from deepmd.pt_expt.common import (
+            to_torch_array,
+        )
+
+        return self.evaluate(model, to_torch_array)
 
     if INSTALLED_PT_EXPT:
 
-        def test_pt_expt_consistent_with_ref(self) -> None:
-            if self.skip_pt_expt or self.pt_expt_class is None:
-                self.skipTest("Unsupported backend")
-            self._check_reference(
-                self.RefBackend.PT_EXPT, self.pt_expt_class, self.eval_pt_expt
-            )
+        def test_torch_from_numpy(self) -> None:
+            self._check_reference(self.pt_expt_class, self.eval_pt_expt)
 
         @pytest.mark.cpu_ci
-        def test_pt_expt_self_consistent(self) -> None:
-            if self.skip_pt_expt or self.pt_expt_class is None:
-                self.skipTest("Unsupported backend")
+        def test_torch_round_trip(self) -> None:
             self._check_round_trip(self.pt_expt_class, self.eval_pt_expt)
 
-    if INSTALLED_TF2:
 
-        @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
-        def test_tf2_consistent_with_ref(self) -> None:
-            if self.skip_tf2 or self.tf2_class is None:
-                self.skipTest("Unsupported backend")
-            self._check_reference(self.RefBackend.TF2, self.tf2_class, self.eval_tf2)
+class ArrayAPITest(CommonTest):
+    """Check the Array API contract with strict arrays."""
 
-        @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
-        def test_tf2_self_consistent(self) -> None:
-            if self.skip_tf2 or self.tf2_class is None:
-                self.skipTest("Unsupported backend")
-            model = self.init_backend_cls(self.tf2_class)
-            expected = self.eval_tf2(model)
-            data = model.serialize()
-            restored = self.tf2_class.deserialize(data)
-            actual = self.eval_tf2(restored)
-            np.testing.assert_equal(data, restored.serialize())
-            self._compare_ret(
-                self.extract_ret(expected, self.RefBackend.TF2),
-                self.extract_ret(actual, self.RefBackend.TF2),
-            )
+    array_api_strict_class: ClassVar[type]
 
-    if INSTALLED_JAX:
+    def eval_array_api_strict(self, model: Any) -> Any:
+        import array_api_strict
 
-        def test_jax_consistent_with_ref(self) -> None:
-            if self.skip_jax:
-                self.skipTest("Unsupported backend")
-            self._check_reference(self.RefBackend.JAX, self.jax_class, self.eval_jax)
-
-        def test_jax_self_consistent(self) -> None:
-            if self.skip_jax:
-                self.skipTest("Unsupported backend")
-            self._check_round_trip(self.jax_class, self.eval_jax)
-
-    if INSTALLED_PD:
-
-        def test_pd_consistent_with_ref(self) -> None:
-            if self.skip_pd:
-                self.skipTest("Unsupported backend")
-            self._check_reference(self.RefBackend.PD, self.pd_class, self.eval_pd)
-
-        def test_pd_self_consistent(self) -> None:
-            if self.skip_pd:
-                self.skipTest("Unsupported backend")
-            self._check_round_trip(self.pd_class, self.eval_pd)
+        return self.evaluate(model, array_api_strict.asarray)
 
     if INSTALLED_ARRAY_API_STRICT:
 
-        @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
-        def test_array_api_strict_consistent_with_ref(self) -> None:
-            if self.skip_array_api_strict:
-                self.skipTest("Unsupported backend")
+        def test_strict_from_numpy(self) -> None:
             self._check_reference(
-                self.RefBackend.ARRAY_API_STRICT,
-                self.array_api_strict_class,
-                self.eval_array_api_strict,
-            )
-
-        @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
-        def test_array_api_strict_self_consistent(self) -> None:
-            if self.skip_array_api_strict:
-                self.skipTest("Unsupported backend")
-            self._check_round_trip(
                 self.array_api_strict_class, self.eval_array_api_strict
             )
 
-    def tearDown(self) -> None:
-        """Clear the TF session."""
-        if not self.skip_tf:
-            clear_session()
+        @pytest.mark.cpu_ci
+        def test_strict_round_trip(self) -> None:
+            self._check_round_trip(
+                self.array_api_strict_class, self.eval_array_api_strict
+            )
 
 
 def _parameter_name(value: Any) -> str:

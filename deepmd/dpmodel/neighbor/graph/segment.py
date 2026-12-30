@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Mask-aware, backend-dispatched segment reductions (the dpmodel scatter
-primitive). Built on deepmd.dpmodel.array_api.xp_add_at so they work for
-numpy / jax / torch. segment_index must be int64 (torch index_add requirement).
+"""Mask-aware segment reductions for Array API tensors.
+
+Segment indices use int64 for PyTorch's indexed reductions.
 """
 
 import array_api_compat
@@ -427,7 +427,7 @@ def segment_softmax(
         # in-design HIGH logits (count >= 0): ``ph_e = exp(pl - m)`` goes
         # subnormal when the segment max is large, and a log(ex_t / ph_e)
         # formulation -- even with ex_t where-substituted to ph_e -- pushes
-        # ``1 / ph_e`` (torch) or ``ph_e**2`` (jax) past the float32 range
+        # ``1 / ph_e`` past the float32 range
         # in the UNSELECTED branch's backward, whose 0 * inf poisons the
         # selected gradient with NaN.  The log-ratio is clamped at -1e4
         # (exp(-1e4) == 0 in both precisions) so masked entries' -inf

@@ -60,18 +60,15 @@ if TYPE_CHECKING:
 
 
 class DeepEval(GraphEvaluator):
-    """PyTorch Exportable backend implementation of DeepEval.
-
-    Evaluates training checkpoints and frozen archives with model-specific
-    graph or extended-coordinate inputs.
+    """Evaluate live PyTorch models and exported programs on graphs or neighbor lists.
 
     Parameters
     ----------
     model_file : str or torch.nn.Module or dict
         The name of a .pt, .pte or .pt2 model file, a live module or its
         serialized model record.
-    output_def : ModelOutputDef
-        The output definition of the model.
+    output_def : ModelOutputDef, optional
+        Requested outputs. Defaults to the selected model's output definition.
     *args : list
         Positional arguments.
     auto_batch_size : bool or int or AutoBatchSize, default: True
@@ -105,15 +102,11 @@ class DeepEval(GraphEvaluator):
         Keyword arguments.
     """
 
-    # The model identifies its own outputs. Requests use the wrapper's
-    # output definition only when evaluating a batch.
-    _supports_late_output_def = True
-
     @torch.inference_mode(False)
     def __init__(
         self,
         model_file: str | torch.nn.Module | dict,
-        output_def: ModelOutputDef,
+        output_def: ModelOutputDef | None = None,
         *args: Any,
         auto_batch_size: bool | int | AutoBatchSize = True,
         neighbor_list: Optional["ase.neighborlist.NewPrimitiveNeighborList"] = None,
@@ -122,9 +115,9 @@ class DeepEval(GraphEvaluator):
         neighbor_skin: float = 0.0,
         **kwargs: Any,
     ) -> None:
-        self.output_def = output_def
         self.neighbor_list = neighbor_list
         self._load_model(model_file, kwargs.get("head"), kwargs.get("device"))
+        self.output_def = self._model_output_def if output_def is None else output_def
         self._setup_neighbors(nlist_backend, neighbor_graph_method, neighbor_skin)
 
         if isinstance(auto_batch_size, bool):
@@ -318,10 +311,6 @@ class DeepEval(GraphEvaluator):
             )
         return bool(self.metadata["intensive"])
 
-    def get_has_efield(self) -> bool:
-        """Check if the model has efield."""
-        return False
-
     def get_has_spin(self) -> bool:
         """Check if the model has spin atom types."""
         return self._is_spin
@@ -354,10 +343,6 @@ class DeepEval(GraphEvaluator):
         if self._model is not None:
             return self._model.spin.use_spin.tolist()
         return [bool(v) for v in self.metadata.get("use_spin", [])]
-
-    def get_ntypes_spin(self) -> int:
-        """Get the number of spin atom types of this model. Only used in old implement."""
-        return 0
 
     def eval(
         self,
@@ -425,7 +410,7 @@ class DeepEval(GraphEvaluator):
         if hessian:
             if not self.get_supports_hessian():
                 raise NotImplementedError(
-                    "A Hessian requires a differentiable live pt_expt energy model."
+                    "A Hessian requires a differentiable live energy model."
                 )
             definition = DeepPot._energy_output_def(hessian=True)
             request_defs = [*request_defs, definition["energy_derv_r_derv_r"]]
@@ -542,7 +527,7 @@ class DeepEval(GraphEvaluator):
                     result = fold_extended_outputs(raw, mapping, natoms)
         if result.get("hessian") is None:
             raise RuntimeError("The energy model did not return the requested Hessian.")
-        keys = tuple(type(self)._OUTDEF_DP2BACKEND[d.name] for d in request_defs)
+        keys = tuple(type(self)._OUTPUT_KEYS[d.name] for d in request_defs)
         return self._collect_outputs(result, request_defs, keys, nframes, natoms)
 
     def _eval_model(
@@ -646,7 +631,7 @@ class DeepEval(GraphEvaluator):
                 "available when the .pt2 / .pte archive contains "
                 "'model.json'. The loaded archive is metadata-only; evaluate "
                 "the training checkpoint of the model, or an archive frozen "
-                "with `dp --pt-expt freeze`, which stores 'model.json'."
+                "with `dp freeze`, which stores 'model.json'."
             )
 
     def eval_typeebd(self) -> np.ndarray:

@@ -5,9 +5,6 @@ Interaction blocks for the DPA4/SeZM descriptor.
 This module defines the SeZM interaction block that combines SO(2)
 message passing, equivariant feed-forward subblocks, and optional
 attention-residual history aggregation.
-
-This module is the dpmodel (array-API) port of
-``deepmd.pt.model.descriptor.sezm_nn.block``.
 """
 
 from __future__ import (
@@ -720,9 +717,6 @@ class SeZMInteractionBlock(NativeOP):
             - full AttnRes path returns `(block_output, None, so2_unit_output, ffn_unit_outputs)`
             - block AttnRes path returns `(block_output, block_summary, None, None)`
         """
-        # Resolve the method on the active module. A stored bound method retains
-        # its original instance when a functional backend reconstructs the module
-        # from a parameter tree, disconnecting that tree from the computation.
         if self.use_full_attn_res:
             return self._forward_with_full_attn_res(
                 x, edge_cache, radial_feat, unit_history, comm_dict, ffn_routes

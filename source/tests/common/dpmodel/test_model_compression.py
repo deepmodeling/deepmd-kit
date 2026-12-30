@@ -35,9 +35,6 @@ from deepmd.dpmodel.descriptor.se_t_tebd import (
 from deepmd.dpmodel.entrypoints.compress import (
     enable_compression,
 )
-from deepmd.dpmodel.model.base_model import (
-    BaseModel,
-)
 from deepmd.dpmodel.model.model import (
     get_model,
 )
@@ -45,8 +42,12 @@ from deepmd.dpmodel.neighbor.graph import (
     graph_from_dense_quartet,
 )
 from deepmd.dpmodel.serialization import (
+    deserialize_model,
     load_dp_model,
     save_dp_model,
+)
+from deepmd.main import (
+    main,
 )
 
 
@@ -509,7 +510,6 @@ class TestDPModelCompression(unittest.TestCase):
             },
         }
         model = get_model(model_data)
-        model.min_nbor_dist = 1.0
         expected_output = model.call(self.coord, self.atype)
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -520,17 +520,15 @@ class TestDPModelCompression(unittest.TestCase):
                 {
                     "model": model.serialize(),
                     "model_def_script": model_data,
-                    "min_nbor_dist": 1.0,
+                    "@variables": {"min_nbor_dist": np.array(1.0)},
                 },
             )
 
-            enable_compression(
-                str(input_file),
-                str(output_file),
-                stride=0.01,
-                extrapolate=5,
-                check_frequency=-1,
-            )
+            prefix = str(input_file.with_suffix(""))
+            main(["compress", "-i", prefix, "-o", str(output_file.with_suffix(""))])
+            input_file.with_suffix(".pt2").touch()
+            with self.assertRaisesRegex(ValueError, "Ambiguous model prefix"):
+                main(["compress", "-i", prefix, "-o", str(output_file)])
 
             compressed = load_dp_model(str(output_file))
             descriptor = compressed["model"]["descriptor"]
@@ -538,13 +536,53 @@ class TestDPModelCompression(unittest.TestCase):
             self.assertIn("compress", descriptor)
             self.assertEqual(compressed["min_nbor_dist"], 1.0)
 
-            reloaded_model = BaseModel.deserialize(copy.deepcopy(compressed["model"]))
+            reloaded_model = deserialize_model(compressed)
             actual_output = reloaded_model.call(self.coord, self.atype)
             self.assertEqual(actual_output.keys(), expected_output.keys())
             for key, expected_value in expected_output.items():
                 np.testing.assert_allclose(
                     actual_output[key], expected_value, rtol=0.0, atol=1e-10
                 )
+
+    def test_compression_preserves_full_neighborhood(self) -> None:
+        """A table operating on two slots cannot replace attention over three keys."""
+        model = get_model(
+            {
+                "type_map": ["O", "H"],
+                "descriptor": {
+                    "type": "se_atten",
+                    "rcut": 4.0,
+                    "rcut_smth": 0.5,
+                    "sel": 2,
+                    "neuron": [4, 8],
+                    "axis_neuron": 2,
+                    "tebd_input_mode": "strip",
+                    "attn": 4,
+                    "attn_layer": 2,
+                    "seed": 3,
+                },
+                "fitting_net": {"type": "ener", "neuron": [8, 8], "seed": 3},
+            }
+        )
+        full = model.call_common(self.coord, self.atype, neighbor_graph_method="dense")
+        bounded = model.call(self.coord, self.atype)
+        self.assertFalse(np.allclose(full["energy_redu"], bounded["energy"]))
+        with tempfile.TemporaryDirectory() as folder:
+            source = str(Path(folder) / "model.dp")
+            target = str(Path(folder) / "compressed.dp")
+            save_dp_model(
+                source,
+                {
+                    "model": model.serialize(),
+                    "lower_input_kind": "graph",
+                    "min_nbor_dist": 0.5,
+                },
+            )
+            enable_compression(source, target)
+            record = load_dp_model(target)
+            self.assertIn("compress", record["model"]["descriptor"])
+            observed = deserialize_model(record).call(self.coord, self.atype)
+        np.testing.assert_array_equal(observed["energy"], full["energy_redu"])
 
 
 if __name__ == "__main__":

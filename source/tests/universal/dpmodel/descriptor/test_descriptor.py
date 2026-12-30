@@ -3,18 +3,12 @@ import unittest
 
 import numpy as np
 
+from deepmd.dpmodel import (
+    descriptor,
+)
 from deepmd.dpmodel.descriptor import (
-    DescrptDPA1,
-    DescrptDPA2,
     DescrptDPA3,
     DescrptHybrid,
-    DescrptSeA,
-    DescrptSeR,
-    DescrptSeT,
-    DescrptSeTTebd,
-)
-from deepmd.dpmodel.descriptor.repflows import (
-    DescrptBlockRepflows,
 )
 
 from ....consistent.common import (
@@ -28,115 +22,62 @@ from ...common.cases.cases import (
     TestCaseSingleFrameWithNlist,
 )
 from ...common.cases.descriptor.descriptor import (
-    DescriptorParamDPA1,
-    DescriptorParamDPA2,
     DescriptorParamDPA3,
-    DescriptorParamHybrid,
-    DescriptorParamHybridMixed,
-    DescriptorParamHybridMixedTTebd,
-    DescriptorParamSeA,
-    DescriptorParamSeR,
-    DescriptorParamSeT,
-    DescriptorParamSeTTebd,
     DescriptorTest,
+    descriptor_cases,
 )
-from ..backend import (
-    DPTestCase,
+from ...common.module import (
+    ModuleTest,
 )
 
 
-@parameterized(
-    (
-        (DescriptorParamSeA, DescrptSeA),
-        (DescriptorParamSeR, DescrptSeR),
-        (DescriptorParamSeT, DescrptSeT),
-        (DescriptorParamSeTTebd, DescrptSeTTebd),
-        (DescriptorParamDPA1, DescrptDPA1),
-        (DescriptorParamDPA2, DescrptDPA2),
-        (DescriptorParamDPA3, DescrptDPA3),
-        (DescriptorParamHybrid, DescrptHybrid),
-        (DescriptorParamHybridMixed, DescrptHybrid),
-        (DescriptorParamHybridMixedTTebd, DescrptHybrid),
-    )  # class_param & class
-)
+@parameterized(descriptor_cases(descriptor))
 @unittest.skipIf(TEST_DEVICE != "cpu" and CI, "Only test on CPU.")
-class TestDescriptorDP(DescriptorTest, DPTestCase, unittest.TestCase):
+class TestDescriptorDP(DescriptorTest, ModuleTest, unittest.TestCase):
     pass
 
 
-class TestDPA3StaticDynamicSelDP(unittest.TestCase, TestCaseSingleFrameWithNlist):
-    """Check that the internal static dynamic layout is value-equivalent."""
+class TestDPA3Layout(unittest.TestCase, TestCaseSingleFrameWithNlist):
+    """Compare the compact edge list with valid entries of the dense list."""
 
     def setUp(self) -> None:
         TestCaseSingleFrameWithNlist.setUp(self)
 
-    def _make_dpa3(
-        self,
-        use_static_dynamic_sel: bool,
-        *,
-        use_loc_mapping: bool,
-    ) -> DescrptDPA3:
-        # The switch is intentionally class-level and internal, so tests toggle
-        # it only around construction and then restore the previous backend mode.
-        old_use_static_dynamic_sel = DescrptBlockRepflows._use_static_dynamic_sel
-        DescrptBlockRepflows._use_static_dynamic_sel = use_static_dynamic_sel
-        try:
-            return DescrptDPA3(
-                **DescriptorParamDPA3(
-                    self.nt,
-                    self.rcut,
-                    self.rcut_smth,
-                    self.sel,
-                    ["O", "H"],
-                    smooth_edge_update=True,
-                    use_dynamic_sel=True,
-                    use_loc_mapping=use_loc_mapping,
-                )
+    def _evaluate(
+        self, *, use_dynamic_sel: bool, use_loc_mapping: bool
+    ) -> tuple[np.ndarray, ...]:
+        descriptor = DescrptDPA3(
+            **DescriptorParamDPA3(
+                self.nt,
+                self.rcut,
+                self.rcut_smth,
+                self.sel,
+                ["O", "H"],
+                smooth_edge_update=True,
+                use_dynamic_sel=use_dynamic_sel,
+                use_loc_mapping=use_loc_mapping,
             )
-        finally:
-            DescrptBlockRepflows._use_static_dynamic_sel = old_use_static_dynamic_sel
+        )
+        return descriptor(
+            self.coord_ext, self.atype_ext, self.nlist, mapping=self.mapping
+        )
 
-    def test_static_dynamic_sel_matches_packed_dynamic_sel(self) -> None:
+    def test_compact_matches_dense(self) -> None:
+        valid = self.nlist != -1
         for use_loc_mapping in (True, False):
-            packed = self._make_dpa3(
-                False,
-                use_loc_mapping=use_loc_mapping,
+            dense = self._evaluate(
+                use_dynamic_sel=False, use_loc_mapping=use_loc_mapping
             )
-            static = self._make_dpa3(
-                True,
-                use_loc_mapping=use_loc_mapping,
+            packed = self._evaluate(
+                use_dynamic_sel=True, use_loc_mapping=use_loc_mapping
             )
-
-            packed_out = packed(
-                self.coord_ext,
-                self.atype_ext,
-                self.nlist,
-                mapping=self.mapping,
-            )
-            static_out = static(
-                self.coord_ext,
-                self.atype_ext,
-                self.nlist,
-                mapping=self.mapping,
-            )
-
-            np.testing.assert_allclose(packed_out[0], static_out[0], atol=self.atol)
-            np.testing.assert_allclose(packed_out[1], static_out[1], atol=self.atol)
-
-            # Static dynamic selection keeps all edge slots.  Masking out padding
-            # should recover the compact dynamic edge/h2/sw tensors exactly:
-            #   compact_edges == static_edges[nlist != -1].
-            valid_edge_mask = np.reshape(self.nlist != -1, (-1,))
-            assert static_out[2].shape[0] == self.nf * self.nloc * sum(self.sel)
-            np.testing.assert_allclose(
-                packed_out[2], static_out[2][valid_edge_mask], atol=self.atol
-            )
-            np.testing.assert_allclose(
-                packed_out[3], static_out[3][valid_edge_mask], atol=self.atol
-            )
-            np.testing.assert_allclose(
-                packed_out[4], static_out[4][valid_edge_mask], atol=self.atol
-            )
+            for index, (expected, actual) in enumerate(zip(dense, packed, strict=True)):
+                # The descriptor and rotation matrix retain their node axes.
+                if index >= 2:
+                    self.assertEqual(expected.shape[:3], self.nlist.shape)
+                    expected = expected[valid]
+                self.assertEqual(actual.shape, expected.shape)
+                np.testing.assert_allclose(actual, expected, atol=self.atol)
 
 
 class TestHybridChgSpinDefaultDP(unittest.TestCase):

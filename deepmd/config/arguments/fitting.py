@@ -16,7 +16,6 @@ from .common import (
     ACTIVATION_FN_DICT,
     PRECISION_DICT,
     list_to_doc,
-    supported_backends,
 )
 from .experts import (
     moe_argument,
@@ -35,8 +34,14 @@ doc_vacuum_ref = (
 )
 doc_ener = "Fit an energy model (potential energy surface)."
 doc_dos = "Fit a density of states model. The total density of states / site-projected density of states labels should be provided by `dos.npy` or `atom_dos.npy` in each data system. The file has a number of frames (rows) and a number of energy-grid columns (multiplied by the number of atoms in `atom_dos.npy`). See `loss` parameter."
-doc_dipole = "Fit an atomic dipole model. Global dipole labels or atomic dipole labels for all selected atoms (see `sel_type`) should be provided by `dipole.npy` in each data system. The file should have shape `(n_frames, 3*n_selected)` for atomic dipole labels, or shape `(n_frames, 3)` for global dipole labels. See `loss` parameter."
-doc_polar = "Fit an atomic polarizability model. Global polarizability labels or atomic polarizability labels for all selected atoms (see `sel_type`) should be provided by `polarizability.npy` in each data system. The file should have shape `(n_frames, 9*n_selected)` for atomic polarizability labels, or shape `(n_frames, 9)` for global polarizability labels. See `loss` parameter."
+doc_dipole = (
+    "Fit atomic dipoles. Supply `atomic_dipole.npy` with shape `(n_frames, 3 * n_atoms)` "
+    "or `dipole.npy` with shape `(n_frames, 3)`."
+)
+doc_polar = (
+    "Fit atomic polarizabilities. Supply `atomic_polarizability.npy` with shape "
+    "`(n_frames, 9 * n_atoms)` or `polarizability.npy` with shape `(n_frames, 9)`."
+)
 doc_fitting_moe = (
     "Mixture of experts (MoE) of the fitting network: every atom is fitted "
     "with weights that depend on the task of the model and on its element. "
@@ -44,7 +49,7 @@ doc_fitting_moe = (
     "one task. A router mixes experts by the task and the element of the atom, "
     "so a positive `n_experts` requires `element`. Requires a mixed-type "
     "descriptor, with which all elements share one fitting network, and "
-    "excludes `dim_case_embd`. Before freezing, `dp --pt-expt moe-merge` merges "
+    "excludes `dim_case_embd`. Before freezing, `dp moe-merge` merges "
     "the experts into a fitting network without MoE, or into one that keeps "
     "the weights of chosen elements."
 )
@@ -56,13 +61,15 @@ doc_fitting_unimol_pretrain = (
 fitting_args_plugin = ArgsPlugin()
 
 
-@fitting_args_plugin.register("density", doc=supported_backends("pt"))
+@fitting_args_plugin.register(
+    "density", doc="Electron density at grid points with the `grid_density` objective."
+)
 def fitting_density() -> list[Argument]:
     doc_numb_fparam = "The dimension of the frame parameter. If set to >0, file `fparam.npy` should be included to provided the input fparams."
     doc_default_fparam = "The default frame parameter. If set, when `fparam.npy` files are not included in the data system, this value will be used as the default value for the frame parameter in the fitting net."
     doc_dim_case_embd = "The dimension of the case embedding embedding. When training or fine-tuning a multitask model with case embedding embeddings, this number should be set to the number of model branches."
     doc_neuron = "The number of neurons in each hidden layers of the fitting net. When two hidden layers are of the same size, a skip connection is built."
-    doc_activation_function = f'The activation function in the fitting net. Supported activation functions are {list_to_doc(ACTIVATION_FN_DICT.keys())} Note that "gelu" denotes the custom operator version, and "gelu_tf" denotes the TF standard version. If you set "None" or "none" here, no activation function will be used.'
+    doc_activation_function = f'The activation function in the fitting net. Supported activation functions are {list_to_doc(ACTIVATION_FN_DICT.keys())} If you set "None" or "none" here, no activation function will be used.'
     doc_precision = f"The precision of the fitting net parameters, supported options are {list_to_doc(PRECISION_DICT.keys())} Default follows the interface precision."
     doc_resnet_dt = 'Whether to use a "Timestep" in the skip connection'
     doc_trainable = "Whether the parameters in the fitting net are trainable. This option can be\n\n\
@@ -120,7 +127,7 @@ def fitting_density() -> list[Argument]:
 
 @fitting_args_plugin.register(
     "ener",
-    doc=supported_backends("tf", "pt", "jax", "pd", "pt_expt", "tf2") + doc_ener,
+    doc=doc_ener,
 )
 def fitting_ener() -> list[Argument]:
     doc_numb_fparam = "The dimension of the frame parameter. If set to >0, file `fparam.npy` should be included to provided the input fparams."
@@ -128,27 +135,19 @@ def fitting_ener() -> list[Argument]:
     doc_default_fparam = "The default frame parameter. If set, when `fparam.npy` files are not included in the data system, this value will be used as the default value for the frame parameter in the fitting net."
     doc_dim_case_embd = "The dimension of the case embedding embedding. When training or fine-tuning a multitask model with case embedding embeddings, this number should be set to the number of model branches."
     doc_neuron = "The number of neurons in each hidden layer of the fitting net. When two hidden layers are of the same size, a skip connection is built."
-    doc_activation_function = f'The activation function in the fitting net. Supported activation functions are {list_to_doc(ACTIVATION_FN_DICT.keys())} Note that "gelu" denotes the custom operator version, and "gelu_tf" denotes the TF standard version. If you set "None" or "none" here, no activation function will be used.'
+    doc_activation_function = f'The activation function in the fitting net. Supported activation functions are {list_to_doc(ACTIVATION_FN_DICT.keys())} If you set "None" or "none" here, no activation function will be used.'
     doc_precision = f"The precision of the fitting net parameters, supported options are {list_to_doc(PRECISION_DICT.keys())} Default follows the interface precision."
     doc_resnet_dt = 'Whether to use a "Timestep" in the skip connection'
-    doc_trainable = f"Whether the parameters in the fitting net are trainable. This option can be\n\n\
-- bool: True if all parameters of the fitting net are trainable, False otherwise.\n\n\
-- list of bool {supported_backends('tf', 'jax', 'pt_expt', 'tf2').strip()}: Specifies if each layer is trainable. Since the fitting net is composed of hidden layers followed by an output layer, the length of this list should be equal to len(`neuron`)+1.\n\n\
-- list of bool {supported_backends('pt', 'pd').strip()}: The fitting net is trainable only when all values in the list are True."
+    doc_trainable = (
+        "A boolean controls the whole fitting network. A list controls each "
+        "hidden layer and the output layer in order and must have length len(`neuron`) + 1."
+    )
     doc_rcond = "The condition number used to determine the initial energy shift for each type of atoms. See `rcond` in :py:meth:`numpy.linalg.lstsq` for more details."
     doc_seed = "Random seed for parameter initialization of the fitting net"
     doc_atom_ener = "Specify the atomic energy in vacuum for each type"
-    doc_layer_name = (
-        "The name of the each layer. The length of this list should be equal to n_neuron + 1. "
-        "If two layers, either in the same fitting or different fittings, "
-        "have the same name, they will share the same neural network parameters. "
-        "The shape of these layers should be the same. "
-        "If null is given for a layer, parameters will not be shared."
-    )
     doc_use_aparam_as_mask = (
-        "Whether to use the aparam as a mask in input."
+        "Whether to use the aparam as a mask in input. "
         "If True, the aparam will not be used in fitting net for embedding."
-        "When descrpt is se_a_mask, the aparam will be used as a mask to indicate the input atom is real/virtual. And use_aparam_as_mask should be set to True."
     )
 
     return [
@@ -159,16 +158,14 @@ def fitting_ener() -> list[Argument]:
             list[float],
             optional=True,
             default=None,
-            doc=supported_backends("pt", "jax", "pd", "pt_expt", "tf2")
-            + doc_default_fparam,
+            doc=doc_default_fparam,
         ),
         Argument(
             "dim_case_embd",
             int,
             optional=True,
             default=0,
-            doc=supported_backends("pt", "jax", "pd", "pt_expt", "tf2")
-            + doc_dim_case_embd,
+            doc=doc_dim_case_embd,
         ),
         Argument(
             "neuron",
@@ -210,9 +207,8 @@ def fitting_ener() -> list[Argument]:
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt_expt") + doc_vacuum_ref,
+            doc=doc_vacuum_ref,
         ),
-        Argument("layer_name", list[str], optional=True, doc=doc_layer_name),
         Argument(
             "use_aparam_as_mask",
             bool,
@@ -227,7 +223,7 @@ def fitting_ener() -> list[Argument]:
 @fitting_args_plugin.register(
     "dpa4_ener",
     alias=FITTING_TYPE_ALIASES["dpa4_ener"],
-    doc=supported_backends("pt", "pt_expt") + doc_ener,
+    doc=doc_ener,
 )
 def fitting_sezm_ener() -> list[Argument]:
     doc_numb_fparam = "Dimension of frame parameters. If set to >0, each data system should provide `fparam.npy`."
@@ -235,26 +231,19 @@ def fitting_sezm_ener() -> list[Argument]:
     doc_default_fparam = "Default frame parameters used when a data system does not provide `fparam.npy`."
     doc_dim_case_embd = "Dimension of the case embedding. For multitask training or fine-tuning with case embeddings, set this value to the number of model branches."
     doc_neuron = "The number of neurons in each hidden layer of the fitting net. Use 0 as an auto-width placeholder resolved from the descriptor width."
-    doc_activation_function = f'The activation function in the fitting net. Supported activation functions are {list_to_doc(ACTIVATION_FN_DICT.keys())} Note that "gelu" denotes the custom operator version, and "gelu_tf" denotes the TF standard version. If you set "None" or "none" here, no activation function will be used.'
+    doc_activation_function = f'The activation function in the fitting net. Supported activation functions are {list_to_doc(ACTIVATION_FN_DICT.keys())} If you set "None" or "none" here, no activation function will be used.'
     doc_precision = f"The precision of the fitting net parameters, supported options are {list_to_doc(PRECISION_DICT.keys())} Default follows the interface precision."
     doc_resnet_dt = 'Whether to use a "Timestep" in the skip connection'
-    doc_trainable = f"Whether the parameters in the fitting net are trainable. This option can be\n\n\
-- bool: True if all parameters of the fitting net are trainable, False otherwise.\n\n\
-- list of bool {supported_backends('pt', 'pt_expt').strip()}: The DPA4/SeZM fitting net is trainable only when all values in the list are True."
+    doc_trainable = (
+        "Whether to train the DPA4/SeZM fitting network. For a list of booleans, "
+        "all values must be true to train the network."
+    )
     doc_rcond = "The condition number used to determine the initial energy shift for each type of atoms. See `rcond` in :py:meth:`numpy.linalg.lstsq` for more details."
     doc_seed = "Random seed for parameter initialization of the fitting net"
     doc_atom_ener = "Specify the atomic energy in vacuum for each type"
-    doc_layer_name = (
-        "The name of the each layer. The length of this list should be equal to n_neuron + 1. "
-        "If two layers, either in the same fitting or different fittings, "
-        "have the same name, they will share the same neural network parameters. "
-        "The shape of these layers should be the same. "
-        "If null is given for a layer, parameters will not be shared."
-    )
     doc_use_aparam_as_mask = (
-        "Whether to use the aparam as a mask in input."
+        "Whether to use the aparam as a mask in input. "
         "If True, the aparam will not be used in fitting net for embedding."
-        "When descrpt is se_a_mask, the aparam will be used as a mask to indicate the input atom is real/virtual. And use_aparam_as_mask should be set to True."
     )
     doc_case_film_embd = "Whether to use case FiLM conditioning for shared DPA4/SeZM fitting. When enabled, the case embedding modulates fitting features instead of being concatenated to the fitting input."
     return [
@@ -265,14 +254,14 @@ def fitting_sezm_ener() -> list[Argument]:
             list[float],
             optional=True,
             default=None,
-            doc=supported_backends("pt", "pt_expt") + doc_default_fparam,
+            doc=doc_default_fparam,
         ),
         Argument(
             "dim_case_embd",
             int,
             optional=True,
             default=0,
-            doc=supported_backends("pt", "pt_expt") + doc_dim_case_embd,
+            doc=doc_dim_case_embd,
         ),
         Argument(
             "neuron",
@@ -314,9 +303,8 @@ def fitting_sezm_ener() -> list[Argument]:
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt", "pt_expt") + doc_vacuum_ref,
+            doc=doc_vacuum_ref,
         ),
-        Argument("layer_name", list[str], optional=True, doc=doc_layer_name),
         Argument(
             "use_aparam_as_mask",
             bool,
@@ -330,21 +318,19 @@ def fitting_sezm_ener() -> list[Argument]:
             bool,
             optional=True,
             default=False,
-            doc=supported_backends("pt", "pt_expt") + doc_case_film_embd,
+            doc=doc_case_film_embd,
         ),
     ]
 
 
-@fitting_args_plugin.register(
-    "dos", doc=supported_backends("tf", "pt", "pt_expt", "tf2") + doc_dos
-)
+@fitting_args_plugin.register("dos", doc=doc_dos)
 def fitting_dos() -> list[Argument]:
     doc_numb_fparam = "The dimension of the frame parameter. If set to >0, file `fparam.npy` should be included to provided the input fparams."
     doc_numb_aparam = "The dimension of the atomic parameter. If set to >0, file `aparam.npy` should be included to provided the input aparams."
     doc_default_fparam = "The default frame parameter. If set, when `fparam.npy` files are not included in the data system, this value will be used as the default value for the frame parameter in the fitting net."
     doc_dim_case_embd = "The dimension of the case embedding embedding. When training or fine-tuning a multitask model with case embedding embeddings, this number should be set to the number of model branches."
     doc_neuron = "The number of neurons in each hidden layer of the fitting net. When two hidden layers are of the same size, a skip connection is built."
-    doc_activation_function = f'The activation function in the fitting net. Supported activation functions are {list_to_doc(ACTIVATION_FN_DICT.keys())} Note that "gelu" denotes the custom operator version, and "gelu_tf" denotes the TF standard version. If you set "None" or "none" here, no activation function will be used.'
+    doc_activation_function = f'The activation function in the fitting net. Supported activation functions are {list_to_doc(ACTIVATION_FN_DICT.keys())} If you set "None" or "none" here, no activation function will be used.'
     doc_precision = f"The precision of the fitting net parameters, supported options are {list_to_doc(PRECISION_DICT.keys())} Default follows the interface precision."
     doc_resnet_dt = 'Whether to use a "Timestep" in the skip connection'
     doc_trainable = "Whether the parameters in the fitting net are trainable. This option can be\n\n\
@@ -364,14 +350,14 @@ def fitting_dos() -> list[Argument]:
             list[float],
             optional=True,
             default=None,
-            doc=supported_backends("pt", "pt_expt", "tf2") + doc_default_fparam,
+            doc=doc_default_fparam,
         ),
         Argument(
             "dim_case_embd",
             int,
             optional=True,
             default=0,
-            doc=supported_backends("pt", "pt_expt", "tf2") + doc_dim_case_embd,
+            doc=doc_dim_case_embd,
         ),
         Argument(
             "neuron", list[int], optional=True, default=[120, 120, 120], doc=doc_neuron
@@ -400,7 +386,9 @@ def fitting_dos() -> list[Argument]:
     ]
 
 
-@fitting_args_plugin.register("population", doc=supported_backends("pt"))
+@fitting_args_plugin.register(
+    "population", doc="Spin-resolved atomic electron populations."
+)
 def fitting_population() -> list[Argument]:
     """Return the argument list for the population fitting network."""
     return [
@@ -411,7 +399,6 @@ def fitting_population() -> list[Argument]:
             int,
             optional=True,
             default=0,
-            doc=supported_backends("pt"),
         ),
         Argument(
             "neuron",
@@ -438,16 +425,14 @@ def fitting_population() -> list[Argument]:
     ]
 
 
-@fitting_args_plugin.register(
-    "property", doc=supported_backends("pt", "pt_expt", "tf2")
-)
+@fitting_args_plugin.register("property")
 def fitting_property() -> list[Argument]:
     doc_numb_fparam = "The dimension of the frame parameter. If set to >0, file `fparam.npy` should be included to provided the input fparams."
     doc_numb_aparam = "The dimension of the atomic parameter. If set to >0, file `aparam.npy` should be included to provided the input aparams."
     doc_default_fparam = "The default frame parameter. If set, when `fparam.npy` files are not included in the data system, this value will be used as the default value for the frame parameter in the fitting net."
     doc_dim_case_embd = "The dimension of the case embedding embedding. When training or fine-tuning a multitask model with case embedding embeddings, this number should be set to the number of model branches."
     doc_neuron = "The number of neurons in each hidden layer of the fitting net. When two hidden layers are of the same size, a skip connection is built"
-    doc_activation_function = f'The activation function in the fitting net. Supported activation functions are {list_to_doc(ACTIVATION_FN_DICT.keys())} Note that "gelu" denotes the custom operator version, and "gelu_tf" denotes the TF standard version. If you set "None" or "none" here, no activation function will be used.'
+    doc_activation_function = f'The activation function in the fitting net. Supported activation functions are {list_to_doc(ACTIVATION_FN_DICT.keys())} If you set "None" or "none" here, no activation function will be used.'
     doc_resnet_dt = 'Whether to use a "Timestep" in the skip connection'
     doc_precision = f"The precision of the fitting net parameters, supported options are {list_to_doc(PRECISION_DICT.keys())} Default follows the interface precision."
     doc_seed = "Random seed for parameter initialization of the fitting net"
@@ -468,14 +453,14 @@ def fitting_property() -> list[Argument]:
             list[float],
             optional=True,
             default=None,
-            doc=supported_backends("pt", "pt_expt", "tf2") + doc_default_fparam,
+            doc=doc_default_fparam,
         ),
         Argument(
             "dim_case_embd",
             int,
             optional=True,
             default=0,
-            doc=supported_backends("pt", "pt_expt", "tf2") + doc_dim_case_embd,
+            doc=doc_dim_case_embd,
         ),
         Argument(
             "neuron",
@@ -520,25 +505,20 @@ def fitting_property() -> list[Argument]:
     ]
 
 
-@fitting_args_plugin.register(
-    "polar", doc=supported_backends("tf", "pt", "pt_expt", "tf2") + doc_polar
-)
+@fitting_args_plugin.register("polar", doc=doc_polar)
 def fitting_polar() -> list[Argument]:
     doc_numb_fparam = "The dimension of the frame parameter. If set to >0, file `fparam.npy` should be included to provided the input fparams."
     doc_numb_aparam = "The dimension of the atomic parameter. If set to >0, file `aparam.npy` should be included to provided the input aparams."
     doc_default_fparam = "The default frame parameter. If set, when `fparam.npy` files are not included in the data system, this value will be used as the default value for the frame parameter in the fitting net."
     doc_dim_case_embd = "The dimension of the case embedding embedding. When training or fine-tuning a multitask model with case embedding embeddings, this number should be set to the number of model branches."
     doc_neuron = "The number of neurons in each hidden layer of the fitting net. When two hidden layers are of the same size, a skip connection is built."
-    doc_activation_function = f'The activation function in the fitting net. Supported activation functions are {list_to_doc(ACTIVATION_FN_DICT.keys())} Note that "gelu" denotes the custom operator version, and "gelu_tf" denotes the TF standard version. If you set "None" or "none" here, no activation function will be used.'
+    doc_activation_function = f'The activation function in the fitting net. Supported activation functions are {list_to_doc(ACTIVATION_FN_DICT.keys())} If you set "None" or "none" here, no activation function will be used.'
     doc_resnet_dt = 'Whether to use a "Timestep" in the skip connection'
     doc_precision = f"The precision of the fitting net parameters, supported options are {list_to_doc(PRECISION_DICT.keys())} Default follows the interface precision."
     doc_scale = "The output of the fitting net (polarizability matrix) will be scaled by ``scale``"
-    # doc_diag_shift = 'The diagonal part of the polarizability matrix  will be shifted by ``diag_shift``. The shift operation is carried out after ``scale``.'
     doc_fit_diag = "Fit the diagonal part of the rotational invariant polarizability matrix, which will be converted to normal polarizability matrix by contracting with the rotation matrix."
-    doc_sel_type = "The atom types for which the atomic polarizability will be provided. If not set, all types will be selected."
     doc_seed = "Random seed for parameter initialization of the fitting net"
 
-    # YWolfeee: user can decide whether to use shift diag
     doc_shift_diag = "Whether to shift the diagonal of polar, which is beneficial to training. Default is true."
 
     return [
@@ -547,28 +527,28 @@ def fitting_polar() -> list[Argument]:
             int,
             optional=True,
             default=0,
-            doc=supported_backends("pt", "pt_expt", "tf2") + doc_numb_fparam,
+            doc=doc_numb_fparam,
         ),
         Argument(
             "numb_aparam",
             int,
             optional=True,
             default=0,
-            doc=supported_backends("pt", "pt_expt", "tf2") + doc_numb_aparam,
+            doc=doc_numb_aparam,
         ),
         Argument(
             "default_fparam",
             list[float],
             optional=True,
             default=None,
-            doc=supported_backends("pt", "pt_expt", "tf2") + doc_default_fparam,
+            doc=doc_default_fparam,
         ),
         Argument(
             "dim_case_embd",
             int,
             optional=True,
             default=0,
-            doc=supported_backends("pt", "pt_expt", "tf2") + doc_dim_case_embd,
+            doc=doc_dim_case_embd,
         ),
         Argument(
             "neuron",
@@ -593,30 +573,20 @@ def fitting_polar() -> list[Argument]:
         ),
         # Argument("diag_shift", [list,float], optional = True, default = 0.0, doc = doc_diag_shift),
         Argument("shift_diag", bool, optional=True, default=True, doc=doc_shift_diag),
-        Argument(
-            "sel_type",
-            [list[int], int, None],
-            optional=True,
-            alias=[FITTING_FIELD_ALIASES["polar"]["sel_type"]],
-            doc=supported_backends("tf") + doc_sel_type,
-        ),
         Argument("seed", [int, None], optional=True, doc=doc_seed),
     ]
 
 
-@fitting_args_plugin.register(
-    "dipole", doc=supported_backends("tf", "pt", "pt_expt", "tf2") + doc_dipole
-)
+@fitting_args_plugin.register("dipole", doc=doc_dipole)
 def fitting_dipole() -> list[Argument]:
     doc_numb_fparam = "The dimension of the frame parameter. If set to >0, file `fparam.npy` should be included to provided the input fparams."
     doc_numb_aparam = "The dimension of the atomic parameter. If set to >0, file `aparam.npy` should be included to provided the input aparams."
     doc_default_fparam = "The default frame parameter. If set, when `fparam.npy` files are not included in the data system, this value will be used as the default value for the frame parameter in the fitting net."
     doc_dim_case_embd = "The dimension of the case embedding embedding. When training or fine-tuning a multitask model with case embedding embeddings, this number should be set to the number of model branches."
     doc_neuron = "The number of neurons in each hidden layer of the fitting net. When two hidden layers are of the same size, a skip connection is built."
-    doc_activation_function = f'The activation function in the fitting net. Supported activation functions are {list_to_doc(ACTIVATION_FN_DICT.keys())} Note that "gelu" denotes the custom operator version, and "gelu_tf" denotes the TF standard version. If you set "None" or "none" here, no activation function will be used.'
+    doc_activation_function = f'The activation function in the fitting net. Supported activation functions are {list_to_doc(ACTIVATION_FN_DICT.keys())} If you set "None" or "none" here, no activation function will be used.'
     doc_resnet_dt = 'Whether to use a "Timestep" in the skip connection'
     doc_precision = f"The precision of the fitting net parameters, supported options are {list_to_doc(PRECISION_DICT.keys())} Default follows the interface precision."
-    doc_sel_type = "The atom types for which the atomic dipole will be provided. If not set, all types will be selected."
     doc_seed = "Random seed for parameter initialization of the fitting net"
     return [
         Argument(
@@ -624,28 +594,28 @@ def fitting_dipole() -> list[Argument]:
             int,
             optional=True,
             default=0,
-            doc=supported_backends("pt", "pt_expt", "tf2") + doc_numb_fparam,
+            doc=doc_numb_fparam,
         ),
         Argument(
             "numb_aparam",
             int,
             optional=True,
             default=0,
-            doc=supported_backends("pt", "pt_expt", "tf2") + doc_numb_aparam,
+            doc=doc_numb_aparam,
         ),
         Argument(
             "default_fparam",
             list[float],
             optional=True,
             default=None,
-            doc=supported_backends("pt", "pt_expt", "tf2") + doc_default_fparam,
+            doc=doc_default_fparam,
         ),
         Argument(
             "dim_case_embd",
             int,
             optional=True,
             default=0,
-            doc=supported_backends("pt", "pt_expt", "tf2") + doc_dim_case_embd,
+            doc=doc_dim_case_embd,
         ),
         Argument(
             "neuron",
@@ -664,20 +634,11 @@ def fitting_dipole() -> list[Argument]:
         ),
         Argument("resnet_dt", bool, optional=True, default=True, doc=doc_resnet_dt),
         Argument("precision", str, optional=True, default="default", doc=doc_precision),
-        Argument(
-            "sel_type",
-            [list[int], int, None],
-            optional=True,
-            alias=[FITTING_FIELD_ALIASES["dipole"]["sel_type"]],
-            doc=supported_backends("tf") + doc_sel_type,
-        ),
         Argument("seed", [int, None], optional=True, doc=doc_seed),
     ]
 
 
-@fitting_args_plugin.register(
-    "unimol_pretrain", doc=supported_backends("pt_expt") + doc_fitting_unimol_pretrain
-)
+@fitting_args_plugin.register("unimol_pretrain", doc=doc_fitting_unimol_pretrain)
 def fitting_unimol_pretrain() -> list[Argument]:
     doc_seed = "Random seed for parameter initialization"
     doc_precision = f"The precision of the parameters, supported options are {list_to_doc(PRECISION_DICT.keys())} Default follows the interface precision."

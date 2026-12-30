@@ -15,8 +15,7 @@ expand it into the per-type rows written to the model.
 
 The canonical form holds nested Python lists rather than arrays: it is written
 to the serialized model as it is, and no array data lives on the atomic model
-outside its registered variables, which the module wrappers of some backends
-require.
+outside its registered variables.
 """
 
 import json

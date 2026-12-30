@@ -18,8 +18,14 @@ from deepmd.infer import (
 from deepmd.main import (
     main,
 )
+from deepmd.pt_expt.checkpoint import (
+    load_model_state,
+)
 from deepmd.pt_expt.entrypoints.main import (
     freeze,
+)
+from deepmd.pt_expt.model.checkpoint import (
+    restore_checkpoint,
 )
 from deepmd.pt_expt.model.get_model import (
     get_model,
@@ -68,15 +74,15 @@ def dense_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> Path:
     (root / "input.json").write_text(json.dumps(config))
     with pytest.MonkeyPatch.context() as patch:
         patch.chdir(root)
-        main(["--pt-expt", "train", "input.json"])
+        main(["train", "input.json"])
     return root / "model.ckpt.pt"
 
 
 @pytest.fixture(scope="module")
 def dense_pte(dense_checkpoint: Path) -> Path:
-    output = dense_checkpoint.parent / "model.pth"
-    main(["--pt-expt", "freeze", "-c", str(dense_checkpoint), "-o", str(output)])
-    return output.with_suffix(".pte")
+    output = dense_checkpoint.parent / "model.pte"
+    main(["freeze", "-c", str(dense_checkpoint), "-o", str(output)])
+    return output
 
 
 def test_freeze_graph_rejects_ineligible(
@@ -84,7 +90,6 @@ def test_freeze_graph_rejects_ineligible(
 ) -> None:
     """Dense-only models cannot be exported with graph inputs."""
     flags = [
-        "--pt-expt",
         "freeze",
         "-c",
         str(dense_checkpoint),
@@ -107,7 +112,10 @@ def test_freeze_dense(dense_checkpoint: Path, dense_pte: Path, tmp_path: Path) -
     params = json.loads((dense_checkpoint.parent / "out.json").read_text())["model"]
     assert pt2.get_type_map() == ["O", "H", "B"]
     assert pt2.get_rcut() == model_se_e2_a["descriptor"]["rcut"]
-    assert pt2.get_model_def_script() == pte.get_model_def_script() == params
+    # Boron is declared in the type map but absent from the training data.
+    params["info"]["observed_type"] = ["H", "O"]
+    for model in (eager, pte, pt2):
+        assert model.get_model_def_script() == params
 
     types = [0, 1, 2]
     for coords, cell in (
@@ -155,6 +163,52 @@ def test_dense_test_details(
         expected = np.concatenate(predictions).reshape(-1, width)
         np.testing.assert_array_equal(actual[:, :width], labels)
         np.testing.assert_allclose(actual[:, width:], expected, rtol=1e-10, atol=1e-10)
+
+
+def test_multitask_data_selection(
+    dense_checkpoint: Path, dense_pte: Path, tmp_path: Path
+) -> None:
+    """The checkpoint and the data must agree on the selected task."""
+    root = dense_checkpoint.parent
+    trained = restore_checkpoint(load_model_state(str(dense_checkpoint)))
+    branches = {
+        "other": {**model_se_e2_a, "model_branch_alias": []},
+        "water": {**trained.params, "model_branch_alias": ["Default", "H2O"]},
+    }
+    models = {"other": get_model(deepcopy(model_se_e2_a)), "water": trained.model}
+    state = ModelState(models, model_params={"model_dict": branches})
+    checkpoint = tmp_path / "multi.pt"
+    torch.save({"model": state.state_dict()}, checkpoint)
+
+    # Only the default differs. The explicit alias still identifies the trained head.
+    branches["other"]["model_branch_alias"] = ["Default"]
+    del branches["water"]["model_branch_alias"]
+    train = {"systems": [str(root / "data_0")]}
+    valid = {"systems": [str(root / "data_3")]}
+    data = {
+        "other": {"training_data": valid, "validation_data": train},
+        "water": {"training_data": train, "validation_data": valid},
+    }
+    config = {
+        "model": {"model_dict": branches, "model_branch_alias": ["H2O"]},
+        "training": {"data_dict": data},
+    }
+    source = tmp_path / "multi.json"
+    source.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match=r"Default.*water.*other"):
+        main(["test", "-m", str(checkpoint), "--train-data", str(source)])
+
+    for option, system in (("--train-data", "data_0"), ("--valid-data", "data_3")):
+        reference = tmp_path / f"{system}_reference"
+        args = ["test", "-m", str(dense_checkpoint), "-s", str(root / system)]
+        main([*args, "-d", str(reference)])
+        expected = np.loadtxt(reference.with_suffix(".e.out"))
+        for index, model in enumerate((checkpoint, dense_checkpoint, dense_pte)):
+            detail = tmp_path / f"{system}_{index}"
+            args = ["test", "-m", str(model), option, str(source), "--task", "h2o"]
+            main([*args, "-d", str(detail)])
+            actual = np.loadtxt(detail.with_suffix(".e.out"))
+            np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-10)
 
 
 def _save_dpa4_checkpoint(

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Tensor contract between nvalchemi and graph inference backends."""
+"""Tensor contract between nvalchemi and graph inference."""
 
 from __future__ import (
     annotations,
@@ -11,7 +11,6 @@ from dataclasses import (
 )
 from typing import (
     TYPE_CHECKING,
-    Protocol,
 )
 
 if TYPE_CHECKING:
@@ -54,40 +53,3 @@ class Predictions:
     virial: torch.Tensor | None = None
     magnetic_forces: torch.Tensor | None = None
     magnetic_mask: torch.Tensor | None = None
-
-
-class NValchemiAdapter(Protocol):
-    """Model loading and packed inference provided by a registered backend."""
-
-    type_map: list[str]
-    cutoff: float
-    device: torch.device
-    charge_default: tuple[float, ...] | None
-    condition_width: int
-    default_fparam: list[float] | None
-    dim_fparam: int
-    dim_aparam: int
-    has_spin: bool
-
-    @classmethod
-    def supports(cls, model: torch.nn.Module) -> bool: ...
-
-    def __init__(
-        self,
-        model: str | torch.nn.Module,
-        *,
-        device: torch.device | None,
-        head: str | int | None,
-        freeze: bool,
-    ) -> None: ...
-
-    @property
-    def embedding_dim(self) -> int: ...
-
-    def evaluate(self, batch: GraphBatch) -> Predictions: ...
-
-    def embeddings(self, batch: GraphBatch) -> torch.Tensor: ...
-
-    def to(self, device: torch.device) -> None: ...
-
-    def close(self) -> None: ...

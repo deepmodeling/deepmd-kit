@@ -477,7 +477,7 @@ class GraphEvaluator(LoadedModel):
         versions: tuple[object | None, object | None] = (None, None),
     ) -> tuple[np.ndarray, ...]:
         """Evaluate owned frames with ordinary or magnetic force outputs."""
-        keys = tuple(self._OUTDEF_DP2BACKEND.get(d.name) for d in request_defs)
+        keys = tuple(self._OUTPUT_KEYS.get(d.name) for d in request_defs)
         nframes, natoms = coords.shape[0], atom_types.shape[-1]
         pairs = None
         request = self.graph_request(tuple(key for key in keys if key is not None))

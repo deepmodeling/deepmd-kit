@@ -15,13 +15,11 @@ from ..descriptor.descriptor import (
     DescriptorParamDPA1,
     DescriptorParamDPA2,
     DescriptorParamDPA3,
-    DescriptorParamHybrid,
-    DescriptorParamHybridMixed,
     DescriptorParamHybridMixedTTebd,
     DescriptorParamSeA,
-    DescriptorParamSeR,
     DescriptorParamSeT,
     DescriptorParamSeTTebd,
+    descriptor_cases,
 )
 from ..fitting.fitting import (
     FittingParamEnergy,
@@ -34,16 +32,7 @@ from .utils import (
 def energy_cases(descriptor: ModuleType) -> tuple:
     """Cover each descriptor family and distinct lower-interface paths."""
     return (
-        (descriptor.DescrptSeA, DescriptorParamSeA, {}, {}),
-        (descriptor.DescrptSeR, DescriptorParamSeR, {}, {}),
-        (descriptor.DescrptSeT, DescriptorParamSeT, {}, {}),
-        (descriptor.DescrptSeTTebd, DescriptorParamSeTTebd, {}, {}),
-        (descriptor.DescrptDPA1, DescriptorParamDPA1, {}, {}),
-        (descriptor.DescrptDPA2, DescriptorParamDPA2, {}, {}),
-        (descriptor.DescrptDPA3, DescriptorParamDPA3, {}, {}),
-        (descriptor.DescrptHybrid, DescriptorParamHybrid, {}, {}),
-        (descriptor.DescrptHybrid, DescriptorParamHybridMixed, {}, {}),
-        (descriptor.DescrptHybrid, DescriptorParamHybridMixedTTebd, {}, {}),
+        *((cls, params, {}, {}) for params, cls in descriptor_cases(descriptor)),
         (
             descriptor.DescrptSeA,
             DescriptorParamSeA,
@@ -121,7 +110,7 @@ def spin_cases(descriptor: ModuleType) -> tuple:
 
 
 class ModelTest(ModelTestCase):
-    """Build models from the same descriptor and fitting inputs on both backends."""
+    """Build models from matching descriptor and fitting inputs."""
 
     expected_rcut = 5.0
     expected_type_map: ClassVar[list[str]] = ["O", "H"]

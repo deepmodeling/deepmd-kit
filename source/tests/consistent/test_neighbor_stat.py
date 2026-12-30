@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-import shutil
 import tempfile
 import unittest
 from pathlib import (
@@ -16,21 +15,14 @@ from deepmd.entrypoints.neighbor_stat import (
 from ..seed import (
     GLOBAL_SEED,
 )
-from .common import (
-    INSTALLED_JAX,
-    INSTALLED_PD,
-    INSTALLED_PT,
-    INSTALLED_PT_EXPT,
-    INSTALLED_TF,
-)
 
 
-def gen_sys(nframes):
+def gen_sys(nframes: int) -> dict:
     rng = np.random.default_rng(GLOBAL_SEED)
-    natoms = 1000
+    natoms = 27
     data = {}
     X, Y, Z = np.mgrid[0:2:3j, 0:2:3j, 0:2:3j]
-    positions = np.vstack([X.ravel(), Y.ravel(), Z.ravel()]).T  # + 0.1
+    positions = np.vstack([X.ravel(), Y.ravel(), Z.ravel()]).T
     data["coords"] = np.repeat(positions[np.newaxis, :, :], nframes, axis=0)
     data["forces"] = rng.random([nframes, natoms, 3])
     data["cells"] = np.array([3.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 3.0]).reshape(
@@ -44,26 +36,22 @@ def gen_sys(nframes):
 
 
 class TestNeighborStat(unittest.TestCase):
-    def setUp(self) -> None:
+    def test_periodic_neighbors(self) -> None:
         data0 = gen_sys(1)
         sys0 = dpdata.LabeledSystem()
         sys0.data = data0
-        sys0.to_deepmd_npy("system_0", set_size=1)
-
-    def tearDown(self) -> None:
-        shutil.rmtree("system_0")
-
-    def run_neighbor_stat(self, backend) -> None:
-        for rcut in (0.0, 1.0, 2.0, 4.0):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        sys0.to_deepmd_npy(directory.name, set_size=1)
+        for radius in (0.0, 1.0, 2.0, 4.0):
+            rcut = radius + 1e-3  # Avoid the cutoff boundary.
             for mixed_type in (True, False):
                 with self.subTest(rcut=rcut, mixed_type=mixed_type):
-                    rcut += 1e-3  # prevent numerical errors
                     min_nbor_dist, max_nbor_size = neighbor_stat(
-                        system="system_0",
+                        system=directory.name,
                         rcut=rcut,
                         type_map=["TYPE", "NO_THIS_TYPE"],
                         mixed_type=mixed_type,
-                        backend=backend,
                     )
                     upper = np.ceil(rcut) + 1
                     X, Y, Z = np.mgrid[-upper:upper, -upper:upper, -upper:upper]
@@ -79,10 +67,8 @@ class TestNeighborStat(unittest.TestCase):
                         ret.append(0)
                     np.testing.assert_array_equal(max_nbor_size, ret)
 
-        self.run_virtual_neighbor_stat(backend)
-
-    def run_virtual_neighbor_stat(self, backend) -> None:
-        """The same virtual-center/neighbor geometry must pass every backend."""
+    def test_virtual_neighbors(self) -> None:
+        """Virtual sites contribute neither centers nor neighbors."""
         with tempfile.TemporaryDirectory() as temporary:
             for periodic in (False, True):
                 root = Path(temporary) / str(periodic)
@@ -107,32 +93,8 @@ class TestNeighborStat(unittest.TestCase):
                             rcut=1.1,
                             type_map=["TYPE", "SECOND"],
                             mixed_type=mixed_type,
-                            backend=backend,
                         )
                         self.assertAlmostEqual(distance, 1.0)
                         np.testing.assert_array_equal(
                             neighbors, [1] if mixed_type else [1, 0]
                         )
-
-    @unittest.skipUnless(INSTALLED_TF, "tensorflow is not installed")
-    def test_neighbor_stat_tf(self) -> None:
-        self.run_neighbor_stat("tensorflow")
-
-    @unittest.skipUnless(INSTALLED_PT, "pytorch is not installed")
-    def test_neighbor_stat_pt(self) -> None:
-        self.run_neighbor_stat("pytorch")
-
-    @unittest.skipUnless(INSTALLED_PT_EXPT, "PyTorch Exportable is not installed")
-    def test_neighbor_stat_pt_expt(self) -> None:
-        self.run_neighbor_stat("pt-expt")
-
-    def test_neighbor_stat_dp(self) -> None:
-        self.run_neighbor_stat("numpy")
-
-    @unittest.skipUnless(INSTALLED_JAX, "jax is not installed")
-    def test_neighbor_stat_jax(self) -> None:
-        self.run_neighbor_stat("jax")
-
-    @unittest.skipUnless(INSTALLED_PD, "paddle is not installed")
-    def test_neighbor_stat_pd(self):
-        self.run_neighbor_stat("paddle")

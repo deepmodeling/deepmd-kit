@@ -23,9 +23,6 @@ from deepmd.data.lmdb.batch import (
 from deepmd.data.lmdb.reader import (
     LmdbDataReader,
 )
-from deepmd.data.lmdb.sampling import (
-    DistributedLmdbBatchSampler,
-)
 from deepmd.data.lmdb.system import (
     LmdbDataSystem,
 )
@@ -297,34 +294,25 @@ def test_ragged_batches_statistics_and_chunked_validation(tmp_path: Path) -> Non
         data.close()
 
 
-def test_grouped_batches_match_rank_order_without_crossing_epochs(
+def test_distributed_padding_repeats_the_first_batch_of_each_epoch(
     tmp_path: Path,
 ) -> None:
-    """A controller consumes rank-strided batches with the same epoch padding."""
+    """Interleaving both ranks recovers the serial epoch and its first batch."""
     path = _create_lmdb(str(tmp_path / "grouped.lmdb"), nframes=10, natoms=6)
-    data = LmdbDataSystem(
-        path,
-        ["O", "H"],
-        batch_size=2,
-        seed=17,
-        num_workers=0,
-        batch_multiple=2,
-    )
-    ranks = [
-        DistributedLmdbBatchSampler(data._reader, rank, 2, seed=17) for rank in range(2)
-    ]
-    try:
-        assert data.get_batch_pass_length() == 6
-        for epoch in range(2):
-            for sampler in ranks:
-                sampler.set_epoch(epoch)
-            expected = [
-                batch
-                for pair in zip(*[list(sampler) for sampler in ranks], strict=True)
-                for batch in pair
+    options = {"batch_size": 2, "seed": 17, "num_workers": 0}
+    distributed = {**options, "world_size": 2}
+    with (
+        closing(LmdbDataSystem(path, type_map=None, **options)) as serial,
+        closing(LmdbDataSystem(path, ["O", "H"], rank=0, **distributed)) as first,
+        closing(LmdbDataSystem(path, ["O", "H"], rank=1, **distributed)) as second,
+    ):
+        assert serial.get_ntypes() == 2
+        assert serial.get_batch_pass_length() == 5
+        epochs = [[serial.get_batch()["fid"] for _ in range(5)] for _ in range(2)]
+        assert epochs[0][0] != epochs[1][0]
+        for expected in epochs:
+            actual = [
+                rank.get_batch()["fid"] for _ in range(3) for rank in (first, second)
             ]
-            actual = [data.get_batch()["fid"] for _ in range(6)]
-            assert actual == expected
-            assert data.get_batch_pass_length() == 6
-    finally:
-        data.close()
+            assert first.get_batch_pass_length() == second.get_batch_pass_length() == 3
+            assert actual == [*expected, expected[0]]

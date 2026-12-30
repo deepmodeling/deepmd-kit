@@ -25,6 +25,7 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
     parser = subparsers.add_parser(
         "skills", help="Read bundled workflow guides offline."
     )
+    parser.set_defaults(handler=run)
     actions = parser.add_subparsers(dest="skills_action", required=True)
     actions.add_parser("list", help="List available workflow guides.")
     read = actions.add_parser(

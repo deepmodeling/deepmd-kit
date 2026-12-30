@@ -27,30 +27,13 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
-#include <fstream>
 #include <string>
 #include <vector>
 
-#include "DeepPotPTExpt.h"
 #include "DeepSpin.h"
-#include "NativeSpinPTExpt.h"
 #include "expected_ref.h"
 #include "neighbor_list.h"
 #include "test_utils.h"
-
-// The two BUILD_PT_EXPT* macros are defined by the two PTExpt headers above
-// and by nothing else. If a refactor drops either include, the #if guards
-// below would silently evaluate to "skip" and this whole suite would report
-// PASSED while testing nothing (that exact regression cost 8 dead cases in
-// another suite). Turn that failure mode into a compile error.
-#ifdef BUILD_PYTORCH
-#ifndef BUILD_PT_EXPT_NATIVE_SPIN
-#error "BUILD_PT_EXPT_NATIVE_SPIN undefined -- NativeSpinPTExpt.h was dropped"
-#endif
-#ifndef BUILD_PT_EXPT
-#error "BUILD_PT_EXPT undefined -- DeepPotPTExpt.h include was dropped"
-#endif
-#endif
 
 namespace {
 constexpr const char* kRefPath =
@@ -140,15 +123,6 @@ class TestInferDeepSpinDpa4ChgSpinPtExpt : public ::testing::Test {
   deepmd::DeepSpin dp;
 
   void SetUp() override {
-#if !defined(BUILD_PYTORCH) || !BUILD_PT_EXPT_NATIVE_SPIN
-    GTEST_SKIP() << "Skip because PyTorch support is not enabled.";
-#endif
-    std::ifstream model_file(kModelPath);
-    if (!model_file.good()) {
-      GTEST_SKIP() << "Skip because " << kModelPath
-                   << " was not generated (run "
-                      "source/tests/infer/gen_dpa4_spin_chgspin.py).";
-    }
     dp.init(kModelPath);
     deepmd_test::ExpectedRef ref;
     ref.load(kRefPath);
@@ -229,10 +203,6 @@ class TestInferDeepSpinDpa4ChgSpinPtExpt : public ::testing::Test {
     }
   }
 
-  // The size check on the runtime vector (the other branch of "charge_spin is
-  // non-empty"): a wrong-width charge_spin must be rejected, not silently
-  // truncated/padded into the model. Mirrors
-  // test_deeppot_chg_spin_jax.cc::rejects_invalid_input_size for DeepSpin.
   void rejects_invalid_charge_spin_size() {
     const std::vector<double> invalid_charge_spin = {1.0, 2.0, 3.0};
 

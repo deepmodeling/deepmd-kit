@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""The contact clamp of a bridged model: profile, contact record, edges and backends."""
+"""Contact clamp profiles, records and edges of a bridged model."""
 
 from pathlib import (
     Path,
@@ -351,7 +351,7 @@ def _check_synchronized_contacts(rank: int, store: str, legacy_api: bool) -> Non
 
 
 class TestTorchClamp:
-    """The pt / pt_expt clamp: the dpmodel clamp on torch buffers, in place."""
+    """The contact clamp updates its Torch buffers in place."""
 
     @pytest.fixture(autouse=True)
     def _require_torch(self) -> None:

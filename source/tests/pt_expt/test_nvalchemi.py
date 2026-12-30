@@ -636,11 +636,13 @@ def test_stress_and_routing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
         patch.setattr(nv, "version", lambda name: "0.3.0")
         with pytest.raises(ImportError, match="nvalchemi-toolkit-ops"):
             nv._check_dependencies()
-    for kind in ("dense", "dpa3", "pt"):
+    for kind in ("dense", "dpa3"):
         with pytest.raises(NotImplementedError, match="ASE"):
             DeePMDModelWrapper(_write_checkpoint(tmp_path / f"{kind}.pt", kind))
-    with pytest.raises(NotImplementedError, match="convert-backend"):
-        DeePMDModelWrapper("model.pb")
+    with pytest.raises(ValueError, match=r"model\.unknown"):
+        DeePMDModelWrapper("model.unknown")
+    with pytest.raises(TypeError, match="Identity"):
+        DeePMDModelWrapper(torch.nn.Identity())
     live = get_model(copy.deepcopy(DPA1_CONFIG))
     portable = tmp_path / "bounded.dp"
     save_dp_model(
@@ -771,8 +773,10 @@ def test_checkpoint_eager_warning(
     logger = "deepmd.pt_expt.infer.nvalchemi_adapter"
     with (
         caplog.at_level(logging.WARNING, logger=logger),
+        mock.patch.object(torch, "load", wraps=torch.load) as load,
         DeePMDModelWrapper(checkpoint, device="cpu", freeze=False),
     ):
+        load.assert_called_once()
         assert not tmp_path.joinpath("model-nvalchemi_single.pt2").exists()
     (warning,) = [r.getMessage() for r in caplog.records if r.name == logger]
     assert "freeze=True" in warning

@@ -1802,11 +1802,16 @@ class DPAtomicModel(BaseAtomicModel):
             self.long_range.compute_input_stats(
                 wrapped_sampler, stat_file_path=stat_file_path
             )
-        self._collect_and_set_observed_type(
-            wrapped_sampler, stat_file_path, preset_observed_type
+        data_types = self._collect_and_set_observed_type(
+            wrapped_sampler,
+            stat_file_path,
+            preset_observed_type,
+            compute_or_load_out_stat,
         )
         if compute_or_load_out_stat:
-            self.compute_or_load_out_stat(wrapped_sampler, stat_file_path)
+            self.compute_or_load_out_stat(
+                wrapped_sampler, stat_file_path, data_types=data_types
+            )
 
     def change_type_map(
         self, type_map: list[str], model_with_new_type_stat: Any | None = None
@@ -1912,8 +1917,8 @@ class DPAtomicModel(BaseAtomicModel):
     """The base descriptor class."""
     base_fitting_cls = BaseFitting
     """The base fitting class."""
-    base_long_range_cls: type | None = BaseLongRange
-    """The base long-range module class; ``None`` for a backend without one."""
+    base_long_range_cls = BaseLongRange
+    """The base long-range module class."""
 
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> "DPAtomicModel":
@@ -1927,11 +1932,6 @@ class DPAtomicModel(BaseAtomicModel):
         data["fitting"] = fitting_obj
         long_range = data.pop("long_range", None)
         if long_range is not None:
-            if cls.base_long_range_cls is None:
-                raise NotImplementedError(
-                    "this backend cannot evaluate the long-range module of the "
-                    "model record"
-                )
             data["long_range"] = cls.base_long_range_cls.deserialize(long_range)
         obj = super().deserialize(data)
         return obj

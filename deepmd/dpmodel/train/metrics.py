@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Backend-independent accumulation of training and validation metrics."""
+"""Accumulation of training and validation metrics."""
 
 from collections.abc import (
     Mapping,
@@ -89,8 +89,8 @@ class TrainingMetricAccumulator:
     ) -> None:
         """Record one optimizer step's detached scalar metrics.
 
-        Out-of-place accumulation preserves the recorded value when a backend
-        reuses an output buffer on its next step.
+        Out-of-place accumulation preserves the recorded value when the next
+        training step reuses an output buffer.
         """
         totals = self._totals[task_key]
         unknown = metrics.keys() - totals.keys()

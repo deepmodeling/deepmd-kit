@@ -1,9 +1,4 @@
-# Descriptor `"se_e3_tebd"` {{ tensorflow_icon }} {{ pytorch_icon }} {{ jax_icon }} {{ paddle_icon }} {{ dpmodel_icon }}
-
-> [!NOTE]
-> **Supported backends**: TensorFlow 2 {{ tensorflow_icon }}, PyTorch-TorchScript and
-> PyTorch-Exportable {{ pytorch_icon }}, JAX {{ jax_icon }}, Paddle
-> {{ paddle_icon }}, DP {{ dpmodel_icon }}
+# Descriptor `"se_e3_tebd"`
 
 The notation of `se_e3_tebd` is short for the three-body embedding descriptor with type embeddings, where the notation `se` denotes the Deep Potential Smooth Edition (DeepPot-SE).
 The embedding takes bond angles between a central atom and its two neighboring atoms (denoted by `e3`) and their type embeddings (denoted by `tebd`) as input.
@@ -54,7 +49,7 @@ The notation $:$ in the equation indicates the contraction between matrix $\math
 A complete training input script of this example can be found in the directory
 
 ```bash
-$deepmd_source_dir/examples/water/se_e3_tebd/input.json
+$deepmd_source_dir/examples/water/se_e3_tebd/input_torch.json
 ```
 
 The training input script is very similar to that of [`se_e2_a`](train-se-e2-a.md). The only difference lies in the {ref}`descriptor <model[standard]/descriptor>` section

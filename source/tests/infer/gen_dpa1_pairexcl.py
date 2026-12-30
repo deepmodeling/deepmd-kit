@@ -44,90 +44,41 @@ inductor codegen bug.
 """
 
 import argparse
-import copy
 import os
-import sys
 
 import numpy as np
-
-# Ensure the source tree is on the path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-
 from gen_common import (
     derive_pair_exclude_pt2,
+    model_record,
     prepare_runtime,
     reuse_pt2,
+    six_atom_inputs,
     write_expected_ref,
+)
+from gen_dpa1 import (
+    dpa1_config,
 )
 
 
-def main(*, reuse_dpa1=False):
+def main(*, reuse_dpa1: bool = False) -> None:
     prepare_runtime()
 
-    from deepmd.dpmodel.model.model import (
-        get_model,
-    )
-
     base_dir = os.path.dirname(__file__)
-
-    # Graph-eligible DPA1 (attn_layer=0); same descriptor as gen_dpa1.py
-    # Section B so the two fixtures stay comparable.
-    base_config = {
-        "type_map": ["O", "H"],
-        "descriptor": {
-            "type": "se_atten",
-            "sel": 30,
-            "rcut_smth": 2.0,
-            "rcut": 6.0,
-            "neuron": [2, 4, 8],
-            "axis_neuron": 4,
-            "attn": 5,
-            "attn_layer": 0,
-            "attn_dotr": True,
-            "attn_mask": False,
-            "activation_function": "tanh",
-            "scaling_factor": 1.0,
-            "normalize": True,
-            "temperature": 1.0,
-            "type_one_side": True,
-            "seed": 1,
-        },
-        "fitting_net": {
-            "neuron": [5, 5, 5],
-            "resnet_dt": True,
-            "seed": 1,
-        },
-    }
 
     from deepmd.infer import (
         DeepPot,
     )
     from deepmd.pt_expt.export.serialization import (
-        deserialize_to_file as pt_expt_deserialize_to_file,
+        deserialize_to_file,
     )
 
-    coord = np.array(
-        [
-            12.83, 2.56, 2.18, 12.09, 2.87, 2.74, 0.25, 3.32, 1.68,
-            3.36, 3.00, 1.81, 3.51, 2.51, 2.60, 4.27, 3.22, 1.56,
-        ],
-        dtype=np.float64,
-    )  # fmt: skip
-    atype = [0, 1, 1, 0, 1, 1]
-    box = np.array([13.0, 0.0, 0.0, 0.0, 13.0, 0.0, 0.0, 0.0, 13.0], dtype=np.float64)
+    coord, box, atype = six_atom_inputs()
 
-    def build_data(exclude_types):
-        cfg = copy.deepcopy(base_config)
+    def build_data(exclude_types: list[list[int]] | None) -> dict:
+        cfg = dpa1_config(attn_layer=0)
         if exclude_types:
             cfg["pair_exclude_types"] = exclude_types
-        model = get_model(copy.deepcopy(cfg))
-        return {
-            "model": copy.deepcopy(model.serialize()),
-            "model_def_script": cfg,
-            "backend": "dpmodel",
-            "software": "deepmd-kit",
-            "version": "3.0.0",
-        }
+        return model_record(cfg)
 
     # ---- No-exclusion baseline (graph route) ----
     none_pt2 = os.path.join(base_dir, "deeppot_dpa1_pairexcl_none.pt2")
@@ -141,7 +92,7 @@ def main(*, reuse_dpa1=False):
             lower_kind="graph",
         )
     else:
-        pt_expt_deserialize_to_file(
+        deserialize_to_file(
             none_pt2, build_data(None), do_atomic_virial=True, lower_kind="graph"
         )
     dp_none = DeepPot(none_pt2)
@@ -175,9 +126,9 @@ def main(*, reuse_dpa1=False):
         # Exclusion is an ingestion transform on this lower as well.
         derive_pair_exclude_pt2(nlist_pt2, nlist_pt2, exclude_types)
     else:
-        pt_expt_deserialize_to_file(
+        deserialize_to_file(
             nlist_pt2,
-            copy.deepcopy(build_data(exclude_types)),
+            build_data(exclude_types),
             do_atomic_virial=True,
             lower_kind="nlist",
         )

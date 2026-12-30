@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Backend-independent regression tests for the ASE calculator adapter."""
+"""Regression tests for the ASE calculator adapter."""
 
 from unittest.mock import (
     Mock,

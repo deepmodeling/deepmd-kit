@@ -5,9 +5,6 @@ Activation helper modules for DPA4/SeZM.
 This module contains coefficient-space nonlinear operators, including
 GatedActivation and point-wise SwiGLU. Grid projectors and grid nets live in
 dedicated modules so coefficient-space and function-space logic remain separate.
-
-This module is the dpmodel (array-API) port of
-``deepmd.pt.model.descriptor.sezm_nn.activation``.
 """
 
 from __future__ import (

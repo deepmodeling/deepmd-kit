@@ -523,15 +523,10 @@ def _validate_fitting_networks(
             "Spin-free transfer requires matching fitting network types: "
             f"source={type(source).__name__}, target={type(target).__name__}."
         )
-    # PT and pt_expt register their networks under these respective paths.
     # Root buffers hold output biases, statistics and runtime defaults, not
     # the learned network layout. Frozen network weights remain in state_dict.
     source_keys, target_keys = (
-        {
-            key
-            for key in fitting.state_dict()
-            if key.startswith(("filter_layers.", "nets."))
-        }
+        {key for key in fitting.state_dict() if key.startswith("nets.")}
         for fitting in (source, target)
     )
     if source_keys != target_keys:

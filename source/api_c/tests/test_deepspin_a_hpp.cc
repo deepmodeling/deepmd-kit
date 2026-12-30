@@ -46,10 +46,7 @@ class TestInferDeepSpinAHPP : public ::testing::Test {
   deepmd::hpp::DeepSpin dp;
 
   void SetUp() override {
-#ifndef BUILD_PYTORCH
-    GTEST_SKIP() << "Skip because PyTorch support is not enabled.";
-#endif
-    dp.init("../../tests/infer/deeppot_dpa_spin.pth");
+    dp.init("../../tests/infer/deeppot_dpa_spin.pt2");
 
     natoms = expected_e.size();
     EXPECT_EQ(natoms * 3, expected_f.size());
@@ -67,8 +64,6 @@ class TestInferDeepSpinAHPP : public ::testing::Test {
     //   }
     // }
   };
-
-  void TearDown() override {};
 };
 
 TYPED_TEST_SUITE(TestInferDeepSpinAHPP, ValueTypes);
@@ -198,10 +193,7 @@ class TestInferDeepSpinANoPbcHPP : public ::testing::Test {
   deepmd::hpp::DeepSpin dp;
 
   void SetUp() override {
-#ifndef BUILD_PYTORCH
-    GTEST_SKIP() << "Skip because PyTorch support is not enabled.";
-#endif
-    dp.init("../../tests/infer/deeppot_dpa_spin.pth");
+    dp.init("../../tests/infer/deeppot_dpa_spin.pt2");
 
     natoms = expected_e.size();
     EXPECT_EQ(natoms * 3, expected_f.size());
@@ -219,8 +211,6 @@ class TestInferDeepSpinANoPbcHPP : public ::testing::Test {
     //   }
     // }
   };
-
-  void TearDown() override {};
 };
 
 TYPED_TEST_SUITE(TestInferDeepSpinANoPbcHPP, ValueTypes);

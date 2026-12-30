@@ -9,6 +9,12 @@ import hashlib
 import tempfile
 import unittest
 import urllib.error
+from contextlib import (
+    redirect_stdout,
+)
+from io import (
+    StringIO,
+)
 from pathlib import (
     Path,
 )
@@ -16,18 +22,19 @@ from unittest.mock import (
     patch,
 )
 
+from deepmd.main import (
+    main,
+    main_parser,
+)
 from deepmd.pretrained import download as dl
+from deepmd.pretrained.registry import (
+    available_model_names,
+    resolve_model_source,
+)
 
 
 class TestPretrainedDownload(unittest.TestCase):
     """Test download helper behavior."""
-
-    def test_model_download_urls_prefers_urls(self) -> None:
-        info = {
-            "urls": ["https://a", "https://a", "https://b"],
-            "url": "https://legacy",
-        }
-        self.assertEqual(dl._model_download_urls(info), ["https://a", "https://b"])
 
     def test_rank_download_urls(self) -> None:
         with patch.object(
@@ -38,72 +45,73 @@ class TestPretrainedDownload(unittest.TestCase):
                 "https://b": 0.1,
                 "https://c": None,
             }[url],
-        ):
-            ranked = dl._rank_download_urls(["https://a", "https://b", "https://c"])
+        ) as probe:
+            ranked = dl._rank_download_urls(
+                ["https://a", "https://b", "https://a", "https://c"]
+            )
 
+        self.assertEqual(probe.call_count, 3)
         self.assertEqual(ranked, ["https://b", "https://a", "https://c"])
 
     def test_download_model_fallback_on_failure(self) -> None:
         payload = b"payload"
-        expected = hashlib.sha256(payload).hexdigest()
-        model_name = "DPA-3.2-5M"
+        entry = {
+            "filename": "model.pt",
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "urls": ["https://a", "https://b"],
+        }
 
-        with tempfile.TemporaryDirectory() as td:
-            cache_dir = Path(td)
+        def download(url: str, destination: Path) -> None:
+            if url == "https://a":
+                raise urllib.error.URLError("timeout")
+            destination.write_bytes(payload)
 
-            with patch.object(
-                dl,
-                "MODEL_REGISTRY",
-                {
-                    model_name: {
-                        "filename": "model.pt",
-                        "sha256": expected,
-                        "urls": ["https://a", "https://b"],
-                    }
-                },
-            ):
-                with patch.object(
-                    dl,
-                    "_rank_download_urls",
-                    return_value=["https://a", "https://b"],
-                ):
-
-                    def fake_download(url: str, destination: Path) -> None:
-                        if url == "https://a":
-                            raise urllib.error.URLError("timeout")
-                        destination.parent.mkdir(parents=True, exist_ok=True)
-                        destination.write_bytes(payload)
-
-                    with patch.object(dl, "_download_file", side_effect=fake_download):
-                        path = dl.download_model(model_name, cache_dir=cache_dir)
-
-            self.assertTrue(path.exists())
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.dict(dl.MODEL_REGISTRY, {"Example": entry}, clear=True),
+            patch.object(dl, "_rank_download_urls", return_value=entry["urls"]),
+            patch.object(dl, "_download_file", side_effect=download) as fetch,
+        ):
+            path = dl.download_model("Example", cache_dir=Path(td))
+            self.assertEqual(fetch.call_count, 2)
             self.assertEqual(path.read_bytes(), payload)
 
-    def test_resolve_model_path_cached(self) -> None:
+    def test_empty_registry(self) -> None:
+        with patch.dict(dl.MODEL_REGISTRY, clear=True):
+            self.assertNotIn("pretrained", main_parser().format_usage())
+            self.assertEqual(resolve_model_source("local.pt"), "local.pt")
+            with self.assertRaisesRegex(ValueError, "local model path"):
+                dl.download_model("unknown")
+
+    def test_resolve_cached_model(self) -> None:
         payload = b"payload"
-        expected = hashlib.sha256(payload).hexdigest()
-        model_name = "DPA-3.2-5M"
-
-        with tempfile.TemporaryDirectory() as td:
-            cache_dir = Path(td)
-            target = cache_dir / "model.pt"
-            target.parent.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "filename": "model.pt",
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "urls": ["https://a"],
+        }
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.dict(dl.MODEL_REGISTRY, {"Example": entry}, clear=True),
+            patch.object(dl, "_download_file") as download,
+        ):
+            target = Path(td) / entry["filename"]
             target.write_bytes(payload)
-
-            with patch.object(
-                dl,
-                "MODEL_REGISTRY",
-                {
-                    model_name: {
-                        "filename": "model.pt",
-                        "sha256": expected,
-                        "urls": ["https://a"],
-                    }
-                },
+            self.assertEqual(available_model_names(), ["Example"])
+            command = ["pretrained", "download"]
+            with (
+                patch("deepmd.loggers.set_log_handles"),
+                patch.object(dl, "DEFAULT_CACHE_DIR", Path(td) / "unused"),
+                redirect_stdout(StringIO()) as output,
             ):
-                with patch.object(dl, "_download_file") as mocked_download:
-                    path = dl.resolve_model_path(model_name, cache_dir=cache_dir)
+                main([*command, "Example", "--cache-dir", td])
+            self.assertEqual(output.getvalue().strip(), str(target))
+            with self.assertRaises(SystemExit):
+                main_parser().parse_args([*command, "unknown"])
 
-            self.assertEqual(path, target)
-            mocked_download.assert_not_called()
+            with patch.object(dl, "DEFAULT_CACHE_DIR", Path(td)):
+                for alias in ("Example", "example"):
+                    self.assertEqual(resolve_model_source(alias), str(target))
+                for path in ("Example.pt", "Example.pretrained", "models/Example"):
+                    self.assertEqual(resolve_model_source(path), path)
+            download.assert_not_called()

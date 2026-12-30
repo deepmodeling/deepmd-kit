@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-#ifdef BUILD_PYTORCH
 #include <gtest/gtest.h>
 
 #include "graph_assembly.h"
 
 TEST(GraphAssembly, each_pack_owns_its_cpu_offsets) {
-  deepmd::load_op_library(deepmd::DPBackend::PyTorchExportable);
+  deepmd::load_op_library();
   deepmd::SkinTopology topology;
   topology.node_count = 2;
   topology.row_ptr = {0, 1, 2};
@@ -33,7 +32,7 @@ TEST(GraphAssembly, compact_host_payload_on_model_device) {
   if (!torch::cuda::is_available()) {
     GTEST_SKIP();
   }
-  deepmd::load_op_library(deepmd::DPBackend::PyTorchExportable);
+  deepmd::load_op_library();
   deepmd::SkinTopology topology{{0, 1, 2}, {1, 0}, {1, 0}, 2};
   const double coords[] = {0., 0., 0., 1., 0., 0.};
   const std::int64_t types[] = {0, 1};
@@ -80,4 +79,3 @@ TEST(GraphAssembly, compact_host_payload_on_model_device) {
     }
   }
 }
-#endif
