@@ -11,12 +11,19 @@ from deepmd.tf.utils.errors import (
 from deepmd.tf.utils.graph import (
     get_tensor_by_name,
 )
+from deepmd.utils.finetune import (
+    map_pair_exclude_types,
+)
 
 log = logging.getLogger(__name__)
 
 
+def _set_davg_zero(descriptor: dict[str, Any]) -> bool:
+    return descriptor.get("set_davg_zero", descriptor["type"] in ("se_atten", "dpa1"))
+
+
 def replace_model_params_with_pretrained_model(
-    jdata: dict[str, Any], pretrained_model: str
+    jdata: dict[str, Any], pretrained_model: str, *, use_pretrain_script: bool = True
 ) -> tuple[dict[str, Any], list[str]]:
     """Replace the model params in input script according to pretrained model.
 
@@ -26,6 +33,8 @@ def replace_model_params_with_pretrained_model(
         input script
     pretrained_model : str
         filename of the pretrained model
+    use_pretrain_script : bool
+        Inherit network settings in addition to the pretrained type map.
     """
     # Get the input script from the pretrained model
     try:
@@ -41,9 +50,10 @@ def replace_model_params_with_pretrained_model(
     # Check the model type
     assert pretrained_jdata["model"]["descriptor"]["type"] in [
         "se_atten",
+        "dpa1",
         "se_atten_v2",
     ] and pretrained_jdata["model"]["fitting_net"]["type"] in ["ener"], (
-        "The finetune process only supports models pretrained with 'se_atten' or 'se_atten_v2' descriptor and 'ener' fitting_net!"
+        "The finetune process only supports models pretrained with 'se_atten', 'dpa1' or 'se_atten_v2' descriptor and 'ener' fitting_net!"
     )
 
     # Check the type map
@@ -62,6 +72,49 @@ def replace_model_params_with_pretrained_model(
             f"Change the type_map from {cur_type_map!s} to {pretrained_type_map!s}."
         )
         jdata["model"]["type_map"] = pretrained_type_map
+
+    if not use_pretrain_script:
+        descriptor = jdata["model"]["descriptor"]
+        pretrained_descriptor = pretrained_jdata["model"]["descriptor"]
+        if _set_davg_zero(descriptor) != _set_davg_zero(pretrained_descriptor):
+            raise ValueError(
+                "Fine-tuning requires the same set_davg_zero as the pretrained descriptor."
+            )
+        fitting = jdata["model"].get("fitting_net", {})
+        pretrained_energies = pretrained_jdata["model"]["fitting_net"].get("atom_ener")
+        if pretrained_energies and not fitting.get("atom_ener"):
+            raise ValueError(
+                "Keep atom_ener when fine-tuning this model. Use null for each atomic energy to fit freely."
+            )
+        if (
+            not pretrained_energies
+            and fitting.get("atom_ener")
+            and not _set_davg_zero(descriptor)
+        ):
+            raise ValueError("Fine-tuning with atom_ener requires set_davg_zero=true.")
+        if cur_type_map and cur_type_map != pretrained_type_map:
+            if descriptor.get("exclude_types"):
+                if any(
+                    not 0 <= index < len(cur_type_map)
+                    for pair in descriptor["exclude_types"]
+                    for index in pair
+                ):
+                    raise ValueError("exclude_types must index the input type_map")
+                input_index = {name: i for i, name in enumerate(cur_type_map)}
+                indices = [input_index.get(name, -1) for name in pretrained_type_map]
+                descriptor["exclude_types"] = [
+                    list(pair)
+                    for pair in map_pair_exclude_types(
+                        descriptor["exclude_types"], indices
+                    )
+                ]
+            if fitting.get("atom_ener"):
+                energies = fitting["atom_ener"]
+                by_type = dict(zip(cur_type_map, energies, strict=True))
+                fitting["atom_ener"] = [
+                    by_type.get(name) for name in pretrained_type_map
+                ]
+        return jdata, cur_type_map
 
     # Change model configurations
     log.info("Change the model configurations according to the pretrained one...")
