@@ -24,6 +24,13 @@ namespace dp_gpu {
 constexpr int cuda_mma_columns(int ptx_version) {
   return ptx_version >= 80 ? 8 : ptx_version >= 70 ? 4 : 0;
 }
+#if defined(__CUDA_ARCH__)
+constexpr int kTarget = __CUDA_ARCH__ / 10;
+#else
+constexpr int kTarget = 0;
+#endif
+constexpr bool kExpandFittingK = kTarget != 86 && kTarget != 89;
+constexpr int kSixProductRows = 32;
 
 template <bool L1>
 __device__ __forceinline__ void prefetch_global(std::uintptr_t address) {
@@ -34,6 +41,12 @@ __device__ __forceinline__ void prefetch_global(std::uintptr_t address) {
     asm volatile("prefetch.global.L2 [%0];" ::"l"(address));
   }
 #endif
+}
+
+__device__ __forceinline__ float group_shfl_xor(unsigned active,
+                                                float value,
+                                                int mask) {
+  return __shfl_xor_sync(active, value, mask, 8);
 }
 
 __device__ __forceinline__ void sync_group(unsigned active) {

@@ -98,8 +98,16 @@ __device__ __forceinline__ float subwarp_allsum(float value, unsigned mask) {
   return value;
 }
 
-/// Fixed-point image of one force contribution, as the unsigned word that an
-/// integer atomic adds with two's-complement wraparound.
+__device__ __forceinline__ void mark_force_error(unsigned long long* words,
+                                                 int* bad_force) {
+  if (bad_force) {
+    atomicExch(bad_force, 1);
+  } else {
+    atomicOr(words + kForceRangeWord, 1ull);
+  }
+}
+
+/// Fixed-point image of one force contribution.
 __device__ __forceinline__ unsigned long long fixed_point(float value) {
   return static_cast<unsigned long long>(
       __float2ll_rn(value * kForceFixedScale));
@@ -111,7 +119,7 @@ __device__ __forceinline__ unsigned long long fixed_point(float value) {
 __device__ __forceinline__ void check_force_range(float value,
                                                   unsigned long long* words) {
   if (!(fabsf(value) < kForceFixedLimit)) {
-    atomicOr(words + kForceRangeWord, 1ull);
+    mark_force_error(words, nullptr);
   }
 }
 
@@ -204,16 +212,22 @@ __device__ __forceinline__ float spline_value(const TableCoefficients& k,
          (low.y + (low.z + (low.w + (high.x + high.y * x) * x) * x) * x) * x;
 }
 
-/// Evaluate the spline and its derivative as two independent Horner chains.
-///
-/// A simultaneous sweep that carries the derivative alongside the value issues
-/// fewer instructions but serializes them into one chain of ten dependent
-/// products; the two shorter chains below overlap and measure faster at the
-/// widest channel profile.
+/// Share the partial Horner values for narrow split-precision scans. The
+/// two independent chains retain the original rounding and overlap better
+/// at the widest channel profile.
+template <bool Shared = false>
 __device__ __forceinline__ float2 spline_value_with_derivative(
     const TableCoefficients& k, float x, bool clamped) {
   const float4 low = k.low;
   const float2 high = k.high;
+  if constexpr (Shared) {
+    const float a = fmaf(high.y, x, high.x);
+    const float b = fmaf(a, x, low.w);
+    const float c = fmaf(b, x, low.z);
+    const float d = fmaf(c, x, low.y);
+    const float slope = fmaf(fmaf(fmaf(fmaf(high.y, x, a), x, b), x, c), x, d);
+    return make_float2(fmaf(d, x, low.x), clamped ? 0.0f : slope);
+  }
   const float value =
       low.x +
       (low.y + (low.z + (low.w + (high.x + high.y * x) * x) * x) * x) * x;
@@ -230,10 +244,11 @@ __device__ __forceinline__ float evaluate_table(const TableRow& row,
   return spline_value(table_coefficients(row, channel), x);
 }
 
+template <bool Shared = false>
 __device__ __forceinline__ float2 evaluate_table_with_derivative(
     const TableRow& row, int channel, float x, bool clamped) {
-  return spline_value_with_derivative(table_coefficients(row, channel), x,
-                                      clamped);
+  return spline_value_with_derivative<Shared>(table_coefficients(row, channel),
+                                              x, clamped);
 }
 
 /// Accumulate the pair-conditioned radial mode residual of one channel.
@@ -283,8 +298,16 @@ __device__ __forceinline__ void accumulate_modes(const float* mixing,
                                    unused);
 }
 
+template <bool Reciprocal = false>
+__device__ __forceinline__ float cutoff_ratio(float numerator, float rcut) {
+  // Packed rows use the same fast division as their radial table lookup.
+  return Reciprocal ? __fdividef(numerator, rcut) : __fdiv_rn(numerator, rcut);
+}
+
+template <bool Reciprocal = false>
 __device__ __forceinline__ float c3_envelope(float radius, float rcut) {
-  const float u = fminf(fmaxf(__fdiv_rn(rcut - radius, rcut), 0.0f), 1.0f);
+  const float rem = cutoff_ratio<Reciprocal>(rcut - radius, rcut);
+  const float u = fminf(fmaxf(rem, 0.0f), 1.0f);
   const float x = 1.0f - u;
   const float series =
       1.0f + x * (4.0f + x * (10.0f + x * (20.0f + 35.0f * x)));
@@ -292,6 +315,7 @@ __device__ __forceinline__ float c3_envelope(float radius, float rcut) {
   return u2 * u2 * series;
 }
 
+template <bool Reciprocal = false>
 __device__ __forceinline__ float c3_envelope_derivative(float radius,
                                                         float rcut) {
   if (radius <= 0.0f || radius >= rcut) {
@@ -299,9 +323,9 @@ __device__ __forceinline__ float c3_envelope_derivative(float radius,
   }
   // Differentiating the cutoff polynomial cancels every power below
   // x^4. The factored form retains the small slope at either endpoint.
-  const float u = __fdiv_rn(rcut - radius, rcut);
+  const float u = cutoff_ratio<Reciprocal>(rcut - radius, rcut);
   const float x2 = (1.0f - u) * (1.0f - u);
-  return __fdiv_rn(-280.0f * x2 * x2 * u * u * u, rcut);
+  return cutoff_ratio<Reciprocal>(-280.0f * x2 * x2 * u * u * u, rcut);
 }
 
 // === Edge geometry and angular basis ===
@@ -326,23 +350,37 @@ struct EdgeGeometry {
   long source;
 };
 
-/// Resolve the geometry of one edge from its vector: the true length and
-/// direction, the length that the radial table and the envelope read, and the
-/// slope of that length.
-template <bool Bridged>
-__device__ __forceinline__ EdgeGeometry edge_geometry(const Arguments& args,
-                                                      float3 vector,
-                                                      long source,
-                                                      int source_type,
-                                                      int center_type) {
-  EdgeGeometry geometry;
-  geometry.source = source;
-  geometry.source_type = source_type;
-  const float x = vector.x;
-  const float y = vector.y;
-  const float z = vector.z;
-  geometry.squared_distance = x * x + y * y + z * z;
-  const float square = geometry.squared_distance + args.eps * args.eps;
+// Subtract physical images before resolving the model row. Unsigned
+// subtraction wraps a translated coordinate back to a signed displacement.
+__device__ __forceinline__ float3 packed_displacement(const uint4 i,
+                                                      const uint4 j,
+                                                      float length_scale) {
+  return make_float3(static_cast<int>(j.x - i.x) * length_scale,
+                     static_cast<int>(j.y - i.y) * length_scale,
+                     static_cast<int>(j.z - i.z) * length_scale);
+}
+
+__device__ __forceinline__ bool inside_cutoff(float3 d, float cutoff2) {
+  return fmaf(d.x, d.x, fmaf(d.y, d.y, d.z * d.z)) < cutoff2;
+}
+
+__device__ __forceinline__ float3 image_displacement(const Arguments& args,
+                                                     long center,
+                                                     long& source) {
+  const auto* images = reinterpret_cast<const uint4*>(args.packed_images);
+  const uint4 image = __ldg(images + source);
+  source = image.w;
+  return packed_displacement(__ldg(images + center), image, args.length_scale);
+}
+
+/// All scans normalize the bond before applying any radial contact clamp.
+__device__ __forceinline__ EdgeGeometry edge_direction(const Arguments& args,
+                                                       float3 delta) {
+  EdgeGeometry geometry{};
+  const float x = delta.x, y = delta.y, z = delta.z;
+  // Use the same rounding in both scans, including bonds at a spline knot.
+  geometry.squared_distance = fmaf(z, z, fmaf(x, x, __fmul_rn(y, y)));
+  const float square = fmaf(args.eps, args.eps, geometry.squared_distance);
   geometry.inverse_radius = rsqrtf(square);
   geometry.radius = square * geometry.inverse_radius;
   geometry.ux = x * geometry.inverse_radius;
@@ -350,6 +388,19 @@ __device__ __forceinline__ EdgeGeometry edge_geometry(const Arguments& args,
   geometry.uz = z * geometry.inverse_radius;
   geometry.seen = geometry.radius;
   geometry.chain = 1.0f;
+  return geometry;
+}
+
+/// The radial table and cutoff envelope read the same clamped length.
+template <bool Bridged, bool Reciprocal = false>
+__device__ __forceinline__ EdgeGeometry edge_geometry(const Arguments& args,
+                                                      float3 delta,
+                                                      long source,
+                                                      int source_type,
+                                                      int center_type) {
+  auto geometry = edge_direction(args, delta);
+  geometry.source = source;
+  geometry.source_type = source_type;
   if constexpr (Bridged) {
     if (args.contact_edges != nullptr) {
       const float edge_length =
@@ -363,7 +414,7 @@ __device__ __forceinline__ EdgeGeometry edge_geometry(const Arguments& args,
       }
     }
   }
-  geometry.envelope = c3_envelope(geometry.seen, args.rcut);
+  geometry.envelope = c3_envelope<Reciprocal>(geometry.seen, args.rcut);
   return geometry;
 }
 
@@ -373,14 +424,22 @@ __device__ __forceinline__ float3 edge_vector(const Arguments& args,
   return make_float3(v[0], v[1], v[2]);
 }
 
-template <bool Bridged>
-__device__ __forceinline__ EdgeGeometry load_geometry(const Arguments& args,
-                                                      long edge,
-                                                      long source,
-                                                      int source_type,
-                                                      int center_type) {
-  return edge_geometry<Bridged>(args, edge_vector(args, edge), source,
-                                source_type, center_type);
+// Resolve owner and geometry together. Reject skin entries before any
+// radial lookup or force scatter.
+template <bool CanBindImages>
+__device__ __forceinline__ bool read_bond(const Arguments& args,
+                                          long center,
+                                          long edge,
+                                          long& source,
+                                          float3& delta) {
+  if constexpr (CanBindImages) {
+    if (args.packed_images) {
+      delta = image_displacement(args, center, source);
+      return inside_cutoff(delta, args.cutoff_squared);
+    }
+  }
+  delta = edge_vector(args, edge);
+  return true;
 }
 
 // Closes the radial chain rule at the tail of the backward scan. The table
@@ -781,6 +840,18 @@ __device__ __forceinline__ int readout_width(const Arguments& a) {
 }
 
 template <class P>
+__device__ __forceinline__ void store_divisor(
+    const Arguments& args, long node, int lane, float scalar, float angular) {
+  if (lane < 2) {
+    const int first = args.defer_readout ? P::OutputDivisor : 0;
+    store_descriptor(
+        args.descriptor, args.output_mean + first, args.output_inv_std + first,
+        node, args.defer_readout ? 2 : readout_width<P>(args),
+        P::OutputDivisor + lane - first, sqrtf(lane == 0 ? scalar : angular));
+  }
+}
+
+template <class P>
 __device__ __forceinline__ void store_invariant(const Arguments& a,
                                                 long node,
                                                 int coordinate,
@@ -906,6 +977,42 @@ __device__ __forceinline__ float probe_value(const float* probes,
     return probes[3 * P::K1 + component * P::K2 + rank_index];
   }
   return moments[P::HighOffset + (degree == 3 ? 0 : P::High3) + component];
+}
+
+// The Cartesian scan needs both the value and the direction derivative.
+// Form h = v + Qu once and use a = ((h + v).u - t[2])/2. The constant is
+// required for regularized bonds even when u.u differs from one. Accumulate
+// phi*h here and apply the common squared envelope at the projection.
+__device__ __forceinline__ float angular_projection(const EdgeGeometry& g,
+                                                    const float* v,
+                                                    float phi,
+                                                    float (&gradient)[3]) {
+  const float* tensor = v + 3;
+  const float t[5] = {kSqrtThree * tensor[0], kSqrtThree * tensor[1], tensor[2],
+                      kSqrtThree * tensor[3], kSqrtThree * tensor[4]};
+  const float hx = fmaf(t[4], g.ux, fmaf(t[0], g.uy, fmaf(t[3], g.uz, v[0])));
+  const float hy = fmaf(-t[4], g.uy, fmaf(t[0], g.ux, fmaf(t[1], g.uz, v[1])));
+  const float hz =
+      fmaf(3 * t[2], g.uz, fmaf(t[1], g.uy, fmaf(t[3], g.ux, v[2])));
+  gradient[0] = fmaf(phi, hx, gradient[0]);
+  gradient[1] = fmaf(phi, hy, gradient[1]);
+  gradient[2] = fmaf(phi, hz, gradient[2]);
+  return 0.5f * fmaf(hx + v[0], g.ux,
+                     fmaf(hy + v[1], g.uy, fmaf(hz + v[2], g.uz, -t[2])));
+}
+
+// Apply the transverse projector and the radial component together. All
+// angular channels in this scan carry the same factor chi^2 / radius.
+__device__ __forceinline__ void cartesian_vjp(const EdgeGeometry& g,
+                                              const float (&h)[3],
+                                              float radial,
+                                              float (&out)[3]) {
+  const float alpha = g.envelope * g.envelope * g.inverse_radius;
+  const float dot = fmaf(g.ux, h[0], fmaf(g.uy, h[1], g.uz * h[2]));
+  const float beta = fmaf(-alpha, dot, radial);
+  out[0] = fmaf(beta, g.ux, alpha * h[0]);
+  out[1] = fmaf(beta, g.uy, alpha * h[1]);
+  out[2] = fmaf(beta, g.uz, alpha * h[2]);
 }
 
 // The Cartesian basis VJP maps angular cotangents to a coordinate gradient.

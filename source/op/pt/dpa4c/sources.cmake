@@ -106,7 +106,7 @@ function(_deepmd_dpa4c_cuda_sources)
   endforeach()
 
   list(APPEND _sources dpa4c/graph_compress.cu)
-  target_sources(deepmd_op_pt PRIVATE ${_sources})
+  target_sources(deepmd_op_pt PRIVATE ${_sources} dpa4c/fused_node/launch.cu)
   set_property(
     SOURCE ${_sources}
     APPEND

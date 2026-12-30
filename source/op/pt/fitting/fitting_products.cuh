@@ -6,6 +6,7 @@
 
 namespace fitting_mma {
 
+constexpr int kTile = 16;
 constexpr int kPanel = 256;  // One resident warp per 16 hidden columns.
 
 // At the midpoint between zero and the smallest half, ties round to zero.
@@ -57,9 +58,20 @@ __device__ __forceinline__ int fragment_column(int lane, int warp, int n) {
                             : n * 8 + 2 * (lane & 3));
 }
 
+// The four lanes reducing each row follow the MMA accumulator layout.
+template <bool Volta>
+__device__ __forceinline__ void store_head(
+    double* partial, int row, int stripes, int lane, int warp, double e) {
+  e += dp_gpu::warp_shfl_xor(e, Volta ? 2 : 1);
+  e += dp_gpu::warp_shfl_xor(e, Volta ? 8 : 2);
+  if ((lane & (Volta ? 10 : 3)) == 0) {
+    partial[row * stripes + warp] = e;
+  }
+}
+
 using deepmd::activation;
 
-// Exceptional rows recompute their dot products in FP32.
+// Exceptional rows and folded readout retries use the same FP32 dot product.
 __device__ __forceinline__ float dot_fp32(const float* x,
                                           const float* w,
                                           int k,
@@ -69,6 +81,11 @@ __device__ __forceinline__ float dot_fp32(const float* x,
     sum = fmaf(x[i], w[i * weight_stride], sum);
   }
   return sum;
+}
+
+// Pad the split operand by eight half-precision values per row.
+__host__ __device__ constexpr int operand_stride(int columns) {
+  return columns + 8;
 }
 
 __host__ __device__ constexpr int pitch(int d) { return (d + 15) / 16 * 16; }
@@ -91,27 +108,34 @@ __device__ __forceinline__ int operand_row(int r) {
   return DP_GPU_MMA_M8N8K4 ? r ^ ((r & 12) >> 1) : r;
 }
 
+// Each warp reuses one packed weight fragment across all 16-row panels.
 // Only the first layer is rectangular. Its transpose can have fewer
 // output tiles than participating warps. A wider input is read or written
 // one panel at a time; weight plane strides always span the whole matrix.
-template <int BM, bool Six, bool SeparateHigh>
+template <int BM,
+          bool Six,
+          bool PairK = false,
+          int StaticWidth = 0,
+          bool SeparateHigh = Six>
 __device__ __forceinline__ void multiply(float (*acc)[2][4],
                                          const __half* ah,
                                          const __half* wh,
                                          int HStride,
                                          int kdim,
                                          int outdim,
-                                         int k_begin,
-                                         int k_count,
-                                         int n_begin,
+                                         int storage_rows = BM,
+                                         int k_begin = 0,
+                                         int k_count = 0,
+                                         int n_begin = 0,
                                          float (*leading)[2][4] = nullptr) {
 #if DP_GPU_MMA_M16N8K16 || DP_GPU_MMA_M8N8K4
   constexpr int M = BM / 16;
   using Tile = float[M][2][4];
   const int lane = threadIdx.x & 31, wid = threadIdx.x / 32 + n_begin / 16;
   const int k_end = k_count ? k_begin + k_count : kdim;
-  const bool active = wid * 16 < outdim;
-  const __half *al = ah + BM * HStride, *at = al + BM * HStride;
+  bool active = wid * 16 < outdim;
+  const __half *al = ah + storage_rows * HStride,
+               *at = al + storage_rows * HStride;
   const __half *wl = wh + kdim * outdim, *wt = wl + kdim * outdim;
   // A rectangular layer may stream K in several panels. Keep its leading
   // dot product separate until the low corrections have all been formed.
@@ -127,7 +151,12 @@ __device__ __forceinline__ void multiply(float (*acc)[2][4],
 #if DP_GPU_MMA_M16N8K16
   Tile lo = {}, ll = {};
   const int ctiles = outdim / 16;
-#pragma unroll 2
+  // Expose the independent weight loads when the full K extent is known.
+  // The third plane needs room for another accumulator fragment.
+  // Full unrolling exceeds the register budget on GA10x and Ada.
+  constexpr int KUnroll =
+      dp_gpu::kExpandFittingK && StaticWidth && !Six ? StaticWidth / 16 : 2;
+#pragma unroll KUnroll
   for (int k = k_begin; k < k_end; k += 16) {
     int ak = k - k_begin;
     if (active) {
@@ -196,9 +225,18 @@ __device__ __forceinline__ void multiply(float (*acc)[2][4],
   int bc = 8 * ((lane >> 3) & 1) + (lane & 3) + 4 * (lane >> 4);
   // Each aligned panel consumes one complete packed K tile at a time.
   // Its two K8 loads share the tile address without holding a second tile.
-  constexpr int Step = Six ? 4 : 8;
-  constexpr int Chunk = Six ? Step : 16;
-#pragma unroll 1
+  constexpr bool Grouped = BM == 16 && PairK;
+  // The dense launcher sets the block width to exactly one warp per
+  // column tile. Only a rectangular transpose can leave warps inactive.
+  if constexpr (Grouped && StaticWidth) {
+    if (n_begin == 0 && outdim == StaticWidth) {
+      active = true;
+    }
+  }
+  constexpr int Step = PairK ? 8 : 4;
+  constexpr int Chunk = Grouped ? 16 : Step;
+  constexpr int KUnroll = PairK || BM == 32 || Six ? 1 : 2;
+#pragma unroll KUnroll
   for (int block = k_begin; block < k_end && active; block += Chunk) {
     const int first = block * outdim + wid * 256 + bc * 16;
 #pragma unroll
@@ -206,9 +244,10 @@ __device__ __forceinline__ void multiply(float (*acc)[2][4],
       const int k = block + part;
       const int ak = k - k_begin;
       const int base =
-          Six ? (k / 16 * (outdim / 16) + wid) * 256 + bc * 16 + k % 16
-              : first + part;
-      if constexpr (!Six) {
+          Grouped ? first + part
+                  : (k / 16 * (outdim / 16) + wid) * 256 + bc * 16 + k % 16;
+      if constexpr (PairK) {
+        static_assert(!Six);
         const auto bh4 = __ldg(reinterpret_cast<const uint4*>(wh + base));
         const auto bl4 = __ldg(reinterpret_cast<const uint4*>(wl + base));
 #pragma unroll

@@ -489,9 +489,16 @@ def _check_fitting_tail(
     products: int = 0,
     packed_weights: torch.Tensor | None = None,
     folded_readout: torch.Tensor | None = None,
+    packed_images: torch.Tensor | None = None,
+    image_scale: float = 1.0,
+    force_only: bool = False,
     *,
     cpu: bool = False,
 ) -> None:
+    if force_only and packed_images is None:
+        raise RuntimeError("force_only requires reciprocal packed images")
+    if cpu and packed_images is not None:
+        raise RuntimeError("reciprocal packed images require CUDA")
     check_split_tensors(split_tensors)
     if products not in (0, 3, 6):
         raise RuntimeError("fitting products must be 0, 3 or 6")
@@ -959,6 +966,9 @@ def dpa4c_canonical_compress_energy_force(
     products: int = 0,
     packed_weights: torch.Tensor | None = None,
     folded_readout: torch.Tensor | None = None,
+    packed_images: torch.Tensor | None = None,
+    image_scale: float = 1.0,
+    force_only: bool = False,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -1041,6 +1051,19 @@ def dpa4c_canonical_compress_energy_force(
         Precomputed split weights of an immutable fitting.
     folded_readout
         Terminal projection folded into the first split layer at export.
+    packed_images
+        Optional contiguous CUDA int32 rows of shape ``(images, 4)`` for
+        reciprocal single-block graphs without spin, contact clamps,
+        pair potentials or a source CSR. Each row stores three integer
+        coordinates and the model index of the owner. The first N rows
+        represent the model nodes in order. Additional images may share
+        owners. The 32-bit sources address these rows in reciprocal lists.
+        Their displacements replace the values of ``graph.edge_vec``.
+    image_scale
+        Length per integer coordinate in angstroms. Differences wrap as
+        signed 32-bit integers and must represent the desired physical bond.
+    force_only
+        Return forces from the packed scan, with zero energies and virials.
 
     Returns
     -------
@@ -1132,6 +1155,9 @@ def dpa4c_canonical_compress_energy_force(
         products,
         packed_weights if products else None,
         folded_readout if products else None,
+        packed_images,
+        image_scale,
+        force_only,
     )
 
 

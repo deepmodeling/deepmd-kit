@@ -48,21 +48,21 @@ __device__ __forceinline__ bool row_energy(
   return true;
 }
 
-constexpr int kRows = 16;
+constexpr int kRows = kTile;
 
 // Keep the split panel resident even for deep networks. Their derivatives
 // use the run's existing saved buffer rather than growing the CTA.
 __host__ __device__ constexpr bool local_slopes(int width,
                                                 int layers,
                                                 int products) {
-  return kRows * ((width + 8) * planes(products) * sizeof(__half) +
+  return kRows * (operand_stride(width) * planes(products) * sizeof(__half) +
                   (width + 4) * (layers - 1) * sizeof(float)) <=
          47 * 1024;
 }
 
 constexpr int shared_bytes(int width, int layers, int products) {
   const int sheets = local_slopes(width, layers, products) ? layers - 1 : 0;
-  return kRows * ((width + 8) * planes(products) * sizeof(__half) +
+  return kRows * (operand_stride(width) * planes(products) * sizeof(__half) +
                   (width + 4) * sheets * sizeof(float));
 }
 
@@ -167,7 +167,8 @@ __global__ void __launch_bounds__(2 * kPanel, 1) forward_vjp(Network p) {
   constexpr bool volta = DP_GPU_MMA_M8N8K4;
   constexpr bool gated = Act == kFittingSwiGLU;
   const int panel = p.width, h = gated ? panel / 2 : panel;
-  const int stride = panel + 8, lane = threadIdx.x % 32, wid = threadIdx.x / 32;
+  const int stride = operand_stride(panel), lane = threadIdx.x % 32,
+            wid = threadIdx.x / 32;
   const int row = fragment_row<volta>(lane), gap = fragment_gap<volta>();
   auto column = [&](int n) { return fragment_column<volta>(lane, wid, n); };
   // Each lane owns eight output elements over two rows of the fragment.
@@ -229,9 +230,9 @@ __global__ void __launch_bounds__(2 * kPanel, 1) forward_vjp(Network p) {
       // adding lower planes. Keep that order for resident gates as well.
       auto* carry =
           gated && !transpose && padded > h ? &leading[col != 0] : nullptr;
-      multiply<kRows, six, six && !gated>(
+      multiply<kRows, six, !six, 0, six && !gated>(
           &part, ah, b, stride, transpose ? panel : padded,
-          transpose ? padded : panel, offset,
+          transpose ? padded : panel, kRows, offset,
           transpose ? panel : min(h, padded - offset), col, carry);
       each([&](int n, int q, int, int) {
         result[n][q] =
@@ -247,13 +248,6 @@ __global__ void __launch_bounds__(2 * kPanel, 1) forward_vjp(Network p) {
     __syncthreads();
   };
   auto* partial = reinterpret_cast<double*>(scratch);
-  auto sum_head = [&](int r, double e) {
-    e += dp_gpu::warp_shfl_xor(e, volta ? 2 : 1);
-    e += dp_gpu::warp_shfl_xor(e, volta ? 8 : 2);
-    if ((lane & (volta ? 10 : 3)) == 0) {
-      partial[r * (h / 16) + wid] = e;
-    }
-  };
   auto finish_head = [&]() {
     __syncthreads();
     if (threadIdx.x < kRows && first + lane < p.nodes) {
@@ -328,7 +322,7 @@ __global__ void __launch_bounds__(2 * kPanel, 1) forward_vjp(Network p) {
         value[n][q] = w;
       }
     }
-    sum_head(r, e);
+    store_head<volta>(partial, r, h / 16, lane, wid, e);
   }
   finish_head();
   if constexpr (!Gradient) {
@@ -388,8 +382,8 @@ __global__ void __launch_bounds__(2 * kPanel, 1) forward_vjp(Network p) {
     __syncthreads();
     unsigned retry = 0;
     for (int offset = h; offset < p.din; offset += h) {
-      multiply<kRows, six, six && !gated>(&acc, ah, b, stride, panel, padded, 0,
-                                          panel, offset);
+      multiply<kRows, six, !six, 0, six && !gated>(
+          &acc, ah, b, stride, panel, padded, kRows, 0, panel, offset);
       each([&](int n, int q, int r, int c) {
         c += offset;
         long atom = first + r;

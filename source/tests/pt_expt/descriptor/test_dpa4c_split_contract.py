@@ -290,3 +290,107 @@ def test_triclinic_energy_derivatives(products: int) -> None:
         plus = frame(x + h * dx, cell + h * db)[0]
         derivative = (minus - plus).squeeze() / (2 * h)
         torch.testing.assert_close(derivative, expected, atol=1e-4, rtol=0.01)
+
+
+@_GPU
+@pytest.mark.skipif(not _SPLIT, reason="split products require CUDA SM70+")
+@pytest.mark.parametrize(
+    ("grade", "products", "uncached"),
+    [("nano", 3, False), ("nano", 6, False), ("air", 6, True), ("plus", 3, False)],
+)
+@torch.no_grad()
+def test_reciprocal_rows(
+    grade: str, products: int, uncached: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Compare packed full and force-only steps with explicit FP32 bond vectors."""
+    from deepmd.pt_expt.neighbor.canonical_graph import (
+        canonical_graph_from_rows,
+    )
+
+    # Each retained row needs 96 source slots and a degree. Repeated isolated
+    # triangles cross the mode cache limit without a quadratic neighbor search.
+    l2 = torch.cuda.get_device_properties("cuda").L2_cache_size
+    n = 3 * (1 + l2 // (3 * 97 * 4)) if uncached else 33
+    monkeypatch.setenv("DP_NODE_TILE", "0" if uncached else "16")
+    i = torch.arange(n, device="cuda")
+    types = i % 118
+    xyz = torch.stack((16 * (i // 3), 4 * (i % 3), i % 2), dim=1)
+    images = torch.cat((xyz, i[:, None]), dim=1).int()
+    src = (3 * (i[:, None] // 3) + (i[:, None] + i.new_tensor([2, 1])) % 3).flatten()
+    vectors = (xyz[src] - xyz.repeat_interleave(2, dim=0)) * 0.5
+    graph = canonical_graph_from_rows(
+        src,
+        vectors,
+        2 * torch.arange(n + 1, device=i.device),
+        i.new_tensor([n]),
+        with_source_csr=False,
+    )
+    descriptor, fit, (pack,) = _preset(grade, [products])
+    args = descriptor, fit, graph, types, fit.bias_atom_e[:, 0]
+    expected = evaluate(*args)[:4]
+    assert expected[2].abs().max() > 0
+    graph.edge_vec.fill_(float("nan"))  # Packed steps must use the image positions.
+    weights = pack.weights
+
+    def run(force_only=False, inputs=args):
+        return evaluate(
+            *inputs,
+            products=products,
+            packed_weights=weights,
+            folded_readout=pack.readout,
+            packed_images=images,
+            image_scale=0.5,
+            force_only=force_only,
+        )[:4]
+
+    full = run()
+    for value, ref in zip(full, expected, strict=True):
+        _assert_close_at_scale(value, ref, atol=4e-5, rtol=5e-5)
+    energy, atoms, force, virial = run(True)
+    assert all(torch.count_nonzero(v) == 0 for v in (energy, atoms, virial))
+    torch.testing.assert_close(force, full[2], atol=2e-6, rtol=2e-5)
+    if grade == "nano":
+        from deepmd.infer.deep_pot import (
+            DeepPot,
+        )
+        from deepmd.pt_expt.infer.graph_session import (
+            GraphRequest,
+            graph_inputs,
+        )
+
+        request = GraphRequest.select(
+            ("energy",), DeepPot._energy_output_def().translated("ener")
+        )
+        inputs = graph_inputs(
+            graph,
+            types=types,
+            spin=None,
+            fparam=None,
+            aparam=None,
+            charge_spin=None,
+            tail=(),
+        )
+
+        def energy_only(*_):
+            return {"energy": run(True)[0]}
+
+        with pytest.raises(RuntimeError, match="packed images require force evaluation"):
+            request.evaluate(energy_only, inputs, eager=False, bind_tally=True)
+
+        # Corrupt split weights must retry with the original projection.
+        saved = weights.clone()
+        weights.fill_(float("nan"))
+        retried = run()
+        assert not torch.equal(retried[1], full[1])
+        for value, ref in zip(retried, expected, strict=True):
+            _assert_close_at_scale(value, ref, atol=2e-5, rtol=2e-5)
+        torch.testing.assert_close(run(True)[2], expected[2], atol=2e-6, rtol=2e-5)
+        weights.copy_(saved)
+        assert torch.equal(run()[1], full[1])
+        # A nonfinite bias must invalidate forces only for a contributing row.
+        rows = replace(graph, n_local=graph.n_node - 1)
+        masked = descriptor, fit, rows, types, fit.bias_atom_e[:, 0]
+        reference = run(True, masked)[2]
+        fit.bias_atom_e[n - 1, 0] = float("nan")
+        torch.testing.assert_close(run(True, masked)[2], reference)
+        assert run(True)[2].isnan().all()
