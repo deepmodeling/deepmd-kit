@@ -374,7 +374,9 @@ def test_reciprocal_rows(
         def energy_only(*_):
             return {"energy": run(True)[0]}
 
-        with pytest.raises(RuntimeError, match="packed images require force evaluation"):
+        with pytest.raises(
+            RuntimeError, match="packed images require force evaluation"
+        ):
             request.evaluate(energy_only, inputs, eager=False, bind_tally=True)
 
         # Corrupt split weights must retry with the original projection.
